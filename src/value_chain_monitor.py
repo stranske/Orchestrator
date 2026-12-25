@@ -373,11 +373,13 @@ def _local_loop_situations(inputs: dict[str, Any]) -> int | None:
     return len(set(prs) | set((inputs.get("local_loop") or {}).get("invoked") or ()))
 
 
-def _core_journal(path: Path, now: int) -> list[dict[str, Any]] | None:
+def _core_journal(path: Path, now: int, *, since: int | None = None) -> list[dict[str, Any]] | None:
     """One external core's round journal (`~/.codex/orchestrator/<core>/rounds.jsonl`), the rounds in the
     window. A missing or unreadable file, a malformed line, or a round without a list of item dicts is
     None (unmeasured); a readable file with no rounds in the window is [] (a measured zero). Never one
     sentinel for both."""
+    if since is None:
+        since = now - WINDOW_DAYS * 86400
     try:
         rounds = []
         for line in path.read_text().splitlines():
@@ -385,7 +387,7 @@ def _core_journal(path: Path, now: int) -> list[dict[str, Any]] | None:
                 continue
             row = json.loads(line)
             stamp = int(datetime.fromisoformat(row["ts"].replace("Z", "+00:00")).timestamp())
-            if not now - WINDOW_DAYS * 86400 <= stamp <= now:
+            if not since <= stamp <= now:
                 continue
             if not isinstance(row["items"], list) or any(
                 not isinstance(item, dict) for item in row["items"]
@@ -1579,7 +1581,11 @@ def chain_row(
     as `lane_hooks.coverage`, without a second store or a second classifier. None when the row is
     not live; its counts are None (unmeasured) when the Brain is unread."""
     now = int(time.time()) if now is None else now
-    inputs = _brain(db or feedback.DB_PATH, now - WINDOW_DAYS * 86400, now)
+    db_path = db or feedback.DB_PATH
+    since = now - WINDOW_DAYS * 86400
+    inputs = _brain(db_path, since, now)
+    if cid in (AGY_CAPABILITY, CAPABILITY_ID):
+        inputs["populations"][AGY_CAPABILITY] = _agy_population_from_db(db_path, since, now)
     rows = report(now=now, path=path, inputs=inputs)["rows"]
     return next((r for r in rows if r["capability"] == cid), None)
 
@@ -1792,29 +1798,21 @@ BRAIN_POPULATIONS: dict[str, dict[str, str]] = {
     "abcd-experiment": {
         "demand": "SELECT COUNT(*) FROM research_subjects s WHERE s.created_ts BETWEEN ? AND ?",
     },
-    # A new worker profile that needs placement AND that the trial can take: an active codex/openai
-    # profile at the trial's effort (`model_profile_trial` eligibility and TRIAL_REASONING_EFFORT).
-    # Until 2026-12-20 this counted every agent's profiles: 40 in 90 days, of which 6 were trialable.
-    "local-model-profile-trial": {
-        "demand": (
-            "SELECT COUNT(*) FROM execution_profiles WHERE agent = 'codex' AND provider = 'openai' "
-            "AND reasoning_effort = 'high' AND lifecycle_status = 'active' "
-            "AND created_ts BETWEEN ? AND ?"
-        ),
-    },
 }
 
 
 # Second pass (2026-12-10). Situations read from records other components write, and usable results
 # from the record each capability's own consumer keeps. Each reader returns None for an unread source.
-def _in_window(ts: Any, now: int) -> bool:
+def _in_window(ts: Any, now: int, *, since: int | None = None) -> bool:
+    if since is None:
+        since = now - WINDOW_DAYS * 86400
     if isinstance(ts, bool):
         return False
     try:
         value = float(ts)
     except (TypeError, ValueError):
         return False
-    return now - WINDOW_DAYS * 86400 <= value <= now
+    return since <= value <= now
 
 
 def _propensity_consult_counts(
@@ -1910,12 +1908,14 @@ _BREAK_CHECKED_ACTIONS = frozenset({"merge", "repair-dispatch"})
 _BREAK_ANSWERS = frozenset({"PASS", "FAIL_HOLLOW", "FAIL_BROKEN"})
 
 
-def _deliberate_break_population(now: int, ledger: dict | None = None) -> dict[str, Any]:
+def _deliberate_break_population(
+    now: int, ledger: dict | None = None, *, since: int | None = None
+) -> dict[str, Any]:
     import break_premerge  # noqa: PLC0415
     import lane_hooks  # noqa: PLC0415 - lane_hooks imports this module lazily too
 
     unread = {"demand": None, "usable": None, "situation_chain": _chain_fields(None)}
-    rounds = _core_journal(_state_dir() / "closer-core/rounds.jsonl", now)
+    rounds = _core_journal(_state_dir() / "closer-core/rounds.jsonl", now, since=since)
     if rounds is None or not break_premerge.store_path().exists():
         return {**unread, "usable_reason": "the closer's journal or the check's store is unread"}
     checks = [
@@ -1935,7 +1935,7 @@ def _deliberate_break_population(now: int, ledger: dict | None = None) -> dict[s
                 seen.add(f"{str(item.get('target')).rsplit('#', 1)[0]}#{item['pr']}")
     verdicts: dict[str, set[str]] = {}
     for r in checks:
-        if _in_window(int(float(r["ts"])), now):
+        if _in_window(int(float(r["ts"])), now, since=since):
             verdicts.setdefault(str(r.get("pr")), set()).add(str(r.get("verdict")))
     exempt = {pr for pr, got in verdicts.items() if got == {"NOT_APPLICABLE"}}
     demand = seen - exempt
@@ -1950,7 +1950,7 @@ def _deliberate_break_population(now: int, ledger: dict | None = None) -> dict[s
     briefed = [
         rec
         for rec in lane_hooks.arm_records(*lane_hooks.DBV_RESTART, ledger=caps)
-        if rec["arm"] == "invoke" and _in_window(rec["ts"], now)
+        if rec["arm"] == "invoke" and _in_window(rec["ts"], now, since=since)
     ]
     # A brief acts on an answer: one for an issue with no answered check is named, never counted. The
     # unit stays the PR, so two issues one PR answers are one act; an issue checked on several PRs
@@ -1960,7 +1960,7 @@ def _deliberate_break_population(now: int, ledger: dict | None = None) -> dict[s
         if (
             str(r.get("pr")) in answered
             and r.get("verdict") in _BREAK_ANSWERS
-            and _in_window(int(float(r["ts"])), now)
+            and _in_window(int(float(r["ts"])), now, since=since)
         ):
             answers.setdefault(str(r.get("issue")), []).append((float(r["ts"]), str(r.get("pr"))))
     unanswered = sum(rec["target"] not in answers for rec in briefed)
@@ -2075,6 +2075,9 @@ def _repo_playbook_population(con: sqlite3.Connection, since: int, now: int) -> 
 AGY_CAPABILITY = "agy-runtime-isolation"
 _AGY_WRITE_TOOLS = ("write_file", "edit_file")
 _AGY_START_WINDOW_S = (-60, 120)
+# Test-isolation override for the default isolated gemini dir (used when ORCH_GEMINI_DIR is unset
+# so tests do not have to export ORCH_GEMINI_DIR into subprocess dispatch checks).
+_AGY_ISOLATED_ROOT: Path | None = None
 
 
 class _AgyConversation(NamedTuple):
@@ -2185,7 +2188,9 @@ def agy_confinement(dispatches: list[tuple[str, int]], since: int) -> dict[str, 
     import adapters
 
     isolated = Path(
-        os.environ.get("ORCH_GEMINI_DIR") or adapters.AGENT_RUNTIME / "gemini" / ".gemini"
+        os.environ.get("ORCH_GEMINI_DIR")
+        or _AGY_ISOLATED_ROOT
+        or adapters.AGENT_RUNTIME / "gemini" / ".gemini"
     )
     app = adapters.AGY_HOME.name
     read: set[int] = set()
@@ -2216,8 +2221,8 @@ def agy_confinement(dispatches: list[tuple[str, int]], since: int) -> dict[str, 
             if wrote:
                 outside[i] = wrote[0]
         shared: set[int] = set()
-        if (adapters.AGY_HOME / "conversation_summaries.db").exists():
-            left = [i for i in range(len(dispatches)) if i not in matched]
+        left = [i for i in range(len(dispatches)) if i not in matched]
+        if left and (adapters.AGY_HOME / "conversation_summaries.db").exists():
             leaked = _agy_match(
                 [dispatches[i] for i in left], _agy_conversations(adapters.AGY_HOME, since)
             )
@@ -2242,6 +2247,18 @@ def _agy_population(con: sqlite3.Connection, since: int, now: int) -> dict[str, 
         "ORDER BY r.ts",
         (since, now),
     ).fetchall()
+    if not rows:
+        empty_chain: dict[str, Any] = {**_chain_fields(0), "invocation_count": 0}
+        empty_chain["success_scope"] = "no gemini local or offload dispatches in window"
+        return {
+            "demand": 0,
+            "demand_scope": "gemini dispatches that run a local command (offload and local)",
+            "invocation_count": 0,
+            "invocation_scope": "gemini runs the dispatcher isolated (dispatch tag)",
+            "usable": 0,
+            "usable_scope": "no isolated runs to check",
+            "situation_chain": empty_chain,
+        }
     found = agy_confinement([(str(target or ""), int(ts)) for target, ts, _ in rows], since)
     tagged = {i for i, row in enumerate(rows) if row[2]}
     chain: dict[str, Any] = {**_chain_fields(None)}
@@ -2285,6 +2302,20 @@ def _agy_population(con: sqlite3.Connection, since: int, now: int) -> dict[str, 
         f"{len(tagged - checked - unread)} left none"
     )
     return out
+
+
+def _agy_population_from_db(db: Path, since: int, now: int) -> dict[str, Any]:
+    """Read agy-runtime-isolation's Brain dispatches and Antigravity stores, read-only.
+
+    Kept out of `BRAIN_READERS` because `agy_confinement` scans external Antigravity conversation
+    stores on disk rather than Brain SQLite alone; called by `collect_inputs` and by `chain_row`
+    only when this row or the monitor's own row is requested.
+    """
+    try:
+        with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as con:
+            return _agy_population(con, since, now)
+    except (sqlite3.Error, OSError, ValueError):
+        return _unread_brain_population(AGY_CAPABILITY)
 
 
 # testgen-lane (owner decision 2026-12-23): graded on the test-generation gate's saved result, not on
@@ -2611,7 +2642,6 @@ def runtime_ac_hollow_chain(
 BRAIN_READERS: dict[str, Callable[[sqlite3.Connection, int, int], dict[str, Any]]] = {
     RUNTIME_AC_CAPABILITY: _runtime_ac_population,
     REPO_PLAYBOOK_CAPABILITY: _repo_playbook_population,
-    AGY_CAPABILITY: _agy_population,
     TESTGEN_CAPABILITY: _testgen_population,
     RESEARCH_USAGE_GUARD_CAPABILITY: _research_usage_guard_population,
 }
@@ -3812,13 +3842,14 @@ def _observer_chain(counts: dict[str, int] | None) -> dict[str, Any]:
 # Second pass (2026-12-10): artifact-backed usable results and computed situations.
 # switch-review: a declared held switch (`capability_recurrence_check.SWITCH_ON_CRITERIA`, the switches
 # whose deferred decisions must not be forgotten). Usable: the in-window weekly review raised it.
-# feature-scan / feature-reflection-cli: a reusable structure (module docstring + `_selftest`) the
-# feature registry lacks, plus those the registry gained in the window (`first_seen`); counted from the
-# tree and the registry by the scan's pure helper, so no scan is credited. Usable: for the scan, the
-# structures its in-window report named; for reflection, the registry records written in the window.
+# feature-reflection-cli: a reusable structure (module docstring + `_selftest`) the feature registry
+# lacks, plus those the registry gained in the window (`first_seen`); counted from the tree and the
+# registry by the scan's pure helper, so no scan is credited. Usable: the registry records written in
+# the window.
 # evidence-acquisition: usable is the in-window plan's assignments (demand is computed in `report`
 # from `capabilities.unblock`, which needs the ledger).
-# local-model-profile-trial: usable is the profiles the trial's summary measured (quality not n/a).
+# local-model-profile-trial: its situation is a change of an agent's main model, read on live work
+# (`model_change_review`, owner decision 2026-12-23); usable is a verdict, acted on a decision citing it.
 SWITCH_REVIEW_CAPABILITY = "switch-review"
 FEATURE_SCAN_CAPABILITY = "feature-scan"
 FEATURE_REFLECTION_CAPABILITY = "feature-reflection-cli"
@@ -3934,43 +3965,110 @@ def _switch_review_chain(row: dict, questions: list[dict] | None, now: int) -> N
     row["situation_chain"] = chain
 
 
-# feature-scan past usable (2026-12-13). The scan's consumer is the admission preflight
-# (`capability_admission --preflight`, #1715): its dedup step shows a builder the existing structures
-# the scan found, and every CLI run appends a line to the preflight record. acted_on: in-window runs
-# whose scan named at least one existing structure (`scan_hits`' pass number). outcome: those runs
-# whose capability now has a ledger row (the build went ahead and was registered). success: such a
-# row whose `notes` name a structure the scan matched, the dedup finding CLAUDE.md §0 requires.
-# A record that does not exist means no CLI preflight has run on this machine: 0 runs, said so in
-# the row. An unreadable record is unmeasured (None), never 0.
-def _preflight_hits(state_dir: Path | None, now: int) -> dict[str, Any]:
-    import capability_admission
+# feature-scan (owner decision 2026-12-23): its situation is a new module under src/, checked on the pull
+# request that adds it (`.github/workflows/new-module-check.yml`, `feature_scan.check_new_modules`). The
+# chain is read from GitHub, counted from the commit that put the check on main:
+#   demand: modules proposed since then: those now on main and not there before, plus those a merged PR
+#     dropped after the check flagged them. invocation / usable: the ones the check flagged with its list,
+#     or that carry a `Nearest:` line.
+#   acted_on: CHANGED COURSE. The check flagged the module and the merged PR either dropped it and edited a
+#     listed match, or ships it importing a listed match it did not import when flagged. A line added to
+#     pass the check is not a change of course.
+# Retire it if none of the first NEW_MODULE_BAR modules changed course. Any failed read is None.
+NEW_MODULE_REPO = "stranske/Orchestrator"
+NEW_MODULE_WORKFLOW = "new-module-check.yml"
+NEW_MODULE_BAR = 15
+_RAW = "Accept: application/vnd.github.raw+json"
 
-    path = (
-        state_dir / capability_admission.PREFLIGHT_RUNS_NAME
-        if state_dir is not None
-        else capability_admission.preflight_runs_path()
-    )
-    if not path.exists():
-        return {"status": "absent", "runs": []}
+
+class _Unread(Exception):
+    """A GitHub read this chain needs failed."""
+
+
+def new_module_chain(gh_fn: Callable) -> dict[str, Any] | None:
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return {"status": "unreadable", "runs": None}
-    runs = []
-    for line in lines:
-        try:
-            row = json.loads(line)
-            ts = int(row["ts"])
-        except (ValueError, KeyError, TypeError):
+        return _new_module_chain(gh_fn)
+    except (_Unread, KeyError, TypeError, ValueError, SyntaxError):
+        return None
+
+
+def _new_module_chain(gh_fn: Callable) -> dict[str, Any]:
+    import feature_scan
+
+    def raw(path: str, *extra: str) -> str:
+        ok, text, _err = gh_fn(["api", *extra, f"repos/{NEW_MODULE_REPO}/{path}"])
+        if not ok:
+            raise _Unread(path)
+        return text
+
+    def pages(path: str, key: str | None = None) -> list[dict]:
+        out: list[dict] = []
+        page = 1
+        while True:
+            sep = "&" if "?" in path else "?"
+            data = json.loads(raw(f"{path}{sep}per_page=100&page={page}"))
+            rows = data[key] if key else data
+            out += rows
+            if len(rows) < 100:
+                return out
+            page += 1
+
+    def modules_at(ref: str) -> set[str]:
+        rows = json.loads(raw(f"contents/src?ref={ref}"))
+        return {
+            r["name"] for r in rows if r["type"] == "file" and feature_scan._is_module(r["name"])
+        }
+
+    out: dict[str, Any] = {"live": None, "proposed": 0, "checked": 0, "changed": 0, "open": 0}
+    commits = pages(f"commits?path=.github/workflows/{NEW_MODULE_WORKFLOW}")
+    if not commits:
+        return out  # the check is not on main yet
+    live = commits[-1]
+    out["live"] = _iso_s(live["commit"]["committer"]["date"])
+    shipped = modules_at("main") - modules_at(live["sha"])
+    flags: dict[tuple[int, str], dict] = {}  # (PR, module) -> the first failure's record
+    merged: dict[int, bool] = {}
+    runs = pages(f"actions/workflows/{NEW_MODULE_WORKFLOW}/runs?status=failure", "workflow_runs")
+    for run in sorted(runs, key=lambda r: r["created_at"]):
+        if (_iso_s(run["created_at"]) or 0) < (out["live"] or 0):
             continue
-        if _in_window(ts, now) and int(row.get("hits") or 0) > 0:
-            runs.append(
-                {
-                    "capability_id": str(row.get("capability_id") or ""),
-                    "matched": [str(m) for m in row.get("matched") or [] if m],
-                }
-            )
-    return {"status": "ok", "runs": runs}
+        prs = json.loads(raw(f"commits/{run['head_sha']}/pulls"))
+        checks = pages(f"check-suites/{run['check_suite_id']}/check-runs", "check_runs")
+        for note in [n for c in checks for n in pages(f"check-runs/{c['id']}/annotations")]:
+            record = feature_scan.parse_flag(str(note.get("message") or ""))
+            if record is None or note.get("title") != feature_scan.FLAG_TITLE:
+                continue
+            for pr in prs:
+                merged[pr["number"]] = bool(pr["merged_at"])
+                flags.setdefault(
+                    (pr["number"], Path(note["path"]).name), record | {"state": pr["state"]}
+                )
+    sources = {name: raw(f"contents/src/{name}?ref=main", "-H", _RAW) for name in shipped}
+    changed, folded = set(), set()
+    for (number, module), record in flags.items():
+        if module in shipped:
+            now_uses = feature_scan.imports_of(sources[module]) & record["closest"]
+            if now_uses - record["used"]:
+                changed.add(module)
+        elif merged[number]:
+            edited = {Path(f["filename"]).name for f in pages(f"pulls/{number}/files")}
+            if module not in edited:
+                folded.add(module)
+                if edited & record["closest"]:
+                    changed.add(module)
+        elif record["state"] == "open":
+            out["open"] += 1
+    flagged = {module for _, module in flags}
+    said = {n for n, text in sources.items() if feature_scan._NEAREST_LINE.search(text)}
+    out["proposed"] = len(shipped | folded)
+    out["checked"] = len((shipped & (flagged | said)) | folded)
+    out["changed"] = len(changed)
+    return out
+
+
+def _new_module_situations(inputs: dict[str, Any]) -> int | None:
+    chain = inputs.get("new_modules")
+    return None if chain is None else chain["proposed"]
 
 
 def _registration_preflight(ledger: Mapping[str, Any], now: int) -> dict[str, int]:
@@ -4002,41 +4100,38 @@ def _registration_preflight(ledger: Mapping[str, Any], now: int) -> dict[str, in
     return out
 
 
-def _feature_scan_chain(
-    hits: Mapping[str, Any] | None, ledger: Mapping[str, Any], now: int | None = None
-) -> dict:
-    runs = (hits or {}).get("runs")
-    chain: dict[str, Any] = {"acted_on": None, "outcome": None, "outcome_success": None}
-    if runs is not None:
-        registered = [run for run in runs if run["capability_id"] in ledger]
-        cited = [
-            run
-            for run in registered
-            if any(
-                m in str((ledger[run["capability_id"]] or {}).get("notes") or "")
-                for m in run["matched"]
-            )
-        ]
-        chain = {
-            "acted_on": len(runs),
-            "outcome": len(registered),
-            "outcome_success": len(cited),
-            "success_scope": "preflights with a scan hit whose registered row's notes cite a match",
-        }
-    # The registration gap is read from the ledger, so it does not depend on the scan record being
-    # readable: an unreadable record leaves the scan metrics None and the gap still reported.
-    gap = _registration_preflight(ledger, now) if now is not None else None
-    if gap and gap["registered"]:
-        # The gap, per row: registration stamps whether its preflight ran (CLAUDE.md §0 requires it).
-        chain["registration_preflight"] = gap
-        chain["scope_note"] = (
+def _registration_gap(ledger: Mapping[str, Any], now: int) -> dict[str, Any]:
+    """The registration half of the dedup rule (CLAUDE.md §0): did each new row's preflight run?"""
+    gap = _registration_preflight(ledger, now)
+    if not gap["registered"]:
+        return {}
+    return {
+        "registration_preflight": gap,
+        "scope_note": (
             f"{gap['registered']} rows registered in the window: preflight ran for {gap['ran']}, "
             f"did not run for {gap['not_run']}, unknown {gap['unknown']}, registered before the "
             f"registration event recorded it {gap['unrecorded']}"
-        )
-    elif runs is not None and hits and hits.get("status") == "absent":
-        chain["scope_note"] = "no admission preflight record on this machine: no CLI preflight ran"
-    return chain
+        ),
+    }
+
+
+def _feature_scan_counts(chain: Mapping[str, Any] | None) -> dict[str, Any]:
+    fields = ("invocation_count", "usable", "acted_on", "outcome", "outcome_success")
+    if chain is None:
+        return dict.fromkeys((*fields, *CLASS_FIELDS.values()))
+    changed = chain["changed"]
+    out = dict.fromkeys(CLASS_FIELDS.values(), 0) | dict(
+        zip(fields, (chain["checked"], chain["checked"], changed, changed, changed))
+    )
+    live = chain["live"]
+    since = (
+        "not on main yet" if live is None else time.strftime("since %Y-%m-%d", time.gmtime(live))
+    )
+    out["success_scope"] = (
+        f"new modules that changed course after the check: {changed} of {chain['proposed']} {since} "
+        f"(retire if 0 of the first {NEW_MODULE_BAR}); {chain['open']} flagged on open pull requests"
+    )
+    return out
 
 
 def _artifact_populations(
@@ -4084,19 +4179,6 @@ def _artifact_populations(
         reflected: int | None = sum("feature_scan" in (v.get("uses") or []) for v in fresh)
     except Exception:  # noqa: BLE001 - an unread tree or registry leaves the population unknown
         demand = reflected = None
-    try:
-        path = state / "feature-scan.json"
-        report = _artifact(state, "feature-scan.json")
-        named = int(report["unlogged_count"]) if _in_window(path.stat().st_mtime, now) else 0
-        scan_usable = min(named, demand) if demand is not None else None
-    except (OSError, ValueError, KeyError, TypeError):
-        scan_usable = None
-    out[FEATURE_SCAN_CAPABILITY] = {
-        "demand": demand,
-        "usable": scan_usable,
-        "usable_scope": "unlogged structures the in-window scan named",
-        "preflight_hits": _preflight_hits(state if state_dir else None, now),
-    }
     out[FEATURE_REFLECTION_CAPABILITY] = {
         "demand": demand,
         "usable": reflected,
@@ -4118,23 +4200,31 @@ def _artifact_populations(
         "usable_scope": "matching work the in-window plan assigned to a feedable capability",
     }
 
-    trial: dict[str, Any] = {"usable_scope": "new profiles the trial summary measured"}
-    try:
-        summary = _artifact(state / "capability-program", "profile-trial.json")
-        stamp = summary.get("updated_at")
-        import model_profile_trial  # noqa: PLC0415 - the summary's writer owns the fixture rule
+    import model_change_review  # noqa: PLC0415 - the comparison's owner reads its own record
 
-        if not isinstance(stamp, (int, float)) or model_profile_trial.is_fixture_summary(summary):
-            trial["usable"] = None  # a fixture overwrote the record: unknown, not zero
-        elif _in_window(stamp, now):
-            quality = summary.get("quality_by_profile") or {}
-            trial["usable"] = sum(value != "n/a" for value in quality.values())
-        else:
-            trial["usable"] = 0
-    except FileNotFoundError:
-        trial["usable"] = 0  # no trial summary was ever written
-    except (OSError, ValueError, TypeError):
-        trial["usable"] = None
+    trial: dict[str, Any] = {
+        "demand_scope": "changes of an agent's main model, read from its runs",
+        "invocation_scope": "changes the weekly comparison has finished reading",
+        "usable_scope": "changes with a verdict (clear drop or not)",
+    }
+    try:
+        rep = _artifact(state, model_change_review.ARTIFACT)
+        rows = [r for r in rep["changes"] if _in_window(r["since"], now)]
+        read = [r for r in rows if r["state"] in model_change_review.DECIDED]
+        used = sum(model_change_review.cited(r, rep["citations"]) for r in read)
+        chain: dict[str, Any] = {field: 0 for field in CLASS_FIELDS.values()}
+        chain.update(acted_on=used, outcome=used, outcome_success=used)
+        chain["success_scope"] = "a recorded model decision that cites the comparison"
+        trial.update(
+            demand=len(rows),
+            invocation_count=sum(r["state"] != "waiting" for r in rows),
+            usable=len(read),
+            situation_chain=chain,
+        )
+    except (OSError, ValueError, KeyError, TypeError):
+        trial.update(
+            demand=None, invocation_count=None, usable=None, situation_chain=_chain_fields(None)
+        )
     out[PROFILE_TRIAL_CAPABILITY] = trial
 
     # capability-admission-gate: usable is the rows the in-window weekly review's admission section
@@ -4181,9 +4271,8 @@ UNMEASURED_REASONS: dict[str, str] = {
     "strategy-experiments": "demand is the experiment producer's implement launches, read from "
     + EXPERIMENTS_ABSENT,
     "synthesis-promotion": "demand is the evaluated experiments, read from " + EXPERIMENTS_ABSENT,
-    "local-model-profile-trial": "no real trial yet: the trial summary "
-    "(capability-program/profile-trial.json) holds test-fixture data (updated_at before 2020), "
-    "so its numbers are not read; unmeasured until a real trial's finalize writes it",
+    "local-model-profile-trial": "the weekly main-model comparison (model-change-review.json) has not "
+    "been written yet, or cannot be read",
     "range-lane-rollout": "demand is opener-core's range-typed records plus the trial's range-arm "
     "members, launches the trial's launch record plus range-lane-rollout runs (from 2026-12-13); "
     "unmeasured only when opener-core's targets or the Brain cannot be read",
@@ -4274,8 +4363,9 @@ def _closed_ts(issue: Mapping[str, Any]) -> int | None:
 
 def _issue_preparer_split(cid: str, inputs: dict[str, Any]) -> tuple[int, int, int] | None:
     """(issues the preparer applies to that were open when its surface went live, those closed
-    before it, those since that the opener never starts) among the fleet issues filed in the window; None when the population is unread. An
-    issue whose close time is not in the record counts as demand: unknown is never "not offerable".
+    before it, those since that the opener never starts) among the fleet issues filed in the window
+    or open older issues armed in the window; None when the population is unread. An issue whose
+    close time is not in the record counts as demand: unknown is never "not offerable".
     """
     issues = inputs.get("fleet_issues")
     if issues is None:
@@ -4285,9 +4375,13 @@ def _issue_preparer_split(cid: str, inputs: dict[str, Any]) -> tuple[int, int, i
     applies = getattr(lane_hooks, ISSUE_PREPARER_SITUATIONS[cid])
     live = ISSUE_PREPARER_SURFACE_LIVE.get(cid, 0)
     armed = ((inputs.get("populations") or {}).get(cid) or {}).get("armed_targets")
+    armed_targets = frozenset(armed) if armed is not None else frozenset()
     offerable = before = held = 0
     for issue in issues:
-        if not issue.get("in_window", True) or not applies(issue_context(issue)):
+        context = issue_context(issue)
+        if (
+            not issue.get("in_window", True) and context["target"] not in armed_targets
+        ) or not applies(context):
             continue
         closed = _closed_ts(issue)
         if closed is not None and closed < live:
@@ -4401,6 +4495,7 @@ SITUATION_QUERIES: dict[str, Callable[[dict[str, Any]], int | None]] = {
     feedback.RELAY_PACING_CAPABILITY: _capacity_policy_situations,
     STRATEGY_CAPABILITY: _strategy_situations,
     DOCS_DRIFT_CAPABILITY: _docs_drift_situations,
+    FEATURE_SCAN_CAPABILITY: _new_module_situations,
     CODEMOD_CAMPAIGN_CAPABILITY: _codemod_campaign_situations,
     THOMPSON_CAPABILITY: _thompson_situations,
     **{cid: _issue_preparer_situations(cid) for cid in ISSUE_PREPARER_SITUATIONS},
@@ -4449,9 +4544,6 @@ def _ledger_populations(ledger: dict, inputs: Mapping[str, Any], now: int) -> di
                 "success_scope": "re-ranked top-entry triggers whose explicit PR merged and held",
             },
         }
-    scan = populations.get(FEATURE_SCAN_CAPABILITY)
-    if scan is not None and "preflight_hits" in scan:
-        scan["situation_chain"] = _feature_scan_chain(scan.pop("preflight_hits"), ledger, now)
     if EVIDENCE_ACQUISITION_CAPABILITY in ledger:
         live = [c for c in ledger.values() if c.get("status") not in capabilities.NOT_LIVE_STATES]
         try:
@@ -4715,6 +4807,19 @@ def acted_on_index(db: Path, now: int, capability_ids) -> tuple[dict[str, int | 
         elif cid == RESEARCH_USAGE_GUARD_CAPABILITY:
             chain = ((inputs.get("populations") or {}).get(cid) or {}).get("situation_chain")
             index[cid] = None if not isinstance(chain, Mapping) else chain.get("acted_on")
+        elif cid == AGY_CAPABILITY:
+            chain = _agy_population_from_db(db, now - WINDOW_DAYS * 86400, now).get(
+                "situation_chain"
+            )
+            index[cid] = None if not isinstance(chain, Mapping) else chain.get("acted_on")
+        elif cid == DELIBERATE_BREAK_CAPABILITY:
+            try:
+                pops = _deliberate_break_population(now)
+            except (OSError, ValueError, KeyError, TypeError):
+                index[cid] = None
+            else:
+                chain = pops.get("situation_chain")
+                index[cid] = None if not isinstance(chain, Mapping) else chain.get("acted_on")
         elif cid in CONSUMER_ACT_SCOPES:
             cap = production_ledger(capabilities.load_declared(capabilities.REG)).get(cid) or {}
             index[cid] = consumer_act_counts(cid, inputs, cap, now)["acted_on"]
@@ -4780,6 +4885,19 @@ def acted_on_window_index(
         if cid == RESEARCH_USAGE_GUARD_CAPABILITY:
             chain = _research_usage_guard_counts(db, start, end).get("situation_chain")
             index[cid] = None if not isinstance(chain, Mapping) else chain.get("acted_on")
+            continue
+        if cid == AGY_CAPABILITY:
+            chain = _agy_population_from_db(db, start, end).get("situation_chain")
+            index[cid] = None if not isinstance(chain, Mapping) else chain.get("acted_on")
+            continue
+        if cid == DELIBERATE_BREAK_CAPABILITY:
+            try:
+                pops = _deliberate_break_population(end, since=start)
+            except (OSError, ValueError, KeyError, TypeError):
+                index[cid] = None
+            else:
+                chain = pops.get("situation_chain")
+                index[cid] = None if not isinstance(chain, Mapping) else chain.get("acted_on")
             continue
         own = own_edges_of(edges, cid)
         bounded = [e for e in (own or []) if start <= int(e.get("created_ts") or 0) <= end]
@@ -5129,6 +5247,9 @@ def collect_inputs(
         breaks = {"demand": None, "usable": None, "situation_chain": _chain_fields(None)}
         inputs["errors"].append(f"deliberate-break population unread: {type(exc).__name__}")
     inputs["populations"][DELIBERATE_BREAK_CAPABILITY] = breaks
+    inputs["populations"][AGY_CAPABILITY] = _agy_population_from_db(
+        db, now - WINDOW_DAYS * 86400, now
+    )
     hooks = _closer_hook_populations(now)
     if hooks is None:
         inputs["errors"].append("closer stall hook population unread (closer-core round journal)")
@@ -5243,6 +5364,10 @@ def collect_inputs(
         inputs["errors"].append(
             "docs-drift chain unread (Maint 87 runs or repair issues on GitHub)"
         )
+    in_scope = gh_fn is not None and NEW_MODULE_REPO in repos
+    inputs["new_modules"] = new_module_chain(gh_fn) if in_scope else None
+    if in_scope and inputs["new_modules"] is None:
+        inputs["errors"].append("new-module check chain unread (GitHub)")
     try:
         inputs["exploration_draws"], thompson_usable = _exploration_readings(db, now)
         inputs.setdefault("populations", {})[THOMPSON_CAPABILITY] = {
@@ -5736,6 +5861,10 @@ def report(
                 counts["surface_live"] = time.strftime(
                     "%Y-%m-%d", time.gmtime(ISSUE_PREPARER_SURFACE_LIVE[cid])
                 )
+        if cid == FEATURE_SCAN_CAPABILITY:
+            counts.update(_feature_scan_counts(inputs.get("new_modules")))
+            counts.update(_registration_gap(ledger, now))
+            usable_reason = "new-module check chain unread (GitHub)"
         if cid == DOCS_DRIFT_CAPABILITY:
             # Invocations stay the ledger's (Maint 87 runs ingested from GitHub); the rest of the
             # chain is the repair issues' own, read from GitHub (docs_drift_chain).

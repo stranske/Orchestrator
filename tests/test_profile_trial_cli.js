@@ -154,11 +154,6 @@ with feedback._conn() as conn:
                       for table in ("runs", "execution_attempts", "outcomes",
                                     "profile_trial_ingests", "route_weights", "route_weights_v2")}))
 `]),
-    reviewLine: () => run(['-c', `
-import json
-import switch_review
-print(json.dumps(switch_review.profile_trial_summary_line()))
-`]),
   };
 }
 
@@ -189,7 +184,6 @@ test('six-instance recording preserves unverified measurements and remains idemp
       model: null,
     });
   }
-  assert.match(w.reviewLine(), /^profile trial: profiles 2, instances 6, identity verified N, /);
   const counts = w.counts();
   assert.deepEqual(counts, {
     runs: 6, execution_attempts: 6, outcomes: 6, profile_trial_ingests: 0,

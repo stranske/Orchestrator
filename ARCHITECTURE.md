@@ -53,6 +53,12 @@ on, outcome and durable success; the daily capability outcome bridge credits its
 as `invocation` heartbeats. No stage, component, rail/role classification or feedback surface
 moved; `orchestrator-loop.svg` is unchanged.
 
+**`feature-scan` runs on pull requests, not in the tick (owner decision 2026-12-23).**
+`.github/workflows/new-module-check.yml` fails a pull request that adds a `src/` module whose docstring has no
+`Nearest:` line naming one of its five closest modules, and lists them. The tick's daily list of unlogged modules
+is gone; nobody acted on it. `value_chain_monitor.new_module_chain` reads the failures back from GitHub and
+counts the modules that changed course. The loop's stages are the same and `orchestrator-loop.svg` is unchanged.
+
 **`testgen-lane` is graded on its gate's saved result (owner decision 2026-12-23).** `dispatcher.plan_dispatch`
 puts the exact `testgen_gate.py` command in every local test-writing brief (the lanes send their own brief, so
 the template that names it never arrived). The gate saves each verdict in the worktree's own git dir;
@@ -1098,6 +1104,18 @@ future launches. The diagnostic names blocking pools and coverage debt beside dr
 **Opener intake reservation (2026-11-11, owner decision).** The producer's subjects had to be open, unowned issues at the hourly tick when its draw fired, but opener-core starts most new issues within about an hour of filing, so trial 1 launched 4 of a designed ~42 and trial 2 launched 0 with 20 `no_subject` ticks. opener-core now calls `experiment_producer.reservation_offer` before it starts an issue. The producer takes one at the design rate (a token bucket at `ORCH_EXPERIMENT_RATE_PER_DAY`, at most `DAILY_CAP` banked), only when the issue has acceptance criteria and at least two seats pace `ok`, and records it. The opener labels it `experiment:reserved` and holds it for `RESERVE_HOLD_SECONDS` (3 h). The research feed accepts it as an ordinary subject, `choose_subject` prefers it, and its launch skips the Bernoulli draw because the token was the draw (pacing and the daily cap still apply). A reservation not launched in time is released by the opener, which then starts the issue normally, so the hold always drains. This is a rail change to the producer's intake only: selection stays deterministic and the router is untouched.
 
 **Opener triage wait (2026-12-10).** role-triage's per-issue verdict reaches a start only if the role judged the issue before the opener started it, and the hourly cycle could not: 36 of 54 first local starts in two days had no verdict, 34 of them younger than an hour and 25 first listed by the opener in the round that started them. opener-core (config `triage_wait`) now holds a non-retry local start with no verdict for ONE round, as a `ready` row marked `triage_wait`, and starts it the next round whatever the verdict says, so the hold drains itself. The round that holds it fires `triage_shadow.py --pending <targets>` once, detached: the same role call as the hourly cycle over the held targets only, whose rows carry `pass: opener-wait` and are verdicts, not an ordering snapshot (no rule pick, no ranking, outside `summary()`). The opener never waits on the model. The role, its registry entry and the router are unchanged; this is a second caller of an existing role. Measure: `triage-verdict-reach.py --since <deploy>`, at least 80% of first local starts with a verdict once 20 have started. Kill switches: the opener's `triage_wait: false`, or `ORCH_TRIAGE_SHADOW=0` (the hold then still expires after one round).
+
+**Main-model changes are read on live work (2026-12-23, owner decision).** `model_change_review.py` is a
+rail: it reads the Brain's rated implement runs whose model is recorded, finds each change of an agent's
+main model from the runs themselves, and compares the new model's first 160 rated runs with up to 320 on
+the one it replaced. The change other agents saw in the same weeks, on a model they kept, is subtracted;
+where no other agent kept one, there is no verdict. Each change is read once and stored in
+`model-change-review.json`, which the weekly switch review prints and `instrument_findings` turns into one
+`needs-human` issue per clear drop. It replaces the lab task behind `local-model-profile-trial`, whose
+value-chain row now counts changes (demand), verdicts (usable) and decisions that cite one (acted on).
+Latched-gate answers: (1) an open drop is cleared by the next main-model change or a recorded decision;
+(2) both work while it is open, because it blocks nothing; (3) `model_change_review.findings` is the one
+predicate for opening and closing; (4) with no drop open the reconciler prints `findings 0`.
 
 **Codemod-campaign paired trial (2026-12-09, owner decision).** The owner's words: "Build a campaign
 detector; on the next fleet campaign, turn the range lane on for a random half of the repos only, with
@@ -2537,7 +2555,7 @@ records, `missed_selection()` reports all three, `propose_bindings()` / `propose
 the actions, and `record_promotion()` writes a `binding_promotion` event that `binding_for()` reads —
 so the loop closes as a **data change**, with no prompt rewritten. `detect` runs it across every
 surface whose records resolve on this machine; the tick calls it REPORT-ONLY (`--apply` exists and is
-deliberately not passed, matching how `feature_scan` is wired).
+deliberately not passed).
 
 Signal 3 is consumed, not recomputed: `capability_matcher_proposals.evaluate()` already scores
 "should work have been ROUTED here" against the Brain's run history and reports 6 capabilities across

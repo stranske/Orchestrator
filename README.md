@@ -434,6 +434,14 @@ capabilities, and default retirements are defined once in
   downstream learning; it never fabricates historical observations. Gemini Flash3.8 high/low
   profiles track the adapter rungs, and catalog renames preserve effort when available. The
   retained Pro3.1 pin is still independently checked against the installed catalog.
+- **Main-model changes on live work** (`model_change_review.py`, owner decision 2026-12-23; weekly,
+  before the switch review): when an agent's main model changes, its first 160 rated implement runs are
+  compared with up to 320 from the model it replaced, minus the change other agents saw in the same weeks
+  on a model they kept. A clear drop (one-sided p < 0.05) is one `needs-human` issue
+  (`instrument_findings`), which closes when the model changes again or a decision is recorded with
+  `model_change_review.py cite`. Nothing switches by itself. It replaces the lab task of
+  `local-model-profile-trial`, and retires unless each of the next 3 changes gets a verdict and one is
+  cited in a model decision by 2027-06-30.
 - **Sol/Terra/Luna trial bridge**: `model_profile_trial_bridge.py preflight|prepare|collect-remote|ingest|qualify`
   binds the frozen trial packet to replayable per-profile request IDs, one live shared-capacity
   snapshot, external quarantine artifacts, and strict requested/selected/reported identity while
@@ -559,7 +567,7 @@ capabilities, and default retirements are defined once in
   `python3 src/tick_watchdog.py status`, `$ORCH_STATE_DIR/tick-watchdog.json`, and the `tick` field
   of the `fleet_summary` MCP tool. Thresholds `ORCH_TICK_ALERT_S` / `ORCH_TICK_COMMAND_ALERT_S`;
   kill switch `ORCH_DISABLE_STEPS=tick-watchdog`.
-- **Per-step kill switch** — `ORCH_DISABLE_STEPS="feature-scan,redirect-sweep"` (comma or space
+- **Per-step kill switch** — `ORCH_DISABLE_STEPS="capability-propensity,redirect-sweep"` (comma or space
   separated) skips named steps. One mechanism instead of a flag per capability. It ANNOUNCES every
   skip (a silent disable is the latched-gate pattern), touches NO stamp (re-enabling makes the step
   immediately due — it defers work, it never fakes completion), and WARNS on an unknown key so a

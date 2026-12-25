@@ -155,6 +155,7 @@ class NativeAttemptJournal:
         report_sha256: str,
         *,
         await_start: bool = False,
+        case: roles.CollectedAdjudicationCase | dict | None = None,
     ) -> dict:
         """Reserve once across processes; any existing reservation blocks spending."""
         now = int(time.time())
@@ -207,6 +208,7 @@ class NativeAttemptJournal:
                         "validated_json": validated_json,
                     },
                     revision,
+                    case=case,
                 ):
                     legacy_match = {
                         "reserved": False,
@@ -501,7 +503,118 @@ def _receipt_criterion_provenance(row: dict) -> dict | None:
     return provenance if isinstance(provenance, dict) else None
 
 
-def _matches_legacy_native_revision(row: dict, revision: str) -> bool:
+def _is_abstention_result(result: object) -> bool:
+    """Return True when a validated adjudicator receipt recorded an abstention."""
+    if not isinstance(result, dict) or result.get("errors"):
+        return False
+    proposal = result.get("proposal")
+    return isinstance(proposal, dict) and proposal.get("decision") == "needs_more_evidence"
+
+
+def _blob_record_key(section: str, item: dict) -> tuple[Any, ...] | None:
+    if (
+        not isinstance(item, dict)
+        or not isinstance(item.get("blob_sha"), str)
+        or not isinstance(item.get("sha256"), str)
+        or type(item.get("byte_length")) is not int
+    ):
+        return None
+    if section == "acceptance_artifacts":
+        return (
+            section,
+            item.get("criterion"),
+            item.get("location"),
+            item["blob_sha"],
+            item["sha256"],
+            item["byte_length"],
+        )
+    return (
+        section,
+        item.get("path"),
+        item["blob_sha"],
+        item["sha256"],
+        item["byte_length"],
+    )
+
+
+def _has_verified_blob_bytes(item: dict) -> bool:
+    raw = item.get("bytes_utf8")
+    if (
+        not isinstance(raw, str)
+        or not isinstance(item.get("sha256"), str)
+        or not isinstance(item.get("blob_sha"), str)
+        or type(item.get("byte_length")) is not int
+    ):
+        return False
+    encoded = raw.encode("utf-8")
+    return (
+        len(encoded) == item["byte_length"]
+        and hashlib.sha256(encoded).hexdigest() == item["sha256"]
+    )
+
+
+def _restores_omitted_bytes(old_case: dict, new_case: dict) -> bool:
+    """Return True when ``new_case`` supplies verified bytes that ``old_case`` marked omitted."""
+    old_ground = old_case.get("ground_truth_evidence")
+    new_ground = new_case.get("ground_truth_evidence")
+    old_collection = old_ground.get("collected_evidence") if isinstance(old_ground, dict) else None
+    new_collection = new_ground.get("collected_evidence") if isinstance(new_ground, dict) else None
+    if not isinstance(old_collection, dict) or not isinstance(new_collection, dict):
+        return False
+    omitted: set[tuple[Any, ...]] = set()
+    for section in ("sources", "before_sources", "acceptance_artifacts"):
+        records = old_collection.get(section)
+        if not isinstance(records, list):
+            continue
+        for item in records:
+            if isinstance(item, dict) and item.get("bytes_omitted") in _OMITTED_BLOB_REASONS:
+                key = _blob_record_key(section, item)
+                if key is not None:
+                    omitted.add(key)
+    if not omitted:
+        return False
+    new_sources_by_path = {
+        item["path"]: item
+        for item in new_collection.get("sources", [])
+        if isinstance(item, dict) and isinstance(item.get("path"), str)
+    }
+    for section in ("sources", "before_sources", "acceptance_artifacts"):
+        records = new_collection.get(section)
+        if not isinstance(records, list):
+            continue
+        for item in records:
+            if not isinstance(item, dict):
+                continue
+            key = _blob_record_key(section, item)
+            if key not in omitted:
+                continue
+            if _has_verified_blob_bytes(item):
+                return True
+            if (
+                section == "acceptance_artifacts"
+                and isinstance(item.get("bytes_ref"), str)
+                and item["bytes_ref"].startswith("source:")
+            ):
+                ref_path = item["bytes_ref"].removeprefix("source:")
+                ref_source = new_sources_by_path.get(ref_path)
+                if (
+                    item.get("location") == f"git-path:{ref_path}"
+                    and ref_source is not None
+                    and ref_source.get("blob_sha") == item["blob_sha"]
+                    and ref_source.get("sha256") == item["sha256"]
+                    and ref_source.get("byte_length") == item["byte_length"]
+                    and _has_verified_blob_bytes(ref_source)
+                ):
+                    return True
+    return False
+
+
+def _matches_legacy_native_revision(
+    row: dict,
+    revision: str,
+    *,
+    case: roles.CollectedAdjudicationCase | dict | None = None,
+) -> bool:
     """Authenticate a pre-normalization journal row against a normalized revision."""
     raw_validated = row.get("validated_json")
     if not isinstance(raw_validated, str):
@@ -521,9 +634,26 @@ def _matches_legacy_native_revision(row: dict, revision: str) -> bool:
     try:
         if _legacy_native_substantive_revision(receipt_case) != row.get("material_revision"):
             return False
-        return _native_substantive_revision(receipt_case) == revision
+        if _native_substantive_revision(receipt_case) != revision:
+            return False
     except ValueError:
         return False
+    if case is not None and _is_abstention_result(result):
+        try:
+            new_case = (
+                roles._collected_snapshot(case)
+                if isinstance(case, roles.CollectedAdjudicationCase)
+                else case
+            )
+            if (
+                isinstance(new_case, dict)
+                and _native_substantive_revision(new_case) == revision
+                and _restores_omitted_bytes(receipt_case, new_case)
+            ):
+                return False
+        except ValueError:
+            pass
+    return True
 
 
 def _validate_complete_history(row: dict) -> None:
@@ -613,7 +743,9 @@ def admit_collected_retry(
             "material_evidence_revision": revision,
             "native_admission": "prepared_no_dispatch",
         }
-    reservation = journal.reserve(case_id, revision, case._digest, report_hash, await_start=True)
+    reservation = journal.reserve(
+        case_id, revision, case._digest, report_hash, await_start=True, case=snapshot
+    )
     if not reservation["reserved"]:
         # An in-flight/malformed/validated prior attempt is UNKNOWN/consumed, never
         # a reason to pay again.  The caller may inspect the journal manually.
@@ -3321,6 +3453,52 @@ def _selftest() -> None:
         assert restarted.reserve("legacy-abstain", different_rev, "other-digest", "report")[
             "reserved"
         ]
+        cut_case = json.loads(json.dumps(legacy_case))
+        cut_source = cut_case["ground_truth_evidence"]["collected_evidence"]["sources"][0]
+        cut_source.pop("bytes_utf8")
+        cut_source["bytes_omitted"] = OMITTED_PROMPT_BOUND
+        cut_rev = _legacy_native_substantive_revision(cut_case)
+        cut_digest = hashlib.sha256(
+            json.dumps(cut_case, sort_keys=True, ensure_ascii=True).encode()
+        ).hexdigest()
+        cut_res = restarted.reserve("legacy-cut-abstain", cut_rev, cut_digest, "report")
+        assert cut_res["reserved"]
+        cut_proposal = {
+            "decision": "needs_more_evidence",
+            "confidence": "low",
+            "rationale": "Source bytes were omitted.",
+            "evidence_assessment": [],
+            "ground_truth_refs": [],
+            "recommended_next_step": "Restore omitted source bytes.",
+            "evidence_gaps": ["a.py omitted"],
+        }
+        restarted.persist_raw(
+            cut_res["attempt_id"],
+            {"run_id": "legacy-cut-paid", "output": json.dumps(cut_proposal)},
+        )
+        restarted.validate(
+            cut_res["attempt_id"],
+            {
+                "backend_run_id": "legacy-cut-paid",
+                "raw_output": json.dumps(cut_proposal),
+                "proposal": cut_proposal,
+                "errors": [],
+                "case": cut_case,
+            },
+        )
+        assert not restarted.reserve(
+            "legacy-cut-abstain", normalized_rev, cut_digest, "report", case=cut_case
+        )["reserved"]
+        restored_res = restarted.reserve(
+            "legacy-cut-abstain",
+            normalized_rev,
+            legacy_digest,
+            "report",
+            await_start=True,
+            case=legacy_case,
+        )
+        assert restored_res["reserved"]
+        assert restarted.release_unstarted(restored_res["attempt_id"])
     with tempfile.TemporaryDirectory() as supporting_root:
         repository = Path(supporting_root)
         _local_git(repository, "init", "-q")
@@ -3462,7 +3640,7 @@ def _selftest() -> None:
     assert [r["run_id"] for r in attempt_order([fresh, aged], queue, retry=False)] == ["new", "old"]
     assert summarize([{"decision": None}])["retry_pending"] == 1
     assert summarize([{"decision": "reject_blocker"}])["retry_pending"] == 0
-    print("adjudicator_retro selftest: 24 checks passed")
+    print("adjudicator_retro selftest: 25 checks passed")
 
 
 def main() -> int:

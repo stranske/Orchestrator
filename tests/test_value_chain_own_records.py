@@ -146,10 +146,13 @@ def test_brain_populations_read_adversarial_invocations_from_their_own_records(t
 
 
 def test_an_unread_brain_leaves_own_record_invocations_unmeasured(tmp_path):
-    con = sqlite3.connect(tmp_path / "empty.db")
+    empty_db = tmp_path / "empty.db"
+    con = sqlite3.connect(empty_db)
     got = monitor._brain_populations(con, 0, NOW)
+    con.close()
     assert got["adversarial-review"]["invocation_count"] is None
-    assert got["agy-runtime-isolation"]["situation_chain"]["invocation_count"] is None
+    agy = monitor._agy_population_from_db(empty_db, 0, NOW)
+    assert agy["situation_chain"]["invocation_count"] is None
 
 
 def test_report_replaces_the_ledger_invocation_with_the_own_record_and_keeps_it_beside(tmp_path):
