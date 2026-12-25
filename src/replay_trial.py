@@ -642,12 +642,13 @@ def scorer_error(nodes: dict) -> bool:
     return any(str((n or {}).get("rc")) == "3" for n in nodes.values())
 
 
-def counts(r: dict) -> bool:
-    """An arm run is evidence when the agent changed something and the scorer itself worked."""
+def counts(r: dict, *, count_no_change: bool = False) -> bool:
+    """An arm run is evidence when the scorer itself worked and (unless `count_no_change`) the
+    agent changed something."""
     failed = r.get("scorer_error") or scorer_error(
         r.get("nodes") or {}
     )  # rows from before the flag
-    return bool(r.get("changed")) and not failed and not r.get("infra_error")
+    return (count_no_change or bool(r.get("changed"))) and not failed and not r.get("infra_error")
 
 
 def fingerprint(c: dict, *, brief_inputs: bool = False) -> str:
@@ -866,16 +867,23 @@ def compare(
     base: tuple[str, ...],
     cand: tuple[str, ...],
     valid_keys: set[str] | None = None,
+    *,
+    count_no_change: bool = False,
 ) -> dict:
-    """Pairs of (issue, agent) holding both arms with a change in each. With `valid_keys`, only issues
-    whose current control is usable count: a pair on an issue whose control is stale is not evidence.
+    """Pairs of (issue, agent) holding both arms with a change in each (or any scored run when
+    `count_no_change` is true). With `valid_keys`, only issues whose current control is usable
+    count: a pair on an issue whose control is stale is not evidence.
     """
+
+    def _rank(r: dict) -> tuple[bool, bool]:
+        return (counts(r), counts(r, count_no_change=count_no_change))
+
     by: dict[tuple[str, str], dict[str, dict]] = {}
     for r in rows:
         if valid_keys is not None and r["key"] not in valid_keys:
-            continue  # a retried arm: its run that changed something is the one that counts
+            continue  # a retried arm: prefer a changed run over a no-change run over infra/scorer failure
         slot = by.setdefault((r["key"], r["agent"]), {})
-        if r["arm"] not in slot or (counts(r) and not counts(slot[r["arm"]])):
+        if r["arm"] not in slot or _rank(r) > _rank(slot[r["arm"]]):
             slot[r["arm"]] = r
     b, c = arm_name(base), arm_name(cand)
     out: dict[str, Any] = {
@@ -891,7 +899,10 @@ def compare(
         if b not in arms or c not in arms:
             continue
         rb, rc = arms[b], arms[c]
-        if not (counts(rb) and counts(rc)):
+        if not (
+            counts(rb, count_no_change=count_no_change)
+            and counts(rc, count_no_change=count_no_change)
+        ):
             out["infra"] += 1
             continue
         a = out["agents"].setdefault(agent, [0, 0, 0])
@@ -2880,13 +2891,18 @@ def stall_report(
     source = {f"{c['repo']}#{c['issue']}": c.get("source") or "?" for c in cands}
     lines = []
     # Each verdict twice: all pairs, and the pairs whose both runs had live GitHub blocked (net_block).
+    # Stall verdicts count scored runs that changed nothing (`count_no_change=True`), since the advice
+    # under test can tell an agent not to edit; the changed-only figure is printed beside each verdict.
     # A candidate in CONTAMINATED takes its verdict from the net-blocked pairs only; its all-pairs line is
-    # printed beside it, labelled, and never grades it. Holm runs over the four verdict sources.
+    # printed beside it, labelled, and never grades it. Holm runs over the verdict sources.
     blocked = [r for r in rows if r.get("net_block")]
     views = {}
+    changed_views = {}
     for label, use in (("all pairs", rows), ("net-blocked pairs only", blocked)):
-        res_ = {arm_name(a): compare(use, base, a, valid_keys) for a in rest}
+        res_ = {arm_name(a): compare(use, base, a, valid_keys, count_no_change=True) for a in rest}
         views[label] = (res_, holm({k: v["p"] for k, v in res_.items()}))
+        ch_ = {arm_name(a): compare(use, base, a, valid_keys) for a in rest}
+        changed_views[label] = (ch_, holm({k: v["p"] for k, v in ch_.items()}))
     contaminated = CONTAMINATED if contaminated is None else contaminated
     redirected = REDIRECTED if redirected is None else redirected
     chosen = {
@@ -2895,6 +2911,8 @@ def stall_report(
     }
     graded = {n: views[chosen[n]][0][n] for n in chosen}
     graded_adj = holm({n: r["p"] for n, r in graded.items()})
+    changed_graded = {n: changed_views[chosen[n]][0][n] for n in chosen}
+    changed_adj = holm({n: r["p"] for n, r in changed_graded.items()})
     for name, src in chosen.items():
         if name in redirected:
             lines.append(f"closer:stall replay {name}: REDIRECTED ({redirected[name]})")
@@ -2912,8 +2930,11 @@ def stall_report(
         )
         res_, adj_ = views[other]
         lines.append(f"  {other} ({tag}): {verdict(res_[name], adj_[name])}")
-    results = {arm_name(a): compare(rows, base, a, valid_keys) for a in rest}
-    for name, res in results.items():
+        lines.append(
+            f"  changed pairs only (beside, not graded): "
+            f"{verdict(changed_graded[name], changed_adj[name])}"
+        )
+    for name in chosen:
         lines.append(f"closer:stall replay {name} by source (all pairs):")
         # The bar is judged on the pooled pairs; each source's tally is printed under it, and the S2
         # situations are named for what they are: constructed from a stored failed attempt, not a
@@ -2922,7 +2943,7 @@ def stall_report(
             keys = {k for k, v in source.items() if v == src}
             if valid_keys is not None:
                 keys &= valid_keys
-            part = compare(rows, base, tuple(name.split("+")), keys)
+            part = compare(rows, base, tuple(name.split("+")), keys, count_no_change=True)
             lines.append(
                 f"  {label}: pairs {part['pairs']}; passed {part['cand_passed']} against "
                 f"{part['base_passed']}; better {part['better']}, worse {part['worse']}"
@@ -3932,8 +3953,23 @@ def selftest() -> int:
         and "not graded): SHORT (1 of" in cout[1]
         and cout[2].startswith(
             "  all pairs (contaminated: candidate arm read the live PR): SHORT (2 of"
-        ),
-        "redirect-plan is REDIRECTED; both views printed under it, neither graded",
+        )
+        and cout[3].startswith("  changed pairs only (beside, not graded): SHORT (1 of"),
+        "redirect-plan is REDIRECTED; both views and changed-only printed under it, none graded",
+    )
+    nc_rows = [
+        r("o/r#1", [], False),
+        r("o/r#1", ["stall-watcher"], True),
+        r("o/r#2", [], True),
+        r("o/r#2", ["stall-watcher"], False, changed=False),
+        r("o/r#3", [], True),
+        r("o/r#3", ["stall-watcher"], False, changed=False, infra_error="boom"),
+    ]
+    nc_out = stall_report(nc_rows, [], ["stall-watcher"])
+    ok(
+        nc_out[0].startswith("closer:stall replay stall-watcher [all pairs]: SHORT (2 of 30")
+        and nc_out[2].startswith("  changed pairs only (beside, not graded): SHORT (1 of 30"),
+        "stall_report counts scored no-change runs in its verdict and prints changed pairs only beside it",
     )
     # The PR as it stood at the stall: body and comments as they read then, nothing after.
     fz_c = {
@@ -4234,7 +4270,8 @@ def selftest() -> int:
             "constructed situations" in ln and "pairs 1; passed 1 against 1" in ln for ln in out
         )
         and out[0].startswith("closer:stall replay x [all pairs]: SHORT (2 of 30 pairs)")
-        and out[1].startswith("  net-blocked pairs only (beside, not graded): SHORT (0 of 30"),
+        and out[1].startswith("  net-blocked pairs only (beside, not graded): SHORT (0 of 30")
+        and out[2].startswith("  changed pairs only (beside, not graded): SHORT (2 of 30"),
         "the verdict is pooled; each source's tally is printed under it, S2 named as constructed",
     )
     ok(
