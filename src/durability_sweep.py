@@ -1224,7 +1224,9 @@ def _fix_followup_status(
             continue  # landed after the verdict this answer is about
         title = item.get("title") or ""
         relation, sentence = reference_relation(
-            f"{title}\n\n{item.get('body') or ''}", pr_number, repo  # the title is a sentence
+            f"{title}\n\n{item.get('body') or ''}",
+            pr_number,
+            repo,  # the title is a sentence
         )
         if relation == REF_REPAIR:
             return (
@@ -4328,14 +4330,14 @@ def _selftest_live_revert_scan(now: int):
     try:
         globals()["BOOKKEEPING_PATH_RE"] = re.compile(r".")
         broken = _verdict_for([{"path": "dashboard/theme.py"}])
-        assert (
-            broken["durability"] == "abandoned"
-        ), "break did not change behaviour — test is vacuous"
+        assert broken["durability"] == "abandoned", (
+            "break did not change behaviour — test is vacuous"
+        )
     finally:
         globals()["BOOKKEEPING_PATH_RE"] = _saved_re
-    assert (
-        _verdict_for([{"path": "dashboard/theme.py"}])["durability"] == "durable"
-    ), "revert did not restore the guard"
+    assert _verdict_for([{"path": "dashboard/theme.py"}])["durability"] == "durable", (
+        "revert did not restore the guard"
+    )
 
     commit_paths = [args[2] for args in calls if len(args) >= 3 and args[:2] == ["gh", "api"]]
     assert commit_paths, calls
@@ -4430,9 +4432,9 @@ def _selftest_revert_search_cached_per_repo(now: int):
         # repo-wide searches — reverts, fix-titled PRs, and adversarial review follow-up issues —
         # because each is cached per repo and matched locally. Were any searched per PR this would
         # be 3 or 9, which is the regression this pins; the 30/min REST search limit matters.
-        assert (
-            search_calls["n"] == 3
-        ), f"expected 3 repo-wide searches (revert + fix + review) for 3 PRs, got {search_calls['n']}"
+        assert search_calls["n"] == 3, (
+            f"expected 3 repo-wide searches (revert + fix + review) for 3 PRs, got {search_calls['n']}"
+        )
         assert res["checked"] == 3 and res["durable"] == 3, res
     finally:
         feedback.DB_PATH = saved_db

@@ -96,8 +96,7 @@ def test_documentation_only_repair_is_not_broke_later(brain, monkeypatch):
     version = feedback.relearn_quality({"implement": {"codex": 0.5}}, window_days=90)
     with feedback._conn() as conn:
         _posterior, n_obs = conn.execute(
-            "SELECT posterior,n_obs FROM route_weights "
-            "WHERE version=? AND task_type=? AND agent=?",
+            "SELECT posterior,n_obs FROM route_weights WHERE version=? AND task_type=? AND agent=?",
             (version, "implement", "codex"),
         ).fetchone()
     assert n_obs == 0
@@ -230,9 +229,9 @@ def test_classify_stated_repair_routes_through_readers_wiring_pin():
     """Source pin: bypassing readers in classify_durability is the deliberate-break target."""
     text = (paths.MODULE_DIR / "durability_sweep.py").read_text(encoding="utf-8")
     needle = "return _stated_repair_reader_verdict("
-    assert (
-        text.count(needle) == 1
-    ), "classify_durability must return through stated-repair readers exactly once"
+    assert text.count(needle) == 1, (
+        "classify_durability must return through stated-repair readers exactly once"
+    )
 
 
 def test_stated_repair_sweep_calls_reader_verdict(brain, monkeypatch):
