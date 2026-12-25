@@ -2778,6 +2778,164 @@ def _delegate_lane_heartbeat(d: dict) -> None:
         print(f"warn: delegate lane heartbeat failed for {capability_id}: {exc}", file=sys.stderr)
 
 
+LOCAL_RUN_IDLE_S = 10 * 60
+LOCAL_RUN_SAMPLE_S = 5
+
+
+def _local_group_cpu(pgid: int) -> dict[int, str] | None:
+    """CPU counters of live group members, or unknown if the sample failed."""
+    try:
+        sample = subprocess.run(
+            ["ps", "-axo", "pid=,pgid=,time=,stat="],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=1,
+        )
+        members = {}
+        for row in sample.stdout.splitlines():
+            if not row.strip():
+                continue
+            pid, group, cpu, state = row.split()
+            if int(group) == pgid and not state.startswith("Z"):
+                if sys.platform == "linux":
+                    # Linux ps rounds CPU time to seconds. Include reaped children's CPU ticks.
+                    try:
+                        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+                    except (FileNotFoundError, ProcessLookupError):
+                        continue
+                    cpu = " ".join(fields[11:15])
+                members[int(pid)] = cpu
+        return members
+    except (IndexError, OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def _stop_local_group(proc: subprocess.Popen) -> None:
+    if proc.returncode is None or _local_group_cpu(proc.pid) != {}:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGTERM)
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                if _local_group_cpu(proc.pid) == {}:
+                    break
+                time.sleep(0.1)
+            else:
+                os.killpg(proc.pid, signal.SIGKILL)
+                kill_deadline = time.monotonic() + 1
+                while time.monotonic() < kill_deadline:
+                    if _local_group_cpu(proc.pid) == {}:
+                        break
+                    time.sleep(0.05)
+    proc.wait()
+
+
+def _local_work_pushed(workspace: Path, started_ts: int, deadline: float) -> bool:
+    """Require this run's exact clean HEAD to have been pushed before the idle window."""
+
+    def budget() -> float:
+        return min(30, max(0.001, deadline - time.monotonic()))
+
+    try:
+        head = worktree_git.run(workspace, ["rev-parse", "HEAD"], timeout=budget())
+        if head.returncode:
+            return False
+        # The shared reflog reader may examine many refs. Keep it off the watchdog's clock.
+        pushed = subprocess.run(
+            [
+                sys.executable,
+                str(ORCH_DIR / "pushed_branches.py"),
+                "read",
+                "--workspace",
+                str(workspace),
+                "--since",
+                str(started_ts),
+                "--until",
+                str(int(time.time() - LOCAL_RUN_IDLE_S)),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=budget(),
+        )
+        if not any(b["sha"] == head.stdout.strip() for b in json.loads(pushed.stdout)["branches"]):
+            return False
+        status = worktree_git.run(workspace, ["status", "--porcelain"], timeout=budget())
+        return status.returncode == 0 and not status.stdout
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
+def _supervise_local(target: str, run_id: str, started_ts: int, command: str) -> int:
+    from router import LOCAL_RUN_LIMIT_S
+
+    began = time.monotonic() - max(0, time.time() - started_ts)
+    deadline = began + LOCAL_RUN_LIMIT_S
+    proc = subprocess.Popen(["bash", "-c", command], start_new_session=True)
+    last_activity = time.monotonic()
+    next_push_check = 0.0
+    previous = None
+
+    def activity() -> tuple[dict[int, str], int, int] | None:
+        cpu = _local_group_cpu(proc.pid)
+        if cpu is None:
+            return None
+        stat = os.fstat(sys.stdout.fileno())
+        return (cpu, stat.st_mtime_ns, stat.st_size)
+
+    stopped_by = 0
+
+    def forward_signal(signum, _frame):
+        nonlocal stopped_by
+        stopped_by = signum
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signum)
+
+    for signum in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+        signal.signal(signum, forward_signal)
+    try:
+        while not stopped_by:
+            try:
+                claim = claims.holder(target) or {}
+            except OSError:
+                claim = {}
+            claimed_start = claim.get("started_ts")
+            if (
+                claim.get("run_id") == run_id
+                and isinstance(claimed_start, (int, float))
+                and not isinstance(claimed_start, bool)
+                and math.isfinite(claimed_start)
+            ):
+                age = time.time() - claimed_start
+                deadline = min(deadline, time.monotonic() + LOCAL_RUN_LIMIT_S - age)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                print(f"[orchestrator] local run timed out after {LOCAL_RUN_LIMIT_S}s", flush=True)
+                return 124
+            try:
+                rc = proc.wait(timeout=min(LOCAL_RUN_SAMPLE_S, remaining))
+                return rc if rc >= 0 else 128 - rc
+            except subprocess.TimeoutExpired:
+                pass
+            now_mono = time.monotonic()
+            current = activity()
+            if current is None or current != previous:
+                last_activity = now_mono
+                next_push_check = 0.0
+            elif now_mono - last_activity >= LOCAL_RUN_IDLE_S and now_mono >= next_push_check:
+                if _local_work_pushed(Path.cwd(), started_ts, deadline) and activity() == current:
+                    if not stopped_by and time.monotonic() < deadline:
+                        print("[orchestrator] stopping idle process group after push", flush=True)
+                        return 0
+                next_push_check = time.monotonic() + min(
+                    60.0, max(float(LOCAL_RUN_SAMPLE_S), LOCAL_RUN_IDLE_S / 4.0)
+                )
+            previous = current
+        return 128 + stopped_by
+    finally:
+        _stop_local_group(proc)
+
+
 def _spawn(d: dict) -> int:
     DISPATCH_LOG_DIR.mkdir(parents=True, exist_ok=True)
     safe = d["target"].replace("/", "__").replace("#", "_")
@@ -2965,6 +3123,17 @@ def _spawn(d: dict) -> int:
     # The steps' interpreter is named, never looked up on the login shell's PATH: that lookup
     # killed both steps in the rc=137 runs (adapters.wrapper_python has the evidence).
     step_python = adapters.wrapper_python()
+    supervise = shlex.join(
+        [
+            step_python,
+            str(Path(__file__).resolve()),
+            "_supervise-local",
+            d["target"],
+            run_id,
+            str(started_ts),
+            d["wrapped"],
+        ]
+    )
     complete_cmd = shlex.join(
         [
             step_python,
@@ -3005,8 +3174,7 @@ def _spawn(d: dict) -> int:
     marker_cmd = adapters.done_marker_cmd(
         run_id, logf, "orch_dispatch_rc", release_rc_var="orch_release_rc"
     )
-    # The AGENT's status is read first, straight after `d["wrapped"]` (the agent subshell is its
-    # last command), and only then is the claim released. The release has a status of its own (0
+    # Read the supervised agent's status before releasing the claim. The release has a status of its own (0
     # it found the claim, 1 it was gone, 137 it was SIGKILLed), and until 2026-10-04 `$?` was read
     # AFTER it, so the marker's rc, `complete --exit-code` and this wrapper's exit all reported the
     # release: 106 of 106 live dispatch markers, 31 of them a release SIGKILLed after the agent had
@@ -3014,6 +3182,7 @@ def _spawn(d: dict) -> int:
     # runs, and its status rides in the marker as `release_rc`, beside the agent's, never as it.
     # `release_rc` 137 is what counts a step killed again from here on.
     release = shlex.join([step_python, str(CLAIMS_PY), "release", d["target"], d["agent"]])
+    wake = shlex.join([step_python, str(ORCH_DIR / "local_loop.py"), "_wake-if-waiting"])
     review_after = ""
     if d.get("review_loop"):
         # This is deliberately after release and completion.  A PR URL is not
@@ -3044,8 +3213,9 @@ def _spawn(d: dict) -> int:
             + ' --writer-exit "$orch_dispatch_rc"'
         )
     wrapped = (
-        f"{d['wrapped']}; orch_dispatch_rc=$?; {release}; orch_release_rc=$?; {marker_cmd}; "
-        f'{complete_cmd} --exit-code "$orch_dispatch_rc"'
+        f"{supervise}; orch_dispatch_rc=$?; {release}; orch_release_rc=$?; {marker_cmd}; "
+        f'{complete_cmd} --exit-code "$orch_dispatch_rc"; '
+        f'if [ "$orch_release_rc" -eq 0 ]; then {wake}; fi'
         + review_after
         + "; exit $orch_dispatch_rc"
     )
@@ -7403,6 +7573,8 @@ def main(argv: list[str]) -> int:
     # launched that day, but it wrote the heartbeat the lanes yield to (2026-09-02). Help and
     # typos must never dispatch: unknown input is refused loudly, the safe direction for the
     # one command that spawns agents.
+    if len(argv) == 5 and argv[0] == "_supervise-local":
+        return _supervise_local(argv[1], argv[2], int(argv[3]), argv[4])
     if argv and argv[0] == "--show-prompt":
         if len(argv) < 2:
             print("usage: dispatcher.py --show-prompt <agent>", file=sys.stderr)
