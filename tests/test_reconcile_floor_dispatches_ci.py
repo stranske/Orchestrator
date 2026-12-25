@@ -13,6 +13,7 @@ whole-suite shape runs in its own workflow whose red touches neither the floor n
 
 from __future__ import annotations
 
+import json
 import shlex
 import subprocess
 from pathlib import Path
@@ -64,6 +65,7 @@ def test_reconcile_dispatches_ci_on_main_after_it_pushes():
 
 SHA = "a" * 40
 OTHER = "b" * 40
+FLOOR = "c" * 40
 
 
 def _run_commit_step(
@@ -222,6 +224,9 @@ def _run_reverify(
     conclusion: str = "failure",
     head: str | None = SHA,
     runs_json: str | None = '[{"status":"completed","conclusion":"failure"}]',
+    head_subject: str = "feat: ordinary merge",
+    head_parent: str = OTHER,
+    head_runs_json: str | None = None,
     dispatch_rc: int = 0,
     self_run_id: str | None = None,
 ) -> tuple[int, str, list[str]]:
@@ -234,12 +239,20 @@ def _run_reverify(
     q_calls = shlex.quote(str(calls))
     head_body = "exit 1" if head is None else f"echo {head}"
     runs_body = "exit 1" if runs_json is None else f"printf '%s\\n' {shlex.quote(runs_json)}"
+    head_runs_body = (
+        runs_body if head_runs_json is None else f"printf '%s\\n' {shlex.quote(head_runs_json)}"
+    )
+    meta_line = json.dumps({"msg": head_subject, "parent": head_parent})
+    q_meta = shlex.quote(meta_line)
+    head_pat = head or "no-head"
     (bin_dir / "gh").write_text(
         "#!/bin/bash\n"
         f'echo "$*" >> {q_calls}\n'
         'case "$*" in\n'
         f"  *commits/main*) {head_body} ;;\n"
-        f"  *actions/workflows/ci.yml/runs*) {runs_body} ;;\n"
+        f"  *commits/*) printf '%s\\n' {q_meta} ;;\n"
+        f"  *actions/workflows/ci.yml/runs*)\n"
+        f'    case "$*" in *head_sha={head_pat}*) {head_runs_body} ;; *) {runs_body} ;; esac ;;\n'
         f"  *'workflow run'*) exit {dispatch_rc} ;;\n"
         "  *) exit 9 ;;\n"
         "esac\n"
@@ -289,6 +302,30 @@ def test_a_red_that_repeats_after_its_reverify_is_reported_not_looped(tmp_path):
 
 def test_a_commit_that_is_no_longer_main_s_head_is_left_to_its_successor(tmp_path):
     rc, log, dispatched = _run_reverify(tmp_path, head=OTHER)
+    assert rc == 0 and not dispatched and "no longer main's head" in log
+
+
+def test_a_floor_commit_without_a_run_is_dispatched(tmp_path):
+    rc, log, dispatched = _run_reverify(
+        tmp_path,
+        head=FLOOR,
+        head_subject="chore(floor): reconcile the collection floor on main",
+        head_parent=SHA,
+        head_runs_json="[]",
+    )
+    assert rc == 0 and "blocking 1, drainable 1" in log
+    assert dispatched == ["workflow run ci.yml --repo o/r --ref main"]
+    assert "reverify" not in (dispatched[0] if dispatched else "")
+
+
+def test_a_new_merge_without_a_run_yet_is_left_alone(tmp_path):
+    rc, log, dispatched = _run_reverify(
+        tmp_path,
+        head=OTHER,
+        head_subject="feat: merge something",
+        head_parent=SHA,
+        head_runs_json="[]",
+    )
     assert rc == 0 and not dispatched and "no longer main's head" in log
 
 
