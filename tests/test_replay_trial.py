@@ -1,5 +1,6 @@
 """replay_trial: the paired-replay harness. No live agents or GitHub reads."""
 
+import hashlib
 import json
 import runpy
 import shlex
@@ -300,6 +301,129 @@ def test_a_failed_test_download_stops_before_anything_is_overlaid(monkeypatch, t
 def test_file_only_test_references_name_their_file():
     cmds = ["python3 -m pytest -p no:cov tests/test_widget.py", "pytest tests/test_b.py::t -q"]
     assert rt.test_files_named(cmds) == ["tests/test_b.py", "tests/test_widget.py"]
+
+
+def test_a_generated_stall_never_replaces_the_log_of_a_real_one(monkeypatch, tmp_path):
+    monkeypatch.setattr(rt, "DATA", tmp_path / "data")
+    logs = tmp_path / "dispatch-logs"
+    logs.mkdir()
+    monkeypatch.setattr(rt, "DISPATCH_LOGS", logs)
+    real_text = "=== 2026-12-02T00:00:00Z dispatch o/r#7\nthe real stall\n"
+    (logs / "o__r_9.vibe.log").write_text(real_text)
+    body = "## Acceptance Criteria\n- [ ] `pytest tests/test_a.py` passes\n"
+    commits = (("c1", "01T00"), ("c2", "02T12"), ("c3", "04T00"))
+    pr = {
+        "merged": True,
+        "mergeCommit": {"oid": "M"},
+        "labels": {"nodes": []},
+        "files": {"nodes": [{"path": "tests/test_a.py"}]},
+        "commits": {
+            "nodes": [
+                {"commit": {"oid": oid, "committedDate": f"2026-12-{at}:00:00Z"}}
+                for oid, at in commits
+            ]
+        },
+        "closingIssuesReferences": {"nodes": [{"number": 7, "title": "t", "body": body}]},
+        "comments": {"nodes": []},
+    }
+    rounds = tmp_path / "closer-rounds.jsonl"
+    dispatches = [
+        {"ts": "2026-12-02T00:00:00Z", "agent": "vibe"},
+        {"ts": "2026-12-03T00:00:00Z", "agent": "codex"},
+    ]
+    rounds.write_text(
+        "".join(
+            json.dumps(
+                {
+                    "ts": d["ts"],
+                    "items": [
+                        {
+                            "action": "repair-dispatch",
+                            "target": "o/r#7",
+                            "pr": 9,
+                            "reason": rt.CONTINUATION_REASONS[0],
+                            "repair": {"agent": d["agent"]},
+                        }
+                    ],
+                }
+            )
+            + "\n"
+            for d in dispatches
+        )
+    )
+    payload = json.dumps({"data": {"repository": {"pullRequest": pr}}})
+    monkeypatch.setattr(
+        rt, "sh", lambda argv, **kw: subprocess.CompletedProcess(argv, 0, payload, "")
+    )
+    closer = rt.select_closer_stalls(rounds, since="2026-12-01")
+    assert len(closer) == 1
+
+    key = "o/r#7"
+    for name, stored in (
+        ("controls", {"key": key, "usable": True}),
+        ("arms", row(key, "cursor", [], False)),
+    ):
+        path = rt._f("opener", name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(stored) + "\n")
+    candidate = {**issue(7), "pr": 9, "base": "b", "merge": "M", "commands": ["pytest t.py"]}
+    rt._f("opener", "cands").write_text(json.dumps([candidate]))
+    runs = rt._f("opener", "runs") / rt.slug(key)
+    runs.mkdir(parents=True)
+    (runs / "cursor-none.diff").write_text("diff\n")
+    (runs / "cursor-none.log").write_text("the generated attempt\n")
+    generated = rt.select_attempt_stalls()
+    assert len(generated) == 1
+
+    (kept,) = rt.merge_sources(closer, generated)
+    assert kept["source"] == "closer"
+    kept_log = rt.Path(kept["stall"]["log"])
+    gen_log = rt.Path(generated[0]["stall"]["log"])
+    assert kept_log.read_text() == real_text
+    assert gen_log.read_text() == "the generated attempt\n"
+    assert kept_log.parent != gen_log.parent
+    assert not kept_log.with_name("attempt.diff").exists()
+
+
+def test_only_an_overwritten_stall_gets_a_new_arm_fingerprint(tmp_path):
+    log = tmp_path / "previous.log"
+    log.write_text("one")
+    c = {**issue(1), "kind": "stall", "source": "closer", "stall": {"log": str(log)}}
+    pre_change_inputs = {
+        "base": None,
+        "merge": None,
+        "commands": None,
+        "kind": "stall",
+        "attempt": None,
+        "title": c["title"],
+        "body": c["body"],
+        "stall": c["stall"],
+        "block": rt.BLOCK_VERSION,
+        "frozen": rt.SNAPSHOT_VERSION,
+    }
+    expected_unchanged = hashlib.sha256(
+        json.dumps(pre_change_inputs, sort_keys=True).encode()
+    ).hexdigest()[:16]
+    control, untouched = rt.fingerprint(c), rt.arm_fingerprint(c)
+    assert untouched == expected_unchanged
+    log.write_text("two")
+    assert rt.arm_fingerprint(c) == untouched  # no attempt.diff beside it: today's value stands
+
+    (tmp_path / "attempt.diff").write_text("left by the old code")
+    wrong_log = rt.arm_fingerprint(c)
+    log.write_text("the real log, selected again")
+    real_log = rt.arm_fingerprint(c)
+    log.unlink()
+    missing_log = rt.arm_fingerprint(c)
+    assert len({untouched, wrong_log, real_log, missing_log}) == 4
+    assert rt.fingerprint(c) == control  # a control never reads the log
+
+    # A generated stall always keeps attempt.diff beside its log; its fingerprint is unchanged.
+    log.write_text("generated attempt 1")
+    attempt_case = {**c, "source": "attempt"}
+    attempt_fp = rt.arm_fingerprint(attempt_case)
+    log.write_text("generated attempt 2")
+    assert rt.arm_fingerprint(attempt_case) == attempt_fp
 
 
 def test_rows_count_only_under_the_current_environment_and_inputs(monkeypatch):
