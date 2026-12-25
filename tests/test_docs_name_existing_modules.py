@@ -12,6 +12,7 @@ import pytest
 import paths
 
 REPO_ROOT = paths.REPO_ROOT
+MODULE_DIR = paths.MODULE_DIR
 SRC_MODULE_RE = re.compile(r"\bsrc/[A-Za-z0-9_]+\.py\b")
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$", re.MULTILINE)
 
@@ -59,7 +60,7 @@ def _parse_sections(text: str) -> list[_Section]:
         return [_Section(title="", level=0, retired=False, body=text)]
 
     sections: list[_Section] = []
-    retired_stack: list[bool] = []
+    retired_stack: list[tuple[int, bool]] = []
 
     for index, match in enumerate(matches):
         level = len(match.group(1))
@@ -68,12 +69,12 @@ def _parse_sections(text: str) -> list[_Section]:
         end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
         body = text[start:end]
 
-        while retired_stack and len(retired_stack) >= level:
+        while retired_stack and retired_stack[-1][0] >= level:
             retired_stack.pop()
         is_retired = "retired" in title.casefold()
         if retired_stack:
-            is_retired = is_retired or retired_stack[-1]
-        retired_stack.append(is_retired)
+            is_retired = is_retired or retired_stack[-1][1]
+        retired_stack.append((level, is_retired))
         sections.append(_Section(title=title, level=level, retired=is_retired, body=body))
 
     preamble = text[: matches[0].start()]
@@ -82,7 +83,17 @@ def _parse_sections(text: str) -> list[_Section]:
     return sections
 
 
-def _missing_src_modules_in_text(*, path: Path, text: str) -> list[str]:
+def _resolve_src_module(module: str, *, module_dir: Path = MODULE_DIR) -> Path:
+    """Resolve ``src/<name>.py`` in both checkout (``src/``) and flat exec-mirror layouts."""
+    return module_dir / module.removeprefix("src/")
+
+
+def _missing_src_modules_in_text(
+    *,
+    path: Path,
+    text: str,
+    module_dir: Path = MODULE_DIR,
+) -> list[str]:
     violations: list[str] = []
     for section in _parse_sections(text):
         if section.retired:
@@ -90,7 +101,7 @@ def _missing_src_modules_in_text(*, path: Path, text: str) -> list[str]:
         for module in sorted(set(SRC_MODULE_RE.findall(section.body))):
             if "*" in module:
                 continue
-            if not (REPO_ROOT / module).is_file():
+            if not _resolve_src_module(module, module_dir=module_dir).is_file():
                 violations.append(f"{path}: section {section.title!r} cites missing {module}")
     return violations
 
@@ -177,6 +188,26 @@ def test_retired_heading_allows_missing_src_modules_in_body() -> None:
     text = "## Retired feature\n\nSee `src/removed_module.py`.\n"
     problems = _missing_src_modules_in_text(path=Path("example.md"), text=text)
     assert problems == []
+
+
+def test_sibling_heading_after_retired_section_is_not_exempt() -> None:
+    text = (
+        "## Retired feature\n\nSee `src/removed_old.py`.\n\n"
+        "## Active feature\n\nSee `src/removed_new.py`.\n"
+    )
+    problems = _missing_src_modules_in_text(path=Path("example.md"), text=text)
+    assert problems == ["example.md: section 'Active feature' cites missing src/removed_new.py"]
+
+
+def test_resolves_src_modules_in_flat_exec_mirror_layout(tmp_path: Path) -> None:
+    (tmp_path / "verify.py").write_text("# flat mirror module\n", encoding="utf-8")
+    text = "## Current\n\nRun `src/verify.py` and `src/deleted_mod.py`.\n"
+    problems = _missing_src_modules_in_text(
+        path=Path("example.md"),
+        text=text,
+        module_dir=tmp_path,
+    )
+    assert problems == ["example.md: section 'Current' cites missing src/deleted_mod.py"]
 
 
 def test_architecture_pre_retirement_opening_cites_removed_src_modules() -> None:
