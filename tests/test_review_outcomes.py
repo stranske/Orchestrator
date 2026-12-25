@@ -101,7 +101,12 @@ def no_rule(run_id):
 
 
 def test_no_lane_file_is_read_inside_a_write_transaction(brain, monkeypatch):
-    """Lane file reads must not hold the Brain write lock (issue #2085 seatbelt)."""
+    """Lane file reads must not run inside a Brain `with feedback._conn()` (issue #2085).
+
+    On each lane-file read during a connection, a second connection runs BEGIN IMMEDIATE and
+    commits a probe row; any such read appends the active phase to `lane_reads_under_lock`. A
+    deliberate break (loading judgements inside `ingest`'s connection) yields
+    `['ingest', 'ingest']` here."""
     judge_run("offload:gemini:seatbelt-a")
     judge_run("offload:gemini:seatbelt-b")
     ledger(brain, "offload:gemini:seatbelt-a", "close", name="seatbelt_a")
