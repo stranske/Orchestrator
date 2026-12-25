@@ -248,6 +248,96 @@ ACTED_PASS = 20
 DECISION_RECORD_WINDOW_SECONDS = 86400
 
 
+# What the lanes did with an answer (value_chain_monitor's `offload` row, owner decision 2026-12-25).
+# A closer round item carries the run it judged from (`judge.run_id`, or `run_id`) and the action it
+# took; these are the actions that change something. `judge`, `wait-unmerged` and `deferred` do not.
+CLOSER_ACTS = frozenset(
+    {
+        "close-met",
+        "merge",
+        "repair-dispatch",
+        "repair-merge",
+        "pr-final",
+        "followup",
+        "orphan-close",
+    }
+)
+CLOSED_ON_JUDGEMENT = "close-met"
+
+
+def lane_use(con, since: int, now: int) -> dict | None:
+    """What the closer and opener did with offloaded answers in [since, now]; None when no lane round
+    is readable. `acted_on`: distinct offload runs a lane acted on. `closures`: every close the closer
+    made on an offloaded judgement (`target`, `run_id`, `agent`, `ts`), first recorded first, so an
+    issue closed, reopened and closed again keeps the judgement the reopen overturned."""
+    agents = {
+        str(run_id): str(agent)
+        for run_id, agent in con.execute(
+            "SELECT run_id, agent FROM runs WHERE mode='offload' AND ts BETWEEN ? AND ?",
+            (since, now),
+        )
+    }
+    acted: set[str] = set()
+    closures: dict[tuple[str, str], dict] = {}
+    read = False
+    for state, acts in (
+        (closer_state(), CLOSER_ACTS),
+        (opener_state(), frozenset(OPENER_ACTED.values())),
+    ):
+        lines, _ = _read_round_lines(state)
+        read = read or bool(lines)
+        if not lines:
+            continue
+        for ts, _previous, item in _round_items(state, Counter(), judged_only=False, lines=lines):
+            judge = item.get("judge") if isinstance(item.get("judge"), dict) else {}
+            run_id = str(judge.get("run_id") or item.get("run_id") or "")
+            if item.get("action") not in acts or run_id not in agents or not since <= ts <= now:
+                continue
+            if item.get("dry_run"):
+                continue
+            acted.add(run_id)
+            target = str(item.get("target") or "")
+            if item["action"] == CLOSED_ON_JUDGEMENT and TARGET_RE.match(target):
+                closures.setdefault(
+                    (target, run_id),
+                    {"target": target, "run_id": run_id, "agent": agents[run_id], "ts": ts},
+                )
+    return {"acted_on": len(acted), "closures": list(closures.values())} if read else None
+
+
+def reopened_since(closures: list[dict], *, gh=None) -> list[dict]:
+    """Each closure with `reopened`: True, False, or None when GitHub did not answer about it.
+
+    A round's time is written after its closes, so a reopen counts from the last close at or before it,
+    and only up to the issue's next closure here: one reopen overturns one judgement."""
+    fates = issue_fates([c["target"] for c in closures], _gh=gh)
+    later: dict[str, int] = {}
+    out = []
+    for closure in sorted(closures, key=lambda c: c["ts"], reverse=True):
+        target, ts = closure["target"], closure["ts"]
+        until = later.get(target)
+        later[target] = ts
+        issue = fates.get(target)
+        reopened: bool | None = None
+        if issue:
+            events = [
+                (n.get("__typename"), _gh_ts(n.get("createdAt")))
+                for n in issue["timelineItems"]["nodes"]
+                if n
+            ]
+            closes = [at for kind, at in events if kind == "ClosedEvent" and at is not None]
+            anchor = max((at for at in closes if at <= ts), default=ts)
+            reopened = any(
+                kind == "ReopenedEvent"
+                and at is not None
+                and at >= anchor
+                and (until is None or at < until)
+                for kind, at in events
+            )
+        out.append({**closure, "reopened": reopened})
+    return out[::-1]
+
+
 def graded_weights_since(con) -> int | None:
     """When the learned weights first carried the grades: the first relearn written after
     PASS_SINCE. Every grade was written after PASS_SINCE and the relearn window covers it, so that

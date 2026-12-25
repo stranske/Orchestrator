@@ -921,6 +921,17 @@ still leaves that seam off, and the delegate CLI reports the unset gate once.
 Single-body, one-prompt, and no-batch declines are `wrong_moment`, so they remain
 visible in surface counts without demoting the binding or rewriting past events.
 
+**What four rows count, and the test each is held to (owner decisions 2026-12-25).**
+capability-admission-gate counts incomplete capabilities it stopped: `admission_catches.scan`, called by
+the weekly review, reads each red `ci.yml` run on a PR that touches `capabilities.py` once and keeps the
+answer in `$ORCH_STATE_DIR/admission-catches.json`, beside preflights that named a missing part. CI judges
+every row declared since then from the tree alone (`capability_admission.incomplete_new_declarations`),
+because its ledger is bootstrapped. research-usage-guard counts requests that met a limit, and only a
+refusal is a success. offload counts runs a lane acted on (`review_outcomes.lane_use`), issues closed on
+such an answer, and those not reopened, by agent. value-chain-monitor counts capabilities changed and then
+better: a merged PR that quoted a row and touched no instrument (`INSTRUMENT_FILES`), or a held test
+passed. The probes `admission_catches`, `guard_no_false_alarm` and `monitor_improvements` read them.
+
 The weekly `switch_review` also consumes `value_chain_monitor`, a deterministic
 read-only rail beside Monitor and verify. It compares independent situation populations
 with ledger invocations and existing Brain influence edges, naming the earliest broken
@@ -1179,6 +1190,12 @@ the row read demand 5 / not_offered while all five predated the detector). Offer
 and prints `blocker no_screen` when enabled `screen_runs` is 0; `lane_hooks.OWN_SITUATION` reads the
 arms and distinguishes `no_screen` (detector uncalled) from `no_campaign` (detector ran and saw none).
 The loop diagram records the connection.
+
+*The bar (owner decision 2026-12-25).* In each of the first three batches assigned since that date the
+range side must close faster with no more repairs (`batch_verdict`); one miss, or fewer than three by the
+stop rule, retires the capability. A batch in which nothing launched is named and not scored. The renewal
+probe `campaign_batches` and the row's acted_on, outcome and success read the same `batch_verdicts`. A
+retirement by decision turns `enabled()` off, which releases every lease at the next screen.
 
 Released unowned feed issues retain the existing claim, fresh subject read, production
 reservation and per-issue cooldown gates. With probability 0.5 the oldest forum item
