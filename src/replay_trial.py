@@ -667,6 +667,19 @@ def fingerprint(c: dict, *, brief_inputs: bool = False) -> str:
             inputs.update(block=BLOCK_VERSION)
             if c.get("source") == "closer":  # served the stall-time PR
                 inputs.update(frozen=SNAPSHOT_VERSION)
+                # The old attempt selector wrote into the real stall's folder and clobbered
+                # previous.log; an attempt.diff left beside the log marks those affected cases so
+                # arms run on the wrong log stop counting without resetting the rest of the trial.
+                log = (c.get("stall") or {}).get("log")
+                if log:
+                    log_path = Path(str(log))
+                    if (log_path.parent / "attempt.diff").is_file():
+                        try:
+                            inputs["log_sha"] = hashlib.sha256(log_path.read_bytes()).hexdigest()[
+                                :16
+                            ]
+                        except OSError:
+                            pass
     return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()[:16]
 
 
@@ -2788,7 +2801,7 @@ def select_attempt_stalls(why: dict | None = None) -> list[dict]:
             if why is not None:
                 why["stored diff or log missing"] = why.get("stored diff or log missing", 0) + 1
             continue
-        own = DATA / "stall-situations" / slug(key)
+        own = DATA / "stall-situations" / "attempt" / slug(key)
         own.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(diff, own / "attempt.diff")
         shutil.copyfile(log, own / "previous.log")
