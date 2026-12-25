@@ -204,6 +204,7 @@ def test_research_scheduler_launch_is_acted_on_when_the_learner_scores_it(brain,
 
     data = json.loads(ledger.read_text())
     caps = data.get("capabilities", data)
+    caps[monitor.RESEARCH_SCHEDULER_CAPABILITY]["status"] = "wired"  # the fixture seeded it retired
     caps[monitor.RESEARCH_SCHEDULER_CAPABILITY].setdefault("event_history", []).extend(
         [
             {"type": "success", "ref": exp, "timestamp": T0 - 3000}
