@@ -1990,8 +1990,13 @@ Owner decisions on 2026-12-23:
   read one pooled bar (`_pooled_records`): each PR once, 56 judged a side on clean delivery, counted
   from `STOP_NOTES_EPOCH` (2026-12-26) and stopped on 2027-06-30. The hold's reader is
   `renewal_conditions.lane_verdict_bar`: PASS completes it, and NOT MET, or a bar still short at the
-  stop, fails it, which retires the row when the hold says `on_fail: retire`. redirect-policy and
-  redirect-plan keep their own draws.
+  stop, fails it, which retires the row when the hold says `on_fail: retire`.
+- **`RECOVERY_NOTES`: redirect-policy and redirect-plan are one note and one test** (owner decision
+  2026-12-25). Both carried the same recovery decision but drew apart, so 60 of the 70 stalled PRs denied
+  one got it through the other. `stall_recovery_note` now decides (`redirect_policy.decide`) and writes one
+  note (`redirect_plan.recovery_note`); a stalled PR gets it or does not, 50/50. The bar is the pooled
+  one above, counted from `RECOVERY_NOTES_EPOCH` (2026-12-27) and stopped on 2027-03-21. `ONE_TEST` lists
+  every shared draw.
 - **A condition may name its own `stop` date** (`capabilities.condition_stop`, at most `MAX_HOLD_DAYS`
   ahead), and the hold then runs exactly to it. Holds used to end 90 days after their renewal, so a test
   decided to run to 2027-06-30 would have been timed out in March. A row that carries no expiry can be
@@ -2106,9 +2111,8 @@ closer's stall decision, which is the advisor's `stalled_worker` precondition he
 the one point that exists for them). Bound, each with its own preparer: `stall-watcher` (the last local
 attempt classified by `watch.classify_lane` from its log: state, root-cause hints, last lines; from the
 second continuation on), `redirect-policy` (the recovery decision from that report and the closer's attempt
-history, two stalls meaning decompose, and what it asks of the next agent), `redirect-plan` (the takeover
-brief, built through `redirect_plan.takeover_brief` for the agent the closer chose, so a redirect names a
-real worker and is applyable; collect and inspect get a brief too, since the closer's dispatch is the
+history, two stalls meaning decompose, and what it asks of the next agent), `redirect-plan` (writes that
+decision up as the one recovery note, `redirect_plan.recovery_note`; the closer's dispatch is the
 application) and `live-keepalive-supervisor` (keepalive's own record on the PR: rounds, failures, tasks it
 attempted, its last action, and the supervisor's post-escalation verdict; the closer's continuation is the
 takeover it waits for, passed as `lane_takeover`). Scored by `HOOK_OUTCOME_READERS["closer:stall"] =
@@ -2122,8 +2126,8 @@ Three breaks between these four and a usable result were fixed with the hook: `r
 an `escalated` report (keepalive's surrender, or a lane's takeover) through its default branch as `inspect`,
 which no consumer applies, so every escalated PR the supervisor planned for ended `operator_inspect`; it now
 reads redirect, or decompose after two stalls. `redirect_plan.plan_or_inspect` is the one fallback for a
-redirect with no named worker (watch, the CLI; the CLI printed a traceback), and `takeover_brief` gives
-collect and inspect a worker brief. The rail exercises for `redirect-plan` (arm b) and
+redirect with no named worker (watch, the CLI; the CLI printed a traceback), and collect and inspect
+reach the next agent as a note too. The rail exercises for `redirect-plan` (arm b) and
 `live-keepalive-supervisor` (arm a), red before, pass; a null `switch_agent` was already routed to a worker by
 `roles.run_redirect_agent` (the 903-proposal finding of 2026-10-04 no longer holds there).
 
