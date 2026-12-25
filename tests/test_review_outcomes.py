@@ -14,7 +14,10 @@ The rows here are written by the production writers (`feedback.record_run` / `re
 
 from __future__ import annotations
 
+import contextlib
 import json
+import sqlite3
+import threading
 from collections import Counter
 from pathlib import Path
 
@@ -95,6 +98,98 @@ def no_rule(run_id):
         return None
     assert row[:2] == (None, feedback.DURABILITY_UNJUDGEABLE), row
     return row[3].split(": ", 1)[1].split(" on ", 1)[0]
+
+
+def test_no_lane_file_is_read_inside_a_write_transaction(brain, monkeypatch):
+    """Lane file reads must not run inside a Brain `with feedback._conn()` (issue #2085).
+
+    On each lane-file read during a connection, a second connection runs BEGIN IMMEDIATE and
+    commits a probe row; any such read appends the active phase to `lane_reads_under_lock`. A
+    deliberate break (loading judgements inside `ingest`'s connection) yields
+    `['ingest', 'ingest']` here."""
+    judge_run("offload:gemini:seatbelt-a")
+    judge_run("offload:gemini:seatbelt-b")
+    ledger(brain, "offload:gemini:seatbelt-a", "close", name="seatbelt_a")
+    ledger(brain, "offload:gemini:seatbelt-b", "close", name="seatbelt_b")
+    merge("durable")
+    rounds(
+        brain,
+        (
+            "2026-11-27T10:00:00Z",
+            [closer_item("close", run_id="offload:gemini:seatbelt-a")],
+        ),
+    )
+
+    opener = ro.opener_state()
+    in_conn = threading.local()
+    phase = threading.local()
+    lane_reads_under_lock: list[str | None] = []
+    orig_read_text = Path.read_text
+
+    def lane_file(path: Path) -> bool:
+        try:
+            resolved = path.resolve()
+        except OSError:
+            return False
+        if resolved.parent == (brain / "targets").resolve() and resolved.suffix == ".json":
+            return True
+        if resolved.name == "rounds.jsonl" and resolved.parent in {
+            brain.resolve(),
+            opener.resolve(),
+        }:
+            return True
+        return resolved.name == ro.HOSTED_ROUNDS and resolved.parent in {
+            brain.resolve(),
+            opener.resolve(),
+        }
+
+    def parallel_write():
+        with sqlite3.connect(str(feedback.DB_PATH), timeout=1.0) as probe:
+            probe.execute("BEGIN IMMEDIATE")
+            probe.execute("CREATE TABLE IF NOT EXISTS _lane_file_seatbelt_probe (x INTEGER)")
+            probe.execute("INSERT INTO _lane_file_seatbelt_probe VALUES (1)")
+            probe.commit()
+        if getattr(in_conn, "value", False):
+            lane_reads_under_lock.append(getattr(phase, "name", None))
+
+    def read_text(self, *args, **kwargs):
+        if lane_file(self):
+            parallel_write()
+        return orig_read_text(self, *args, **kwargs)
+
+    real_conn = feedback._conn
+
+    @contextlib.contextmanager
+    def tracking_conn(**kw):
+        in_conn.value = True
+        try:
+            with real_conn(**kw) as c:
+                yield c
+        finally:
+            in_conn.value = False
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+    monkeypatch.setattr(feedback, "_conn", tracking_conn)
+
+    def run_while(phase_name: str, fn):
+        phase.name = phase_name
+        try:
+            return fn()
+        finally:
+            phase.name = None
+
+    assert run_while("ingest", ro.ingest)["recorded"] == 2
+    assert run_while("label", ro.label)["graded"] == 2
+    assert lane_reads_under_lock == []
+
+
+def test_issue_2085_ingest_and_label_fixture_counts_unchanged(brain):
+    """Acceptance lock-in: prefetching lane files must not change ingest/label counters."""
+    judge_run("offload:gemini:1")
+    ledger(brain, "offload:gemini:1", "close")
+    merge("durable")
+    assert ro.ingest() == Counter({"recorded": 1})
+    assert ro.label()["graded"] == 1
 
 
 def test_close_on_a_durable_merge_is_a_pass(brain):
