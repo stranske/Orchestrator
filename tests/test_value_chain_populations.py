@@ -2347,3 +2347,100 @@ def test_acted_on_index_is_unmeasured_when_lane_records_are_unread(tmp_path, mon
     assert index[stall_cap] is None
     assert index[lane_cap] is None
     assert index["other-cap"] == 0
+
+
+def test_acted_on_window_index_matches_the_row_for_lane_and_stall_capabilities(
+    tmp_path, monkeypatch
+):
+    """Orchestrator#2099: fixed-window acted_on reads bounded stall-hook and lane-arm populations."""
+    import capabilities
+    import feedback
+
+    window = (IN - 100, NOW)
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    ledger_path = tmp_path / "caps.json"
+    for c in monitor.LANE_ARM_CAPABILITIES:
+        capabilities.register(c, {"status": "generated"}, path=ledger_path)
+    monkeypatch.setattr(capabilities, "REG", ledger_path)
+    ledger = capabilities.load(ledger_path, create=False)
+    ledger["epic-decomposition"]["event_history"] = [
+        _arm("o/r#10", "invoke", "closer:repair", IN),
+    ]
+    capabilities.save(ledger, ledger_path)
+
+    rounds_path = tmp_path / "closer-core" / "rounds.jsonl"
+    rounds_path.parent.mkdir(parents=True)
+    rounds_path.write_text(
+        json.dumps(
+            {
+                "ts": _iso(IN),
+                "items": [
+                    {
+                        "action": "repair-dispatch",
+                        "verdict": "UNMERGED",
+                        "target": "o/r#1",
+                        "stall_hook": {
+                            "hook": "closer:stall",
+                            "invoke": ["live-keepalive-supervisor"],
+                        },
+                    }
+                ],
+                "summary": "",
+            }
+        )
+        + "\n"
+    )
+
+    db = tmp_path / "brain.db"
+    monkeypatch.setattr(feedback, "DB_PATH", db)
+    miscount = [
+        {"capability_id": cid, "accepted": 1, "created_ts": IN}
+        for cid in (*monitor.STALL_HOOK_CAPABILITIES, *monitor.LANE_ARM_CAPABILITIES)
+        for _ in range(5)
+    ]
+    monkeypatch.setattr(
+        monitor,
+        "_brain",
+        lambda _db, _since, _now: {"edges": miscount, "errors": [], "populations": {}},
+    )
+
+    arms = monitor._lane_arm_populations(NOW, capabilities.load(ledger_path), since=window[0])
+    hooks = monitor._closer_hook_populations(NOW, rounds_path, since=window[0])
+    windows = {cid: window for cid in monitor.STALL_HOOK_CAPABILITIES}
+    windows.update({cid: window for cid in monitor.LANE_ARM_CAPABILITIES})
+    index, _ = monitor.acted_on_window_index(db, windows)
+    for cid in monitor.STALL_HOOK_CAPABILITIES:
+        want = hooks[cid]["situation_chain"]["acted_on"]
+        assert index[cid] == want, (cid, index[cid], want)
+    for cid in monitor.LANE_ARM_CAPABILITIES:
+        want = arms[cid]["situation_chain"]["acted_on"]
+        assert index[cid] == want, (cid, index[cid], want)
+
+
+def test_acted_on_index_cross_repo_unmeasured_without_pr_bodies(tmp_path, monkeypatch):
+    """Orchestrator#2099: cross-repo acted_on is None without linked PR bodies, never a Brain edge count."""
+    import capabilities
+    import feedback
+
+    cid = "cross-repo-coordination"
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    ledger_path = tmp_path / "caps.json"
+    capabilities.register(cid, {"status": "generated"}, path=ledger_path)
+    monkeypatch.setattr(capabilities, "REG", ledger_path)
+    ledger = capabilities.load(ledger_path, create=False)
+    ledger[cid]["event_history"] = [_arm("stranske/Orchestrator#1", "invoke", "opener:start", IN)]
+    capabilities.save(ledger, ledger_path)
+
+    db = tmp_path / "brain.db"
+    monkeypatch.setattr(feedback, "DB_PATH", db)
+    monkeypatch.setattr(
+        monitor,
+        "_brain",
+        lambda *_args: {
+            "edges": [{"capability_id": cid, "accepted": 1, "created_ts": IN} for _ in range(7)],
+            "errors": [],
+            "populations": {},
+        },
+    )
+    index, _ = monitor.acted_on_index(db, NOW, [cid])
+    assert index[cid] is None
