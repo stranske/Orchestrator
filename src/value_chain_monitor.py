@@ -2645,6 +2645,20 @@ BRAIN_READERS: dict[str, Callable[[sqlite3.Connection, int, int], dict[str, Any]
     TESTGEN_CAPABILITY: _testgen_population,
     RESEARCH_USAGE_GUARD_CAPABILITY: _research_usage_guard_population,
 }
+BRAIN_SITUATION_CHAIN_CAPABILITIES = (
+    RESEARCH_USAGE_GUARD_CAPABILITY,
+    TESTGEN_CAPABILITY,
+    RUNTIME_AC_CAPABILITY,
+)
+
+
+def _brain_reader_counts(db: Path, cid: str, since: int, now: int) -> dict[str, Any]:
+    """Run one `BRAIN_READERS` entry over [since, now], read-only; unread dict on failure."""
+    try:
+        with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as con:
+            return BRAIN_READERS[cid](con, since, now)
+    except (sqlite3.Error, OSError, ValueError):
+        return _unread_brain_population(cid)
 
 
 # The counts a BRAIN_POPULATIONS entry may declare. `invocation_count` is an OWN-RECORD reading: it
@@ -2709,9 +2723,13 @@ STALL_SUCCESS_SCOPE = "stalled PRs continued with its text that then merged (clo
 
 
 def _closer_hook_populations(
-    now: int, path: Path | None = None, outcomes: Path | None = None
+    now: int,
+    path: Path | None = None,
+    outcomes: Path | None = None,
+    *,
+    since: int | None = None,
 ) -> dict[str, dict] | None:
-    rounds = _core_journal(path or _state_dir() / "closer-core/rounds.jsonl", now)
+    rounds = _core_journal(path or _state_dir() / "closer-core/rounds.jsonl", now, since=since)
     if rounds is None:
         return None
     stalls: set[str] = set()
@@ -2894,7 +2912,7 @@ def _frontend_runs(path: Path | None = None) -> list[dict] | None:
     return runs
 
 
-def _verified(target: str, since: int, runs: list[dict]) -> bool:
+def _verified(target: str, since: int, runs: list[dict], *, until: int | None = None) -> bool:
     repo, _, number = target.partition("#")
     for run in runs:
         match = _issue_branch().fullmatch(str(run.get("branch") or ""))
@@ -2904,6 +2922,7 @@ def _verified(target: str, since: int, runs: list[dict]) -> bool:
             and str(run.get("repo") or "").lower() == repo.lower()
             and isinstance(run.get("ts"), (int, float))
             and run["ts"] >= since
+            and (until is None or run["ts"] <= until)
         ):
             return True
     return False
@@ -2952,6 +2971,8 @@ def _lane_arm_populations(
     reader: Callable[[str, str], Callable[[str, int], bool | None]] | None = None,
     runs: list[dict] | None | bool = False,
     pr_bodies: Callable[[Iterable[str]], dict[str, list[str]] | None] | None = None,
+    *,
+    since: int | None = None,
 ) -> dict[str, dict]:
     """`runs`: frontend_verify.py's records (False: read them from the state dir; None: unread).
     `pr_bodies`: linked PR bodies per target; without it the delivered section is unmeasured."""
@@ -2959,11 +2980,12 @@ def _lane_arm_populations(
 
     run_records = _frontend_runs() if runs is False else runs
 
-    caps = (
-        ledger
-        if ledger is not None
-        else production_ledger(capabilities.load_declared(capabilities.REG))
-    )
+    if ledger is None:
+        if not Path(capabilities.REG).exists():
+            raise FileNotFoundError(capabilities.REG)
+        caps = production_ledger(capabilities.load_declared(capabilities.REG))
+    else:
+        caps = ledger
     out: dict[str, dict] = {}
     readers: dict[str, Callable[[str, int], bool | None] | None] = {}
     for cid in LANE_ARM_CAPABILITIES:
@@ -2985,7 +3007,7 @@ def _lane_arm_populations(
         early: set[str] = set()
         for hook in hooks:
             for rec in lane_hooks.arm_records(hook, cid, ledger=caps):
-                if not _in_window(rec["ts"], now):
+                if not _in_window(rec["ts"], now, since=since):
                     continue
                 armed.add(rec["target"])
                 if rec["arm"] == "invoke" and rec["ts"] < cutoff:
@@ -2996,7 +3018,7 @@ def _lane_arm_populations(
                 else lane_hooks.arm_records(hook, cid, ledger=caps)
             )
             for rec in eligible:
-                if rec["arm"] == "invoke" and _in_window(rec["ts"], now):
+                if rec["arm"] == "invoke" and _in_window(rec["ts"], now, since=since):
                     seen = first_invoke.get(rec["target"])
                     if seen is None or rec["ts"] < seen[0]:
                         first_invoke[rec["target"]] = (rec["ts"], hook)
@@ -3020,7 +3042,9 @@ def _lane_arm_populations(
                 usable_reason = FRONTEND_BEFORE_RECORD_REASON.format(n=before)
             else:
                 first_invoke = {
-                    t: v for t, v in first_invoke.items() if _verified(t, v[0], run_records)
+                    t: v
+                    for t, v in first_invoke.items()
+                    if _verified(t, v[0], run_records, until=now)
                 }
                 usable = len(first_invoke)
             if before and usable is not None:
@@ -4134,16 +4158,7 @@ def _feature_scan_counts(chain: Mapping[str, Any] | None) -> dict[str, Any]:
     return out
 
 
-def _artifact_populations(
-    now: int,
-    state_dir: Path | None = None,
-    *,
-    feature_root: Path | None = None,
-    feature_registry: Path | None = None,
-) -> dict[str, dict]:
-    state = state_dir or _state_dir()
-    out: dict[str, dict] = {}
-
+def _switch_review_artifact(now: int, state: Path) -> dict[str, Any]:
     import capability_recurrence_check
 
     declared = set(capability_recurrence_check.SWITCH_ON_CRITERIA)
@@ -4162,7 +4177,72 @@ def _artifact_populations(
     except (OSError, ValueError, KeyError, TypeError):
         switch["usable"] = None
         switch["positions"] = None  # unread: the rest of the chain is unmeasured, never zero
-    out[SWITCH_REVIEW_CAPABILITY] = switch
+    return switch
+
+
+def _profile_trial_artifact(now: int, state: Path) -> dict[str, Any]:
+    import model_change_review  # noqa: PLC0415 - the comparison's owner reads its own record
+
+    trial: dict[str, Any] = {
+        "demand_scope": "changes of an agent's main model, read from its runs",
+        "invocation_scope": "changes the weekly comparison has finished reading",
+        "usable_scope": "changes with a verdict (clear drop or not)",
+    }
+    try:
+        rep = _artifact(state, model_change_review.ARTIFACT)
+        rows = [r for r in rep["changes"] if _in_window(r["since"], now)]
+        read = [r for r in rows if r["state"] in model_change_review.DECIDED]
+        used = sum(model_change_review.cited(r, rep["citations"]) for r in read)
+        chain: dict[str, Any] = {field: 0 for field in CLASS_FIELDS.values()}
+        chain.update(acted_on=used, outcome=used, outcome_success=used)
+        chain["success_scope"] = "a recorded model decision that cites the comparison"
+        trial.update(
+            demand=len(rows),
+            invocation_count=sum(r["state"] != "waiting" for r in rows),
+            usable=len(read),
+            situation_chain=chain,
+        )
+    except (OSError, ValueError, KeyError, TypeError):
+        trial.update(
+            demand=None, invocation_count=None, usable=None, situation_chain=_chain_fields(None)
+        )
+    return trial
+
+
+def _admission_artifact(now: int, state: Path) -> dict[str, Any]:
+    try:
+        section = _artifact(state, "switch-review.json").get("capability_admission") or {}
+        judged = section.get("judged")
+        if not isinstance(judged, list):
+            return {"judged": None}
+        if _in_window(section.get("generated_at"), now):
+            return {
+                "judged": [str(cid) for cid in judged],
+                # Lists from the same review, or None where an older artifact lacks them.
+                **{
+                    key: (
+                        [str(cid) for cid in section[key]]
+                        if isinstance(section.get(key), list)
+                        else None
+                    )
+                    for key in ("enforced", "enforced_failing")
+                },
+            }
+        return {"judged": [], "enforced": [], "enforced_failing": []}
+    except (OSError, ValueError, TypeError):
+        return {"judged": None}
+
+
+def _artifact_populations(
+    now: int,
+    state_dir: Path | None = None,
+    *,
+    feature_root: Path | None = None,
+    feature_registry: Path | None = None,
+) -> dict[str, dict]:
+    state = state_dir or _state_dir()
+    out: dict[str, dict] = {}
+    out[SWITCH_REVIEW_CAPABILITY] = _switch_review_artifact(now, state)
 
     try:
         import feature_scan
@@ -4200,59 +4280,12 @@ def _artifact_populations(
         "usable_scope": "matching work the in-window plan assigned to a feedable capability",
     }
 
-    import model_change_review  # noqa: PLC0415 - the comparison's owner reads its own record
-
-    trial: dict[str, Any] = {
-        "demand_scope": "changes of an agent's main model, read from its runs",
-        "invocation_scope": "changes the weekly comparison has finished reading",
-        "usable_scope": "changes with a verdict (clear drop or not)",
-    }
-    try:
-        rep = _artifact(state, model_change_review.ARTIFACT)
-        rows = [r for r in rep["changes"] if _in_window(r["since"], now)]
-        read = [r for r in rows if r["state"] in model_change_review.DECIDED]
-        used = sum(model_change_review.cited(r, rep["citations"]) for r in read)
-        chain: dict[str, Any] = {field: 0 for field in CLASS_FIELDS.values()}
-        chain.update(acted_on=used, outcome=used, outcome_success=used)
-        chain["success_scope"] = "a recorded model decision that cites the comparison"
-        trial.update(
-            demand=len(rows),
-            invocation_count=sum(r["state"] != "waiting" for r in rows),
-            usable=len(read),
-            situation_chain=chain,
-        )
-    except (OSError, ValueError, KeyError, TypeError):
-        trial.update(
-            demand=None, invocation_count=None, usable=None, situation_chain=_chain_fields(None)
-        )
-    out[PROFILE_TRIAL_CAPABILITY] = trial
+    out[PROFILE_TRIAL_CAPABILITY] = _profile_trial_artifact(now, state)
 
     # capability-admission-gate: usable is the rows the in-window weekly review's admission section
     # judged (switch_review runs `capability_admission.report` on the live ledger, FYI only); demand
     # (rows registered in the window) is computed in `report` from the ledger's events.
-    try:
-        section = _artifact(state, "switch-review.json").get("capability_admission") or {}
-        judged = section.get("judged")
-        if not isinstance(judged, list):
-            admission: dict[str, Any] = {"judged": None}
-        elif _in_window(section.get("generated_at"), now):
-            admission = {
-                "judged": [str(cid) for cid in judged],
-                # Lists from the same review, or None where an older artifact lacks them.
-                **{
-                    key: (
-                        [str(cid) for cid in section[key]]
-                        if isinstance(section.get(key), list)
-                        else None
-                    )
-                    for key in ("enforced", "enforced_failing")
-                },
-            }
-        else:
-            admission = {"judged": [], "enforced": [], "enforced_failing": []}
-    except (OSError, ValueError, TypeError):
-        admission = {"judged": None}
-    out[ADMISSION_CAPABILITY] = admission
+    out[ADMISSION_CAPABILITY] = _admission_artifact(now, state)
     return out
 
 
@@ -4523,6 +4556,31 @@ def situation_count(cap_id: str, inputs: dict[str, Any]) -> int | None:
     return inputs.get("cadence_inputs", {}).get(cap_id)
 
 
+def _admission_ledger_row(
+    ledger: Mapping[str, Any], row: dict[str, Any], now: int
+) -> dict[str, Any]:
+    registered = {
+        cid
+        for cid, cap in ledger.items()
+        if any(
+            e.get("type") in ("declaration_registered", "gate_registered")
+            and _in_window(e.get("timestamp"), now)
+            and not _fixture(e)
+            for e in cap.get("event_history", [])
+        )
+    }
+    row["demand"] = len(registered)
+    if "judged" in row:
+        judged = row.pop("judged")
+        enforced = row.pop("enforced", None)
+        failing = row.pop("enforced_failing", None)
+        judged_new = None if judged is None else registered & set(judged)
+        row["usable"] = None if judged_new is None else len(judged_new)
+        row["usable_scope"] = "rows registered in the window the weekly admission review judged"
+        row["situation_chain"] = _admission_chain(judged_new, enforced, failing)
+    return row
+
+
 def _ledger_populations(ledger: dict, inputs: Mapping[str, Any], now: int) -> dict[str, dict]:
     """Populations only the ledger can count (2026-12-10). evidence-acquisition: a live row whose
     gate is short and worth feeding (`capabilities.unblock(...)["feed"]`, the verdict the lane must
@@ -4555,26 +4613,7 @@ def _ledger_populations(ledger: dict, inputs: Mapping[str, Any], now: int) -> di
         row = populations.setdefault(EVIDENCE_ACQUISITION_CAPABILITY, {})
         row["demand"] = feedable
     if ADMISSION_CAPABILITY in ledger:
-        registered = {
-            cid
-            for cid, cap in ledger.items()
-            if any(
-                e.get("type") in ("declaration_registered", "gate_registered")
-                and _in_window(e.get("timestamp"), now)
-                and not _fixture(e)
-                for e in cap.get("event_history", [])
-            )
-        }
-        row = populations.setdefault(ADMISSION_CAPABILITY, {})
-        row["demand"] = len(registered)
-        if "judged" in row:
-            judged = row.pop("judged")
-            enforced = row.pop("enforced", None)
-            failing = row.pop("enforced_failing", None)
-            judged_new = None if judged is None else registered & set(judged)
-            row["usable"] = None if judged_new is None else len(judged_new)
-            row["usable_scope"] = "rows registered in the window the weekly admission review judged"
-            row["situation_chain"] = _admission_chain(judged_new, enforced, failing)
+        _admission_ledger_row(ledger, populations.setdefault(ADMISSION_CAPABILITY, {}), now)
     return populations
 
 
@@ -4785,6 +4824,13 @@ def acted_on_index(db: Path, now: int, capability_ids) -> tuple[dict[str, int | 
     if edges is None:
         return None, (inputs.get("errors") or ["Brain evidence unavailable"])[0]
     index: dict[str, int | None] = {}
+    stall_hooks_loaded = False
+    stall_hooks: dict[str, dict] | None = None
+    lane_arms_loaded = False
+    lane_arms: dict[str, dict] | None = None
+    observer_loaded = False
+    observer_has_record = False
+    observer_record: dict[str, Any] | None = None
     for cid in capability_ids:
         if cid == ROUTE_WEIGHTS_EXPORT_CAPABILITY:
             index[cid] = _route_weights_export_outcomes(inputs.get("policy_switches"))["acted_on"]
@@ -4804,7 +4850,7 @@ def acted_on_index(db: Path, now: int, capability_ids) -> tuple[dict[str, int | 
             index[cid] = None if outcomes is None else outcomes["acted_on"]
         elif cid == CORPUS_REVIEW_CAPABILITY:
             index[cid] = corpus_review_acted(now)
-        elif cid == RESEARCH_USAGE_GUARD_CAPABILITY:
+        elif cid in BRAIN_SITUATION_CHAIN_CAPABILITIES:
             chain = ((inputs.get("populations") or {}).get(cid) or {}).get("situation_chain")
             index[cid] = None if not isinstance(chain, Mapping) else chain.get("acted_on")
         elif cid == AGY_CAPABILITY:
@@ -4820,6 +4866,60 @@ def acted_on_index(db: Path, now: int, capability_ids) -> tuple[dict[str, int | 
             else:
                 chain = pops.get("situation_chain")
                 index[cid] = None if not isinstance(chain, Mapping) else chain.get("acted_on")
+        elif cid in STALL_HOOK_CAPABILITIES:
+            if not stall_hooks_loaded:
+                stall_hooks_loaded = True
+                try:
+                    stall_hooks = _closer_hook_populations(now)
+                except (OSError, ValueError, KeyError, TypeError):
+                    stall_hooks = None
+            chain = ((stall_hooks or {}).get(cid) or {}).get("situation_chain")
+            index[cid] = None if not isinstance(chain, Mapping) else chain.get("acted_on")
+        elif cid in LANE_ARM_CAPABILITIES:
+            if not lane_arms_loaded:
+                lane_arms_loaded = True
+                try:
+                    lane_arms = _lane_arm_populations(now)
+                except (OSError, ValueError, KeyError, TypeError):
+                    lane_arms = None
+            chain = ((lane_arms or {}).get(cid) or {}).get("situation_chain")
+            index[cid] = None if not isinstance(chain, Mapping) else chain.get("acted_on")
+        elif cid == feedback.RELAY_PACING_CAPABILITY:
+            chain = _capacity_policy_population(db, now).get("situation_chain")
+            index[cid] = None if not isinstance(chain, Mapping) else chain.get("acted_on")
+        elif cid == PROFILE_TRIAL_CAPABILITY:
+            chain = _profile_trial_artifact(now, _state_dir()).get("situation_chain")
+            index[cid] = None if not isinstance(chain, Mapping) else chain.get("acted_on")
+        elif cid == SWITCH_REVIEW_CAPABILITY:
+            row = _switch_review_artifact(now, _state_dir())
+            _switch_review_chain(row, inputs.get("switch_questions"), now)
+            chain = row.get("situation_chain")
+            index[cid] = None if not isinstance(chain, Mapping) else chain.get("acted_on")
+        elif cid == ADMISSION_CAPABILITY:
+            try:
+                ledger = production_ledger(capabilities.load_declared(capabilities.REG))
+            except (OSError, ValueError, KeyError, TypeError):
+                index[cid] = None
+            else:
+                row = _admission_ledger_row(ledger, _admission_artifact(now, _state_dir()), now)
+                chain = row.get("situation_chain")
+                index[cid] = None if not isinstance(chain, Mapping) else chain.get("acted_on")
+        elif cid in OBSERVER_ARTIFACTS:
+            import instrument_findings  # noqa: PLC0415 - the record's owner reads its own record
+
+            if not observer_loaded:
+                observer_loaded = True
+                observer_has_record = instrument_findings.record_path().exists()
+                if observer_has_record:
+                    try:
+                        observer_record = instrument_findings.load_record()
+                    except (OSError, ValueError, TypeError):
+                        observer_record = None
+            if observer_has_record:
+                counts = instrument_findings.chain(observer_record, cid, now)
+                index[cid] = _observer_chain(counts)["acted_on"]
+            else:
+                index[cid] = int(outcome_counts(cid, own_edges_of(edges, cid))["acted_on"] or 0)
         elif cid in CONSUMER_ACT_SCOPES:
             cap = production_ledger(capabilities.load_declared(capabilities.REG)).get(cid) or {}
             index[cid] = consumer_act_counts(cid, inputs, cap, now)["acted_on"]
@@ -4858,6 +4958,8 @@ def acted_on_window_index(
     if edges is None:
         return None, (inputs.get("errors") or ["Brain evidence unavailable"])[0]
     index: dict[str, int | None] = {}
+    stall_hooks_by_window: dict[tuple[int, int], dict[str, dict] | None] = {}
+    lane_arms_by_window: dict[tuple[int, int], dict[str, dict] | None] = {}
     for cid, (start, end) in windows.items():
         if cid == ROUTE_WEIGHTS_EXPORT_CAPABILITY:
             switches = inputs.get("policy_switches")
@@ -4886,6 +4988,10 @@ def acted_on_window_index(
             chain = _research_usage_guard_counts(db, start, end).get("situation_chain")
             index[cid] = None if not isinstance(chain, Mapping) else chain.get("acted_on")
             continue
+        if cid in (TESTGEN_CAPABILITY, RUNTIME_AC_CAPABILITY):
+            chain = _brain_reader_counts(db, cid, start, end).get("situation_chain")
+            index[cid] = None if not isinstance(chain, Mapping) else chain.get("acted_on")
+            continue
         if cid == AGY_CAPABILITY:
             chain = _agy_population_from_db(db, start, end).get("situation_chain")
             index[cid] = None if not isinstance(chain, Mapping) else chain.get("acted_on")
@@ -4898,6 +5004,28 @@ def acted_on_window_index(
             else:
                 chain = pops.get("situation_chain")
                 index[cid] = None if not isinstance(chain, Mapping) else chain.get("acted_on")
+            continue
+        if cid in STALL_HOOK_CAPABILITIES:
+            key = (start, end)
+            if key not in stall_hooks_by_window:
+                try:
+                    stall_hooks_by_window[key] = _closer_hook_populations(end, since=start)
+                except (OSError, ValueError, KeyError, TypeError):
+                    stall_hooks_by_window[key] = None
+            hooks = stall_hooks_by_window[key]
+            chain = ((hooks or {}).get(cid) or {}).get("situation_chain")
+            index[cid] = None if not isinstance(chain, Mapping) else chain.get("acted_on")
+            continue
+        if cid in LANE_ARM_CAPABILITIES:
+            key = (start, end)
+            if key not in lane_arms_by_window:
+                try:
+                    lane_arms_by_window[key] = _lane_arm_populations(end, since=start)
+                except (OSError, ValueError, KeyError, TypeError):
+                    lane_arms_by_window[key] = None
+            arms = lane_arms_by_window[key]
+            chain = ((arms or {}).get(cid) or {}).get("situation_chain")
+            index[cid] = None if not isinstance(chain, Mapping) else chain.get("acted_on")
             continue
         own = own_edges_of(edges, cid)
         bounded = [e for e in (own or []) if start <= int(e.get("created_ts") or 0) <= end]

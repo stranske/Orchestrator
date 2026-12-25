@@ -2249,3 +2249,277 @@ def test_generic_row_counts_lane_hook_invoke_arms(tmp_path):
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(monitor, "lane_arm_invocation", lambda event: False)
         assert invocations() == 1
+
+
+def _brain_with_synthetic_edges(
+    db_path: Path, monkeypatch: pytest.MonkeyPatch, cids: list[str], *, count: int, ts: int = IN
+) -> None:
+    import feedback
+
+    monkeypatch.setattr(feedback, "DB_PATH", db_path)
+    con = feedback._conn()
+    try:
+        for cid in cids:
+            for i in range(count):
+                rid = f"run-{cid}-{i}"
+                con.execute(
+                    "INSERT INTO runs (run_id, ts, task_type, agent, mode, target) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (rid, ts, "implement", "codex", "local", f"o/r#{i + 1}"),
+                )
+                con.execute(
+                    "INSERT INTO influence_edges ("
+                    "edge_id, schema_version, capability_id, capability_version_id, "
+                    "influence_type, influence_id, target_run_id, accepted, counterfactual, "
+                    "created_ts, metadata_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        f"edge-{cid}-{i}",
+                        1,
+                        cid,
+                        "v1",
+                        "capability",
+                        f"inf-{cid}-{i}",
+                        rid,
+                        1,
+                        0,
+                        ts,
+                        "h",
+                    ),
+                )
+        con.commit()
+    finally:
+        con.close()
+
+
+def test_acted_on_index_matches_the_row_for_lane_and_stall_capabilities(tmp_path, monkeypatch):
+    """#2099: acted_on_index and acted_on_window_index read the same lane-arm and stall-hook
+    records as the weekly row, and only when one of those capabilities is asked for."""
+    import capabilities
+    import frontend_verify
+
+    state = tmp_path / "state"
+    state.mkdir()
+    monkeypatch.setenv("ORCH_STATE_DIR", str(state))
+    monkeypatch.setenv("ORCH_LOCAL_RUNTIME", str(tmp_path / "runtime"))
+    monkeypatch.setenv("HANDOFF_DIR", str(tmp_path / "handoff"))
+    monkeypatch.setenv("ORCH_EXP_DIR", str(tmp_path / "experiments"))
+    monkeypatch.delitem(capabilities.DECLARED_RETIREMENTS, "epic-decomposition", raising=False)
+
+    t1, t2 = IN - 600, IN
+    ledger_path = tmp_path / "runtime" / "capabilities.json"
+    all_caps = [*monitor.LANE_ARM_CAPABILITIES, *monitor.STALL_HOOK_CAPABILITIES]
+    for cid in all_caps:
+        capabilities.register(cid, {"status": "generated"}, path=ledger_path)
+    ledger = capabilities.load(ledger_path, create=False)
+    ledger["epic-decomposition"]["event_history"] = [
+        _arm("o/r#1", "invoke", "opener:start", t1),
+        _arm("o/r#2", "invoke", "opener:start", t2),
+        _arm("o/r#3", "hold", "opener:start", t2),
+        _arm("o/r#4", "invoke", "opener:start", OLD),
+    ]
+    ledger["frontend-verifier"]["event_history"] = [
+        _arm("o/r#10", "invoke", "closer:repair", t1),
+        _arm("o/r#11", "invoke", "closer:repair", t2),
+    ]
+    ledger["cross-repo-coordination"]["event_history"] = [
+        _arm("o/r#20", "invoke", "opener:start", t1),
+        _arm("o/r#21", "invoke", "opener:start", t2),
+        _arm("o/r#22", "hold", "opener:start", t2),
+    ]
+    capabilities.save(ledger, ledger_path)
+    monkeypatch.setattr(capabilities, "REG", ledger_path)
+
+    runs_path = frontend_verify.runs_path()
+    runs_path.parent.mkdir(parents=True, exist_ok=True)
+    runs_path.write_text(
+        json.dumps({"repo": "o/r", "branch": "codex/issue-10", "ts": t1 + 60, "ok": True}) + "\n",
+        encoding="utf-8",
+    )
+
+    closer_dir = state / "closer-core"
+    closer_dir.mkdir(parents=True, exist_ok=True)
+    rounds = [
+        {
+            "ts": _iso(t1),
+            "summary": "",
+            "items": [
+                {
+                    "action": "repair-dispatch",
+                    "verdict": "UNMERGED",
+                    "target": "o/r#30",
+                    "stall_hook": {
+                        "hook": "closer:stall",
+                        "invoke": [
+                            "stall-watcher",
+                            "redirect-policy",
+                            "redirect-plan",
+                            "live-keepalive-supervisor",
+                        ],
+                    },
+                }
+            ],
+        },
+        {
+            "ts": _iso(t2),
+            "summary": "",
+            "items": [
+                {
+                    "action": "repair-dispatch",
+                    "verdict": "UNMERGED",
+                    "target": "o/r#31",
+                    "stall_hook": {
+                        "hook": "closer:stall",
+                        "invoke": ["stall-watcher", "redirect-plan"],
+                        "hold": ["redirect-policy"],
+                    },
+                },
+                {
+                    "action": "repair-dispatch",
+                    "verdict": "UNMERGED",
+                    "target": "o/r#32",
+                    "stall_hook": {"hook": "closer:stall", "invoke": ["redirect-plan"]},
+                },
+            ],
+        },
+        {
+            "ts": _iso(OLD),
+            "summary": "",
+            "items": [
+                {
+                    "action": "repair-dispatch",
+                    "verdict": "UNMERGED",
+                    "target": "o/r#99",
+                    "stall_hook": {
+                        "hook": "closer:stall",
+                        "invoke": list(monitor.STALL_HOOK_CAPABILITIES),
+                    },
+                }
+            ],
+        },
+    ]
+    (closer_dir / "rounds.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in rounds) + "\n", encoding="utf-8"
+    )
+
+    db_path = tmp_path / "runtime" / "brain.db"
+    # Distinct synthetic Brain edge count (5) proves acted_on_index never falls back to Brain edges.
+    _brain_with_synthetic_edges(db_path, monkeypatch, [*all_caps, "unrelated-cap"], count=5, ts=t1)
+
+    inputs = monitor.collect_inputs(
+        now=NOW, gh_fn=lambda _args: (False, "", "offline"), repos=[], db=db_path
+    )
+    rep = monitor.report(now=NOW, path=ledger_path, inputs=inputs)
+    rows = {r["capability"]: r for r in rep["rows"]}
+
+    index, _ = monitor.acted_on_index(db_path, NOW, all_caps)
+    expected = {
+        "epic-decomposition": 2,
+        "frontend-verifier": 1,
+        "cross-repo-coordination": None,
+        "stall-watcher": 2,
+        "redirect-policy": 1,
+        "redirect-plan": 3,
+        "live-keepalive-supervisor": 1,
+    }
+    assert index == expected
+    for cid in all_caps:
+        assert index[cid] == rows[cid]["acted_on"], (cid, index[cid], rows[cid]["acted_on"])
+
+    # Fixed window bounds both lane-arm and stall-hook counts to [start, end].
+    win_index, _ = monitor.acted_on_window_index(
+        db_path,
+        {
+            "epic-decomposition": (t1 - 1, t1 + 120),
+            "frontend-verifier": (t1 - 1, t1 + 120),
+            "cross-repo-coordination": (t1 - 1, t1 + 120),
+            "stall-watcher": (t1 - 1, t1 + 120),
+            "redirect-policy": (t1 - 1, t1 + 120),
+            "redirect-plan": (t2 - 1, t2 + 120),
+            "live-keepalive-supervisor": (t2 - 1, t2 + 120),
+        },
+    )
+    assert win_index == {
+        "epic-decomposition": 1,
+        "frontend-verifier": 1,
+        "cross-repo-coordination": None,
+        "stall-watcher": 1,
+        "redirect-policy": 1,
+        "redirect-plan": 2,
+        "live-keepalive-supervisor": 0,
+    }
+    # A frontend run recorded AFTER the fixed window's end must not count inside it.
+    before_run, _ = monitor.acted_on_window_index(db_path, {"frontend-verifier": (t1 - 1, t1 + 10)})
+    assert before_run == {"frontend-verifier": 0}
+
+    # Only call the lane-arm and stall-hook readers when one of their capabilities is asked for.
+    def fail(*_args, **_kwargs):
+        raise AssertionError("must not read lane or stall records for unrelated capabilities")
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(monitor, "_lane_arm_populations", fail)
+        patch.setattr(monitor, "_closer_hook_populations", fail)
+        assert monitor.acted_on_index(db_path, NOW, ["unrelated-cap"])[0] == {"unrelated-cap": 5}
+        assert monitor.acted_on_window_index(db_path, {"unrelated-cap": (t1 - 1, NOW)})[0] == {
+            "unrelated-cap": 5
+        }
+
+
+def test_acted_on_index_is_unmeasured_when_lane_records_are_unread(tmp_path, monkeypatch):
+    """#2099: unread lane-arm, stall-hook, or PR-body records return None (unmeasured), never 0."""
+    import capabilities
+    import frontend_verify
+
+    state = tmp_path / "empty-state"
+    state.mkdir()
+    monkeypatch.setenv("ORCH_STATE_DIR", str(state))
+    monkeypatch.setenv("ORCH_LOCAL_RUNTIME", str(tmp_path / "runtime"))
+    missing_ledger = tmp_path / "runtime" / "missing-capabilities.json"
+    monkeypatch.setattr(capabilities, "REG", missing_ledger)
+
+    all_caps = [*monitor.LANE_ARM_CAPABILITIES, *monitor.STALL_HOOK_CAPABILITIES]
+    db_path = tmp_path / "brain.db"
+    _brain_with_synthetic_edges(db_path, monkeypatch, all_caps, count=4, ts=IN)
+
+    # Missing rounds.jsonl and missing ledger -> None (never 0, never Brain edges) in both indexes.
+    index, _ = monitor.acted_on_index(db_path, NOW, all_caps)
+    assert index == dict.fromkeys(all_caps, None)
+    win_index, _ = monitor.acted_on_window_index(db_path, {cid: (IN - 60, NOW) for cid in all_caps})
+    assert win_index == dict.fromkeys(all_caps, None)
+
+    # Corrupt rounds.jsonl and corrupt ledger -> still None in both indexes.
+    (state / "closer-core").mkdir(parents=True, exist_ok=True)
+    (state / "closer-core" / "rounds.jsonl").write_text("{corrupt\n", encoding="utf-8")
+    missing_ledger.parent.mkdir(parents=True, exist_ok=True)
+    missing_ledger.write_text("{corrupt", encoding="utf-8")
+    assert monitor.acted_on_index(db_path, NOW, all_caps)[0] == dict.fromkeys(all_caps, None)
+    assert monitor.acted_on_window_index(db_path, {cid: (IN - 60, NOW) for cid in all_caps})[
+        0
+    ] == dict.fromkeys(all_caps, None)
+
+    # Readable ledger with invoke arms: cross-repo-coordination is None without fetched PR bodies,
+    # and frontend-verifier is None when its run log cannot be read.
+    ledger_path = tmp_path / "runtime" / "capabilities.json"
+    for cid in monitor.LANE_ARM_CAPABILITIES:
+        capabilities.register(cid, {"status": "generated"}, path=ledger_path)
+    ledger = capabilities.load(ledger_path, create=False)
+    ledger["cross-repo-coordination"]["event_history"] = [
+        _arm("o/r#1", "invoke", "opener:start", IN)
+    ]
+    ledger["frontend-verifier"]["event_history"] = [_arm("o/r#2", "invoke", "closer:repair", IN)]
+    capabilities.save(ledger, ledger_path)
+    monkeypatch.setattr(capabilities, "REG", ledger_path)
+    # Make frontend_verify.runs_path() unreadable (a directory).
+    frontend_verify.runs_path().mkdir(parents=True, exist_ok=True)
+
+    partial, _ = monitor.acted_on_index(
+        db_path, NOW, ["cross-repo-coordination", "frontend-verifier"]
+    )
+    assert partial == {"cross-repo-coordination": None, "frontend-verifier": None}
+    partial_win, _ = monitor.acted_on_window_index(
+        db_path,
+        {
+            "cross-repo-coordination": (IN - 60, NOW),
+            "frontend-verifier": (IN - 60, NOW),
+        },
+    )
+    assert partial_win == {"cross-repo-coordination": None, "frontend-verifier": None}

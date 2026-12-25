@@ -530,3 +530,109 @@ def test_the_tick_reconciles_the_value_chain_after_the_switch_review():
     needle = "reconcile --instrument " + "value-chain-monitor"
     assert script.count(needle) == 1
     assert script.index("switch_review.py") < script.index(needle)
+
+
+def test_every_situation_chain_capability_is_counted_from_its_own_record(tmp_path, monkeypatch):
+    """#2099: any capability whose weekly row carries a `situation_chain` must be counted from its
+    own record by `acted_on_index`, never from Brain influence edges, so a new one cannot be missed.
+    """
+    import feedback
+
+    state = tmp_path / "state"
+    runtime = tmp_path / "runtime"
+    state.mkdir()
+    runtime.mkdir()
+    monkeypatch.setenv("ORCH_STATE_DIR", str(state))
+    monkeypatch.setenv("ORCH_LOCAL_RUNTIME", str(runtime))
+    monkeypatch.setenv("ORCH_GEMINI_DIR", str(tmp_path / "gemini"))
+    monkeypatch.setenv("HANDOFF_DIR", str(tmp_path / "handoff"))
+    monkeypatch.setenv("ORCH_EXP_DIR", str(tmp_path / "experiments"))
+    monkeypatch.delitem(capabilities.DECLARED_RETIREMENTS, "epic-decomposition", raising=False)
+    # Write an empty findings record so observer rows also carry their situation_chain.
+    f._write_record({"findings": {}, "runs": {}}, state)
+
+    db = runtime / "brain.db"
+    monkeypatch.setattr(feedback, "DB_PATH", db)
+    con = feedback._conn()
+    con.close()
+
+    gh_offline = lambda _args: (False, "", "offline")  # noqa: E731
+    probe_inputs = monitor.collect_inputs(now=NOW, gh_fn=gh_offline, repos=[], db=db)
+    all_cids = sorted(
+        set(probe_inputs["populations"])
+        | set(capabilities.KNOWN_GATES)
+        | set(capabilities.KNOWN_DECLARATIONS)
+        | set(monitor.STALL_HOOK_CAPABILITIES)
+        | set(monitor.LANE_ARM_CAPABILITIES)
+    )
+    ledger_path = runtime / "capabilities.json"
+    for cid in all_cids:
+        capabilities.register(cid, {"status": "wired"}, path=ledger_path)
+    monkeypatch.setattr(capabilities, "REG", ledger_path)
+
+    sentinel = 7
+    con = feedback._conn()
+    try:
+        for cid in all_cids:
+            for i in range(sentinel):
+                rid = f"r-{cid}-{i}"
+                con.execute(
+                    "INSERT INTO runs (run_id, ts, task_type, agent, mode, target) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (rid, IN, "implement", "codex", "local", f"o/r#{i + 1}"),
+                )
+                con.execute(
+                    "INSERT INTO influence_edges ("
+                    "edge_id, schema_version, capability_id, capability_version_id, "
+                    "influence_type, influence_id, target_run_id, accepted, counterfactual, "
+                    "created_ts, metadata_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        f"e-{cid}-{i}",
+                        1,
+                        cid,
+                        "v1",
+                        "capability",
+                        f"inf-{cid}-{i}",
+                        rid,
+                        1,
+                        0,
+                        IN,
+                        "h",
+                    ),
+                )
+        con.commit()
+    finally:
+        con.close()
+
+    inputs = monitor.collect_inputs(now=NOW, gh_fn=gh_offline, repos=[], db=db)
+    rep = monitor.report(now=NOW, path=ledger_path, inputs=inputs)
+    rows_by_cid = {r["capability"]: r for r in rep["rows"]}
+    situation_chain_cids = sorted(
+        {
+            cid
+            for cid, pop in inputs["populations"].items()
+            if isinstance(pop, dict) and isinstance(pop.get("situation_chain"), dict)
+        }
+        | {
+            r["capability"]
+            for r in rep["rows"]
+            if "Brain acted_on " in str(r.get("scope_note") or "")
+        }
+    )
+    assert set(monitor.STALL_HOOK_CAPABILITIES) <= set(situation_chain_cids)
+    assert set(monitor.LANE_ARM_CAPABILITIES) <= set(situation_chain_cids)
+
+    index, _ = monitor.acted_on_index(db, NOW, situation_chain_cids)
+    assert index is not None
+    counted_from_edges = [cid for cid in situation_chain_cids if index[cid] == sentinel]
+    assert counted_from_edges == [], (
+        "situation_chain capabilities fell back to Brain edges in acted_on_index: "
+        f"{counted_from_edges}"
+    )
+    for cid in situation_chain_cids:
+        if cid in rows_by_cid:
+            assert index[cid] == rows_by_cid[cid]["acted_on"], (
+                cid,
+                index[cid],
+                rows_by_cid[cid]["acted_on"],
+            )
