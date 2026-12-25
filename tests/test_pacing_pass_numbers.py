@@ -3,6 +3,8 @@ import os
 from dataclasses import asdict
 from pathlib import Path
 
+import pytest
+
 import capacity
 import pacing
 import pacing_usage
@@ -994,6 +996,56 @@ def test_feature_goals_pacing_share_against_usage_store_and_rate_limit_ledger(
         )["share"]["pools"] == {"codex/warn": warn <= 20, "codex/shed": shed <= 20}
 
 
+@pytest.mark.parametrize("early_reset", [False, True])
+def test_pacing_share_uses_each_pools_completed_period(tmp_path, monkeypatch, early_reset):
+    import feature_goals as fg
+
+    _pass3_warn_and_shed_world(tmp_path, monkeypatch, codex_starts=(40, 20, 20), claude_state="ok")
+    monkeypatch.setattr(capacity, "HANDOFF", tmp_path)
+    ledger = tmp_path / "capacity-ledger.ndjson"
+    rows = pacing_usage.read_rows(ledger)
+    codex_reset = NOW - 3600
+    claude_reset = NOW - 60
+    snapshots = [row for row in rows if row["event"] == "pacing_snapshot"]
+    for snapshot in snapshots:
+        snapshot["agents"]["claude"]["pacing"]["period_end"] = claude_reset
+        if early_reset:
+            snapshot["agents"]["codex"]["pacing"]["period_end"] = codex_reset + 1800
+    rows.append(
+        {
+            "event": "pacing_snapshot",
+            "ts": codex_reset,
+            "agents": {
+                "claude": snapshots[-1]["agents"]["claude"],
+                "codex": {
+                    "state": "warn",
+                    "pacing": {
+                        "state": "warn",
+                        "period_start": codex_reset,
+                        "period_end": codex_reset + pacing.PERIOD_SECONDS,
+                    },
+                },
+            },
+        }
+    )
+    # These starts belong to Claude's completed period and Codex's active period.
+    rows.extend(
+        {"event": "start", "agent": "codex", "count": 1, "ts": codex_reset + offset}
+        for offset in range(1, 121)
+    )
+    _write(tmp_path, rows)
+
+    as_of = int(NOW)
+    measured = fg.pacing_share(as_of)
+    assert measured.value == 1.0, measured.reason
+    assert (
+        "codex ok 80/120=0.667; warn 40/120=0.333 PASS; shed 40/120=0.333 PASS" in measured.reason
+    )
+    assert "claude ok 0/480" in measured.reason
+    goal = next(g for g in fg.FEATURES if g.feature == "capacity-pacing" and g.goal_id == "G3")
+    assert fg._state(goal, asdict(measured), [], as_of) == "ok"
+
+
 def test_pacing_share_leaves_missing_pacing_states_unclassified(tmp_path, monkeypatch):
     import feature_goals as fg
 
@@ -1017,21 +1069,18 @@ def test_pacing_share_excludes_dispatches_after_pool_reset(tmp_path, monkeypatch
     monkeypatch.setattr(capacity, "HANDOFF", tmp_path)
     rows = pacing_usage.read_rows(tmp_path / "capacity-ledger.ndjson")
     snapshots = [row for row in rows if row["event"] == "pacing_snapshot"]
-    # Codex's period ends before the next snapshot while Claude's period continues.
-    reset = snapshots[3]["ts"] + 55 * 60
+    # Codex's period ends after the last snapshot's dispatches, while that snapshot is still fresh.
+    reset = snapshots[-1]["ts"] + 55 * 60
     for row in snapshots:
-        codex = row["agents"]["codex"]["pacing"]
-        if row["ts"] < reset:
-            codex["period_end"] = reset
-        else:
-            codex.update(period_start=reset, period_end=reset + pacing.PERIOD_SECONDS)
+        row["agents"]["codex"]["pacing"]["period_end"] = reset
     rows.append({"event": "start", "agent": "codex", "count": 1, "ts": reset})
     _write(tmp_path, rows)
 
     measured = fg.pacing_share(int(NOW))
     assert measured.value == 1.0, measured.reason
     assert "warn 40/120=0.333 PASS; shed 40/120=0.333 PASS" in measured.reason
-    assert "1/361 unclassified excluded" in measured.reason
+    assert pacing_usage.pass3_pool_state(snapshots[-1]["agents"], "codex", reset) is None
+    assert "unclassified" not in measured.reason
     assert "claude ok 0/361" in measured.reason
 
 

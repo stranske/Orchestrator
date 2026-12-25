@@ -962,7 +962,8 @@ def test_report_zero_share_and_missing_tick_are_unmeasured(
     assert f"coverage={1007 if missing else 1008}/1008 ticks" in text
     # Owner 2026-11-24 (#1045): with one or two dispatches every pool is under the per-side floor, gap or not;
     # the gap case with enough dispatches is test_share_is_measured_through_a_poll_gap_when_every_dispatch_is_classified.
-    assert "3: unmeasured — 1 cell(s) unmeasured (codex/warn)" in text
+    assert "3: unmeasured — 2 cell(s) unmeasured (codex/warn, claude)" in text
+    assert "claude unmeasured (no completed pool periods)" in text
     assert "codex ok 1/1=1.000; warn " in text  # the per-pool counts still print
 
 

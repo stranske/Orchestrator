@@ -1773,7 +1773,7 @@ def share_drain(n: int, m: int, floor: int, periods_used: int = 1) -> str:
 
 
 def period_results(handoff: Path, snapshots: list[dict], now: float) -> dict:
-    """Pass numbers 2 and 3 over the latest completed pool period, with their report lines.
+    """Pass 2 over the latest completed period and pass 3 over each pool's completed periods.
 
     `incidents`/`share` carry a measured value or None; None is unmeasured, never zero.
     """
@@ -1789,14 +1789,10 @@ def period_results(handoff: Path, snapshots: list[dict], now: float) -> dict:
     def observed(ts):
         return observed_agents(snapshots, ts)
 
-    # Use the latest completed pool period for both population queries.
-    periods: list[tuple[float, float]] = []
-    for snapshot in snapshots:
-        for pool in ("codex", "claude"):
-            p = (snapshot.get("agents", {}).get(pool) or {}).get("pacing") or {}
-            begin, finish = p.get("period_start"), p.get("period_end")
-            if begin is not None and finish is not None and finish <= now:
-                periods.append((float(begin), float(finish)))
+    periods_by_pool = {
+        pool: source_confirmed_periods(snapshots, pool, now) for pool in pacing.PACING_POOLS
+    }
+    periods = [period for pool_periods in periods_by_pool.values() for period in pool_periods]
     if not periods:
         lines += [
             f"2: unmeasured — would need completed-period snapshots and rate-limit ledger coverage; coverage=0/unknown ticks; longest poll gap=unknown/1800s allowance; observed incidents={len(incidents)} [usage store + rate-limit ledger]",
@@ -1872,44 +1868,57 @@ def period_results(handoff: Path, snapshots: list[dict], now: float) -> dict:
     # completed periods (k <= SHARE_POOL_PERIODS) until every cell with dispatches reaches it. A pool's dispatches
     # whose own state is unknown are excluded up to SHARE_UNCLASSIFIED_MAX and printed; above it the pool is
     # unmeasured. A graded FAIL fails the pass whatever else is unmeasured; PASS needs every cell graded.
-    ends: list[tuple[float, float]] = []
-    for begin, finish in sorted(set(periods), key=lambda p: -p[1]):
-        if all(abs(finish - e) > PERIOD_BOUNDARY_JITTER_SECONDS for _, e in ends):
-            ends.append((begin, finish))
-    window_starts = []
-    for k in range(1, min(pacing.SHARE_POOL_PERIODS, len(ends)) + 1):
-        window_starts.append(min(b for b, _ in ends[:k]))
+    # A peer's reset can occur while this pool's period is still in progress.
+    share_periods: dict[str, list[tuple[float, float]]] = {}
+    for pool, pool_periods in periods_by_pool.items():
+        windows: list[tuple[float, float]] = []
+        for begin, finish in sorted(set(pool_periods), key=lambda period: (-period[1], period[0])):
+            if all(abs(finish - e) > PERIOD_BOUNDARY_JITTER_SECONDS for _, e in windows):
+                windows.append((begin, finish))
+                if len(windows) == pacing.SHARE_POOL_PERIODS:
+                    break
+        share_periods[pool] = windows
+    earliest = min(begin for windows in share_periods.values() for begin, _ in windows)
     floor = pacing.SHARE_MIN_DISPATCHES
     graded_states = _PASS3_GRADED_STATES
-    classified_starts = []
+    starts_by_pool: dict[str, list[tuple[float, str, str | None]]] = {
+        pool: [] for pool in share_periods
+    }
     for event in starts:
         ts = pacing.timestamp(event.get("ts"))
-        if ts is None or not window_starts[-1] <= ts < end:
+        if ts is None or not earliest <= ts < end:
             continue
         agents = observed(ts) or {}
-        states = {pool: pass3_pool_state(agents, pool, ts) for pool in pacing.PACING_POOLS}
-        classified_starts.append((ts, event, states))
+        for pool, pool_starts in starts_by_pool.items():
+            pace = (agents.get(pool) or {}).get("pacing")
+            finish = pacing.timestamp(pace.get("period_end")) if isinstance(pace, dict) else None
+            if finish is not None and finish > now:
+                continue  # An early reset can start the active period before the old nominal end.
+            pool_starts.append((ts, event["agent"], pass3_pool_state(agents, pool, ts)))
 
-    def count(pool: str, window_start: float) -> tuple[dict, int, int]:
+    def count(pool: str, windows: list[tuple[float, float]]) -> tuple[dict, int, int]:
         """{state: [dispatches to POOL, all dispatches]} in POOL's own state, plus (unclassified, total)."""
         sides = {state: [0, 0] for state in graded_states}
         omitted = total = 0
-        for ts, event, states in classified_starts:
-            if ts < window_start:
+        for ts, agent, state in starts_by_pool[pool]:
+            if not any(begin <= ts < finish for begin, finish in windows):
                 continue
             total += 1
-            state = states[pool]
             if state is None or state not in sides:
                 omitted += 1
                 continue
-            sides[state][0] += int(event["agent"] == pool)
+            sides[state][0] += int(agent == pool)
             sides[state][1] += 1
         return sides, omitted, total
 
     parts: list[str] = []
     cells: dict[str, bool | None] = {}
-    for pool in pacing.PACING_POOLS:
-        counted = [count(pool, ws) for ws in window_starts]
+    for pool, windows in share_periods.items():
+        if not windows:
+            cells[pool] = None
+            parts.append(f"{pool} unmeasured (no completed pool periods)")
+            continue
+        counted = [count(pool, windows[:k]) for k in range(1, len(windows) + 1)]
         whole = counted[-1][0]
         present = [s for s in SHARE_CONSTRAINED_STATES if whole[s][1]]
         k_used = len(counted)
@@ -1972,7 +1981,7 @@ def period_results(handoff: Path, snapshots: list[dict], now: float) -> dict:
             else "no pool had dispatches in a warn or shed hour"
         )
         lines.append(
-            f"3: unmeasured — {why} in {len(window_starts)} period(s) ({target}): {' | '.join(parts)}; "
+            f"3: unmeasured — {why} in completed pool periods ({target}): {' | '.join(parts)}; "
             f"{coverage_text} [usage store + rate-limit ledger]"
         )
     return out
