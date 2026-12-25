@@ -227,6 +227,8 @@ def _run_reverify(
     head_subject: str = "feat: ordinary merge",
     head_parent: str = OTHER,
     head_runs_json: str | None = None,
+    head_commit_fail: bool = False,
+    head_runs_fail: bool = False,
     dispatch_rc: int = 0,
     self_run_id: str | None = None,
 ) -> tuple[int, str, list[str]]:
@@ -239,18 +241,22 @@ def _run_reverify(
     q_calls = shlex.quote(str(calls))
     head_body = "exit 1" if head is None else f"echo {head}"
     runs_body = "exit 1" if runs_json is None else f"printf '%s\\n' {shlex.quote(runs_json)}"
-    head_runs_body = (
-        runs_body if head_runs_json is None else f"printf '%s\\n' {shlex.quote(head_runs_json)}"
-    )
+    if head_runs_fail:
+        head_runs_body = "exit 1"
+    elif head_runs_json is None:
+        head_runs_body = runs_body
+    else:
+        head_runs_body = f"printf '%s\\n' {shlex.quote(head_runs_json)}"
     meta_line = json.dumps({"msg": head_subject, "parent": head_parent})
     q_meta = shlex.quote(meta_line)
+    commit_body = "exit 1" if head_commit_fail else f"printf '%s\\n' {q_meta}"
     head_pat = head or "no-head"
     (bin_dir / "gh").write_text(
         "#!/bin/bash\n"
         f'echo "$*" >> {q_calls}\n'
         'case "$*" in\n'
         f"  *commits/main*) {head_body} ;;\n"
-        f"  *commits/*) printf '%s\\n' {q_meta} ;;\n"
+        f"  *commits/*) {commit_body} ;;\n"
         f"  *actions/workflows/ci.yml/runs*)\n"
         f'    case "$*" in *head_sha={head_pat}*) {head_runs_body} ;; *) {runs_body} ;; esac ;;\n'
         f"  *'workflow run'*) exit {dispatch_rc} ;;\n"
@@ -327,6 +333,28 @@ def test_a_new_merge_without_a_run_yet_is_left_alone(tmp_path):
         head_runs_json="[]",
     )
     assert rc == 0 and not dispatched and "no longer main's head" in log
+
+
+def test_a_floor_head_with_unreadable_commit_metadata_fails_without_dispatch(tmp_path):
+    rc, log, dispatched = _run_reverify(
+        tmp_path,
+        head=FLOOR,
+        head_subject="chore(floor): reconcile the collection floor on main",
+        head_parent=SHA,
+        head_commit_fail=True,
+    )
+    assert rc != 0 and not dispatched and "cannot read commit" in log
+
+
+def test_a_floor_head_with_unreadable_run_list_fails_without_dispatch(tmp_path):
+    rc, log, dispatched = _run_reverify(
+        tmp_path,
+        head=FLOOR,
+        head_subject="chore(floor): reconcile the collection floor on main",
+        head_parent=SHA,
+        head_runs_fail=True,
+    )
+    assert rc != 0 and not dispatched and "cannot read ci.yml runs" in log
 
 
 def test_a_green_or_in_flight_run_on_the_head_means_no_reverify(tmp_path):
