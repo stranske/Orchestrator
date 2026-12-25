@@ -28,15 +28,15 @@ import dispatcher
 VETO_SEVERITIES = {"high", "critical", "fatal"}
 # One reviewer per run, never the agent that wrote the change. The seat is offered in REVIEW_SEAT_TIERS
 # order, a fixed list (owner decision 2026-12-25), and the router chooses only within a tier (ability
-# on the `review` route first, then capacity and load). The panel key carries this token instead of a name,
-# so a head is judged once whichever agent took the seat.
+# on the `review` route first, then capacity and load). The panel key carries this token instead of a
+# name, so a head is judged once whichever agent took the seat.
 AUTO_REVIEWER = "auto"
 REVIEW_TASK_TYPE = "review"
 # claude late: 8 of the 17 merges it had passed held a real fault (Orchestrator audit 2026-12-23,
 # section 8). codex first: it blocks nearly everything (39 of 39 in the same trials) and about half
 # of its findings stand, so its cost is follow-ups to check, not faults passed in silence. vibe last:
-# it vetoed 30 of 33, so its verdict says nothing. An agent on the route and in no tier sits in the open tier
-# (None), so a new agent is offered the seat without an edit here.
+# it vetoed 30 of 33, so its verdict says nothing. An agent on the route and in no tier sits in the
+# open tier (None), so a new agent is offered the seat without an edit here.
 REVIEW_SEAT_TIERS: tuple[tuple[str, frozenset[str] | None], ...] = (
     ("first seat", frozenset({"codex"})),
     ("open seat", None),
@@ -903,8 +903,8 @@ def choose_reviewer(
     if ordered:
         return {
             "agent": ordered[0],
-            "reason": f"router selected none (capacity unknown); seat tiers, then learned {REVIEW_TASK_TYPE} order, "
-            f"excluded {', '.join(sorted(exclude)) or 'none'}",
+            "reason": "router selected none (capacity unknown); seat tiers, then learned "
+            f"{REVIEW_TASK_TYPE} order, excluded {', '.join(sorted(exclude)) or 'none'}",
         }
     return {
         "agent": None,
@@ -1729,9 +1729,9 @@ def _selftest_one_reviewer() -> None:
             try:
                 globals()["_tree_changed"] = lambda after, h: False
                 broken = run(sha="c" * 40)
-                assert broken["reviewed_by"] == ["cursor"], (
-                    "break did not change behaviour — vacuous"
-                )
+                assert broken["reviewed_by"] == [
+                    "cursor"
+                ], "break did not change behaviour — vacuous"
             finally:
                 globals()["_tree_changed"] = saved_changed
             seen.clear()
@@ -1764,9 +1764,9 @@ def _selftest_one_reviewer() -> None:
                 return subprocess.CompletedProcess(cmd, 0, reply, "")
 
             filed = file_followup(target, head, out, gh=gh)
-            assert filed["filed"] and filed["issue"] == 90 and filed["label"] == "priority:high", (
-                filed
-            )
+            assert (
+                filed["filed"] and filed["issue"] == 90 and filed["label"] == "priority:high"
+            ), filed
             assert filed["closed_source"] == ["o/r#40"], filed
             create = next(c for c in calls if c[1:3] == ["issue", "create"])
             assert "## Acceptance criteria" in create[create.index("--body") + 1], create
@@ -1924,9 +1924,9 @@ def _selftest():
     # ---- FINDING coverage, the second shortfall axis ------------------------------------------
     # Unknown must stay unknown: with findings_submitted omitted, nothing is asserted and the
     # payload is byte-identical to before, so existing callers are untouched.
-    assert "findings_submitted" not in minority and "findings_unexamined_min" not in minority, (
-        minority
-    )
+    assert (
+        "findings_submitted" not in minority and "findings_unexamined_min" not in minority
+    ), minority
     assert minority["summary"].endswith("reviewers returned 3 of 3"), minority
 
     # 5 claims submitted, 3 reviewers returned -> at least 2 claims got NO verdict. Not a pass.
@@ -1940,7 +1940,7 @@ def _selftest():
     assert five["findings_unexamined_min"] == 2, five
     assert five["findings_attributed"] is False, five
     assert five["summary"] == (
-        "1 veto / threshold 2, reviewers returned 3 of 3, findings adjudicated at most 3 of 5"
+        "1 veto / threshold 2, reviewers returned 3 of 3, " "findings adjudicated at most 3 of 5"
     ), five
     assert "received no verdict" in five["inconclusive_reason"], five
     # The exact audit shape: 5 claims, 1 of 2 reviewers returned -> BOTH shortfalls named at once.
@@ -1956,9 +1956,9 @@ def _selftest():
         2,
         findings_submitted=1,
     )
-    assert one_of_one["verdict"] == "PASS" and one_of_one["findings_unexamined_min"] == 0, (
-        one_of_one
-    )
+    assert (
+        one_of_one["verdict"] == "PASS" and one_of_one["findings_unexamined_min"] == 0
+    ), one_of_one
     # A corroborated block still wins over incomplete coverage — a real blocker is actionable.
     blocked = aggregate_veto(
         [
@@ -1982,9 +1982,9 @@ def _selftest():
     finally:
         globals()["_coverage_floor"] = _saved_floor
     reverted = aggregate_veto(_panel, 2, findings_submitted=5)
-    assert reverted["verdict"] == INCONCLUSIVE and reverted["findings_unexamined_min"] == 2, (
-        "revert did not restore the coverage floor"
-    )
+    assert (
+        reverted["verdict"] == INCONCLUSIVE and reverted["findings_unexamined_min"] == 2
+    ), "revert did not restore the coverage floor"
 
     # DELIBERATE BREAK -> REVERT on the shortfall check, the correctness-critical half of the fix:
     # pretend the panel is always big enough and the 1-of-2 case reverts to the latched PASS.
@@ -1995,9 +1995,9 @@ def _selftest():
         assert broken["verdict"] == "PASS", "break did not change behaviour — test is vacuous"
     finally:
         globals()["_threshold_reachable"] = _saved_reachable
-    assert aggregate_veto(lone, 2, reviewers_requested=2)["verdict"] == INCONCLUSIVE, (
-        "revert did not restore the shortfall guard"
-    )
+    assert (
+        aggregate_veto(lone, 2, reviewers_requested=2)["verdict"] == INCONCLUSIVE
+    ), "revert did not restore the shortfall guard"
     assert (
         _first_json('noise {"blocker":true,"severity":"high","finding":"f"} tail')["severity"]
         == "high"
