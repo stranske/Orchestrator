@@ -421,40 +421,32 @@ def plan_or_inspect(report: dict, **kw: Any) -> dict[str, Any]:
         return out
 
 
-# What the next worker is told for a verdict no rail applies. `plan` writes a takeover prompt only
-# for redirect and decompose, the two actions redirect_apply can carry out; collect and inspect
-# produced nothing a worker could act on (CLAUDE.md §6, 2026-10-04: "`collect`/`inspect` verdicts
-# are not applyable"). Where a lane dispatches the next worker itself (closer-core's stalled-PR
-# continuation, lane_hooks `closer:stall`), the dispatch IS the application, so these two get a
-# brief too.
-TAKEOVER_STEPS = {
-    "collect": (
-        "The previous worker stopped after producing changes. Start from them: read `git status`, "
-        "`git diff` and the branch's last commits, keep what is right, and finish the remaining "
-        "work from there instead of starting over."
-    ),
-    "inspect": (
-        "The previous worker stalled without a clear cause. Before changing code, read the PR's "
-        "failing checks, and write one line in the PR body naming what blocked it. Fix that first, "
-        "then continue."
-    ),
-}
+# `plan` writes a takeover prompt only for redirect and decompose, the two actions redirect_apply can
+# carry out. Where a lane dispatches the next worker itself (closer-core's stalled-PR continuation,
+# lane_hooks `closer:stall`), the dispatch IS the application, so every verdict but `wait` gets a note.
+def recovery_note(report: dict, *, step: str) -> str:
+    """The one note a stalled PR's next agent gets: the policy decision, `step` (what that decision
+    asks of the agent, the caller's wording) and, only when the report has them, the path scope and
+    the drift to avoid. Empty for `wait`: a live worker is not taken over.
 
-
-def takeover_brief(report: dict, *, next_agent: str | None = None, **kw: Any) -> str:
-    """The agent-facing brief for this report's policy decision, for every action except `wait`.
-
-    redirect/decompose: the plan's own takeover prompt (built through `plan`, so the delegate step
-    names `next_agent` and the plan is applyable); collect/inspect: the same takeover header with the
-    step above. Empty for `wait`: a live worker is not taken over."""
-    built = plan_or_inspect(report, next_agent=next_agent, **kw)
-    if built.get("prompt_text"):
-        return str(built["prompt_text"])
-    action = str(built.get("action") or "")
-    step = TAKEOVER_STEPS.get(action)
-    if not step:
+    It replaced two notes that carried the same decision and disagreed after two stalls: one said to
+    finish the smallest task and then the next, the other to split the work and hand the rest back.
+    """
+    decision = report.get("policy_decision") or {}
+    if not step or str(decision.get("action") or "wait") == "wait":
         return ""
-    return _prompt_text(report, action, str(built.get("reason") or "")) + "\n" + step + "\n"
+    lines = [
+        "## Recovery note for this stalled PR",
+        f"You are taking over from a {report.get('agent') or 'previous'} attempt that stalled.",
+        f"Decision: {decision['action']} ({decision.get('confidence')}): {decision.get('reason')}.",
+        step,
+    ]
+    paths = [str(p) for p in _as_list(report.get("expected_paths"))]
+    if paths:
+        lines.append(f"Stay within: {', '.join(paths)}.")
+    if (report.get("drift") or {}).get("findings"):
+        lines.extend(["Drift to avoid repeating:", *_drift_summary(report)])
+    return "\n".join(lines)
 
 
 def format_human(plan_obj: dict[str, Any]) -> str:
@@ -780,13 +772,13 @@ def _selftest() -> None:
         assert blocked["action"] == "inspect" and blocked["blocked_action"] == "redirect", blocked
         assert "concrete next agent" in blocked["blocker"], blocked
         assert plan_or_inspect(redirect_report, next_agent="vibe")["action"] == "redirect"
-        # Every verdict but wait yields a worker brief (collect/inspect are applied by a lane's
-        # own dispatch); wait yields none.
-        for action, needle in (("collect", "git diff"), ("inspect", "naming"), ("wait", "")):
-            r = {**base, "policy_decision": {"action": action, "reason": "r"}}
-            text = takeover_brief(r, next_agent="vibe")
-            assert (needle in text) if needle else text == "", (action, text)
-        assert "Redirect action: redirect" in takeover_brief(redirect_report, next_agent="vibe")
+        # Every verdict but wait yields the note; it names scope and drift only when there is some.
+        for action in ("redirect", "decompose", "collect", "inspect"):
+            r = {**base, "expected_paths": [], "drift": {}, "policy_decision": {"action": action}}
+            note = recovery_note(r, step="Do this.")
+            assert f"Decision: {action}" in note and "Do this." in note, note
+            assert "Stay within" not in note and "Drift" not in note, note
+        assert recovery_note({"policy_decision": {"action": "wait"}}, step="x") == ""
         # Apply still rejects malformed plans obtained from an older caller/corpus.
         placeholder = plan(redirect_report, next_agent="vibe", prompt_file=prompt_file)
         command = placeholder["steps"][-1]["commands"][0]
