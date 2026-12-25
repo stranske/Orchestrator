@@ -27,6 +27,9 @@ def _capacity() -> dict:
 
 
 def test_research_tick_preserves_task_type(tmp_path, monkeypatch):
+    monkeypatch.delitem(
+        tick.capabilities.DECLARED_RETIREMENTS, "research-scheduler"
+    )  # restore the planner
     conn = _brain()
     monkeypatch.setattr(claims, "_handoff_dir", lambda: tmp_path)
     item = {
