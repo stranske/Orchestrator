@@ -36,3 +36,9 @@ def test_lane_hooks_desc_marks_thompson_hybrid_retirement_once() -> None:
     assert end != -1
     body = text[start:end]
     assert "thompson-hybrid-routing was retired 2026-12-22" in body
+
+
+def test_range_lane_opener_population_desc_removed_after_retirement() -> None:
+    """Issue #1985: retired range-lane diagram metadata removed after the 2026-12-23 retirement."""
+    text = DIAGRAM_PATH.read_text(encoding="utf-8")
+    assert 'id="range-lane-opener-population"' not in text
