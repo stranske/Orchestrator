@@ -45,6 +45,7 @@ import claims
 import execution_profiles
 import feedback
 import muse_ladder
+import pacing
 
 HANDOFF = Path(os.environ.get("HANDOFF_DIR", Path.home() / ".codex" / "handoff"))
 CAPACITY_JSON = HANDOFF / "capacity.json"
@@ -723,6 +724,9 @@ def _pacing_choice(scored, cap, learned, rng, tilt=None):
         pace = cap.get("agents", {}).get(entry["agent"], {}).get("pacing") or {}
         # Unmetered seats compete neutrally; this does not invent a usage reading.
         weight = float(pace["routing_weight"]) if measured(row) else 1.0
+        if measured(row) and pace.get("state") == "warn" and weight > pacing.WARN_WEIGHT_CAP:
+            # Enforce WARN_WEIGHT_CAP on every measured warn row (historical or live #1045).
+            weight = pacing.WARN_WEIGHT_CAP
         posterior, _, _ = _learned_posterior_score(
             learned, entry["agent"], _prior_posterior_from_rank(idx, len(scored))
         )
@@ -2078,8 +2082,13 @@ def _selftest_gemini_policy() -> None:
     from unittest.mock import patch
 
     entry: RouteEntry = {"agent": "gemini", "mode": "full", "late": False}
-    with patch.dict(os.environ, {"ORCH_GEMINI_MAX_TIER": "mid"}), patch.object(
-        adapters, "advertised_models", return_value=list(adapters.MODEL_TIERS["gemini"].values())
+    with (
+        patch.dict(os.environ, {"ORCH_GEMINI_MAX_TIER": "mid"}),
+        patch.object(
+            adapters,
+            "advertised_models",
+            return_value=list(adapters.MODEL_TIERS["gemini"].values()),
+        ),
     ):
         assert {p["requested_model"] for p in _automatic_profiles(entry, transport="local")} == {
             "gemini-4-hydrogen-high"

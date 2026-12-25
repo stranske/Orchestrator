@@ -76,7 +76,9 @@ import sys
 import time
 from contextlib import closing
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Mapping
+
+import capabilities
 
 CAPABILITY_ID = "codemod-campaign"
 RANGE_CAPABILITY_ID = "range-lane-rollout"
@@ -151,9 +153,25 @@ def off_file() -> Path:
     return _state_dir() / "campaign-trial" / "off"
 
 
+def retired() -> bool:
+    """The row is retired by decision, which ends the trial (owner decision 2026-12-25). An unreadable
+    ledger is not a retirement; an expiry is not a decision."""
+    import renewal_conditions
+
+    try:
+        row = capabilities.load_declared(capabilities.REG).get(CAPABILITY_ID)
+    except Exception as exc:  # noqa: BLE001 - fail toward motion, and say so
+        print(
+            f"campaign trial: ledger {capabilities.REG} unread, so not taken as retired: {exc!r}",
+            file=sys.stderr,
+        )
+        return False
+    return renewal_conditions._retired_by_decision(row)
+
+
 def enabled() -> bool:
-    """The trial's kill switch: on unless the env flag is 0 or the off file exists."""
-    return os.environ.get(ENV_FLAG, "1") != "0" and not off_file().exists()
+    """On unless the env flag is 0, the off file exists or the row is retired by decision."""
+    return os.environ.get(ENV_FLAG, "1") != "0" and not off_file().exists() and not retired()
 
 
 def fleet() -> list[str]:
@@ -1314,6 +1332,7 @@ def compare(rows: list[dict], *, now: int, first_ts: int) -> dict[str, Any]:
         arm_stats: dict[str, Any] = {
             "issues": len(mine),
             "closed": sum(1 for r in mine if r.get("closed")),
+            "closures_unread": sum(1 for r in mine if r.get("closed") is None),
             "median_hours_to_close": _median(hours),
             "rounds_per_issue": round(sum(rounds) / len(rounds), 2) if rounds else None,
             "rounds_unmeasured": len(mine) - len(rounds),
@@ -1429,6 +1448,90 @@ def read(
             else ("waiting for a campaign" if not out else "trial recorded")
         ),
     }
+
+
+# THE BAR (owner decision 2026-12-25). In each of the next three batches the recipe side must close
+# faster than the usual side with no more repairs; one miss, or fewer than three batches by STOP_RULE,
+# retires the recipe. Both sides are read whole, as they were drawn: a recipe issue that never launched
+# still counts on the recipe side. A batch where NOTHING launched tested nothing: it is named, not scored.
+BAR_FROM = 1798156800  # 2026-12-25T00:00Z
+BAR_BATCHES = 3
+
+
+def bar_stop() -> int:
+    """The end of STOP_RULE's own day: a batch assigned after it is not one of the three."""
+    return _ts(STOP_RULE + "T00:00:00") + 86_400
+
+
+def batch_verdict(camp: Mapping[str, Any]) -> tuple[str, str]:
+    """(verdict, line) for one batch of `read`: met, not_met, never_launched, open or unread."""
+    ours, usual = camp["arms"]["range"], camp["arms"]["usual"]
+    hours = (ours["median_hours_to_close"], usual["median_hours_to_close"])
+    repairs = (ours["repairs"], usual["repairs"])
+    line = (
+        f"{camp['campaign_id']}: {hours[0]} h against {hours[1]} h, repairs {repairs[0]} against "
+        f"{repairs[1]}, launched {ours['dispatched']} of {ours['issues']}"
+    )
+    if ours["dispatched"] == 0:
+        return "never_launched", line
+    if not camp["complete"]:
+        return "open", line
+    if None in repairs or ours["closures_unread"] or usual["closures_unread"]:
+        return "unread", line
+    # Every issue was read: a side with none closed 30 days on is slower than one that closed some.
+    faster = hours[0] is not None and (hours[1] is None or hours[0] < hours[1])
+    return ("met" if faster and repairs[0] <= repairs[1] else "not_met"), line
+
+
+def batch_verdicts(
+    db: Path | None = None,
+    *,
+    now: int,
+    since: int,
+    outcome_fn: Callable[[str, int], dict] | None = None,
+) -> list[dict[str, Any]]:
+    """Every batch assigned in [since, now], oldest first, with its verdict. Brain read-only; GitHub is
+    read for those batches alone. Raises when either cannot be read."""
+    import feedback
+
+    path = Path(db or feedback.DB_PATH)
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+        names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if not {"campaign_trial_members", "campaign_trial_events"} <= names:
+            return []
+        assigned: dict[str, int] = {}
+        for m in members(conn):
+            cid, ts = m["campaign_id"], int(m["assigned_ts"])
+            assigned[cid] = min(assigned.get(cid, ts), ts)
+        out = []
+        for cid, ts in sorted(assigned.items(), key=lambda item: item[1]):
+            if not since <= ts <= now:
+                continue
+            for camp in read(cid, conn=conn, now=now, outcome_fn=outcome_fn)["campaigns"]:
+                verdict, line = batch_verdict(camp)
+                out.append(
+                    {"campaign_id": cid, "assigned_ts": ts, "verdict": verdict, "line": line}
+                )
+    return out
+
+
+def bar_reading(batches: list[dict], *, now: int) -> dict[str, str]:
+    """The owner's test on the first BAR_BATCHES batches that launched."""
+    batches = [b for b in batches if b["assigned_ts"] < bar_stop()]
+    scored = [b for b in batches if b["verdict"] != "never_launched"][:BAR_BATCHES]
+    met = sum(b["verdict"] == "met" for b in scored)
+    line = (
+        f"batches that met the bar {met} of {BAR_BATCHES} (scored {len(scored)}, never launched "
+        f"{sum(b['verdict'] == 'never_launched' for b in batches)}): "
+        + ("; ".join(f"{b['line']} {b['verdict']}" for b in batches) or "no batch yet")
+    )
+    if any(b["verdict"] == "not_met" for b in scored):
+        return {"state": "fail", "line": line}
+    if met == BAR_BATCHES:
+        return {"state": "pass", "line": line}
+    if any(b["verdict"] == "unread" for b in scored):
+        return {"state": "unmeasured", "line": line}
+    return {"state": "fail" if now >= bar_stop() else "waiting", "line": line}
 
 
 def format_read(result: dict) -> str:

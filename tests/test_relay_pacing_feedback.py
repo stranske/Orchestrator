@@ -8,8 +8,11 @@ import pytest
 
 import capabilities
 import feedback
+import pacing
 import rate_incidents
 import value_chain_monitor as monitor
+
+_WARN_CODEX_CURSOR = f"codex:{pacing.WARN_WEIGHT_CAP:g},cursor:1"
 
 NOW = 1792476000
 _DECISION_ID_RE = re.compile(r"^\d{8}T\d{6}Z-\d+-[0-9a-f]+$")
@@ -232,7 +235,7 @@ def test_fallback_and_reread_preserve_identity_and_window(tmp_path, monkeypatch)
         assert c.execute("SELECT created_ts FROM influence_edges").fetchone()[0] == NOW - 60
         payload = json.loads(
             c.execute(
-                "SELECT payload_json FROM completion_events " "WHERE phase='decision'"
+                "SELECT payload_json FROM completion_events WHERE phase='decision'"
             ).fetchone()[0]
         )["relay_pacing"]
         assert payload["fallback"] is True
@@ -968,7 +971,10 @@ def test_neutral_cursor_log_fields_emit_numeric_weights(capsys, monkeypatch):
 
 
 def test_pick_agent_emits_log_fields_for_neutral_cursor(monkeypatch, capsys):
-    """pick-agent stderr carries log_fields so the host relay need not dig nested pacing."""
+    """pick-agent stderr carries log_fields so the host relay need not dig nested pacing.
+
+    Stale warn routing_weight above the cap is clamped at selection (#1045).
+    """
     import capacity
     import router
 
@@ -991,7 +997,7 @@ def test_pick_agent_emits_log_fields_for_neutral_cursor(monkeypatch, capsys):
     assert captured.out.strip() in {"codex", "cursor"}
     decision = json.loads(captured.err.strip())
     assert decision["policy"] == "posterior*pacing"
-    assert decision["log_fields"]["weights"] == "codex:0.8,cursor:1"
+    assert decision["log_fields"]["weights"] == _WARN_CODEX_CURSOR
     assert "unknown" not in decision["log_fields"]["weights"]
 
 
@@ -1022,7 +1028,7 @@ def test_neutral_cursor_pacing_feeds_monitor_usable(tmp_path, monkeypatch, capsy
     decision = json.loads(captured.err.strip())
     assert decision["policy"] == "posterior*pacing"
     fields = decision["log_fields"]
-    assert fields["weights"] == "codex:0.8,cursor:1"
+    assert fields["weights"] == _WARN_CODEX_CURSOR
     assert "unknown" not in fields["weights"]
 
     when = datetime.fromtimestamp(NOW - 30, timezone.utc)
@@ -1038,7 +1044,7 @@ def test_neutral_cursor_pacing_feeds_monitor_usable(tmp_path, monkeypatch, capsy
         log=log,
     )
     line = log.read_text(encoding="utf-8")
-    assert "weights=codex:0.8,cursor:1" in line
+    assert f"weights={_WARN_CODEX_CURSOR}" in line
     assert "unknown" not in line
     tail = tmp_path / "tail"
     tail.write_text("all checks passed")
