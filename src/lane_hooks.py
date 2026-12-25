@@ -2441,8 +2441,8 @@ LANE_FIT = (
 # demand.
 #   thompson-hybrid-routing  router exploration draws per arm (exploration_review's reader and its
 #                            window); hooked when BOTH arms have >= 1 draw.
-#   docs-drift-fix-agent     Maint 87's repair-issue chain in stranske/Workflows
-#                            (value_chain_monitor.docs_drift_chain, the monitor's window); hooked
+#   docs-drift-fix-agent     Maint 87's repair-issue chain across the fleet
+#                            (value_chain_monitor.docs_drift_fleet, the monitor's window); hooked
 #                            at >= 1 filed issue.
 #   adversarial-review       its post-merge verdicts against later ground truth (its value-chain
 #                            row, value_chain_monitor.chain_row); hooked at >= 1 verdict whose
@@ -2500,8 +2500,9 @@ def _docs_drift_situation(gh_fn: Callable | None = None, now: int | None = None)
 
         gh_fn = switch_review._gh_call
     now = int(time.time()) if now is None else now
-    source = f"{vcm.DOCS_DRIFT_REPO} Maint 87 repair chain, {vcm.WINDOW_DAYS}d"
-    chain = vcm.docs_drift_chain(gh_fn, now - vcm.WINDOW_DAYS * 86400, now)
+    repos = [f"stranske/{name}" for name in FLEET_REPOS]
+    source = f"fleet Maint 87 repair chain, {vcm.WINDOW_DAYS}d"
+    chain = vcm.docs_drift_fleet(gh_fn, now - vcm.WINDOW_DAYS * 86400, now, repos)
     if chain is None:
         return {
             "source": source,

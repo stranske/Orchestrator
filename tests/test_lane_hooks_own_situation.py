@@ -157,7 +157,33 @@ def test_the_legacy_batch_marker_counts_too():
     assert vcm.docs_drift_chain(_gh(1, [_issue(7, body=legacy)]), SINCE, NOW)["filed"] == 1
 
 
-def test_docs_drift_reader_names_the_step_at_each_zero_and_unmeasured_on_a_failed_read():
+def test_the_fleet_chain_sums_every_repo_and_is_unread_when_one_is(monkeypatch):
+    """Owner decision 2026-12-25: repairs are filed in every repo, and the row must see them there."""
+    asked = []
+
+    def one(gh_fn, since, now, repo):
+        asked.append((repo, since))
+        filed = {"stranske/Trend_Model_Project": 2, "stranske/Unread": None}.get(repo, 1)
+        return (
+            None if filed is None else {**dict.fromkeys(vcm.DOCS_DRIFT_FIELDS, 0), "filed": filed}
+        )
+
+    monkeypatch.setattr(vcm, "docs_drift_chain", one)
+    repos = ["stranske/Workflows", "stranske/Trend_Model_Project", "stranske/Ready"]
+    start = vcm.DOCS_DRIFT_FLEET_SINCE - 30 * 86400
+    got = vcm.docs_drift_fleet(None, start, start + 90 * 86400, repos)
+    assert got["filed"] == 4 and got["runs"] == 0
+    # A run elsewhere before the decision could file nothing: it is no situation.
+    assert dict(asked) == {
+        "stranske/Workflows": start,
+        "stranske/Trend_Model_Project": vcm.DOCS_DRIFT_FLEET_SINCE,
+        "stranske/Ready": vcm.DOCS_DRIFT_FLEET_SINCE,
+    }
+    assert vcm.docs_drift_fleet(None, start, start + 1, [*repos, "stranske/Unread"]) is None
+
+
+def test_docs_drift_reader_names_the_step_at_each_zero_and_unmeasured_on_a_failed_read(monkeypatch):
+    monkeypatch.setattr(lh, "FLEET_REPOS", ("Workflows",))
     assert lh._docs_drift_situation(_gh(0, []), NOW)["stops_at"] == "no_run"
     no_issue = lh._docs_drift_situation(_gh(2, []), NOW)
     assert no_issue["stops_at"] == "no_issue_filed"
@@ -177,11 +203,11 @@ def test_collect_inputs_reads_the_docs_drift_chain_only_when_workflows_is_in_rep
     chain["runs"] = 1
     calls = []
 
-    def track(*_args, **_kwargs):
-        calls.append(1)
+    def track(*args, **_kwargs):
+        calls.append(args[3])
         return chain
 
-    monkeypatch.setattr(vcm, "docs_drift_chain", track)
+    monkeypatch.setattr(vcm, "docs_drift_fleet", track)
     db = tmp_path / "missing.db"
     monkeypatch.setattr(feedback, "DB_PATH", tmp_path / "default.db")
     gh = lambda args: (True, "{}", "")  # noqa: E731
@@ -190,7 +216,7 @@ def test_collect_inputs_reads_the_docs_drift_chain_only_when_workflows_is_in_rep
     assert calls == []
     assert "docs-drift chain unread" not in out["errors"]
     out2 = vcm.collect_inputs(now=NOW, gh_fn=gh, repos=["stranske/Workflows"], db=db)
-    assert calls == [1]
+    assert calls == [["stranske/Workflows"]]
     assert out2["docs_drift"] == chain
 
 

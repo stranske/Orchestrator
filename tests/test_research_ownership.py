@@ -36,6 +36,11 @@ class ResearchOwnershipTests(unittest.TestCase):
         self.conn.executescript(feedback.SCHEMA)
         feedback._migrate_schema(self.conn)
         self.addCleanup(self.conn.close)
+        # These drive the launch rail through the planner retired on 2026-12-25: restore it.
+        retired = patch.dict(tick.capabilities.DECLARED_RETIREMENTS)
+        retired.start()
+        self.addCleanup(retired.stop)
+        tick.capabilities.DECLARED_RETIREMENTS.pop("research-scheduler")
 
     def feed(self, *labels):
         issue = {
