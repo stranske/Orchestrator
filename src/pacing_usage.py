@@ -1880,10 +1880,6 @@ def period_results(handoff: Path, snapshots: list[dict], now: float) -> dict:
         windows: list[tuple[float, float]] = []
         scheduled_ends: list[float] = []
         for begin, finish in sorted(pool_periods, key=lambda period: (-period[1], period[0])):
-            if finish > now or any(
-                abs(finish - other) <= PERIOD_BOUNDARY_JITTER_SECONDS for other in scheduled_ends
-            ):
-                continue
             # A later snapshot can establish that the reset happened before the old scheduled end.
             # Starts between that reset and the first new snapshot belong to the new period.
             actual_end = min(
@@ -1895,12 +1891,19 @@ def period_results(handoff: Path, snapshots: list[dict], now: float) -> dict:
                 ),
                 default=finish,
             )
+            if actual_end > now or any(
+                abs(finish - other) <= PERIOD_BOUNDARY_JITTER_SECONDS for other in scheduled_ends
+            ):
+                continue
             windows.append((begin, actual_end))
             scheduled_ends.append(finish)
             if len(windows) == pacing.SHARE_POOL_PERIODS:
                 break
         share_periods[pool] = windows
     earliest = min(begin for windows in share_periods.values() for begin, _ in windows)
+    latest = max(
+        (finish for windows in share_periods.values() for _, finish in windows), default=end
+    )
     floor = pacing.SHARE_MIN_DISPATCHES
     graded_states = _PASS3_GRADED_STATES
     starts_by_pool: dict[str, list[tuple[float, str, str | None]]] = {
@@ -1908,16 +1911,10 @@ def period_results(handoff: Path, snapshots: list[dict], now: float) -> dict:
     }
     for event in starts:
         ts = pacing.timestamp(event.get("ts"))
-        if ts is None or not earliest <= ts < end:
+        if ts is None or not earliest <= ts < latest:
             continue
         agents = observed(ts) or {}
         for pool, pool_starts in starts_by_pool.items():
-            pace = (agents.get(pool) or {}).get("pacing")
-            period_end = (
-                pacing.timestamp(pace.get("period_end")) if isinstance(pace, dict) else None
-            )
-            if period_end is not None and period_end > now:
-                continue  # An early reset can start the active period before the old nominal end.
             pool_starts.append((ts, event["agent"], pass3_pool_state(agents, pool, ts)))
 
     def count(pool: str, windows: list[tuple[float, float]]) -> tuple[dict, int, int]:

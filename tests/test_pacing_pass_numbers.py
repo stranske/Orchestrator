@@ -1047,6 +1047,46 @@ def test_pacing_share_uses_each_pools_completed_period(tmp_path, monkeypatch, ea
     assert fg._state(goal, asdict(measured), [], as_of) == "ok"
 
 
+def test_pacing_share_includes_early_reset_period_with_future_nominal_end(tmp_path, monkeypatch):
+    import feature_goals as fg
+
+    _pass3_warn_and_shed_world(tmp_path, monkeypatch, codex_starts=(40, 20, 20), claude_state="ok")
+    monkeypatch.setattr(capacity, "HANDOFF", tmp_path)
+    rows = pacing_usage.read_rows(tmp_path / "capacity-ledger.ndjson")
+    codex_reset = NOW - 3600
+    claude_reset = NOW - 60
+    snapshots = [row for row in rows if row["event"] == "pacing_snapshot"]
+    for snapshot in snapshots:
+        snapshot["agents"]["claude"]["pacing"]["period_end"] = claude_reset
+        # Codex's completed period nominally ends after NOW but actually reset at codex_reset.
+        snapshot["agents"]["codex"]["pacing"]["period_end"] = NOW + 3600
+    rows.append(
+        {
+            "event": "pacing_snapshot",
+            "ts": codex_reset + 600,
+            "agents": {
+                "claude": snapshots[-1]["agents"]["claude"],
+                "codex": {
+                    "state": "warn",
+                    "pacing": {
+                        "state": "warn",
+                        "period_start": codex_reset,
+                        "period_end": codex_reset + pacing.PERIOD_SECONDS,
+                    },
+                },
+            },
+        }
+    )
+    _write(tmp_path, rows)
+
+    as_of = int(NOW)
+    measured = fg.pacing_share(as_of)
+    assert measured.value == 1.0, measured.reason
+    assert "codex ok 80/120=0.667; warn 40/120=0.333 PASS; shed 40/120=0.333 PASS" in (
+        measured.reason
+    )
+
+
 def test_pacing_share_leaves_missing_pacing_states_unclassified(tmp_path, monkeypatch):
     import feature_goals as fg
 
