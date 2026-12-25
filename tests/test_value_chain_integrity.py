@@ -249,10 +249,16 @@ def test_every_situation_chain_capability_is_counted_from_its_own_record():
     acted_on = module[
         module.index("def acted_on_index") : module.index("def acted_on_window_index")
     ]
-    fallback = "outcome_counts(cid, own_edges_of(edges, cid))"
-    before_fallback = acted_on.split(fallback, 1)[0]
-    assert "STALL_HOOK_CAPABILITIES" in before_fallback
-    assert "LANE_ARM_CAPABILITIES" in before_fallback
+    acted_on_window = module[
+        module.index("def acted_on_window_index") : module.index("\ndef report(")
+    ]
+    rolling_fallback = "outcome_counts(cid, own_edges_of(edges, cid))"
+    window_fallback = "own = own_edges_of(edges, cid)"
+    before_rolling_fallback = acted_on.split(rolling_fallback, 1)[0]
+    before_window_fallback = acted_on_window.split(window_fallback, 1)[0]
+    for fragment in (before_rolling_fallback, before_window_fallback):
+        assert "STALL_HOOK_CAPABILITIES" in fragment
+        assert "LANE_ARM_CAPABILITIES" in fragment
     assert monitor.ACTED_ON_SITUATION_CHAIN_CAPABILITIES >= frozenset(
         monitor.STALL_HOOK_CAPABILITIES
     ) | frozenset(monitor.LANE_ARM_CAPABILITIES)
@@ -269,10 +275,11 @@ def test_every_situation_chain_capability_is_counted_from_its_own_record():
         "CONSUMER_ACT_SCOPES",
     )
     for marker in own_record_markers:
-        assert marker in before_fallback, marker
-    body = inspect.getsource(monitor.acted_on_index)
-    assert "_closer_hook_populations" in body
-    assert "_lane_arm_populations" in body
+        assert marker in before_rolling_fallback, marker
+    for body_fn in (monitor.acted_on_index, monitor.acted_on_window_index):
+        body = inspect.getsource(body_fn)
+        assert "_closer_hook_populations" in body
+        assert "_lane_arm_populations" in body
 
 
 def test_stalls_before_the_first_stall_hook_print_beside_demand(tmp_path):
