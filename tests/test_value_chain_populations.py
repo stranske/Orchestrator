@@ -1818,6 +1818,97 @@ def test_issues_no_agent_is_started_on_print_beside_demand_never_inside_it(tmp_p
     assert "demand 3 (+2 paused or machine-written issues, never started)" in line
 
 
+def test_an_older_issue_first_armed_in_the_window_counts_as_demand(tmp_path):
+    """#2086: an open issue created before the window (`in_window=False`) that draws an arm inside
+    the window counts as demand as well as invocation, so the row never reports `no_situation`."""
+    import capabilities
+
+    cid = "cross-repo-coordination"
+    target = "stranske/Pension-Data#42"
+    ledger_path = tmp_path / "caps.json"
+    capabilities.register(cid, {"status": "generated"}, path=ledger_path)
+    ledger = capabilities.load(ledger_path, create=False)
+    ledger[cid]["event_history"] = [_arm(target, "invoke", "opener:start", IN)]
+    capabilities.save(ledger, ledger_path)
+
+    arms = monitor._lane_arm_populations(
+        NOW,
+        capabilities.load(ledger_path),
+        lambda hook, c: (lambda t, since: True),
+        runs=[],
+        pr_bodies=lambda targets: {t: ["## Cross-repo order\n1. Pension-Data"] for t in targets},
+    )
+    older_open = {
+        "title": "Bump the schema",
+        "body": "Manager-Database consumes this store schema; pin the new version there.",
+        "labels": {"nodes": []},
+        "repository": "stranske/Pension-Data",
+        "number": 42,
+        "state": "OPEN",
+        "createdAt": _iso(OLD),
+        "closedAt": None,
+        "in_window": False,
+    }
+    inputs = {"edges": [], "fleet_issues": [older_open], "populations": arms}
+    assert monitor._issue_preparer_split(cid, inputs) == (1, 0, 0)
+
+    rep = monitor.report(now=NOW, path=ledger_path, inputs=inputs)
+    row = next(r for r in rep["rows"] if r["capability"] == cid)
+    assert row["situation_count"] == 1
+    assert row["invocation_count"] == 1
+    assert row["outcome_success"] == 1
+    assert row["first_break"] != "no_situation"
+    assert row["first_break"] == "works"
+
+
+def test_an_older_issue_with_no_arm_is_still_not_demand(tmp_path):
+    """#2086: an open issue created before the window with no arm inside it still does not count as
+    demand."""
+    import capabilities
+
+    cid = "cross-repo-coordination"
+    ledger_path = tmp_path / "caps.json"
+    capabilities.register(cid, {"status": "generated"}, path=ledger_path)
+
+    arms = monitor._lane_arm_populations(
+        NOW,
+        capabilities.load(ledger_path),
+        lambda hook, c: (lambda t, since: True),
+        runs=[],
+        pr_bodies=lambda targets: {},
+    )
+    older_open = {
+        "title": "Bump the schema",
+        "body": "Manager-Database consumes this store schema; pin the new version there.",
+        "labels": {"nodes": []},
+        "repository": "stranske/Pension-Data",
+        "number": 42,
+        "state": "OPEN",
+        "createdAt": _iso(OLD),
+        "closedAt": None,
+        "in_window": False,
+    }
+    inputs = {"edges": [], "fleet_issues": [older_open], "populations": arms}
+    assert monitor.situation_count(cid, inputs) == 0
+    assert (
+        monitor.situation_count(
+            cid,
+            {
+                "fleet_issues": [older_open],
+                "populations": {cid: {"armed_targets": ["stranske/Pension-Data#99"]}},
+            },
+        )
+        == 0
+    )
+    assert monitor.situation_count(cid, {"fleet_issues": [older_open]}) == 0
+
+    rep = monitor.report(now=NOW, path=ledger_path, inputs=inputs)
+    row = next(r for r in rep["rows"] if r["capability"] == cid)
+    assert row["situation_count"] == 0
+    assert row["invocation_count"] == 0
+    assert row["first_break"] == "no_situation"
+
+
 def test_lane_arm_rows_read_the_hooks_own_record(tmp_path):
     """cross-repo-coordination read `invocation 0; first_break not_invoked` on 2026-12-13 with 18
     invoke arms at opener:start in the window: the generic row drops every `advice:` ref, and every

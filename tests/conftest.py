@@ -251,6 +251,32 @@ def isolate_agy_quota_poll(tmp_path, monkeypatch):
     monkeypatch.setattr(agy_fallback, "POLL", tmp_path / "agy-usage.json")
 
 
+@pytest.fixture(autouse=True)
+def isolate_agy_stores(tmp_path, monkeypatch):
+    """The host's live Antigravity conversation stores never reach a test.
+
+    `value_chain_monitor.agy_confinement` and `adapters` read `ORCH_GEMINI_DIR` (falling back
+    to `adapters.AGENT_RUNTIME / 'gemini' / '.gemini'`) and `adapters.AGY_HOME`. On a developer
+    machine those stores hold thousands of transcripts (~0.80 GB) that CI does not have.
+    Pointing `_AGY_ISOLATED_ROOT` and `adapters.AGY_HOME` at empty temporary directories keeps
+    tests isolated without exporting `ORCH_GEMINI_DIR` into subprocess dispatch tests; tests
+    that exercise the stores override `ORCH_GEMINI_DIR` and `adapters.AGY_HOME` explicitly.
+    """
+    monkeypatch.delenv("ORCH_GEMINI_DIR", raising=False)
+    monkeypatch.delenv("ORCH_AGY_HOME", raising=False)
+    try:
+        import adapters
+        import value_chain_monitor
+    except ModuleNotFoundError:
+        return  # standalone guard-test repos copy this conftest without src/
+    monkeypatch.setattr(adapters, "AGY_HOME", tmp_path / "agy-home" / "antigravity-cli")
+    monkeypatch.setattr(
+        value_chain_monitor,
+        "_AGY_ISOLATED_ROOT",
+        tmp_path / "agy-isolated" / ".gemini",
+    )
+
+
 TESTS_DIR = Path(__file__).parent
 
 

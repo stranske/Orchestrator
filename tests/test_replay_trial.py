@@ -1572,3 +1572,96 @@ def test_run_stops_on_a_preflight_refusal_before_planning(monkeypatch):
     monkeypatch.setattr(rt, "plan", never)
     assert rt.main(["run", "--candidates", "x", "--agents", "cursor"]) == 3
     assert rt.main(["preflight", "--candidates", "x"]) == 3
+
+
+def test_stall_verdict_counts_a_side_that_changed_nothing(monkeypatch, tmp_path):
+    monkeypatch.setattr(rt, "DATA", tmp_path)
+    rows = []
+    # 30 changed pairs: 10 better, 20 concordant -> KEEP/BIND (+33.3 points, Holm p 0.0010).
+    for i in range(1, 11):
+        rows.append(row(f"o/r#{i}", "cursor", [], False, changed=True))
+        rows.append(row(f"o/r#{i}", "cursor", ["stall-watcher"], True, changed=True))
+    for i in range(11, 31):
+        rows.append(row(f"o/r#{i}", "cursor", [], True, changed=True))
+        rows.append(row(f"o/r#{i}", "cursor", ["stall-watcher"], True, changed=True))
+    # 10 pairs where the plain side changes code and passes, and the helper changes nothing and fails.
+    for i in range(31, 41):
+        rows.append(row(f"o/r#{i}", "cursor", [], True, changed=True))
+        rows.append(row(f"o/r#{i}", "cursor", ["stall-watcher"], False, changed=False))
+
+    with_no_change = rt.compare(rows, (), ("stall-watcher",), count_no_change=True)
+    assert (
+        with_no_change["pairs"],
+        with_no_change["better"],
+        with_no_change["worse"],
+        with_no_change["infra"],
+    ) == (40, 10, 10, 0)
+    changed_only = rt.compare(rows, (), ("stall-watcher",))
+    assert (
+        changed_only["pairs"],
+        changed_only["better"],
+        changed_only["worse"],
+        changed_only["infra"],
+    ) == (30, 10, 0, 10)
+
+    lines = rt.stall_report(rows, [], ["stall-watcher"])
+    assert lines[0].startswith(
+        "closer:stall replay stall-watcher [all pairs]: NO UPLIFT IN THIS REPLAY (uplift +0.0 points)"
+    ), lines[:4]
+    assert lines[2].startswith(
+        "  changed pairs only (beside, not graded): KEEP/BIND (uplift +33.3 points,"
+    ), lines[:4]
+
+
+def test_stall_verdict_still_leaves_out_infra_failures(monkeypatch, tmp_path):
+    monkeypatch.setattr(rt, "DATA", tmp_path)
+    rows = [
+        # Pair 1: both changed -> counted in both views.
+        row("o/r#1", "cursor", [], False, changed=True),
+        row("o/r#1", "cursor", ["stall-watcher"], True, changed=True),
+        # Pair 2: helper changed nothing cleanly -> counted in stall verdict only.
+        row("o/r#2", "cursor", [], True, changed=True),
+        row("o/r#2", "cursor", ["stall-watcher"], False, changed=False),
+        # Pair 3: helper failed with infra_error -> never counted.
+        row("o/r#3", "cursor", [], True, changed=True),
+        {
+            **row("o/r#3", "cursor", ["stall-watcher"], False, changed=False),
+            "infra_error": "agent crashed",
+        },
+        # Pair 4: baseline failed with infra_error -> never counted.
+        {**row("o/r#4", "cursor", [], False, changed=True), "infra_error": "timeout"},
+        row("o/r#4", "cursor", ["stall-watcher"], True, changed=True),
+        # Pair 5: scorer_error flag -> never counted.
+        row("o/r#5", "cursor", [], True, changed=True),
+        {**row("o/r#5", "cursor", ["stall-watcher"], False, changed=False), "scorer_error": True},
+        # Pair 6: legacy pytest rc=3 scorer error -> never counted.
+        row("o/r#6", "cursor", [], True, changed=True),
+        {
+            **row("o/r#6", "cursor", ["stall-watcher"], False, changed=False),
+            "nodes": {"pytest t.py": {"rc": 3}},
+        },
+    ]
+
+    out = rt.compare(rows, (), ("stall-watcher",), count_no_change=True)
+    assert (out["pairs"], out["better"], out["worse"], out["infra"]) == (2, 1, 1, 4)
+
+    lines = rt.stall_report(rows, [], ["stall-watcher"])
+    assert lines[0].startswith(
+        "closer:stall replay stall-watcher [all pairs]: SHORT (2 of 30 pairs)"
+    ), lines[:4]
+    assert lines[2].startswith(
+        "  changed pairs only (beside, not graded): SHORT (1 of 30 pairs)"
+    ), lines[:4]
+
+    # Retried arm precedence under count_no_change=True:
+    # clean no-change replaces an infra_error, and a clean changed retry replaces a clean no-change.
+    retry_rows = [
+        row("o/r#7", "cursor", [], True, changed=True),
+        {**row("o/r#7", "cursor", ["stall-watcher"], False, changed=False), "infra_error": "boom"},
+        row("o/r#7", "cursor", ["stall-watcher"], False, changed=False),
+        row("o/r#8", "cursor", [], False, changed=True),
+        row("o/r#8", "cursor", ["stall-watcher"], False, changed=False),
+        row("o/r#8", "cursor", ["stall-watcher"], True, changed=True),
+    ]
+    retried = rt.compare(retry_rows, (), ("stall-watcher",), count_no_change=True)
+    assert (retried["pairs"], retried["better"], retried["worse"], retried["infra"]) == (2, 1, 1, 0)
