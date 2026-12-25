@@ -1,4 +1,5 @@
-"""The two "why it stopped" notes are one test (owner decision 2026-12-23): one draw, one pooled bar."""
+"""The two "why it stopped" notes are one test (owner decision 2026-12-23): one draw, one pooled bar.
+The recovery note (redirect-policy and redirect-plan) is another (2026-12-25)."""
 
 import json
 
@@ -52,9 +53,25 @@ def _read(ledger, clean, *, pair=WATCH, now=LATE, entry=None):
 def test_a_stalled_pr_carries_both_notes_or_neither():
     targets = [f"o/r#{n}" for n in range(400)]
     assert [lh.arm(*WATCH, t) for t in targets] == [lh.arm(*KEEPALIVE, t) for t in targets]
-    # The other two stall capabilities keep their own draws.
-    other = [lh.arm("closer:stall", "redirect-plan", t) for t in targets]
-    assert other != [lh.arm(*WATCH, t) for t in targets]
+    # The recovery note is its own test: one draw for its pair, independent of this one.
+    policy, plan = ([lh.arm(*pair, t) for t in targets] for pair in lh.RECOVERY_NOTES)
+    assert policy == plan and 160 < policy.count("invoke") < 240
+    both = sum(a == b == "invoke" for a, b in zip(policy, [lh.arm(*WATCH, t) for t in targets]))
+    assert 70 < both < 130  # a quarter of the PRs, not half (the same draw) or none
+
+
+@pytest.mark.parametrize("name", sorted(lh.ONE_TEST))
+def test_every_shared_test_has_one_bar_from_its_own_start_and_a_pooled_group(name):
+    group, epoch = lh.ONE_TEST[name]
+    bars = [lh.bar_for(*pair) for pair in group]
+    assert all(bar == bars[0] for bar in bars)
+    assert (bars[0]["group"], bars[0]["from"]) == (group, epoch)
+    assert bars[0]["invoke_n"] == bars[0]["hold_n"] == 56
+    assert {lh.ARM_EPOCHS[pair] for pair in group} == {epoch}
+
+
+def test_the_recovery_note_stops_on_the_date_the_owner_set():
+    assert {lh.bar_for(*pair)["stop"] for pair in lh.RECOVERY_NOTES} == {"2027-03-21"}
 
 
 def test_both_rows_read_one_bar_and_a_pr_with_both_notes_counts_once():
@@ -218,8 +235,9 @@ def test_a_stop_is_a_date_ahead_and_never_open_ended(tmp_path, stop):
     )
 
 
-@pytest.mark.parametrize("vetoed", lh.STOP_NOTES)
+@pytest.mark.parametrize("vetoed", [*lh.STOP_NOTES, *lh.RECOVERY_NOTES])
 def test_a_veto_holds_both_notes_and_clearing_it_releases_both(tmp_path, vetoed):
+    pair = lh.STOP_NOTES if vetoed in lh.STOP_NOTES else lh.RECOVERY_NOTES
     path = tmp_path / "lane-hooks.json"
     other = ("opener:start", "role-triage")
 
@@ -227,7 +245,7 @@ def test_a_veto_holds_both_notes_and_clearing_it_releases_both(tmp_path, vetoed)
         state = lh.load_state(path)
         return [
             [lh.arm(h, c, f"o/r#{n}", lh.status_of(state, h, c)) for n in range(40)]
-            for h, c in lh.STOP_NOTES
+            for h, c in pair
         ]
 
     assert lh.veto(*vetoed, path=path)["status"] == "vetoed"

@@ -28,7 +28,7 @@ from outcomes** which agent/strategy fits which work. Design docs: [`ORCHESTRATO
 capacity · backlog · claims · provision · adapters · router (reads learned weights) · dispatcher
 (records every decision) · feedback (store + Beta-Binomial learner + quality-magnitude + growth/prune +
 snapshot) · exp_abcd (A/B/C/D + per-judge-randomized cross-eval + judgment ship-gate + synthesize) ·
-research_scheduler (spare-capacity gate + info/cost knapsack + Top-Two variable-N + hypothesis registry) ·
+research_scheduler (library for experiment_producer: spare capacity, starved cells, posteriors, hypothesis registry) ·
 strategy_experiment (guarded H4/H5 strategy experiment planner/prepare metadata) ·
 features (rule-of-three ladder + reflection CLI) · adversarial (refute + minority-veto) · watch (stall/drift watcher) ·
 redirect_policy · redirect_plan · local_verify · durability_sweep · relearn_report · periodic_report ·
@@ -45,7 +45,7 @@ shadow roles).
 
 ### A. Data-gated (need accumulated experiment/outcome data first — expected to be a while)
 These are designed; implementing them earlier than the data supports would be premature. Accumulate by
-running experiments opportunistically (the research scheduler) and refreshing the snapshot.
+running experiments (`experiment_producer`) and refreshing the snapshot.
 
 - [ ] **Tune `PRIOR_STRENGTH` (k).** Observed at n=1: a single experiment flipped codex above claude for
       `implement` — too eager. Raise k (or make it task-type-specific) once enough outcomes exist to

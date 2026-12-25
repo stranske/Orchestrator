@@ -174,9 +174,11 @@ def _experiment(con: sqlite3.Connection, exp_id: str, task_type: str, agent: str
     )
 
 
-def test_research_scheduler_launch_is_acted_on_when_the_learner_scores_it(brain):
+def test_research_scheduler_launch_is_acted_on_when_the_learner_scores_it(brain, monkeypatch):
     """A launch whose arm carries an evaluation is acted on; it succeeds only where the learner
     held fewer than PRIOR_STRENGTH observations of that cell at launch."""
+    # Retired 2026-12-25, so its row is reported only once restored.
+    monkeypatch.delitem(monitor.capabilities.DECLARED_RETIREMENTS, "research-scheduler")
     ledger, db_path = brain
     feedback.record_run("seed", "o/r#0", "implement", "codex")  # creates the schema
     with sqlite3.connect(db_path) as con:
@@ -202,6 +204,7 @@ def test_research_scheduler_launch_is_acted_on_when_the_learner_scores_it(brain)
 
     data = json.loads(ledger.read_text())
     caps = data.get("capabilities", data)
+    caps[monitor.RESEARCH_SCHEDULER_CAPABILITY]["status"] = "wired"  # the fixture seeded it retired
     caps[monitor.RESEARCH_SCHEDULER_CAPABILITY].setdefault("event_history", []).extend(
         [
             {"type": "success", "ref": exp, "timestamp": T0 - 3000}

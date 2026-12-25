@@ -924,14 +924,16 @@ def _review_outcomes_counts(db: Path, since: int, now: int) -> dict[str, Any] | 
 
 
 # docs-drift-fix-agent's own situation (2026-12-09). It is a Workflows GitHub Actions job, Maint 87,
-# that plans the repo's documentation drift weekly and, in stranske/Workflows (owner decision
-# 2026-12-08), files one `documentation` issue per repair batch. Its value chain is read from GitHub,
+# that plans a repo's documentation drift weekly and files a `documentation` issue to repair it: in
+# stranske/Workflows since 2026-12-08, in every fleet repo since DOCS_DRIFT_FLEET_SINCE (owner decision
+# 2026-12-25: the worst page first, one open repair per repo). Its value chain is read from GitHub,
 # never from a lane: a plan run (situation) -> a repair issue filed (usable) -> a PR linked to it
-# (acted on) -> that PR merged (outcome) -> the issue closed by it (success). Consumer repos run the
-# same file report-only, so they hold no chain. The issue marker is the script's own
+# (acted on) -> that PR merged (outcome) -> the issue closed by it (success). A plan run in another
+# repo before that date could file nothing, so it is no situation. The issue marker is the script's own
 # (`docs_drift_fix_agent._finding_marker`, and `_legacy_batch_marker` for the first release).
 DOCS_DRIFT_CAPABILITY = "docs-drift-fix-agent"
 DOCS_DRIFT_REPO = "stranske/Workflows"
+DOCS_DRIFT_FLEET_SINCE = 1798243200  # 2026-12-26T00:00Z
 DOCS_DRIFT_WORKFLOW = "maint-87-docs-drift-fix-agent.yml"
 DOCS_DRIFT_LABEL = "documentation"
 DOCS_DRIFT_MARKER = re.compile(r"<!-- docs-drift-(?:finding|fix-agent):[0-9a-f]+ -->")
@@ -955,8 +957,10 @@ def _iso_s(value: Any) -> int | None:
         return None
 
 
-def _docs_drift_runs(gh_fn: Callable, since: int, now: int) -> int | None:
-    """Maint 87 runs created in the window in DOCS_DRIFT_REPO, every page; None when unread."""
+def _docs_drift_runs(
+    gh_fn: Callable, since: int, now: int, repo: str = DOCS_DRIFT_REPO
+) -> int | None:
+    """Maint 87 runs created in the window in `repo`, every page; None when unread."""
     day = datetime.fromtimestamp(since, tz=timezone.utc).strftime("%Y-%m-%d")
     count, page, seen = 0, 1, 0
     while True:
@@ -965,7 +969,7 @@ def _docs_drift_runs(gh_fn: Callable, since: int, now: int) -> int | None:
                 "api",
                 "-X",
                 "GET",
-                f"repos/{DOCS_DRIFT_REPO}/actions/workflows/{DOCS_DRIFT_WORKFLOW}/runs",
+                f"repos/{repo}/actions/workflows/{DOCS_DRIFT_WORKFLOW}/runs",
                 "-f",
                 "per_page=100",
                 "-f",
@@ -1093,8 +1097,31 @@ def monitor_citation_chain(citations: list[dict] | None, rows: list[dict]) -> di
     return {"acted_on": len(citations), "outcome": graded, "outcome_success": moved}
 
 
-def docs_drift_chain(gh_fn: Callable, since: int, now: int) -> dict[str, int] | None:
-    """docs-drift-fix-agent's value chain in [since, now], from GitHub; None when any read fails.
+def docs_drift_fleet(
+    gh_fn: Callable, since: int, now: int, repos: Iterable[str]
+) -> dict[str, int] | None:
+    """docs_drift_chain summed over `repos`; None when any repo is unread, never a partial count."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def one(repo: str) -> dict[str, int] | None:
+        start = since if repo == DOCS_DRIFT_REPO else max(since, DOCS_DRIFT_FLEET_SINCE)
+        return docs_drift_chain(gh_fn, start, now, repo)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        chains = list(pool.map(one, dict.fromkeys(repos)))
+    out = dict.fromkeys(DOCS_DRIFT_FIELDS, 0)
+    for chain in chains:
+        if chain is None:
+            return None
+        for field in DOCS_DRIFT_FIELDS:
+            out[field] += chain[field]
+    return out
+
+
+def docs_drift_chain(
+    gh_fn: Callable, since: int, now: int, repo: str = DOCS_DRIFT_REPO
+) -> dict[str, int] | None:
+    """docs-drift-fix-agent's value chain in `repo` in [since, now]; None when any read fails.
 
     `runs`: Maint 87 runs created in the window (the situation). `filed`: issues carrying the
     `documentation` label and the script's marker, created in the window (usable). `acted_on`: filed
@@ -1103,12 +1130,12 @@ def docs_drift_chain(gh_fn: Callable, since: int, now: int) -> dict[str, int] | 
     linked PR still open. `outcome_success`: merged AND the issue closed. Every field is a count, so
     a measured zero prints 0 and an unread source prints None (unmeasured), never the same thing.
     """
-    runs = _docs_drift_runs(gh_fn, since, now)
+    runs = _docs_drift_runs(gh_fn, since, now, repo)
     if runs is None:
         return None
     out = dict.fromkeys(DOCS_DRIFT_FIELDS, 0)
     out["runs"] = runs
-    owner, name = DOCS_DRIFT_REPO.split("/", 1)
+    owner, name = repo.split("/", 1)
     cursor, seen = None, set()
     while True:
         after = ",after:" + json.dumps(cursor) if cursor else ""
@@ -5354,11 +5381,11 @@ def collect_inputs(
     inputs["disputes"] = _dispute_count(db, now)
     if inputs["disputes"] is None:
         inputs["errors"].append("dispute population unavailable")
-    # Read only when its repo is in this run's GitHub scope (`repos`; the weekly review passes the
-    # fleet, which includes it). Out of scope it stays None: unmeasured, never a zero.
+    # Read only when its first repo is in this run's GitHub scope, over the repos in scope (the weekly
+    # review passes the fleet). Out of scope it stays None: unmeasured, never a zero.
     in_scope = gh_fn is not None and DOCS_DRIFT_REPO in repos
     inputs["docs_drift"] = (
-        docs_drift_chain(gh_fn, now - WINDOW_DAYS * 86400, now) if in_scope else None
+        docs_drift_fleet(gh_fn, now - WINDOW_DAYS * 86400, now, repos) if in_scope else None
     )
     if in_scope and inputs["docs_drift"] is None:
         inputs["errors"].append(
