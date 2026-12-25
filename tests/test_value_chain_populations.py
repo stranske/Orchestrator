@@ -26,7 +26,8 @@ OLD = NOW - (monitor.WINDOW_DAYS + 5) * 86400
 
 def _brain(path):
     con = sqlite3.connect(path)
-    con.executescript("""
+    con.executescript(
+        """
         CREATE TABLE runs (
             run_id TEXT, ts INTEGER, task_type TEXT, agent TEXT, mode TEXT, role_name TEXT
         );
@@ -34,7 +35,8 @@ def _brain(path):
         CREATE TABLE execution_attempts (run_id TEXT, operation_role TEXT, status TEXT);
         CREATE TABLE route_weights (version INTEGER, ts INTEGER, task_type TEXT, agent TEXT, n_obs REAL);
         CREATE TABLE research_subjects (subject_id TEXT, created_ts INTEGER);
-        """)
+        """
+    )
     runs = [
         ("t1", IN, "testgen", "codex", "local"),  # lane run, pushed: usable
         ("t2", IN, "testgen", "codex", "local"),  # lane run, empty push record: not usable
@@ -571,10 +573,12 @@ def test_capacity_ledger_torn_lines_never_read_as_a_measured_zero(tmp_path):
     assert len(runs["torn"]) == 1
     db = tmp_path / "brain.db"
     con = sqlite3.connect(db)
-    con.executescript("""
+    con.executescript(
+        """
         CREATE TABLE runs (run_id TEXT, ts INTEGER);
         CREATE TABLE completion_events (run_id TEXT, created_ts INTEGER, validation_status TEXT);
-        """)
+        """
+    )
     con.executemany("INSERT INTO runs VALUES (?, ?)", [("r1", IN)])
     con.executemany(
         "INSERT INTO completion_events VALUES (?, ?, ?)",
@@ -2338,10 +2342,33 @@ def test_acted_on_index_is_unmeasured_when_lane_records_are_unread(tmp_path, mon
     )
     stall_cap = monitor.STALL_HOOK_CAPABILITIES[0]
     lane_cap = "epic-decomposition"
+    rounds_path = tmp_path / "closer-core" / "rounds.jsonl"
+    rounds_path.parent.mkdir(parents=True)
+    rounds_path.write_text(
+        json.dumps(
+            {
+                "ts": _iso(IN),
+                "items": [
+                    {
+                        "action": "repair-dispatch",
+                        "verdict": "UNMERGED",
+                        "target": "o/r#1",
+                        "stall_hook": {"hook": "closer:stall", "invoke": [stall_cap]},
+                    }
+                ],
+                "summary": "",
+            }
+        )
+        + "\n"
+    )
+
+    def unread_stall_hooks(*_args, **_kwargs):
+        return None
 
     def unread_lane_arms(*_args, **_kwargs):
         raise OSError("lane-hook arm records unread")
 
+    monkeypatch.setattr(monitor, "_closer_hook_populations", unread_stall_hooks)
     monkeypatch.setattr(monitor, "_lane_arm_populations", unread_lane_arms)
     index, _ = monitor.acted_on_index(db, NOW, [stall_cap, lane_cap, "other-cap"])
     assert index[stall_cap] is None
