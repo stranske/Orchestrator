@@ -3132,7 +3132,7 @@ def adversarial_shape_line(section: dict) -> str:
     return line
 
 
-def capability_admission_section(*, now: int, path=None) -> dict:
+def capability_admission_section(*, now: int, path=None, gh=None) -> dict:
     """`capability_admission.report` on the live ledger, reduced to what a reader needs: which rows
     it judged and which of the enforced ones block. An error is recorded with `judged` None
     (unmeasured), never an empty list (judged nothing). Kill switch: ORCH_SWITCH_REVIEW_ADMISSION=0
@@ -3143,8 +3143,20 @@ def capability_admission_section(*, now: int, path=None) -> dict:
         import capability_admission
 
         rep = capability_admission.report(path=path)
+        import admission_catches
+
+        catch_error = None
+        try:
+            if (
+                gh is not None
+            ):  # the weekly review's own call; every other reader takes the kept answers
+                admission_catches.scan(gh, now=now)
+        except Exception as exc:  # noqa: BLE001 - the kept answers still stand; the gap is named
+            catch_error = f"{type(exc).__name__}: {exc}"[:200]
         return {
             "generated_at": now,
+            "catches": admission_catches.catches(admission_catches.DECIDED_AT, now),
+            "catch_error": catch_error,
             "judged": [row["capability_id"] for row in rep["rows"]],
             "total": rep["total"],
             "enforced_total": rep["enforced_total"],
@@ -5364,7 +5376,7 @@ def main(argv: list[str]) -> int:
         # also takes as its generated_at within the same second.
         fleet_future = pool.submit(fleet_delivery_measures, now=started)
         unowned_future = pool.submit(_unowned_section, started)
-        admission = capability_admission_section(now=int(time.time()))
+        admission = capability_admission_section(now=int(time.time()), gh=_gh_call)
         value_chain_inputs = None
         if value_chain_future is not None:
             try:
@@ -5383,6 +5395,7 @@ def main(argv: list[str]) -> int:
                     "judged": admission.get("judged"),
                     "enforced": admission.get("enforced"),
                     "enforced_failing": admission.get("enforced_failing"),
+                    "catches": admission.get("catches"),
                 }
         import feature_goals
 

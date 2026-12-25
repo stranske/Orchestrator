@@ -701,11 +701,13 @@ def test_guard_schema_adds_columns_missing_from_an_older_table() -> None:
 
 def test_observed_usage_survives_missing_experiment_files(tmp_path: Path) -> None:
     conn = sqlite3.connect(":memory:")
-    conn.execute("CREATE TABLE runs (experiment_id TEXT, agent TEXT, ts INTEGER, task_type TEXT)")
+    conn.execute(
+        "CREATE TABLE runs (run_id TEXT, experiment_id TEXT, agent TEXT, ts INTEGER, task_type TEXT)"
+    )
     for index in range(3):
         conn.execute(
-            "INSERT INTO runs VALUES (?, 'codex', ?, 'review')",
-            (f"tick-{index}-alpha", NOW - 10),
+            "INSERT INTO runs VALUES (?, ?, 'codex', ?, 'review')",
+            (f"tick-{index}-alpha:eval:codex", f"tick-{index}-alpha", NOW - 10),
         )
     root = tmp_path / "experiments"
     root.mkdir()
