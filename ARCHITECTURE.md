@@ -444,9 +444,12 @@ a BLOCKED verdict. The owner decided: on by default, advisory, one reviewer, and
 (`adversarial.spawn_post_merge_panel`): the merged head is the head it judges, and a ~13-minute
 panel inside the merge call would stall the lane. The seat goes to ONE reviewer the router chooses on
 the `review` route (`adversarial.choose_reviewer` over `router.select_agent`: ability, then capacity
-and load, with exploration re-testing the others), never the change's author agent, vibe only when
-nothing else is selectable. A reviewer that returns nothing or changes the tree is replaced, up to
-three. The tree is checked after the panel as well as before, and a changed tree is restored with its
+and load), never the change's author agent. Since 2026-12-25 (owner decision) the seat is offered in a
+fixed order, `adversarial.REVIEW_SEAT_TIERS`: codex, then every other agent on the route, then claude,
+then vibe; the router chooses only within a tier. In the audit of 2026-12-23, 8 of the 17 merges claude
+had passed held a real fault. codex blocks nearly everything (39 of 39 there) and about half of its
+findings stand, so its cost is follow-ups to check. A reviewer that returns nothing or changes the tree
+is replaced, up to three. The tree is checked after the panel as well as before, and a changed tree is restored with its
 verdict discarded. A BLOCKED verdict files one follow-up issue in the target repo
 (`adversarial.file_followup`), idempotent per panel key, and closes the PR's still-open source issue so
 it is not left hanging. The checkout is the actual squash merge commit; the original PR head remains
