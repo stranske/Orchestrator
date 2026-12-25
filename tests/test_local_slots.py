@@ -84,6 +84,13 @@ def detached(slot_state, monkeypatch):
         "    subprocess.run(['git', 'push', 'origin', 'HEAD:refs/heads/work'], check=True)\n"
         "    server = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
         f"    pathlib.Path({str(server_pid)!r}).write_text(str(server.pid))\n"
+        "if 'stubborn-server' in sys.argv:\n"
+        "    server = subprocess.Popen([\n"
+        "        sys.executable,\n"
+        "        '-c',\n"
+        "        'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)',\n"
+        "    ])\n"
+        f"    pathlib.Path({str(server_pid)!r}).write_text(str(server.pid))\n"
         f"pathlib.Path({str(worker_pid)!r}).write_text(str(os.getpid()))\n"
         "if 'finish' not in sys.argv:\n"
         "    time.sleep(60)\n"
@@ -245,3 +252,58 @@ def test_a_finished_run_starts_the_next_waiting_one(detached, waiting):
         assert json.loads(_written(detached.requests)) == [["tick", "--apply"], {}]
     else:
         assert not detached.requests.exists()
+
+
+def test_sigterm_ignoring_leftover_server_is_killed_when_agent_exits(detached):
+    run = detached.start("stubborn-server", "finish")
+    server = int(_written(detached.server_pid))
+    assert run.wait(timeout=8) == 0
+    assert not claims._pid_alive(server)
+    assert claims.holder(TARGET) is None
+
+
+def test_unpushed_idle_run_is_not_stopped_before_wall_clock_limit(detached):
+    run = detached.start()
+    worker = int(_written(detached.worker_pid))
+    assert claims._pid_alive(worker)
+    time.sleep(2.5)
+    assert run.poll() is None
+    assert claims._pid_alive(worker)
+    assert claims.holder(TARGET) is not None
+
+
+def test_drainable_counts_only_runs_younger_than_the_limit(slot_state, monkeypatch):
+    monkeypatch.setenv("ORCH_LOCAL_AGENT_CAP", "3")
+    now = time.time()
+    for number, age in ((1, 3 * 3600 + 5), (2, 120), (3, 2 * 3600 + 10)):
+        target = f"o/r#{number}"
+        assert claims.claim(target, "codex", pid=os.getpid())
+        assert claims.update_metadata(target, "codex", started_ts=now - age, ts=now - age)
+
+    result = router.local_capacity(load1=0)
+
+    assert (result["running"], result["drainable"], result["ok"]) == (3, 1, False)
+    assert "o/r#1 (3h " in result["reason"]
+    assert "o/r#3 (2h " in result["reason"]
+    assert "o/r#2" not in result["reason"]
+
+
+def test_wake_ignores_inactive_excluded_and_targetless_state(detached):
+    local_loop.STATE_DIR.mkdir(parents=True, exist_ok=True)
+    cases = {
+        "done.json": {"target": "o/r#2", "status": "done", "waiting_since": 100},
+        "handed.json": {"target": "o/r#3", "status": "handed-off", "waiting_since": 100},
+        "bool.json": {"target": "o/r#4", "status": "active", "waiting_since": True},
+        "excluded.json": {
+            "target": "stranske/collab-admin#9",
+            "status": "active",
+            "waiting_since": 100,
+        },
+        "missing-target.json": {"status": "active", "waiting_since": 100},
+    }
+    for name, payload in cases.items():
+        (local_loop.STATE_DIR / name).write_text(json.dumps(payload))
+
+    assert detached.start("finish").wait(timeout=5) == 0
+    assert claims.holder(TARGET) is None
+    assert not detached.requests.exists()

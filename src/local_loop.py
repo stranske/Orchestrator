@@ -442,8 +442,8 @@ def load_state(target: str) -> dict | None:
 def _waiting_since(state: dict | None) -> float | None:
     if isinstance(state, dict) and state.get("status") == "active":
         since = state.get("waiting_since")
-        if isinstance(since, (int, float)):
-            return since
+        if isinstance(since, (int, float)) and not isinstance(since, bool):
+            return float(since)
     return None
 
 
@@ -456,7 +456,8 @@ def _wake_if_waiting() -> None:
             continue
         if _waiting_since(state) is None:
             continue
-        if not included_target(state.get("target") or ""):
+        target = state.get("target")
+        if not isinstance(target, str) or not target or not included_target(target):
             continue
         subprocess.Popen(
             [sys.executable, str(Path(__file__).resolve()), "tick", "--apply"],

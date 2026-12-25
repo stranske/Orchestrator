@@ -1582,7 +1582,15 @@ def local_capacity(
             now = time.time()
             for target, meta in active.items():
                 started = meta.get("started_ts")
-                age = now - started if isinstance(started, (int, float)) else meta.get("age_s", 0)
+                if isinstance(started, (int, float)) and not isinstance(started, bool):
+                    age: float = now - started
+                else:
+                    raw_age = meta.get("age_s", 0)
+                    age = (
+                        raw_age
+                        if isinstance(raw_age, (int, float)) and not isinstance(raw_age, bool)
+                        else 0
+                    )
                 if age >= LOCAL_RUN_LIMIT_S:
                     overdue.append((target, int(age)))
             running = len(active)

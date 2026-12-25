@@ -2794,6 +2794,8 @@ def _local_group_cpu(pgid: int) -> dict[int, str] | None:
         )
         members = {}
         for row in sample.stdout.splitlines():
+            if not row.strip():
+                continue
             pid, group, cpu, state = row.split()
             if int(group) == pgid and not state.startswith("Z"):
                 if sys.platform == "linux":
@@ -2820,6 +2822,11 @@ def _stop_local_group(proc: subprocess.Popen) -> None:
                 time.sleep(0.1)
             else:
                 os.killpg(proc.pid, signal.SIGKILL)
+                kill_deadline = time.monotonic() + 1
+                while time.monotonic() < kill_deadline:
+                    if _local_group_cpu(proc.pid) == {}:
+                        break
+                    time.sleep(0.05)
     proc.wait()
 
 
@@ -2866,11 +2873,15 @@ def _supervise_local(target: str, run_id: str, started_ts: int, command: str) ->
     deadline = began + LOCAL_RUN_LIMIT_S
     proc = subprocess.Popen(["bash", "-c", command], start_new_session=True)
     last_activity = time.monotonic()
+    next_push_check = 0.0
     previous = None
 
-    def activity() -> tuple[dict[int, str], int] | None:
+    def activity() -> tuple[dict[int, str], int, int] | None:
         cpu = _local_group_cpu(proc.pid)
-        return None if cpu is None else (cpu, os.fstat(sys.stdout.fileno()).st_mtime_ns)
+        if cpu is None:
+            return None
+        stat = os.fstat(sys.stdout.fileno())
+        return (cpu, stat.st_mtime_ns, stat.st_size)
 
     stopped_by = 0
 
@@ -2886,7 +2897,11 @@ def _supervise_local(target: str, run_id: str, started_ts: int, command: str) ->
         while not stopped_by:
             claim = claims.holder(target) or {}
             claimed_start = claim.get("started_ts")
-            if claim.get("run_id") == run_id and isinstance(claimed_start, (int, float)):
+            if (
+                claim.get("run_id") == run_id
+                and isinstance(claimed_start, (int, float))
+                and not isinstance(claimed_start, bool)
+            ):
                 age = time.time() - claimed_start
                 deadline = min(deadline, time.monotonic() + LOCAL_RUN_LIMIT_S - age)
             remaining = deadline - time.monotonic()
@@ -2898,14 +2913,19 @@ def _supervise_local(target: str, run_id: str, started_ts: int, command: str) ->
                 return rc if rc >= 0 else 128 - rc
             except subprocess.TimeoutExpired:
                 pass
+            now_mono = time.monotonic()
             current = activity()
             if current is None or current != previous:
-                last_activity = time.monotonic()
-            elif time.monotonic() - last_activity >= LOCAL_RUN_IDLE_S:
+                last_activity = now_mono
+                next_push_check = 0.0
+            elif now_mono - last_activity >= LOCAL_RUN_IDLE_S and now_mono >= next_push_check:
                 if _local_work_pushed(Path.cwd(), started_ts, deadline) and activity() == current:
                     if not stopped_by and time.monotonic() < deadline:
                         print("[orchestrator] stopping idle process group after push", flush=True)
                         return 0
+                next_push_check = time.monotonic() + min(
+                    60.0, max(float(LOCAL_RUN_SAMPLE_S), LOCAL_RUN_IDLE_S / 4.0)
+                )
             previous = current
         return 128 + stopped_by
     finally:
