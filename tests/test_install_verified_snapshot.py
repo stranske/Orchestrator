@@ -1649,18 +1649,20 @@ def test_install_reclaims_generations_after_releasing_the_publication_lock(tmp_p
     mirror, registry = _live_outputs(tmp_path)
     expected = installer.snapshot_digest(snapshot)
     lock = mirror.parent / f".{mirror.name}.publish.lock"
-    calls: list[tuple[Path, bool]] = []
+    calls: list[tuple[Path, bool, str | None]] = []
 
-    def probe(published: Path) -> None:
+    def probe(published: Path, *, superseded: str | None = None) -> None:
         with lock.open("a") as handle:
             try:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                calls.append((published, True))
+                calls.append((published, True, superseded))
             else:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-                calls.append((published, False))
+                calls.append((published, False, superseded))
 
     monkeypatch.setattr(installer, "reclaim_after_publication", probe)
     assert installer.install(snapshot, mirror, expected, registry) == 0
-    assert calls == [(mirror, False)]
+    assert len(calls) == 1
+    assert calls[0][:2] == (mirror, False)
+    assert calls[0][2] is not None and calls[0][2].startswith(mirror.name + ".retired-")
