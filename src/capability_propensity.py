@@ -1460,8 +1460,21 @@ def propensity(
     }
 
 
-def rank(entries: list[dict], *, path=None, window_days: int = WINDOW_DAYS) -> list[dict]:
+def ordering_retired() -> bool:
+    """The owner retired the ORDERING on 2026-12-23: 137 of 139 recorded consults went to lanes and the
+    tick, which evaluate every offer whatever its order. The usefulness scores stay, and are still
+    attached to every offer. `capabilities.DECLARED_RETIREMENTS` is the one record: deleting its entry
+    brings the ordering back."""
+    return "capability-propensity" in capabilities.DECLARED_RETIREMENTS
+
+
+def rank(
+    entries: list[dict], *, path=None, window_days: int = WINDOW_DAYS, order: bool | None = None
+) -> list[dict]:
     """Annotate advisory candidates with propensity and order them by it. THE PRODUCTION PATH.
+
+    `order` defaults to whether the ordering is live (`ordering_retired`). When it is not, the caller's
+    order comes back unchanged and nothing is credited to the retired row.
 
     One call per advisory question rather than one per candidate, so the heartbeat credits the
     decision that was actually made and the ledger does not accrue N events for one question.
@@ -1493,6 +1506,8 @@ def rank(entries: list[dict], *, path=None, window_days: int = WINDOW_DAYS) -> l
         entry["usefulness_self_reported_share"] = prop["self_reported_share"]
         entry["usefulness_outcome_derived"] = prop["outcome_derived_verdicts"]
         scored.append(entry)
+    if not (not ordering_retired() if order is None else order):
+        return scored
     scored.sort(key=lambda e: (-e["propensity"], e["capability_id"]))
     # Credited on the executed path, not only from the CLI: a capability whose heartbeat sits behind
     # a manual command reads as dormant no matter how often production uses it.
@@ -1512,7 +1527,12 @@ def rank(entries: list[dict], *, path=None, window_days: int = WINDOW_DAYS) -> l
 def _capability_heartbeat(event_type: str, ref: str) -> None:
     """This capability's own production heartbeat. Absent one, it cannot accrue evidence of its own
     usefulness -- the exact defect `issue-readiness` and `switch-review` both shipped with.
+
+    Silent while the ordering is retired: the score reports still run (other readers use them), and
+    crediting them to the retired row would read as `retired_but_invoked`.
     """
+    if ordering_retired():
+        return
     try:
         capabilities.production_heartbeat("capability-propensity", event_type, ref=ref)
     except Exception:  # noqa: BLE001
@@ -5967,6 +5987,7 @@ def _selftest_provenance() -> None:
         ranked = rank(
             [{"capability_id": c} for c in ("solo", "corroborated", "many-arms")],
             path=ledger,
+            order=True,
         )
         assert [e["capability_id"] for e in ranked][0] == "corroborated", ranked
         for entry in ranked:

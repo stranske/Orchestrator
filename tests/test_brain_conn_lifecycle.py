@@ -49,8 +49,9 @@ def test_many_with_blocks_fit_under_a_small_open_file_limit(brain):
         gc.enable()
 
 
-def test_the_schema_step_still_runs_on_every_open(brain, monkeypatch):
-    """Migrations re-read rows written since the last open, so the step is never skipped."""
+def test_the_schema_step_runs_once_when_the_stored_version_matches(brain, monkeypatch):
+    """After the Brain is at BRAIN_SCHEMA_VERSION, later opens in this process skip schema DDL."""
+    monkeypatch.setattr(feedback, "_SCHEMA_ENSURED", set())
     calls: list[int] = []
     real = execution_profiles.ensure_schema
     monkeypatch.setattr(
@@ -59,7 +60,7 @@ def test_the_schema_step_still_runs_on_every_open(brain, monkeypatch):
     for _ in range(3):
         with feedback._conn():
             pass
-    assert len(calls) == 3
+    assert len(calls) == 1
 
 
 def test_a_first_open_under_a_write_lock_still_fails(brain):

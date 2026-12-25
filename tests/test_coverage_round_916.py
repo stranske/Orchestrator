@@ -208,6 +208,7 @@ def test_mcp_server_dispatch_protocol_and_stdio_are_hermetic(
     assert mcp_server._call_tool("capacity_status", {}) == {"error": "no capacity snapshot"}
     monkeypatch.setattr(mcp_server, "_fleet_summary", lambda: {"ok": True})
     assert mcp_server._call_tool("fleet_summary", {}) == {"ok": True}
+    monkeypatch.setattr(mcp_server, "_get_valid_task_types", lambda: ["test"])
     monkeypatch.setattr(mcp_server.feedback, "current_weights", lambda task: {task: 1})
     assert mcp_server._call_tool("route_weights", {"task_type": "test"})["weights"] == {"test": 1}
 

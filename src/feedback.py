@@ -1363,15 +1363,14 @@ class _ClosingConnection(sqlite3.Connection):
             self.close()
 
 
-# Brain files whose schema this process has already ensured, by (path, device, inode). The schema
-# step is DDL plus migrations, a WRITE, and it still runs on every open (the migrations re-read rows
-# written since). But on a file this process has already ensured, a write lock held elsewhere no
-# longer fails the open: the step waits SCHEMA_RETRY_BUSY_MS, rolls back and the connection is used
-# as it is. Before, every read waited for the write lock, and the durability sweep's per-row read
-# died on "database is locked" (2026-12-10). A file another process already set up is read as it
-# is too; only a file with no tables yet raises on the lock.
+# Brain files whose schema is known to this process, by (path, device, inode). Cached files with
+# the current user_version skip DDL and migrations. On cached files both the version read and any
+# required schema work use the short timeout, so a lock can leave schema work for the next open.
+# An uncached file can also defer schema work if its tables can be read under the lock.
 _SCHEMA_ENSURED: set[tuple[str, int, int]] = set()
 SCHEMA_RETRY_BUSY_MS = 200
+# Increment when `_migrate_schema`, `SCHEMA`, or `execution_profiles.ensure_schema` change.
+BRAIN_SCHEMA_VERSION = 1
 
 
 def _schema_key(path: Path) -> tuple[str, int, int] | None:
@@ -1393,6 +1392,10 @@ def _has_schema(c: sqlite3.Connection) -> bool:
     return row is not None
 
 
+def _read_user_version(c: sqlite3.Connection) -> int:
+    return int(c.execute("PRAGMA user_version").fetchone()[0])
+
+
 def _conn(*, timeout: float = 5.0) -> sqlite3.Connection:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     c = sqlite3.connect(str(DB_PATH), timeout=timeout, factory=_ClosingConnection)
@@ -1402,12 +1405,15 @@ def _conn(*, timeout: float = 5.0) -> sqlite3.Connection:
         if ensured:
             c.execute(f"PRAGMA busy_timeout={SCHEMA_RETRY_BUSY_MS}")
         try:
-            c.executescript(SCHEMA)
-            _migrate_schema(c)
-            # Additive v2 profile tables live in the same durable Brain.  Import lazily
-            # to keep execution_profiles independent from this connection factory.
-            execution_profiles.ensure_schema(c)
-            c.commit()
+            skip_schema = ensured and _read_user_version(c) == BRAIN_SCHEMA_VERSION
+            if not skip_schema:
+                c.executescript(SCHEMA)
+                _migrate_schema(c)
+                # Additive v2 profile tables live in the same durable Brain.  Import lazily
+                # to keep execution_profiles independent from this connection factory.
+                execution_profiles.ensure_schema(c)
+                c.execute(f"PRAGMA user_version = {BRAIN_SCHEMA_VERSION}")
+                c.commit()
         except sqlite3.OperationalError as exc:
             if "locked" not in str(exc):
                 raise
@@ -8571,11 +8577,78 @@ def _has_outcome_evidence(
     }
 
 
+_LOCAL_LOOP_LEGACY_MODES = frozenset({"composer", "full", "cheap", "mid"})
+
+
+def _canonical_local_target(target: str | None) -> str:
+    text = str(target or "").strip()
+    if "#" not in text:
+        return text.lower()
+    repo, number = text.rsplit("#", 1)
+    return f"{repo.strip().lower()}#{number.strip()}"
+
+
+def _is_local_loop_target_row(
+    mode: str | None,
+    target: str | None,
+    experiment_id: str | None,
+) -> bool:
+    """True for non-experiment local runs bound to a target whose rounds share one PR's fate."""
+    if experiment_id:
+        return False
+    cleaned_target = str(target or "").strip()
+    if not cleaned_target:
+        return False
+    normalized_mode = str(mode or "").strip().lower()
+    return normalized_mode == "local" or (
+        normalized_mode in _LOCAL_LOOP_LEGACY_MODES and "#" in cleaned_target
+    )
+
+
+def _local_target_evidence_weights(
+    local_rows: list[tuple[str, str]],
+) -> dict[str, float]:
+    """Reciprocal 1/n weight per canonical target for one agent's local-loop outcome rows.
+
+    Uses `research_subjects.reciprocal_evidence_weights` (the same shape as
+    `research_subjects.effective_evidence_weights`) so all scored local-loop runs of one agent
+    on one target sum to at most 1.0 observation.
+    """
+    if not local_rows:
+        return {}
+    by_target: dict[str, list[str]] = {}
+    canon: Callable[[str], str]
+    reciprocal: Callable[[dict[str, list[str]]], dict[str, float]] | None
+    try:
+        import research_subjects
+
+        canon = research_subjects.canonical_target
+        reciprocal = research_subjects.reciprocal_evidence_weights
+    except Exception:
+        canon = _canonical_local_target
+        reciprocal = None
+    for run_id, target in local_rows:
+        key = canon(target)
+        if key:
+            by_target.setdefault(key, []).append(run_id)
+    if reciprocal is not None:
+        return reciprocal(by_target)
+    return {
+        run_id: 1.0 / len(run_ids)
+        for run_ids in by_target.values()
+        if run_ids
+        for run_id in run_ids
+    }
+
+
 def relearn_quality(task_type_priors: dict, window_days: int = RELEARN_WINDOW_DAYS) -> int:
     """Quality-MAGNITUDE learner (fixes the binary-label + free-agent-cost flaws). Per (task_type, agent):
     reward q is one observation per run: mean(eval_score)/QUALITY_MAX when a run has cross-eval scores,
-    otherwise 1.0/0.0 from production outcome+durability when a run has outcome evidence. This lets real
-    production outcomes shape routing without double-counting evaluated runs or multi-reviewer panels.
+    otherwise 1.0/0.0 from production outcome+durability when a run has outcome evidence (with
+    local-loop outcome runs weighted reciprocally per (agent, target) so multiple rounds on one PR
+    sum to at most 1.0 observation). This lets real
+    production outcomes shape routing without double-counting evaluated runs, multi-reviewer panels,
+    or multi-round local-loop PRs.
     posterior = (k·prior + Σq)/(k + n); score = posterior times conservative effort multipliers
     over mean MEASURED cost, tokens, and latency (AVG(NULLIF(x,0)) — $0/0-token rows are the
     killed-completion class, audit F2, not evidence of free effort). Unmeasured effort is IMPUTED
@@ -8656,14 +8729,18 @@ def relearn_quality(task_type_priors: dict, window_days: int = RELEARN_WINDOW_DA
                     )
                     if score is not None:
                         eval_q_by_run[run_id] = (score, run_model)
-                weighted_qs = []
+                weighted_qs: list[tuple[float, float]] = []
                 outcome_n = 0
                 raw_n = 0
                 fleet_n = 0
+                local_loop_n = 0
+                local_loop_eff_n = 0.0
                 pre_detection_n = 0
                 subject_n_eff = 0.0
                 superseded_n = 0
                 evidence_run_ids: list[str] = []
+                scored_rows: list[tuple[str, float, str | None, int | None, bool]] = []
+                local_target_rows: list[tuple[str, str]] = []
                 for (
                     run_id,
                     durability,
@@ -8674,14 +8751,18 @@ def relearn_quality(task_type_priors: dict, window_days: int = RELEARN_WINDOW_DA
                     failure_class,
                     checked_ts,
                     assignment,
+                    run_target,
+                    run_mode,
+                    run_experiment_id,
                 ) in c.execute(
                     f"SELECT r.run_id, o.durability, o.adjudicated_verdict, o.verifier_verdict, {model_expr}, r.ts, o.failure_class, "
-                    "o.durability_checked_ts, COALESCE(r.assignment,'experimental') "
+                    "o.durability_checked_ts, COALESCE(r.assignment,'experimental'), r.target, r.mode, r.experiment_id "
                     "FROM runs r LEFT JOIN outcomes o ON r.run_id=o.run_id "
                     "WHERE r.task_type=? AND r.agent=? AND r.ts>=? "
                     f"AND {_learning_assignment_sql()}",
                     (task_type, agent, model_epoch_floor(agent, since)),
                 ).fetchall():
+                    is_local_target = False
                     if run_id in eval_q_by_run:
                         # eval scores stay usable even on infra-classified runs (judges scored
                         # the arm's real diff); only the OUTCOME label below is infra noise.
@@ -8708,9 +8789,20 @@ def relearn_quality(task_type_priors: dict, window_days: int = RELEARN_WINDOW_DA
                         raw_n += 1
                         if str(assignment) != "experimental":
                             fleet_n += 1
+                        if run_id not in subject_weights and _is_local_loop_target_row(
+                            run_mode, run_target, run_experiment_id
+                        ):
+                            is_local_target = True
+                            local_loop_n += 1
+                            local_target_rows.append((str(run_id), str(run_target)))
                     else:
                         continue
-                    subject_weight = float(subject_weights.get(run_id, 1.0))
+                    scored_rows.append((str(run_id), float(q), run_model, run_ts, is_local_target))
+                local_target_weights = _local_target_evidence_weights(local_target_rows)
+                for run_id, q, run_model, run_ts, is_local_target in scored_rows:
+                    subject_weight = float(
+                        subject_weights.get(run_id, local_target_weights.get(run_id, 1.0))
+                    )
                     subject_n_eff += subject_weight
                     weight = subject_weight
                     if current_model and run_model and run_model != current_model:
@@ -8724,6 +8816,8 @@ def relearn_quality(task_type_priors: dict, window_days: int = RELEARN_WINDOW_DA
                         # strict-equality selftests flaky across a second boundary).
                         age_days = max(0, (now - int(run_ts)) // 86400)
                         weight *= 0.5 ** (age_days / half_life)
+                    if is_local_target:
+                        local_loop_eff_n += weight
                     weighted_qs.append((q, weight))
                     evidence_run_ids.append(run_id)
                 n_eff = sum(w for _, w in weighted_qs)
@@ -8756,6 +8850,8 @@ def relearn_quality(task_type_priors: dict, window_days: int = RELEARN_WINDOW_DA
                     "sq": sq,
                     "eval_runs": len(eval_q_by_run),
                     "outcome_n": outcome_n,
+                    "local_loop_n": local_loop_n,
+                    "local_loop_eff_n": local_loop_eff_n,
                     "fleet_n": fleet_n,
                     "pre_detection_n": pre_detection_n,
                     "superseded_n": superseded_n,
@@ -8863,6 +8959,7 @@ def relearn_quality(task_type_priors: dict, window_days: int = RELEARN_WINDOW_DA
                         f"raw_run_n={s['raw_n']} independent_subject_n={s['subject_n_eff']:.1f} "
                         f"eff_n={s['n_eff']:.1f} "
                         f"eval_runs={s['eval_runs']} outcome_runs={s['outcome_n']} "
+                        f"local_loop_rows={s['local_loop_n']} local_loop_eff_n={s['local_loop_eff_n']:.1f} "
                         f"superseded_model_runs={s['superseded_n']} meanq={(s['sq']/s['n_eff']) if s['n_eff'] else 0:.2f} "
                         f"mean_cost={cost:.4f} mean_tokens={mean_tokens:.0f} "
                         f"mean_latency_s={mean_latency_s:.1f} effort_penalty={effort_penalty:.4f} "
@@ -10516,7 +10613,25 @@ def _selftest():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+_USAGE = (
+    "usage: feedback.py [-h | --help] | --selftest |\n"
+    "       journal-replay <journal>... | journal-coverage <journal> |\n"
+    "       migrate-execution-attempts [--apply] |\n"
+    "       restore-offload-subjects | restore-refusal-role-edges |\n"
+    "       restore-rejected-role-capability-edges |\n"
+    "       completion-events [--limit N] [--durable-only] [--json] |\n"
+    "       questions [--session-start | --funnel [--since DATE|EPOCH] [--raised] [--json] | defer <id>...] |\n"
+    "       answer <question_id> <answer...> | resume-hint <target>"
+)
+
+
 def main(argv):
+    for arg in argv:
+        if arg == "--":
+            break
+        if arg in ("-h", "--help"):
+            print(_USAGE)
+            return 0
     if "--selftest" in argv:
         _selftest()
         return 0

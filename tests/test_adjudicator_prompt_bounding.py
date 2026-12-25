@@ -962,7 +962,7 @@ def test_post_1651_window_bounded_receipt_verifies_blocks_redispatch_and_filters
     assert exact_journal.verified("bounded", norm_rev, report_sha256=report_hash) is not None
     assert exact_journal.verified("bounded", norm_rev, report_sha256="0" * 64) is None
 
-    # Abstained #1651-window receipt blocks duplicate paid dispatch when limit is widened back.
+    # Abstained #1651-window receipt still blocks duplicate paid dispatch when bytes stay omitted.
     abstain_journal = retro.NativeAttemptJournal(tmp_path / "window-abstain.sqlite")
     _seed_legacy_receipt(
         abstain_journal,
@@ -979,7 +979,7 @@ def test_post_1651_window_bounded_receipt_verifies_blocks_redispatch_and_filters
             original_report=original,
             output=tmp_path / "window-dup.json",
             case_id="bounded",
-            case=fresh_default,
+            case=fresh_tight,
             journal=abstain_journal,
             backend="gemini",
             dispatch=True,
@@ -1255,3 +1255,139 @@ def test_legacy_replay_bearing_receipt_uses_historical_replay_projection(bounded
         truth_reader=lambda *_a: "PASS",
     )
     assert refreshed["native_summary"] == {"graded": 1, "agree": 1, "unknown": 0}
+
+
+def test_an_abstention_on_cut_evidence_can_be_judged_again_when_it_is_restored(
+    bounded, tmp_path, monkeypatch
+):
+    repo, _git, make, big_bytes = bounded
+    row, qualification = make()
+    row.update(run_id="orig-1", decision="needs_more_evidence")
+    original = tmp_path / "original.json"
+    original.write_text(json.dumps({"rows": [row]}))
+    report_hash = hashlib.sha256(original.read_bytes()).hexdigest()
+
+    fresh_full = retro.qualify_collected_case(row, repo, qualification)
+    fits = _prompt_bytes(_snapshot(fresh_full))
+    fresh_cut = retro.qualify_collected_case(
+        row, repo, qualification, prompt_byte_limit=fits - 2 * big_bytes + 4096
+    )
+    cut_packet = _snapshot(fresh_cut)
+    cut_coll = cut_packet["ground_truth_evidence"]["collected_evidence"]
+    assert any(s.get("bytes_omitted") == retro.OMITTED_PROMPT_BOUND for s in cut_coll["sources"])
+    full_coll = _snapshot(fresh_full)["ground_truth_evidence"]["collected_evidence"]
+    assert all("bytes_utf8" in s for s in full_coll["sources"])
+
+    journal = retro.NativeAttemptJournal(tmp_path / "cut-abstain.sqlite")
+    _seed_legacy_receipt(
+        journal,
+        original,
+        cut_packet,
+        backend_id="legacy-cut-abstain-1",
+        proposal_body=_bounded_proposal("needs_more_evidence"),
+    )
+
+    norm_rev = retro._native_substantive_revision(fresh_full)
+    # Reserving the still-cut case remains blocked because none of the omitted bytes were restored.
+    still_cut = journal.reserve(
+        "bounded",
+        norm_rev,
+        fresh_cut._digest,
+        report_hash,
+        await_start=True,
+        case=fresh_cut,
+    )
+    assert still_cut["reserved"] is False
+
+    # Reserving the full case succeeds because it restores bytes the old abstention omitted.
+    reservation = journal.reserve(
+        "bounded",
+        norm_rev,
+        fresh_full._digest,
+        report_hash,
+        await_start=True,
+        case=fresh_full,
+    )
+    assert reservation["reserved"] is True
+    assert journal.release_unstarted(reservation["attempt_id"]) is True
+
+    # End-to-end admit_collected_retry also dispatches the restored full case.
+    dispatched: list[str] = []
+
+    def offload_verdict(*_args, **kwargs):
+        dispatched.append("offload")
+        response = {
+            "exit": 0,
+            "run_id": "restored-verdict-1",
+            "output": json.dumps(_bounded_proposal("reject_blocker")),
+        }
+        kwargs["attempt_started_callback"]({"run_id": response["run_id"]})
+        kwargs["attempt_receipt_callback"](response)
+        return {**response, "attempt_receipt_callback_called": True}
+
+    monkeypatch.setattr(roles.dispatcher, "offload", offload_verdict)
+    monkeypatch.setattr(roles.feedback, "record_role_run", lambda **_kw: None)
+    projection = retro.admit_collected_retry(
+        original_report=original,
+        output=tmp_path / "restored-retry.json",
+        case_id="bounded",
+        case=fresh_full,
+        journal=journal,
+        backend="gemini",
+        dispatch=True,
+        cwd=str(repo),
+    )
+    assert dispatched == ["offload"]
+    assert projection["result"]["proposal"]["decision"] == "reject_blocker"
+
+
+@pytest.mark.parametrize("prior_kind", ["reject_blocker", "uphold_blocker", "malformed"])
+def test_an_old_verdict_still_blocks_a_repeat(bounded, tmp_path, prior_kind):
+    repo, _git, make, big_bytes = bounded
+    row, qualification = make()
+    row.update(run_id="orig-1", decision="needs_more_evidence")
+    original = tmp_path / "original.json"
+    original.write_text(json.dumps({"rows": [row]}))
+    report_hash = hashlib.sha256(original.read_bytes()).hexdigest()
+
+    fresh_full = retro.qualify_collected_case(row, repo, qualification)
+    fits = _prompt_bytes(_snapshot(fresh_full))
+    fresh_cut = retro.qualify_collected_case(
+        row, repo, qualification, prompt_byte_limit=fits - 2 * big_bytes + 4096
+    )
+    cut_packet = _snapshot(fresh_cut)
+
+    journal = retro.NativeAttemptJournal(tmp_path / f"old-verdict-{prior_kind}.sqlite")
+    if prior_kind == "malformed":
+        proposal_body, errors = None, ["malformed json output"]
+    else:
+        proposal_body, errors = _bounded_proposal(prior_kind), []
+    attempt_id, _legacy_rev = _seed_legacy_receipt(
+        journal,
+        original,
+        cut_packet,
+        backend_id=f"legacy-{prior_kind}-1",
+        proposal_body=proposal_body,
+        errors=errors,
+    )
+
+    norm_rev = retro._native_substantive_revision(fresh_full)
+    with sqlite3.connect(journal.path) as conn:
+        conn.row_factory = sqlite3.Row
+        stored_row = dict(
+            conn.execute(
+                "SELECT attempt_id,material_revision,case_digest,validated_json "
+                "FROM native_attempts WHERE attempt_id=?",
+                (attempt_id,),
+            ).fetchone()
+        )
+    assert retro._matches_legacy_native_revision(stored_row, norm_rev, case=fresh_full) is True
+    reservation = journal.reserve(
+        "bounded",
+        norm_rev,
+        fresh_full._digest,
+        report_hash,
+        await_start=True,
+        case=fresh_full,
+    )
+    assert reservation["reserved"] is False

@@ -61,10 +61,12 @@ import contextlib
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -91,6 +93,10 @@ AGENT_TIMEOUT = 30 * 60
 TEST_TIMEOUT = 10 * 60
 DIFF_CAP = 5_000_000
 FETCH_TIMEOUT = 120
+
+# Replay-trial retention configuration
+REPLAY_TRIAL_RETENTION_DAYS_DEFAULT = 30.0
+REPLAY_TRIAL_RETENTION_ENV = "ORCH_REPLAY_TRIAL_RETENTION_DAYS"
 # The 2026-12-02 code read usable.json, then provisioned the clone (git steps, each with a timeout: fetch
 # 900 s, six others 600 s) and only then opened the arm's log. The remaining steps were in-process
 # (build the brief and the agent's argv: no network, no subprocess); 900 s for them is an ALLOWANCE,
@@ -117,6 +123,335 @@ NETWORK_FAILURE = re.compile(
     r"API rate limit exceeded|secondary rate limit|rate limit|on scraping GitHub|abuse detection",
     re.I,
 )
+
+
+def replay_trial_retention_days(env: dict | None = None) -> float | None:
+    """Days a replay-trial venv is kept; None means retention is switched off (the kill switch)."""
+    raw = (
+        str((os.environ if env is None else env).get(REPLAY_TRIAL_RETENTION_ENV, ""))
+        .strip()
+        .lower()
+    )
+    if not raw:
+        return REPLAY_TRIAL_RETENTION_DAYS_DEFAULT
+    if raw in {"0", "off", "none", "false"}:
+        return None
+    try:
+        days = float(raw)
+    except ValueError:
+        return REPLAY_TRIAL_RETENTION_DAYS_DEFAULT
+    if not math.isfinite(days):
+        return REPLAY_TRIAL_RETENTION_DAYS_DEFAULT
+    return days if days > 0 else None
+
+
+def _is_safe_replay_path(path: Path, root: Path) -> bool:
+    """True iff `path` is not a symlink and resolves strictly inside `root`."""
+    try:
+        if path.is_symlink():
+            return False
+        resolved = path.resolve()
+    except OSError:
+        return False
+    return resolved != root and resolved.is_relative_to(root)
+
+
+def _replay_tree_max_mtime(path: Path) -> float | None:
+    """Max mtime across `path` and its non-symlink descendants, or None if unreadable."""
+    try:
+        st = path.lstat()
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode):
+        return None
+    max_mtime = st.st_mtime
+    if stat.S_ISDIR(st.st_mode):
+        for root, dirs, files in os.walk(path, followlinks=False):
+            try:
+                rst = os.lstat(root)
+                if not stat.S_ISLNK(rst.st_mode):
+                    max_mtime = max(max_mtime, rst.st_mtime)
+            except OSError:
+                pass
+            for name in dirs + files:
+                child = os.path.join(root, name)
+                try:
+                    cst = os.lstat(child)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(cst.st_mode):
+                    continue
+                max_mtime = max(max_mtime, cst.st_mtime)
+    return max_mtime
+
+
+def _replay_tree_size(path: Path) -> int:
+    """Total byte size of non-symlink regular files under `path`, guarding OSError."""
+    try:
+        st = path.lstat()
+    except OSError:
+        return 0
+    if stat.S_ISLNK(st.st_mode):
+        return 0
+    if stat.S_ISREG(st.st_mode):
+        return st.st_size
+    if not stat.S_ISDIR(st.st_mode):
+        return 0
+    total = 0
+    for root, _dirs, files in os.walk(path, followlinks=False):
+        for name in files:
+            child = os.path.join(root, name)
+            try:
+                cst = os.lstat(child)
+            except OSError:
+                continue
+            if stat.S_ISREG(cst.st_mode):
+                total += cst.st_size
+    return total
+
+
+def _venv_lock_held(venv_dir: Path) -> bool:
+    """True if `VENVS / f'{venv_dir.name}.lock'` is currently flocked (or unreadable)."""
+    lock_path = VENVS / f"{venv_dir.name}.lock"
+    if not os.path.lexists(lock_path):
+        return False
+    if lock_path.is_symlink():
+        return True
+    try:
+        with lock_path.open("rb") as fh:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return True
+            finally:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(fh, fcntl.LOCK_UN)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return False
+
+
+def _referenced_replay_venvs(now: float, retention_days: float) -> tuple[set[str], set[str]]:
+    """Return `(protected_repo_slugs, protected_venv_ids)` referenced by trials or stored evidence."""
+    protected_repos: set[str] = set()
+    protected_venv_ids: set[str] = set()
+
+    for kind in FILES:
+        cands_path = _f(kind, "cands")
+        if cands_path.exists():
+            try:
+                raw_cands = json.loads(cands_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise RuntimeError(f"cannot read {cands_path.name}: {exc}") from exc
+            if isinstance(raw_cands, list):
+                for item in raw_cands:
+                    if isinstance(item, dict) and item.get("repo"):
+                        protected_repos.add(slug(str(item["repo"])))
+
+        for what in ("controls", "arms"):
+            rows_path = _f(kind, what)
+            if not rows_path.exists():
+                continue
+            try:
+                lines = rows_path.read_text(encoding="utf-8").splitlines()
+            except OSError as exc:
+                raise RuntimeError(f"cannot read {rows_path.name}: {exc}") from exc
+            for line in lines:
+                if not line.strip():
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(row, dict) and row.get("venv"):
+                    protected_venv_ids.add(str(row["venv"]))
+
+        runs_dir = _f(kind, "runs")
+        if runs_dir.is_dir() and not runs_dir.is_symlink():
+            try:
+                run_entries = list(runs_dir.iterdir())
+            except OSError as exc:
+                raise RuntimeError(f"cannot scan {runs_dir.name}: {exc}") from exc
+            for run_entry in run_entries:
+                if run_entry.is_symlink() or not run_entry.is_dir():
+                    continue
+                repo_slug = run_entry.name.split("#", 1)[0]
+                if not repo_slug:
+                    continue
+                try:
+                    children = list(run_entry.iterdir())
+                except OSError:
+                    protected_repos.add(repo_slug)
+                    continue
+                has_unfinished_tree = any(
+                    not child.is_symlink() and child.is_dir() for child in children
+                )
+                if has_unfinished_tree:
+                    protected_repos.add(repo_slug)
+                    continue
+                run_mtime = _replay_tree_max_mtime(run_entry)
+                if run_mtime is None or (now - run_mtime) / 86400.0 < retention_days:
+                    protected_repos.add(repo_slug)
+
+    for legacy_name in ("results.jsonl", "infra-failures.jsonl"):
+        legacy_path = _p(legacy_name)
+        if not legacy_path.exists():
+            continue
+        try:
+            lines = legacy_path.read_text(encoding="utf-8").splitlines()
+        except OSError as exc:
+            raise RuntimeError(f"cannot read {legacy_name}: {exc}") from exc
+        for line in lines:
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict) and row.get("venv"):
+                protected_venv_ids.add(str(row["venv"]))
+
+    return protected_repos, protected_venv_ids
+
+
+def prune_replay_trial(
+    *,
+    retention_days: float | None = REPLAY_TRIAL_RETENTION_DAYS_DEFAULT,
+    now: float | None = None,
+    dry_run: bool = False,
+) -> dict:
+    """Delete unreferenced, finished trial virtual environments older than `retention_days`.
+
+    Only removes virtual environments (venvs) that are older than the retention period,
+    not locked, not referenced by current/active trials or stored evidence, and not
+    symlinks outside `VENVS`. Calls `unseal()` before removal.
+
+    The report carries: `bytes_found` (total size of venvs), `bytes_removable` (size of expired venvs),
+    `bytes_removed`, `venvs_removed`, `venvs_protected`, and `dry_run` status."""
+    now = time.time() if now is None else now
+    report: dict = {
+        "dir": str(DATA),
+        "retention_days": retention_days,
+        "bytes_found": 0,
+        "bytes_removable": 0,
+        "bytes_removed": 0,
+        "venvs_found": 0,
+        "venvs_protected": 0,
+        "venvs_removable": 0,
+        "venvs_removed": 0,
+        "failed": 0,
+        "blind": None,
+        "dry_run": dry_run,
+        "failures": [],
+    }
+
+    if not DATA.is_dir():
+        return report
+
+    if retention_days is None:
+        report["blind"] = f"retention switched off ({REPLAY_TRIAL_RETENTION_ENV})"
+        return report
+
+    if not VENVS.is_dir() or VENVS.is_symlink():
+        return report
+
+    try:
+        venvs_root = VENVS.resolve()
+        venv_entries = sorted(VENVS.iterdir())
+    except OSError as exc:
+        report["blind"] = f"venvs scan unavailable, nothing removed: {exc}"
+        return report
+
+    try:
+        protected_repos, protected_venv_ids = _referenced_replay_venvs(now, retention_days)
+    except RuntimeError as exc:
+        report["blind"] = f"trial/evidence check unavailable, nothing removed: {exc}"
+        return report
+
+    # Scan virtual environments
+    for venv_dir in venv_entries:
+        if (
+            venv_dir.name.startswith(".")
+            or not _is_safe_replay_path(venv_dir, venvs_root)
+            or not venv_dir.is_dir()
+        ):
+            continue
+
+        # Check if this is a venv (has python executable or similar, incl. symlinked python)
+        is_venv = os.path.lexists(venv_dir / "bin" / "python") or os.path.lexists(
+            venv_dir / "Scripts" / "python.exe"
+        )
+        if not is_venv:
+            continue
+
+        # Calculate size safely (ignoring symlinks and OSErrors)
+        venv_size = _replay_tree_size(venv_dir)
+
+        report["venvs_found"] += 1
+        report["bytes_found"] += venv_size
+
+        # Protect locked venvs, current/active trials, and stored evidence
+        vid = venv_id(venv_dir)
+        if (
+            _venv_lock_held(venv_dir)
+            or venv_dir.name in protected_repos
+            or (vid is not None and vid in protected_venv_ids)
+        ):
+            report["venvs_protected"] += 1
+            continue
+
+        # Get age from recursive max mtime
+        max_mtime = _replay_tree_max_mtime(venv_dir)
+        if max_mtime is None:
+            continue
+        age_days = (now - max_mtime) / 86400.0
+        if age_days < retention_days:
+            continue
+
+        # This venv is old enough and unreferenced; eligible to remove
+        report["venvs_removable"] += 1
+        report["bytes_removable"] += venv_size
+
+        if dry_run:
+            continue
+
+        # Unseal read-only lib/ and bin/ before removing the venv
+        errors: list[str] = []
+        try:
+            unseal(venv_dir)
+            shutil.rmtree(venv_dir, onexc=lambda _fn, p, exc: errors.append(f"{p}: {exc}"))
+        except Exception as exc:
+            errors.append(str(exc))
+
+        if os.path.lexists(venv_dir):
+            report["failed"] += 1
+            report["failures"].append(f"{venv_dir.name}: {'; '.join(errors[:2])}")
+        else:
+            report["venvs_removed"] += 1
+            report["bytes_removed"] += venv_size
+
+    return report
+
+
+def format_replay_trial_retention(report: dict) -> str:
+    """One line summary of replay-trial retention."""
+    if report.get("blind"):
+        return f"replay-trial retention: NOT MEASURED: {report['blind']}"
+
+    head = (
+        f"replay-trial retention ({report['retention_days']}d): "
+        f"{report['venvs_found']} venvs, {report['bytes_found'] / (1024**3):.2f} GB found, "
+        f"{report['venvs_removable']} venvs ({report['bytes_removable'] / (1024**3):.2f} GB) removable, "
+        f"{report['venvs_removed']} venvs ({report['bytes_removed'] / (1024**3):.2f} GB) removed"
+    )
+
+    if report.get("dry_run"):
+        return f"{head}; dry run"
+    if report["failed"]:
+        return f"{head}; {report['failed']} failures"
+    return head
 
 
 class TransportError(RuntimeError):
@@ -307,12 +642,13 @@ def scorer_error(nodes: dict) -> bool:
     return any(str((n or {}).get("rc")) == "3" for n in nodes.values())
 
 
-def counts(r: dict) -> bool:
-    """An arm run is evidence when the agent changed something and the scorer itself worked."""
+def counts(r: dict, *, count_no_change: bool = False) -> bool:
+    """An arm run is evidence when the scorer itself worked and (unless `count_no_change`) the
+    agent changed something."""
     failed = r.get("scorer_error") or scorer_error(
         r.get("nodes") or {}
     )  # rows from before the flag
-    return bool(r.get("changed")) and not failed and not r.get("infra_error")
+    return (count_no_change or bool(r.get("changed"))) and not failed and not r.get("infra_error")
 
 
 def fingerprint(c: dict, *, brief_inputs: bool = False) -> str:
@@ -531,16 +867,23 @@ def compare(
     base: tuple[str, ...],
     cand: tuple[str, ...],
     valid_keys: set[str] | None = None,
+    *,
+    count_no_change: bool = False,
 ) -> dict:
-    """Pairs of (issue, agent) holding both arms with a change in each. With `valid_keys`, only issues
-    whose current control is usable count: a pair on an issue whose control is stale is not evidence.
+    """Pairs of (issue, agent) holding both arms with a change in each (or any scored run when
+    `count_no_change` is true). With `valid_keys`, only issues whose current control is usable
+    count: a pair on an issue whose control is stale is not evidence.
     """
+
+    def _rank(r: dict) -> tuple[bool, bool]:
+        return (counts(r), counts(r, count_no_change=count_no_change))
+
     by: dict[tuple[str, str], dict[str, dict]] = {}
     for r in rows:
         if valid_keys is not None and r["key"] not in valid_keys:
-            continue  # a retried arm: its run that changed something is the one that counts
+            continue  # a retried arm: prefer a changed run over a no-change run over infra/scorer failure
         slot = by.setdefault((r["key"], r["agent"]), {})
-        if r["arm"] not in slot or (counts(r) and not counts(slot[r["arm"]])):
+        if r["arm"] not in slot or _rank(r) > _rank(slot[r["arm"]]):
             slot[r["arm"]] = r
     b, c = arm_name(base), arm_name(cand)
     out: dict[str, Any] = {
@@ -556,7 +899,10 @@ def compare(
         if b not in arms or c not in arms:
             continue
         rb, rc = arms[b], arms[c]
-        if not (counts(rb) and counts(rc)):
+        if not (
+            counts(rb, count_no_change=count_no_change)
+            and counts(rc, count_no_change=count_no_change)
+        ):
             out["infra"] += 1
             continue
         a = out["agents"].setdefault(agent, [0, 0, 0])
@@ -2545,13 +2891,18 @@ def stall_report(
     source = {f"{c['repo']}#{c['issue']}": c.get("source") or "?" for c in cands}
     lines = []
     # Each verdict twice: all pairs, and the pairs whose both runs had live GitHub blocked (net_block).
+    # Stall verdicts count scored runs that changed nothing (`count_no_change=True`), since the advice
+    # under test can tell an agent not to edit; the changed-only figure is printed beside each verdict.
     # A candidate in CONTAMINATED takes its verdict from the net-blocked pairs only; its all-pairs line is
-    # printed beside it, labelled, and never grades it. Holm runs over the four verdict sources.
+    # printed beside it, labelled, and never grades it. Holm runs over the verdict sources.
     blocked = [r for r in rows if r.get("net_block")]
     views = {}
+    changed_views = {}
     for label, use in (("all pairs", rows), ("net-blocked pairs only", blocked)):
-        res_ = {arm_name(a): compare(use, base, a, valid_keys) for a in rest}
+        res_ = {arm_name(a): compare(use, base, a, valid_keys, count_no_change=True) for a in rest}
         views[label] = (res_, holm({k: v["p"] for k, v in res_.items()}))
+        ch_ = {arm_name(a): compare(use, base, a, valid_keys) for a in rest}
+        changed_views[label] = (ch_, holm({k: v["p"] for k, v in ch_.items()}))
     contaminated = CONTAMINATED if contaminated is None else contaminated
     redirected = REDIRECTED if redirected is None else redirected
     chosen = {
@@ -2560,6 +2911,8 @@ def stall_report(
     }
     graded = {n: views[chosen[n]][0][n] for n in chosen}
     graded_adj = holm({n: r["p"] for n, r in graded.items()})
+    changed_graded = {n: changed_views[chosen[n]][0][n] for n in chosen}
+    changed_adj = holm({n: r["p"] for n, r in changed_graded.items()})
     for name, src in chosen.items():
         if name in redirected:
             lines.append(f"closer:stall replay {name}: REDIRECTED ({redirected[name]})")
@@ -2577,8 +2930,11 @@ def stall_report(
         )
         res_, adj_ = views[other]
         lines.append(f"  {other} ({tag}): {verdict(res_[name], adj_[name])}")
-    results = {arm_name(a): compare(rows, base, a, valid_keys) for a in rest}
-    for name, res in results.items():
+        lines.append(
+            f"  changed pairs only (beside, not graded): "
+            f"{verdict(changed_graded[name], changed_adj[name])}"
+        )
+    for name in chosen:
         lines.append(f"closer:stall replay {name} by source (all pairs):")
         # The bar is judged on the pooled pairs; each source's tally is printed under it, and the S2
         # situations are named for what they are: constructed from a stored failed attempt, not a
@@ -2587,7 +2943,7 @@ def stall_report(
             keys = {k for k, v in source.items() if v == src}
             if valid_keys is not None:
                 keys &= valid_keys
-            part = compare(rows, base, tuple(name.split("+")), keys)
+            part = compare(rows, base, tuple(name.split("+")), keys, count_no_change=True)
             lines.append(
                 f"  {label}: pairs {part['pairs']}; passed {part['cand_passed']} against "
                 f"{part['base_passed']}; better {part['better']}, worse {part['worse']}"
@@ -3292,7 +3648,17 @@ def main(argv: list[str] | None = None) -> int:
                 action="store_true",
                 help="run only the baseline arm (measures the base rate preflight needs)",
             )
+    # Retention command
+    pr = sub.add_parser("prune", help="prune old virtual environments from replay-trial")
+    pr.add_argument("--dry-run", action="store_true")
+    pr.add_argument("--json", action="store_true", help="print the report as JSON")
     a = ap.parse_args(argv)
+    if a.cmd == "prune":
+        report = prune_replay_trial(retention_days=replay_trial_retention_days(), dry_run=a.dry_run)
+        print(json.dumps(report, indent=2) if a.json else format_replay_trial_retention(report))
+        if a.json:
+            print(format_replay_trial_retention(report), file=sys.stderr)
+        return 1 if report["failed"] else 0
     if a.cmd == "select-stalls":
         why: dict[str, int] = {}
         closer = select_closer_stalls(Path(a.rounds), a.since, why)
@@ -3587,8 +3953,23 @@ def selftest() -> int:
         and "not graded): SHORT (1 of" in cout[1]
         and cout[2].startswith(
             "  all pairs (contaminated: candidate arm read the live PR): SHORT (2 of"
-        ),
-        "redirect-plan is REDIRECTED; both views printed under it, neither graded",
+        )
+        and cout[3].startswith("  changed pairs only (beside, not graded): SHORT (1 of"),
+        "redirect-plan is REDIRECTED; both views and changed-only printed under it, none graded",
+    )
+    nc_rows = [
+        r("o/r#1", [], False),
+        r("o/r#1", ["stall-watcher"], True),
+        r("o/r#2", [], True),
+        r("o/r#2", ["stall-watcher"], False, changed=False),
+        r("o/r#3", [], True),
+        r("o/r#3", ["stall-watcher"], False, changed=False, infra_error="boom"),
+    ]
+    nc_out = stall_report(nc_rows, [], ["stall-watcher"])
+    ok(
+        nc_out[0].startswith("closer:stall replay stall-watcher [all pairs]: SHORT (2 of 30")
+        and nc_out[2].startswith("  changed pairs only (beside, not graded): SHORT (1 of 30"),
+        "stall_report counts scored no-change runs in its verdict and prints changed pairs only beside it",
     )
     # The PR as it stood at the stall: body and comments as they read then, nothing after.
     fz_c = {
@@ -3889,7 +4270,8 @@ def selftest() -> int:
             "constructed situations" in ln and "pairs 1; passed 1 against 1" in ln for ln in out
         )
         and out[0].startswith("closer:stall replay x [all pairs]: SHORT (2 of 30 pairs)")
-        and out[1].startswith("  net-blocked pairs only (beside, not graded): SHORT (0 of 30"),
+        and out[1].startswith("  net-blocked pairs only (beside, not graded): SHORT (0 of 30")
+        and out[2].startswith("  changed pairs only (beside, not graded): SHORT (2 of 30"),
         "the verdict is pooled; each source's tally is printed under it, S2 named as constructed",
     )
     ok(

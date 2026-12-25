@@ -15,6 +15,7 @@ import hashlib
 import json
 import logging
 import marshal
+import math
 import os
 import re
 import shlex
@@ -25,6 +26,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -349,25 +351,28 @@ KNOWN_GATES: dict[str, dict[str, Any]] = {
         # view the moment a twin existed).
         "findability_category": "exercise_bound",
         "findability_rationale": (
-            "quarantine-only by policy: trial transport goes through model_profile_trial_bridge and "
-            "the pinned read-only Workflows runner; offering it at an agent surface would invite the "
-            "un-quarantined dispatch the policy forbids. "
+            "read by the weekly review from the fleet's own runs (model_change_review), so no agent "
+            "selects it; its lab-trial transport (model_profile_trial_bridge) stays quarantine-only. "
         ),
         "status": "shadow",
-        "entrypoint": "model_profile_trial.py",
-        "matcher": {"kind": "supervised_trial", "name": "sol-terra-luna"},
-        "trigger_cadence": "explicit read-only instrumentation trial",
+        # The lab task was replaced by a comparison on live work (owner decision 2026-12-23): 0 real
+        # trials in 120 days, against hundreds of rated runs a month on every new main model.
+        "entrypoint": "model_change_review.py",
+        "matcher": {"kind": "observed_change", "name": "agent-main-model"},
+        "trigger_cadence": "weekly, before the switch review; read when a main-model change has enough runs",
         "flags_defaults": {
             "assignment": "instrumentation",
             "learning_enabled": False,
             "promotion_allowed": False,
         },
-        "output_artifact": "model-profile-trial state with source-integrity proof",
-        "downstream_consumer": "periodic_report.py:build_report; observability_dashboard.py:build_dashboard",
-        "learning_sink": "none; instrumentation attempts are excluded from profile learning",
-        "gate_reason": "identity plumbing trial remains shadow-only and non-promoting",
-        "gate_evidence": "one frozen packet, one shared-pool snapshot, and source manifests",
-        "evidence_threshold": "productive accepted work with causal profile and durability joins",
+        "output_artifact": "model-change-review.json",
+        "downstream_consumer": "switch_review.py:main_model_lines; "
+        "instrument_findings.py:model_change_findings",
+        "learning_sink": "none; it informs the choice of a main model and switches nothing",
+        "gate_reason": "advice only: a clear drop is one issue, and the choice is the owner's",
+        "gate_evidence": "rated implement runs before and after each main-model change",
+        "evidence_threshold": "each of the next 3 main-model changes gets a verdict and at least one "
+        "is cited in a model decision by 2027-06-30, else it retires",
     },
     "completion-event-lineage": {
         # Findability, declared ON THE GATE ENTRY. A twin entry in the declarations
@@ -1854,6 +1859,26 @@ def utc_date(ts: int) -> str:
     return time.strftime("%Y-%m-%d", time.gmtime(int(ts)))
 
 
+# A test the owner gave a stop date of its own (2026-12-23). Every hold used to end GATED_TTL_DAYS after
+# its renewal, so a test decided to run to 2027-06-30 would have been retired by its row's timeout in
+# March, unread. A condition may now name its `stop`, and the hold runs exactly to the end of that day.
+# Bounded, so a hold can never become an open-ended one.
+MAX_HOLD_DAYS = 220
+
+
+def condition_stop(condition: Mapping[str, Any] | None) -> int | None:
+    """The end of the UTC day a condition names as its `stop`, or None when it names none."""
+    if not condition or not condition.get("stop"):
+        return None
+    try:
+        day = datetime.strptime(str(condition["stop"]), "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    except ValueError as exc:
+        raise ValueError(
+            f"a condition's stop is a YYYY-MM-DD date, got {condition['stop']!r}"
+        ) from exc
+    return int(day.timestamp()) + 86400
+
+
 def _is_expiry_timeout(event: dict[str, Any]) -> bool:
     if event.get("to") != "retired":
         return False
@@ -1917,8 +1942,10 @@ def renewal_blocker(
     now: int,
     acting: int | None = None,
     evidence_refs: list[str] | None = None,
+    stop: int | None = None,
 ) -> str | None:
-    """Why `renew` would refuse this row, or None when it would renew it.
+    """Why `renew` would refuse this row, or None when it would renew it. `stop` is the hold's own stop
+    date (`condition_stop`): with one, a row that carries no expiry can be given that one.
 
     `acting` is the value-chain monitor's `acted_on` for this row over its rolling window (None
     when unmeasured, which never blocks). ACTING IS THE RENEWAL CURRENCY (owner decision
@@ -1928,7 +1955,12 @@ def renewal_blocker(
     the rolling window, 16 of 21 expiries on 2027-01-02, and no renewal had ever consulted acting.
     """
     expiry = cap.get("expiry")
-    if expiry is None:
+    if stop is not None and not now < stop <= now + MAX_HOLD_DAYS * 86400:
+        return (
+            f"its stop {utc_date(stop - 1)} is not within the next {MAX_HOLD_DAYS} days, the longest "
+            "a hold may run"
+        )
+    if expiry is None and stop is None:
         return "it carries no expiry, so no timeout will retire it and there is nothing to renew"
     owner = artifact_lifecycle(cap)
     if owner:
@@ -1947,7 +1979,7 @@ def renewal_blocker(
             "it was retired by a decision, not by its expiry. A renewal undoes a timeout and never "
             "a decision; `transition` is the way back from one"
         )
-    if int(expiry) >= now + GATED_TTL_DAYS * 86400:
+    if stop is None and expiry is not None and int(expiry) >= now + GATED_TTL_DAYS * 86400:
         return (
             f"it already runs to {utc_date(int(expiry))}, at or past a fresh "
             f"{GATED_TTL_DAYS}-day window, so a renewal would not extend it"
@@ -2071,6 +2103,8 @@ def validate_condition(condition: Any, *, require_probe: bool = True) -> dict[st
         "on_fail": on_fail,
         "params": dict(params),
     }
+    if condition_stop(condition) is not None:
+        out["stop"] = str(condition["stop"])
     if condition.get("depends_on"):
         out["depends_on"] = str(condition["depends_on"])
     return out
@@ -2161,8 +2195,9 @@ def _renew_in_place(
     condition: dict[str, Any] | None,
 ) -> dict[str, Any]:
     """The renewal itself, on a row already read under the ledger lock. Caller validates and writes."""
-    previous_expiry = int(cap["expiry"])
-    expiry = ts + GATED_TTL_DAYS * 86400
+    previous_expiry = None if cap.get("expiry") is None else int(cap["expiry"])
+    stop = condition_stop(condition)
+    expiry = ts + GATED_TTL_DAYS * 86400 if stop is None else stop
     event: dict[str, Any] = {
         "timestamp": ts,
         "type": RENEWAL_EVENT,
@@ -2170,7 +2205,7 @@ def _renew_in_place(
         "evidence_refs": refs,
         "previous_expiry": previous_expiry,
         "expiry": expiry,
-        "ttl_days": GATED_TTL_DAYS,
+        "ttl_days": GATED_TTL_DAYS if stop is None else math.ceil((stop - ts) / 86400),
         # The row's own activity when the hold was decided, so the record shows what it rested
         # on without anyone having to reconstruct it from the history later.
         "observed": {
@@ -2187,7 +2222,7 @@ def _renew_in_place(
         event["stop_rule"] = expiry
     # An activation deadline seeded WITH the expiry moves with it; one set on its own is a
     # separate commitment, and a renewal is not a decision about that.
-    if cap.get("activation_deadline") == cap["expiry"]:
+    if previous_expiry is not None and cap.get("activation_deadline") == previous_expiry:
         event["previous_activation_deadline"] = cap["activation_deadline"]
         cap["activation_deadline"] = expiry
     cap["expiry"] = expiry
@@ -2234,7 +2269,8 @@ def renew(
     condition: Mapping[str, Any] | None = None,
     from_outcomes: bool = False,
 ) -> dict[str, Any]:
-    """Hold a row past its expiry for one more GATED_TTL_DAYS, as a recorded, evidenced decision.
+    """Hold a row past its expiry for one more GATED_TTL_DAYS (or to the `stop` its condition names), as
+    a recorded, evidenced decision.
 
     `condition` is the completion condition the hold waits for (`validate_condition`); the CLI
     requires one, so a hand renewal always names the criterion that ends it and the new expiry is
@@ -2274,7 +2310,9 @@ def renew(
 
             if pending_condition(cap) is not None or migration_due(capability_id, cap) is not None:
                 raise ValueError(f"{capability_id}: deferred to unresolved renewal condition")
-        blocker = renewal_blocker(cap, now=ts, acting=acting, evidence_refs=refs)
+        blocker = renewal_blocker(
+            cap, now=ts, acting=acting, evidence_refs=refs, stop=condition_stop(stored)
+        )
         if blocker:
             raise ValueError(f"cannot renew {capability_id}: {blocker}")
         done = _renew_in_place(
@@ -3146,10 +3184,20 @@ KNOWN_DECLARATIONS: dict[str, dict[str, Any]] = {
         "downstream_consumer": "epic_lane.py:build_dispatch_prompts hands validated DAG tasks to workers",
     },
     "feature-scan": {
-        # Owner decision 2026-12-10 ("feed the dup check"): --apply stays held, so apply_scan never
-        # runs; the acting consumer is the admission preflight's dedup step, which reads the scan.
+        # Owner decision 2026-12-23: checks each new module on the pull request that adds it, in place of
+        # the tick's daily list (0 of its findings were ever acted on). Retire it if none of the next 15
+        # new modules changes course because of it (value_chain_monitor.new_module_chain prints both).
+        "entrypoint": "feature_scan.py:check_new_modules",
+        "matcher": {"kind": "ci_workflow", "name": "new-module-check"},
+        "trigger_cadence": "every pull request that touches src/*.py (new-module-check.yml)",
+        "output_artifact": "check annotations on the pull request",
+        "kill_switch": "disable the New module check workflow in the repository's Actions page",
+        "rollback": "delete .github/workflows/new-module-check.yml; it writes nothing",
+        # The admission preflight's dedup step also reads the scan (owner decision 2026-12-10); --apply
+        # stays held.
         "downstream_consumer": (
-            "capability_admission.py:existing_structures names the scan's matching unlogged "
+            "value_chain_monitor.py:new_module_chain reads each failure back and counts the modules "
+            "that changed course; capability_admission.py:existing_structures names matching unlogged "
             "structures to the builder in every --preflight (read-only; feature_scan.py:apply_scan "
             "writes the registry only on --apply, held since 2026-08-21)"
         ),
@@ -3400,6 +3448,46 @@ DECLARED_RETIREMENTS = {
         ),
         "evidence_ref": "owner-decision:2026-12-23:evidence-acquisition",
     },
+    # Owner decision 2026-12-23 (AskUserQuestion). ONLY the ordering of offers is retired: the scores,
+    # their reports, `trigger`/`useful`/`decline` and the binding detection keep running and are no
+    # longer credited here. Restore: delete the entry (`capability_propensity.ordering_retired` reads
+    # it), then an evidenced transition. Worth restoring when some step must pick only SOME offers.
+    "capability-propensity": {
+        "reason": (
+            "Owner decision 2026-12-23: the order it sets has no reader. Of 139 consults that "
+            "recorded an order since 2026-12-21, 137 were lane hooks or the tick, which evaluate "
+            "every offer; it moved the first entry in 30 of 137, 3 of those were then triggered "
+            "(as they would have been at any rank) and 0 reached an outcome."
+        ),
+        "evidence_ref": "owner-decision:2026-12-23:capability-propensity",
+    },
+    # Owner decision 2026-12-23 (AskUserQuestion). epic_lane.py and lane_hooks.epic_block stay.
+    # Restore: delete the entry, bind it again at `opener:start` (capability_advisor.SURFACE_BINDINGS),
+    # then an evidenced transition. Its per-case bar (lane_hooks.PER_CASE_BAR) is read only when bound.
+    "epic-decomposition": {
+        "reason": (
+            "Owner decision 2026-12-23: 24 epic-sized issues in 90 days, 17 of them coverage "
+            "rounds, and 1 since its hook went live on 2026-12-06. They land without it: all 24 "
+            "closed, 20 through a merged PR, and all 13 with a closer verdict were met, against "
+            "670 of 874 other issues. Its one plan was followed and its PR closed unmerged."
+        ),
+        "evidence_ref": "owner-decision:2026-12-23:epic-decomposition",
+    },
+    # Owner decision 2026-12-25 (AskUserQuestion). Only the planner is retired: experiment_producer keeps
+    # using research_scheduler's capacity and starved-cell helpers. Restore: delete the entry
+    # (`tick.research_planner_retired` reads it), bind it again at `tick:experiments`, then an
+    # evidenced transition. Bring it back to the owner if mechanical/muse or review/muse is still
+    # below PRIOR_STRENGTH observations on 2027-01-31.
+    "research-scheduler": {
+        "reason": (
+            "Owner decision 2026-12-25: experiment_producer replaced it on 2026-10-18 and launched "
+            "all 43 experiments of the last 60 days, which this row was credited with. It planned "
+            "only while the producer was switched off. Of the 4 routed cells short of evidence, "
+            "ordinary work took mechanical/muse to 7 of 8 and review/muse to 6 of 8, and the "
+            "producer already seats a starved agent first."
+        ),
+        "evidence_ref": "owner-decision:2026-12-25:research-scheduler",
+    },
 }
 
 
@@ -3647,6 +3735,35 @@ def _seed_declared_rows(capabilities: dict[str, dict[str, Any]], now: int) -> li
     return seeded
 
 
+def declaration_write_refusal(path: Path) -> str | None:
+    """Why this tree may not write its declarations into `path`, or None when it may.
+
+    ONLY THE DEPLOYED COPY DECLARES INTO THE MACHINE'S LIVE LEDGER. Any writing load from any
+    checkout used to: on 2026-12-24 a `--selftest` run in an unmerged branch retired two rows in
+    production 13 hours before the code that retires them was merged, and on 2026-12-20 a writer
+    running older code rewrote a retired row's status, which stopped twelve hourly ticks. A checkout
+    still SEES its own declarations (`load` returns them reconciled); it does not store them.
+
+    Nothing waits on this: the deployed copy's next writing load, which every active tick makes
+    first, stores whatever was merged. A private ledger (tests, verify.py, a scratch mirror) is
+    never refused, nor is a machine with no deployed copy. `register`, `transition` and `renew` are
+    deliberate acts on one named row and are not affected.
+    """
+    codex = Path.home() / ".codex"
+    if os.path.realpath(path) != os.path.realpath(codex / "orchestrator" / "capabilities.json"):
+        return None
+    if not (codex / "orchestrator-mirror").exists():
+        return None
+    import env_prereq  # lazy: it imports this module
+
+    if env_prereq.exec_mirror_shape() is not None:
+        return None
+    return (
+        "only the deployed copy writes declarations into the live ledger; "
+        f"{paths.MODULE_DIR} is a checkout"
+    )
+
+
 def load(path: Path = REG, *, create: bool = True) -> dict[str, dict[str, Any]]:
     if not create:
         # RAW rows, exactly as they sit on disk: declaration-owned fields (matcher, status,
@@ -3710,6 +3827,12 @@ def load(path: Path = REG, *, create: bool = True) -> dict[str, dict[str, Any]]:
                         "preflight_runs": _preflight_runs_for(name),
                     }
                 )
+            if declaration_write_refusal(path):
+                # The first ledger is all declarations, so a checkout leaves creating it to the
+                # deployed copy and works on this view.
+                _seed_declared_rows(capabilities, now)
+                _reconcile_known_declarations(capabilities, now)
+                return capabilities
             _write_ledger_unlocked(path, capabilities)
         ledger = _parse_ledger_cached(path, path.read_bytes())
         capabilities = ledger["capabilities"]
@@ -3719,6 +3842,13 @@ def load(path: Path = REG, *, create: bool = True) -> dict[str, dict[str, Any]]:
         # accumulated lifecycle state or evidence on existing records.
         declarations_added = bool(_seed_declared_rows(capabilities, now))
         declarations_reconciled = _reconcile_known_declarations(capabilities, now)
+        if (declarations_added or declarations_reconciled) and declaration_write_refusal(path):
+            # The caller gets this tree's view; the file gets only the rows' own expiries.
+            stored = _parse_ledger_cached(path, path.read_bytes())["capabilities"]
+            if _expire_in_place(stored, now):
+                _write_ledger_unlocked(path, stored)
+            _expire_in_place(capabilities, now)
+            return json.loads(json.dumps(capabilities))
         if _expire_in_place(capabilities, now) or declarations_added or declarations_reconciled:
             _write_ledger_unlocked(path, capabilities)
         return json.loads(json.dumps(capabilities))
@@ -3771,18 +3901,22 @@ def seed_declared(path: Path = REG) -> dict[str, Any]:
     still absent afterwards, which only a declaration outside SEEDABLE_STATES can leave.
     """
     before = set(missing_declared_rows(load(path, create=False)))
-    missing = missing_declared_rows(load(path, create=True))
+    load(path, create=True)
+    missing = missing_declared_rows(load(path, create=False))
     return {
         "path": str(path),
         "declared": len(declared_row_ids()),
         "seeded": sorted(before - set(missing)),
         "missing": missing,
+        "refused": declaration_write_refusal(path) if missing else None,
     }
 
 
 def format_seed_report(report: dict[str, Any]) -> str:
     """One line for `seed_declared`: what was absent, what is registered now, what is not. Pure."""
     total, path = report["declared"], report["path"]
+    if report.get("refused"):
+        return f"declared rows: NOT SEEDED {', '.join(report['missing'])} in {path}: {report['refused']}"
     if report["missing"]:
         return (
             f"declared rows: NOT SEEDED {', '.join(report['missing'])} in {path}: a declared "
@@ -5196,8 +5330,12 @@ def _consumer_action_counts(*, now: int, path: Path, conn=None) -> dict[str, int
             if not db_name:
                 return {}
             db = Path(db_name)
-        inputs = value_chain_monitor._brain(
-            Path(db), now - value_chain_monitor.WINDOW_DAYS * 86400, now
+        since = now - value_chain_monitor.WINDOW_DAYS * 86400
+        inputs = value_chain_monitor._brain(Path(db), since, now)
+        # Outside `BRAIN_READERS` (it scans the Antigravity stores), so loaded here once: without
+        # it the isolation row's acted_on falls back to generic edges and disagrees with its row.
+        inputs.setdefault("populations", {})[value_chain_monitor.AGY_CAPABILITY] = (
+            value_chain_monitor._agy_population_from_db(Path(db), since, now)
         )
         report = value_chain_monitor.report(now=now, path=path, inputs=inputs)
         return {r["capability"]: r["acted_on"] for r in report["rows"]}
@@ -6640,10 +6778,7 @@ def _selftest_maturity() -> None:
     )
 
 
-def main(argv: list[str]) -> int:
-    if "--selftest" in argv:
-        _selftest()
-        return 0
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--json", action="store_true")
     sub = parser.add_subparsers(dest="command")
@@ -6685,6 +6820,14 @@ def main(argv: list[str]) -> int:
     event.add_argument("--name", required=True)
     event.add_argument("--type", required=True, choices=tuple(EVENT_FIELDS))
     event.add_argument("--ref")
+    return parser
+
+
+def main(argv: list[str]) -> int:
+    if "--selftest" in argv:
+        _selftest()
+        return 0
+    parser = build_parser()
     args = parser.parse_args(argv)
     if args.command == "validate":
         result = validate_ledger()

@@ -52,6 +52,12 @@ says so in one line). It matches module NAMES only, so a symbol inside an unrela
 tool outside this tree, is still §0's grep to find. Each CLI run is recorded, and
 `python3 src/capability_admission.py --scan-hits` prints how many runs found something.
 
+**A new module says how it differs (2026-12-23).** A pull request that adds a file under `src/` needs one line
+in that module's docstring, `Nearest: <module>.py - <how this one differs>`, naming at least one of its five
+closest modules by description. `python3 src/feature_scan.py --nearest src/<new>.py` lists them before you push;
+without the line the "New module check" fails and lists them for you. Extending one of them is the better answer
+when it already does the job.
+
 `preflight` answers the six declarable requirements immediately — including findability, which is the
 one most worth learning before the code exists — and returns the other three (caller, heartbeat,
 fixture) as explicit **obligations** rather than silently skipping them, because silently skipping is
