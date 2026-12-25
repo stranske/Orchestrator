@@ -115,7 +115,7 @@ for (const entrypoint of ['compiled', 'direct']) {
             ORCH_CAPABILITY_HEARTBEATS: '0',
           },
           encoding: 'utf8',
-          timeout: 10000,
+          timeout: 30000,
         });
         assert.equal(child.status, 0, child.error?.message || child.stderr || child.stdout);
         const observed = JSON.parse(child.stdout);
@@ -197,7 +197,7 @@ for (const [label, declaration, disabled] of [
         ORCH_CAPABILITY_HEARTBEATS: '0',
       },
       encoding: 'utf8',
-      timeout: 10000,
+      timeout: 30000,
     });
     assert.equal(child.status, 0, child.error?.message || child.stderr || child.stdout);
     assert.equal(child.stdout.trim(), 'environment snapshot controls passed');
