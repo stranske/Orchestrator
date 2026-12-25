@@ -5,8 +5,10 @@ Every assertion is on a COUNT or an exact string, never on truthiness: the drain
 print zeros, and only an unread input may print None.
 """
 
+import inspect
 import json
 from datetime import datetime, timezone
+from pathlib import Path
 
 import capabilities
 import capability_improvement as ci
@@ -239,6 +241,38 @@ def test_panel_artifacts_in_the_window_are_counted_and_an_absent_folder_is_zero(
 
 
 # --- demand since the mechanism went live ---------------------------------------------------------
+
+
+def test_every_situation_chain_capability_is_counted_from_its_own_record():
+    """Orchestrator#2099: rows with situation_chain must not fall through to Brain edge counts."""
+    module = Path(monitor.__file__).read_text()
+    acted_on = module[
+        module.index("def acted_on_index") : module.index("def acted_on_window_index")
+    ]
+    fallback = "outcome_counts(cid, own_edges_of(edges, cid))"
+    before_fallback = acted_on.split(fallback, 1)[0]
+    assert "STALL_HOOK_CAPABILITIES" in before_fallback
+    assert "LANE_ARM_CAPABILITIES" in before_fallback
+    assert monitor.ACTED_ON_SITUATION_CHAIN_CAPABILITIES >= frozenset(
+        monitor.STALL_HOOK_CAPABILITIES
+    ) | frozenset(monitor.LANE_ARM_CAPABILITIES)
+    own_record_markers = (
+        "ROUTE_WEIGHTS_EXPORT_CAPABILITY",
+        "COMPARATIVE_TILT_CAPABILITY",
+        "REVIEW_OUTCOMES_CAPABILITY",
+        "COVERAGE_AUTOPILOT_CAPABILITY",
+        "CORPUS_REVIEW_CAPABILITY",
+        "RESEARCH_USAGE_GUARD_CAPABILITY",
+        "AGY_CAPABILITY",
+        "DELIBERATE_BREAK_CAPABILITY",
+        "ROW_ACTS",
+        "CONSUMER_ACT_SCOPES",
+    )
+    for marker in own_record_markers:
+        assert marker in before_fallback, marker
+    body = inspect.getsource(monitor.acted_on_index)
+    assert "_closer_hook_populations" in body
+    assert "_lane_arm_populations" in body
 
 
 def test_stalls_before_the_first_stall_hook_print_beside_demand(tmp_path):
