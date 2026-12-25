@@ -622,3 +622,196 @@ def test_v1_brain_migrates_cleanly_to_current_schema(tmp_path, monkeypatch):
     assert "still_open" in oqe_cols
     assert "owner_question_checks" in tables
     assert ver == feedback.BRAIN_SCHEMA_VERSION
+
+
+def test_third_model_prior_error_does_not_block_two_healthy_models_from_settling(brain):
+    """A transient error from a third model earlier in the 24h window must not block two distinct
+    healthy models from settling a question (or confirming it open), while any non-error
+    disagreement still blocks settlement."""
+    _insert_question(
+        brain,
+        "q-fallback-settle",
+        "Retire unused webhook bridge?",
+        target="stranske/Orchestrator#801",
+    )
+    _insert_question(
+        brain,
+        "q-real-disagree",
+        "Keep strict retry backoff?",
+        target="stranske/Orchestrator#802",
+    )
+    _insert_question(
+        brain,
+        "q-fallback-open",
+        "Keep verbose audit logging enabled?",
+        target="stranske/Orchestrator#803",
+    )
+    # Earlier pass: gemini timed out on all three.
+    for qid in ("q-fallback-settle", "q-real-disagree", "q-fallback-open"):
+        feedback.record_owner_question_check(
+            qid, "gemini", "error", "timeout", checked_ts=NOW - 3600, evaluate=False
+        )
+    # Later pass rotates to codex + claude.
+    feedback.record_owner_question_check(
+        "q-fallback-settle", "codex", "settled", "PR #8010 merged", checked_ts=NOW, evaluate=False
+    )
+    res_settle = feedback.record_owner_question_check(
+        "q-fallback-settle",
+        "claude",
+        "settled",
+        "commit 1769d98a landed",
+        checked_ts=NOW,
+        evaluate=True,
+    )
+    assert res_settle["settled"] is True
+
+    # Real disagreement from a third non-error model still blocks settlement.
+    feedback.record_owner_question_check(
+        "q-real-disagree", "gemini", "open", "PR still open", checked_ts=NOW - 1800, evaluate=False
+    )
+    feedback.record_owner_question_check(
+        "q-real-disagree", "codex", "settled", "PR #8020 merged", checked_ts=NOW, evaluate=False
+    )
+    res_disagree = feedback.record_owner_question_check(
+        "q-real-disagree", "claude", "settled", "issue #802 closed", checked_ts=NOW, evaluate=True
+    )
+    assert res_disagree["settled"] is False
+
+    # Two healthy models confirming open still sets still_open=1 despite prior third-model error.
+    feedback.record_owner_question_check(
+        "q-fallback-open", "codex", "open", "still live", checked_ts=NOW, evaluate=False
+    )
+    feedback.record_owner_question_check(
+        "q-fallback-open", "claude", "open", "still live", checked_ts=NOW, evaluate=True
+    )
+    feedback.record_owner_question_events(["q-fallback-open"], "surfaced", "s-open", ts=NOW)
+    with feedback._conn() as c:
+        flag = c.execute(
+            "SELECT still_open FROM owner_question_events "
+            "WHERE question_id='q-fallback-open' AND event='surfaced'"
+        ).fetchone()[0]
+    assert flag == 1
+
+
+def test_duplicate_chain_flattens_when_higher_priority_canonical_arrives(brain):
+    """When a higher-priority reachable row arrives after an earlier repeat was already linked,
+    the duplicate chain flattens so every asking scope receives the canonical answer."""
+    _insert_question(
+        brain,
+        "q-folder",
+        "Switch nightly digest to UTC?",
+        target="offload:/tmp/worktree-z",
+        repo=None,
+        expires=NOW + 2 * DAY,
+        status="informational",
+    )
+    _insert_question(
+        brain,
+        "q-repo-only",
+        "switch nightly digest to utc?",
+        target=None,
+        repo="stranske/RepoA",
+        expires=NOW + 4 * DAY,
+        status="open",
+    )
+    feedback.owner_questions_for_session(NOW)
+    # Now a higher-priority work-item-targeted row arrives for the same question text.
+    _insert_question(
+        brain,
+        "q-work-item",
+        "  SWITCH NIGHTLY DIGEST TO UTC? ",
+        target="stranske/RepoB#42",
+        repo="stranske/RepoB",
+        expires=NOW + 5 * DAY,
+        status="open",
+    )
+    view = feedback.owner_questions_for_session(NOW)
+    assert [r["question_id"] for r in view["selected"]] == ["q-work-item"]
+    assert feedback.answer_owner_question("q-work-item", "use UTC everywhere") is True
+    with feedback._conn() as c:
+        rows = dict(
+            c.execute(
+                "SELECT question_id, status || ':' || COALESCE(answer,'') FROM owner_questions"
+            ).fetchall()
+        )
+    assert rows == {
+        "q-work-item": "answered:use UTC everywhere",
+        "q-repo-only": "answered:use UTC everywhere",
+        "q-folder": "answered:use UTC everywhere",
+    }
+
+
+def test_shown_pass_rejects_below_nine_tenths_ratio_and_catches_min_still_open(brain):
+    """9/20 open (45%) must not pass, and a later still_open=0 showing must not be masked by an
+    earlier still_open=1 showing."""
+    for i in range(20):
+        qid = f"q-ratio-{i:02d}"
+        _insert_question(
+            brain,
+            qid,
+            f"Keep ratio check question number {i}?",
+            target=f"stranske/Orchestrator#{900 + i}",
+            expires=NOW + 5 * DAY,
+        )
+        feedback.record_owner_question_events([qid], "surfaced", f"s-{i}", ts=NOW + i)
+        feedback.record_owner_question_shown_open(qid, i < 9)
+    # Add a second showing of q-ratio-00 where it was no longer open.
+    feedback.record_owner_question_events(["q-ratio-00"], "surfaced", "s-late", ts=NOW + 100)
+    feedback.record_owner_question_shown_open("q-ratio-00", False, session="s-late")
+
+    info = feedback.owner_question_shown_pass(NOW)
+    assert info["shown"] == 20
+    assert info["still_open"] == 8  # q-ratio-00 downgraded by MIN(still_open)
+    assert info["not_open"] == 12
+    assert info["pass_ready"] is True
+    assert info["passed"] is False
+
+
+def test_vague_recorded_decision_and_numeric_run_id_do_not_count_as_settlement_evidence(brain):
+    """Vague prose claiming 'already decided' without a ref, negative phrasing, or a bare numeric
+    run ID must not satisfy concrete settlement evidence."""
+    assert (
+        feedback.classify_settlement_evidence(
+            "this was already decided earlier", "recorded_decision"
+        )
+        is None
+    )
+    assert (
+        feedback.classify_settlement_evidence(
+            "owner decision 2026-12-23 is still undecided", "recorded_decision"
+        )
+        is None
+    )
+    assert feedback.classify_settlement_evidence("CI run 51815044688 landed", "commit") is None
+    assert (
+        feedback.classify_settlement_evidence(
+            "owner decision 2026-12-23 in ARCHITECTURE.md", "recorded_decision"
+        )
+        == "recorded_decision"
+    )
+    assert feedback.classify_settlement_evidence("commit 1769d98a landed", "commit") == "commit"
+
+
+def test_unchecked_informational_waiting_question_shows_in_u_and_summary_prints_check_status(
+    brain, capsys
+):
+    """An unchecked informational waiting question must appear in U (not yet checked), and
+    `ledger_reconcile._print_summary` prints the owner-question check status line."""
+    _insert_question(
+        brain,
+        "q-info-only",
+        "Keep diagnostic folder snapshots?",
+        target="offload:/tmp/scratch",
+        repo=None,
+        status="informational",
+    )
+    view = feedback.owner_questions_for_session(NOW)
+    assert view["open"] == 1
+    assert view["unchecked"] == 1
+    out = feedback.owner_question_session_start(env=TOP_LEVEL, stream=io.StringIO(""), now=NOW)
+    assert "1 waiting, 0 repeats dropped, 0 settled, 1 not yet checked" in out
+
+    summary = ledger_reconcile.reconcile(adapters.LEDGER, dry_run=True)
+    ledger_reconcile._print_summary(summary, as_json=False)
+    printed = capsys.readouterr().out
+    assert "owner questions check: checked 0, settled 0, first-time 0/8" in printed

@@ -4976,13 +4976,23 @@ def classify_settlement_evidence(
         return kind == "closed_issue" or bool(re.search(r"\b(?:closed|resolved|completed)\b", low))
 
     def _is_commit() -> bool:
-        if not _COMMIT_SHA_RE.search(low):
+        match = _COMMIT_SHA_RE.search(low)
+        if not match:
             return False
-        return kind == "commit" or bool(
-            re.search(r"(?:\bcommit\b|\bsha\b|/commit/|\blanded\b|\bpushed\b)", low)
+        sha = match.group(0)
+        has_hex_letter = any(ch in "abcdef" for ch in sha)
+        has_explicit_commit = bool(re.search(r"(?:\bcommit\b|\bsha\b|/commit/)", low))
+        if not has_hex_letter and not has_explicit_commit:
+            return False
+        return (
+            kind == "commit"
+            or has_explicit_commit
+            or bool(re.search(r"(?:\blanded\b|\bpushed\b)", low))
         )
 
     def _is_recorded_decision() -> bool:
+        if re.search(r"\b(?:not\s+decided|undecided|no\s+decision|not\s+recorded)\b", low):
+            return False
         has_decision_word = bool(
             re.search(
                 r"\b(?:decision|decided|answered|owner_questions|ratified|recorded)\b",
@@ -4991,7 +5001,7 @@ def classify_settlement_evidence(
         )
         has_ref = bool(_DECISION_REF_RE.search(text))
         if kind == "recorded_decision":
-            return has_ref or (has_decision_word and len(text.split()) >= 3)
+            return has_ref
         return has_decision_word and has_ref
 
     checks = (
@@ -5012,17 +5022,18 @@ def classify_settlement_evidence(
 
 def _should_close_as_settled(latest_by_model: dict[str, dict]) -> list[dict]:
     """Return the settling verdicts iff at least OWNER_QUESTION_SETTLED_MIN_MODELS distinct models
-    all report `settled` with concrete evidence and no model disagrees."""
-    if not latest_by_model:
+    all report `settled` with concrete evidence and no non-error model disagrees."""
+    non_error = [row for row in latest_by_model.values() if row.get("verdict") != "error"]
+    if len(non_error) < OWNER_QUESTION_SETTLED_MIN_MODELS:
         return []
     valid_settled = [
         row
-        for row in latest_by_model.values()
+        for row in non_error
         if row.get("verdict") == "settled"
         and classify_settlement_evidence(row.get("evidence"), row.get("evidence_kind")) is not None
     ]
     if len(valid_settled) >= OWNER_QUESTION_SETTLED_MIN_MODELS and len(valid_settled) == len(
-        latest_by_model
+        non_error
     ):
         return valid_settled
     return []
@@ -5077,8 +5088,9 @@ def _owner_question_still_open_in_conn(
     latest = _latest_checks_by_model_in_conn(c, question_id, since_ts=now - int(ttl_s))
     if _should_close_as_settled(latest):
         return 0
-    open_models = [r for r in latest.values() if r.get("verdict") == "open"]
-    if len(open_models) >= OWNER_QUESTION_SETTLED_MIN_MODELS and len(open_models) == len(latest):
+    non_error = [r for r in latest.values() if r.get("verdict") != "error"]
+    open_models = [r for r in non_error if r.get("verdict") == "open"]
+    if len(open_models) >= OWNER_QUESTION_SETTLED_MIN_MODELS and len(open_models) == len(non_error):
         return 1
     return None
 
@@ -5190,9 +5202,10 @@ def evaluate_owner_question_checks(
             current_status = "settled"
             settled_now = True
         elif not valid_settled:
-            open_models = [r for r in latest.values() if r.get("verdict") == "open"]
+            non_error = [r for r in latest.values() if r.get("verdict") != "error"]
+            open_models = [r for r in non_error if r.get("verdict") == "open"]
             if len(open_models) >= OWNER_QUESTION_SETTLED_MIN_MODELS and len(open_models) == len(
-                latest
+                non_error
             ):
                 c.execute(
                     "UPDATE owner_question_events SET still_open=1 "
@@ -5299,6 +5312,14 @@ def mark_owner_question_repeats(
                 "WHERE question_id=? AND status IN ('open','informational')",
                 (canonical_qid, dup_qid),
             )
+            if cur.rowcount:
+                # Flatten any existing repeats that pointed at `dup_qid` so answers and defaults
+                # on `canonical_qid` reach every asking scope in one hop.
+                c.execute(
+                    "UPDATE owner_questions SET duplicate_of=? "
+                    "WHERE duplicate_of=? AND question_id!=?",
+                    (canonical_qid, dup_qid, canonical_qid),
+                )
             marked += cur.rowcount
     if marked:
         _drop_owner_question_snapshot()
@@ -5340,7 +5361,7 @@ def owner_question_shown_pass(
     with _conn(timeout=timeout) as c:
         if since_ts is None:
             rows = c.execute(
-                "SELECT e.question_id, MIN(e.ts) AS first_ts, MAX(e.still_open), q.question "
+                "SELECT e.question_id, MIN(e.ts) AS first_ts, MIN(e.still_open), q.question "
                 "FROM owner_question_events e "
                 "JOIN owner_questions q ON q.question_id = e.question_id "
                 "WHERE e.event='surfaced' "
@@ -5348,7 +5369,7 @@ def owner_question_shown_pass(
             ).fetchall()
         else:
             rows = c.execute(
-                "SELECT e.question_id, MIN(e.ts) AS first_ts, MAX(e.still_open), q.question "
+                "SELECT e.question_id, MIN(e.ts) AS first_ts, MIN(e.still_open), q.question "
                 "FROM owner_question_events e "
                 "JOIN owner_questions q ON q.question_id = e.question_id "
                 "WHERE e.event='surfaced' AND e.ts >= ? "
@@ -5379,7 +5400,11 @@ def owner_question_shown_pass(
         "target": OWNER_QUESTION_PASS_MIN,
         "min_open": OWNER_QUESTION_OPEN_PASS_MIN,
         "pass_ready": pass_ready,
-        "passed": pass_ready and still_open >= OWNER_QUESTION_OPEN_PASS_MIN and repeats_shown == 0,
+        "passed": (
+            pass_ready
+            and still_open * OWNER_QUESTION_PASS_MIN >= measured * OWNER_QUESTION_OPEN_PASS_MIN
+            and repeats_shown == 0
+        ),
     }
 
 
@@ -5525,13 +5550,13 @@ def owner_questions_for_session(
     reachable_rows = [row for row in open_rows if _is_reachable_row(row)]
     eligible = sorted((r for r in reachable_rows if r["question_id"] not in deferred), key=_rank)
     unchecked_n = 0
-    for row in eligible:
+    for row in open_rows:
         by_model = recent_checks.get(row["question_id"], {})
         non_error = [v for v in by_model.values() if v in ("settled", "open", "unclear")]
         if len(non_error) < OWNER_QUESTION_SETTLED_MIN_MODELS:
             row["check_status"] = "unchecked"
             unchecked_n += 1
-        elif all(v == "open" for v in by_model.values()):
+        elif all(v == "open" for v in non_error):
             row["check_status"] = "open"
         else:
             row["check_status"] = "checked"
@@ -5546,7 +5571,7 @@ def owner_questions_for_session(
         "repeat_links": repeat_links,
         "settled": settled_n,
         "unchecked": unchecked_n,
-        "checked": len(eligible) - unchecked_n,
+        "checked": len(open_rows) - unchecked_n,
         "eligible": eligible,
         "selected": eligible[:room],
         "asks": used,

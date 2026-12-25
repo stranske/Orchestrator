@@ -1544,6 +1544,18 @@ def _print_summary(summary: dict[str, Any], *, as_json: bool):
         f"agent signal deaths: classified {summary['infra_classified']}, marker rc not the "
         f"agent's {summary['infra_unattributed_marker_rc']}"
     )
+    oq_check = summary.get("owner_questions_checked")
+    if isinstance(oq_check, dict):
+        skip_note = (
+            f", skipped ({oq_check['skipped_reason']})" if oq_check.get("skipped_reason") else ""
+        )
+        print(
+            f"owner questions check: checked {oq_check.get('checked', 0)}, "
+            f"settled {oq_check.get('settled', 0)}, "
+            f"first-time {oq_check.get('first_checks_in_week', 0)}/"
+            f"{oq_check.get('weekly_limit', feedback.OWNER_QUESTION_WEEKLY_FIRST_CHECKS)}"
+            f"{skip_note}"
+        )
     if summary["skipped"]:
         print(f"skipped: {json.dumps(summary['skipped'], sort_keys=True)}")
     if summary["errors"]:
