@@ -2000,11 +2000,40 @@ def plan(
     }
 
 
+def _overlay_live_holds(cap: dict) -> dict:
+    """Agents held by a live shed marker are unavailable regardless of capacity.json age."""
+    try:
+        import capacity as capacity_mod  # noqa: PLC0415
+    except Exception:
+        return cap
+    agents = cap.get("agents")
+    if not isinstance(agents, dict) or not agents:
+        return cap
+    overlaid = False
+    new_agents: dict = {}
+    for name, row in agents.items():
+        if not isinstance(row, dict):
+            new_agents[name] = row
+            continue
+        if capacity_mod._shed(name):
+            if row.get("state") != "shed":
+                new_agents[name] = {**row, "state": "shed"}
+                overlaid = True
+            else:
+                new_agents[name] = row
+        else:
+            new_agents[name] = row
+    if not overlaid:
+        return cap
+    return {**cap, "agents": new_agents}
+
+
 def load_capacity() -> dict:
     try:
-        return json.loads(CAPACITY_JSON.read_text())
+        cap = json.loads(CAPACITY_JSON.read_text())
     except Exception:
-        return {"agents": {}}
+        cap = {"agents": {}}
+    return _overlay_live_holds(cap)
 
 
 def load_backlog() -> list[dict]:
