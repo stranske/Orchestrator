@@ -1551,10 +1551,10 @@ SURFACE_BINDINGS: dict[str, dict[str, str]] = {
         "30 d to 2026-12-07)",
         "redirect-policy": "decides redirect / decompose / inspect / collect from that report and the "
         "closer's attempt history (two stalls already: decompose), and puts the decision and what it "
-        "asks of the next agent into the brief; the closer itself only counts attempts to 4",
-        "redirect-plan": "the takeover brief for that decision, planned for the agent the closer chose "
-        "(so a redirect names a real worker and is applyable; collect and inspect get a brief too, "
-        "because the closer's dispatch is the application)",
+        "asks of the next agent into the recovery note; the closer itself only counts attempts to 4",
+        "redirect-plan": "writes that decision up as the one recovery note the next agent gets: what the "
+        "decision asks, and the path scope and drift to avoid when the report has them (one test with "
+        "redirect-policy, lane_hooks.RECOVERY_NOTES)",
         "live-keepalive-supervisor": "the closer's continuation is the takeover the supervisor waits "
         "for: it reads the PR's keepalive-state (rounds, failures, tasks keepalive attempted, its last "
         "action) and gives its post-escalation recovery verdict; 120 of 128 stalled PRs carry the "
