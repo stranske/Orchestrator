@@ -76,14 +76,21 @@ STOP = "2027-06-30"
 _TAG = re.compile(r"^[a-z]+:(?!.*:)", re.IGNORECASE)
 
 
+def _is_placeholder(value: str) -> bool:
+    cleaned = value.strip()
+    if not cleaned or cleaned.startswith(("<", "[")):
+        return True
+    return cleaned.strip("<>[](){}").strip().lower() in feedback.MODEL_PLACEHOLDERS
+
+
 def model_name(raw: Any) -> str | None:
     text = str(raw or "").strip()
-    if not text or text.count(":") >= 2:
+    if not text or text.count(":") >= 2 or text.startswith(":"):
+        return None
+    if ":" in text and _is_placeholder(text.split(":", 1)[1]):
         return None
     name = _TAG.sub("", text).strip()
-    if not name or name.startswith(("<", "[")):
-        return None
-    if name.strip("<>[](){}").strip().lower() in feedback.MODEL_PLACEHOLDERS:
+    if _is_placeholder(name):
         return None
     return name
 
@@ -123,7 +130,8 @@ def read_runs(db: Path | None = None, *, now: int) -> list[dict]:
             "SELECT r.agent, r.model, r.ts, o.adjudicated_verdict, o.failure_class FROM runs r "
             "LEFT JOIN outcomes o ON o.run_id = r.run_id WHERE r.task_type = 'implement' "
             "AND TRIM(COALESCE(r.experiment_id, '')) = '' "
-            "AND LOWER(COALESCE(r.mode, '')) != 'offload' "
+            "AND LOWER(TRIM(COALESCE(r.mode, ''))) != 'offload' "
+            "AND LOWER(TRIM(COALESCE(r.run_id, ''))) NOT LIKE 'offload:%' "
             "AND r.model IS NOT NULL AND r.ts BETWEEN ? AND ? ORDER BY r.ts, r.run_id",
             (now - LOOKBACK_S, now),
         ).fetchall()

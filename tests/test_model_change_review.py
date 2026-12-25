@@ -37,15 +37,18 @@ def _db(tmp_path, rows):
     for i, row in enumerate(rows):
         if len(row) == 5:
             agent, model, ts, verdict, failure = row
-            mode, experiment_id = "local", None
-        else:
+            mode, experiment_id, run_id = "local", None, f"r{i}"
+        elif len(row) == 7:
             agent, model, ts, verdict, failure, mode, experiment_id = row
+            run_id = f"r{i}"
+        else:
+            agent, model, ts, verdict, failure, mode, experiment_id, run_id = row
         con.execute(
             "INSERT INTO runs VALUES (?,?,?,?,'implement',?,?)",
-            (f"r{i}", agent, model, ts, mode, experiment_id),
+            (run_id, agent, model, ts, mode, experiment_id),
         )
         if verdict:
-            con.execute("INSERT INTO outcomes VALUES (?,?,?)", (f"r{i}", verdict, failure))
+            con.execute("INSERT INTO outcomes VALUES (?,?,?)", (run_id, verdict, failure))
     con.commit()
     con.close()
     return path
@@ -144,6 +147,8 @@ def test_a_few_runs_on_another_model_are_not_a_change():
 def test_read_runs_excludes_experiments_offloads_and_default_tags(tmp_path):
     assert m.model_name("vibe:default") is None
     assert m.model_name("agy:default") is None
+    assert m.model_name("claude-code:default") is None
+    assert m.model_name(":default") is None
     assert m.model_name("codex:full:default") is None
     assert m.model_name("default") is None
     assert m.model_name("unknown") is None
@@ -156,9 +161,21 @@ def test_read_runs_excludes_experiments_offloads_and_default_tags(tmp_path):
         ("cursor", "cursor:composer-2.5", T0 - 19 * DAY, "PASS", None, "local", ""),
         ("gemini", "agy:gemini-4-argon-high", T0 - 18 * DAY, "PASS", None, "full", None),
         ("gemini", "agy:gemini-2.5-pro", T0 - 17 * DAY, "PASS", None, "full", "exp-1"),
-        ("codex", "codex:offload-only", T0 - 16 * DAY, "PASS", None, "offload", None),
+        ("codex", "codex:offload-only", T0 - 16 * DAY, "PASS", None, " offload ", None),
+        (
+            "codex",
+            "codex:offload-run-id",
+            T0 - 15 * DAY - 60,
+            "PASS",
+            None,
+            "local",
+            None,
+            "offload:codex:1",
+        ),
         ("vibe", "vibe:default", T0 - 15 * DAY, "PASS", None, "local", None),
         ("gemini", "agy:default", T0 - 14 * DAY, "PASS", None, "local", None),
+        ("claude", "claude-code:default", T0 - 13 * DAY - 60, "PASS", None, "local", None),
+        ("codex", ":default", T0 - 13 * DAY - 30, "PASS", None, "local", None),
         ("codex", "codex:full:default", T0 - 13 * DAY, "PASS", None, "local", None),
     ]
     got = m.read_runs(_db(tmp_path, rows), now=NOW)
@@ -267,6 +284,64 @@ def test_main_models_ignores_unrated_runs_and_prevents_spurious_switches(tmp_pat
         "gemini": "gemini-4-argon-high",
         "vibe": "mistral-medium-3.5",
     }
+
+
+def test_experiment_burst_after_test_from_does_not_truncate_after_window_or_fail_test_reading(
+    tmp_path,
+):
+    burst_t = T0 + 10 * DAY  # mid-way through `new`'s 40-day after window (post-TEST_FROM)
+    rows = [
+        *_codex(after=96),
+        *_others(),
+        # Experiment burst (>=14 of 20 runs) must not create a fake switch or truncate `new`
+        *(
+            ("codex", "exp-challenger", burst_t + i * 60, "PASS", None, "full", "exp-burst")
+            for i in range(25)
+        ),
+        # Offload bursts (by mode or run_id) must not create a fake switch
+        *(
+            ("codex", "offload-challenger", burst_t + DAY + i * 60, "PASS", None, "offload", None)
+            for i in range(25)
+        ),
+        *(
+            (
+                "codex",
+                "offload-id-challenger",
+                burst_t + 2 * DAY + i * 60,
+                "PASS",
+                None,
+                "local",
+                None,
+                f"offload:codex:{i}",
+            )
+            for i in range(25)
+        ),
+        # Single-colon :default burst must not create a fake switch
+        *(
+            ("codex", "codex:default", burst_t + 3 * DAY + i * 60, "PASS", None, "local", None)
+            for i in range(25)
+        ),
+        # Unrated / learning-excluded burst must not create a fake switch
+        *(
+            (
+                "codex",
+                "unrated-challenger",
+                burst_t + 4 * DAY + i * 60,
+                None if i % 2 == 0 else "FAIL",
+                None if i % 2 == 0 else "transient_infra",
+                "local",
+                None,
+            )
+            for i in range(25)
+        ),
+    ]
+    rep = m.review(now=NOW, db=_db(tmp_path, rows), state={})
+    assert len(rep["changes"]) == 1
+    row = rep["changes"][0]
+    assert row["agent"] == "codex" and row["model"] == "new"
+    assert row["after"] == [96, m.AFTER_RUNS]
+    assert row["state"] == "clear_drop"
+    assert m.test_reading(rep, now=NOW)["state"] == "waiting"
 
 
 def test_a_verdict_is_read_once(tmp_path):
