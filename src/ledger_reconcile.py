@@ -935,6 +935,7 @@ def record_completion(
 OWNER_QUESTION_CHECK_ENV = "ORCH_OWNER_QUESTION_CHECK"
 OWNER_QUESTION_CHECK_CANDIDATE_MODELS = ("codex", "gemini", "claude", "cursor")
 OWNER_QUESTION_CHECK_TIMEOUT_S = 180
+OWNER_QUESTION_ERROR_RETRY_COOLDOWN_S = 3600
 
 
 def _owner_question_check_enabled() -> bool:
@@ -981,37 +982,32 @@ def _owner_question_check_prompt(row: dict[str, Any]) -> str:
 def _parse_owner_question_verdict(text: str) -> dict[str, Any] | None:
     if not text:
         return None
+    decoder = json.JSONDecoder()
     for start in (m.start() for m in re.finditer(r"\{", text)):
-        depth = 0
-        for idx in range(start, len(text)):
-            ch = text[idx]
-            depth += 1 if ch == "{" else (-1 if ch == "}" else 0)
-            if depth == 0:
-                try:
-                    obj = json.loads(text[start : idx + 1])
-                except ValueError:
-                    break
-                if isinstance(obj, dict):
-                    verdict = str(obj.get("verdict") or "").strip().lower()
-                    if verdict in ("settled", "open", "unclear"):
-                        kind = str(obj.get("evidence_kind") or "").strip().lower()
-                        return {
-                            "verdict": verdict,
-                            "evidence": str(obj.get("evidence") or "").strip() or None,
-                            "evidence_kind": (
-                                kind if kind in feedback.OWNER_QUESTION_EVIDENCE_KINDS else None
-                            ),
-                        }
-                break
+        try:
+            obj, _ = decoder.raw_decode(text, start)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            verdict = str(obj.get("verdict") or "").strip().lower()
+            if verdict in ("settled", "open", "unclear"):
+                kind = str(obj.get("evidence_kind") or "").strip().lower()
+                return {
+                    "verdict": verdict,
+                    "evidence": str(obj.get("evidence") or "").strip() or None,
+                    "evidence_kind": (
+                        kind if kind in feedback.OWNER_QUESTION_EVIDENCE_KINDS else None
+                    ),
+                }
     return None
 
 
-def select_owner_question_check_models(
+def _owner_question_candidate_models(
     models: list[str] | tuple[str, ...] | None = None,
 ) -> list[str]:
-    """Select two distinct models capable of read-only verification."""
+    """Return eligible distinct read-only verification models in priority order."""
     if models is not None:
-        return list(dict.fromkeys(str(m).strip() for m in models if str(m).strip()))[:2]
+        return list(dict.fromkeys(str(m).strip() for m in models if str(m).strip()))
     try:
         import router
 
@@ -1028,9 +1024,14 @@ def select_owner_question_check_models(
         if adapters.write_boundary_unenforceable(agent) is not None:
             continue
         chosen.append(agent)
-        if len(chosen) >= feedback.OWNER_QUESTION_SETTLED_MIN_MODELS:
-            break
     return chosen
+
+
+def select_owner_question_check_models(
+    models: list[str] | tuple[str, ...] | None = None,
+) -> list[str]:
+    """Select two distinct models capable of read-only verification."""
+    return _owner_question_candidate_models(models)[: feedback.OWNER_QUESTION_SETTLED_MIN_MODELS]
 
 
 def _run_owner_question_model_check(
@@ -1041,10 +1042,12 @@ def _run_owner_question_model_check(
 ) -> dict[str, Any]:
     """Ask one model with read-only access whether an owner question is settled, open, or unclear."""
     import dispatcher
+    import partitioned_review
 
     prompt = _owner_question_check_prompt(row)
     subject = feedback.work_item_subject(row.get("target")) or row.get("repo")
     mode = "assess" if model == "codex" else "full"
+    boundary = partitioned_review.diff_review_boundary(model)
     with tempfile.TemporaryDirectory(prefix="owner-q-check-") as scratch:
         out = dispatcher.offload(
             model,
@@ -1052,7 +1055,7 @@ def _run_owner_question_model_check(
             cwd=scratch,
             mode=mode,
             timeout=timeout,
-            write_boundary={"protect": ["/"], "allow": []},
+            write_boundary=boundary,
             task_type="review",
             subject_id=subject,
         )
@@ -1136,9 +1139,11 @@ def check_owner_questions(
         base["skipped_reason"] = "weekly first-time check limit reached"
         return base
 
-    chosen_models = select_owner_question_check_models(models)
-    base["models"] = chosen_models[:2]
-    if len(chosen_models) < feedback.OWNER_QUESTION_SETTLED_MIN_MODELS:
+    candidate_models = _owner_question_candidate_models(models)
+    if models is not None:
+        candidate_models = candidate_models[: feedback.OWNER_QUESTION_SETTLED_MIN_MODELS]
+    base["models"] = candidate_models[: feedback.OWNER_QUESTION_SETTLED_MIN_MODELS]
+    if len(candidate_models) < feedback.OWNER_QUESTION_SETTLED_MIN_MODELS:
         base["skipped_reason"] = "fewer than 2 read-only models available"
         return base
 
@@ -1146,9 +1151,44 @@ def check_owner_questions(
     checked = 0
     settled = 0
     model_errors = 0
+    skipped_error_cooldown = 0
+    used_models: list[str] = []
     for row in to_check:
         qid = row["question_id"]
-        for model in chosen_models[:2]:
+        recent = feedback.owner_question_checks_for(
+            qid, now=ref_now, ttl_s=feedback.OWNER_QUESTION_CHECK_TTL_S
+        )
+        latest_by_model: dict[str, dict[str, Any]] = {}
+        for rec in recent:
+            mkey = str(rec["model"])
+            if mkey not in latest_by_model:
+                latest_by_model[mkey] = rec
+        valid_models = {
+            mkey
+            for mkey, rec in latest_by_model.items()
+            if rec.get("verdict") in ("settled", "open", "unclear")
+        }
+        needed = max(0, feedback.OWNER_QUESTION_SETTLED_MIN_MODELS - len(valid_models))
+        if needed == 0:
+            continue
+        ran_for_row = 0
+        collected_valid = 0
+        for model in candidate_models:
+            if collected_valid >= needed:
+                break
+            if model in valid_models:
+                continue
+            prev = latest_by_model.get(model)
+            if (
+                prev is not None
+                and prev.get("verdict") == "error"
+                and (ref_now - int(prev.get("checked_ts") or 0))
+                < OWNER_QUESTION_ERROR_RETRY_COOLDOWN_S
+            ):
+                continue
+            if model not in used_models:
+                used_models.append(model)
+            ran_for_row += 1
             try:
                 res = run_fn(model, row)
                 if not isinstance(res, dict):
@@ -1164,6 +1204,9 @@ def check_owner_questions(
                 evidence_kind = None
             if verdict == "error":
                 model_errors += 1
+            else:
+                collected_valid += 1
+                valid_models.add(model)
             feedback.record_owner_question_check(
                 qid,
                 model,
@@ -1173,13 +1216,19 @@ def check_owner_questions(
                 checked_ts=ref_now,
                 evaluate=False,
             )
+        if ran_for_row == 0:
+            skipped_error_cooldown += 1
+            continue
         evaluation = feedback.evaluate_owner_question_checks(qid, now=ref_now)
         checked += 1
         if evaluation.get("settled"):
             settled += 1
+    if used_models:
+        base["models"] = used_models
     base["checked"] = checked
     base["settled"] = settled
     base["model_errors"] = model_errors
+    base["skipped_error_cooldown"] = skipped_error_cooldown
     base["first_checks_in_week"] = feedback.owner_question_first_checks_in_window(now=ref_now)
     return base
 

@@ -975,3 +975,231 @@ def test_format_owner_question_status_line_legacy_snapshot_counts_all_waiting_as
         {"open": 5, "eligible": [{"question_id": "q-1"}], "repeats_dropped": 0, "settled": 0}
     )
     assert line == "5 waiting, 0 repeats dropped, 0 settled, 5 not yet checked"
+
+
+def test_verdict_parser_handles_braces_in_evidence_and_cursor_uses_diff_review_boundary(
+    brain, monkeypatch
+):
+    """Unbalanced braces inside JSON evidence strings must parse cleanly, and cursor checks must
+    use `partitioned_review.diff_review_boundary('cursor')` rather than root protect `/`."""
+    import partitioned_review
+
+    raw = (
+        'Note: checked repo.\n{"verdict": "settled", "evidence_kind": "commit", '
+        '"evidence": "commit 1769d98a removed stray } in parser"}\nDone.'
+    )
+    parsed = ledger_reconcile._parse_owner_question_verdict(raw)
+    assert parsed == {
+        "verdict": "settled",
+        "evidence_kind": "commit",
+        "evidence": "commit 1769d98a removed stray } in parser",
+    }
+
+    captured: list[dict] = []
+
+    def fake_offload(agent, prompt, **kwargs):
+        captured.append({"agent": agent, "prompt": prompt, **kwargs})
+        return {"exit": 0, "output": raw}
+
+    monkeypatch.setattr(dispatcher, "offload", fake_offload)
+    res = ledger_reconcile._run_owner_question_model_check(
+        "cursor",
+        {
+            "question_id": "q-cursor",
+            "question": "Keep legacy parser fallback?",
+            "default_action": "keep",
+            "repo": "stranske/Orchestrator",
+            "target": "stranske/Orchestrator#710",
+            "ts": NOW,
+        },
+    )
+    assert res == parsed
+    assert len(captured) == 1
+    assert captured[0]["write_boundary"] == partitioned_review.diff_review_boundary("cursor")
+    assert captured[0]["write_boundary"]["protect"] != ["/"]
+
+
+def test_partial_model_failure_avoids_retry_storm_skips_fresh_model_and_falls_back(
+    brain, monkeypatch
+):
+    """A failing second model must not trigger a 15-minute retry storm or re-invoke an already
+    fresh model; automatic candidate selection falls back to a third available model."""
+    _insert_question(
+        brain,
+        "q-retry",
+        "Keep strict retry throttling enabled?",
+        target="stranske/Orchestrator#970",
+    )
+    calls: list[str] = []
+    fail_gemini = {"flag": True}
+
+    def explicit_checker(model: str, _row: dict) -> dict:
+        calls.append(model)
+        if model == "codex":
+            return {
+                "verdict": "settled",
+                "evidence_kind": "merged_pr",
+                "evidence": "PR #9701 merged",
+            }
+        if fail_gemini["flag"]:
+            raise RuntimeError("transient timeout")
+        return {
+            "verdict": "settled",
+            "evidence_kind": "commit",
+            "evidence": "commit 1769d98a landed",
+        }
+
+    # Pass 1: codex succeeds, gemini fails -> question stays open.
+    s1 = ledger_reconcile.check_owner_questions(
+        now=NOW, models=["codex", "gemini"], checker=explicit_checker
+    )
+    assert calls == ["codex", "gemini"]
+    assert s1["checked"] == 1 and s1["settled"] == 0 and s1["model_errors"] == 1
+
+    # Pass 2 (15 min later, inside 1h error cooldown): neither codex nor gemini is re-called.
+    calls.clear()
+    s2 = ledger_reconcile.check_owner_questions(
+        now=NOW + 900, models=["codex", "gemini"], checker=explicit_checker
+    )
+    assert calls == []
+    assert s2["checked"] == 0 and s2["skipped_error_cooldown"] == 1
+
+    # Pass 3 (after 1h cooldown): codex is STILL skipped (fresh within 24h), only gemini retries.
+    fail_gemini["flag"] = False
+    s3 = ledger_reconcile.check_owner_questions(
+        now=NOW + ledger_reconcile.OWNER_QUESTION_ERROR_RETRY_COOLDOWN_S + 60,
+        models=["codex", "gemini"],
+        checker=explicit_checker,
+    )
+    assert calls == ["gemini"]
+    assert s3["checked"] == 1 and s3["settled"] == 1
+    assert feedback.owner_questions_for_session(NOW + 4000)["selected"] == []
+
+    # Part 2: automatic candidate selection (`models=None`) falls back to 3rd available model.
+    _insert_question(
+        brain,
+        "q-fallback3",
+        "Archive deprecated sync helper?",
+        target="stranske/Orchestrator#971",
+    )
+    monkeypatch.setattr(
+        ledger_reconcile,
+        "_owner_question_candidate_models",
+        lambda m=None: ["codex", "gemini", "claude"] if m is None else list(m),
+    )
+    fb_calls: list[str] = []
+
+    def fallback_checker(model: str, _row: dict) -> dict:
+        fb_calls.append(model)
+        if model == "gemini":
+            raise RuntimeError("gemini quota exhausted")
+        return {
+            "verdict": "settled",
+            "evidence_kind": "closed_issue",
+            "evidence": f"issue #971 closed ({model})",
+        }
+
+    s4 = ledger_reconcile.check_owner_questions(now=NOW + 5000, checker=fallback_checker)
+    assert fb_calls == ["codex", "gemini", "claude"]
+    assert s4["checked"] == 1 and s4["settled"] == 1 and s4["model_errors"] == 1
+
+
+def test_settling_question_closes_unmarked_peer_and_expired_settled_still_blocks_repeats(brain):
+    """Evaluating settlement closes unmarked peers with identical normalised text, and even after
+    the settled row's expiry passes, a new repeat with the same text is still dropped."""
+    _insert_question(
+        brain,
+        "q-set-a",
+        "Drop legacy CSV parser?",
+        target="stranske/RepoA#1",
+        repo="stranske/RepoA",
+        expires=NOW + DAY,
+    )
+    _insert_question(
+        brain,
+        "q-set-b",
+        "  drop   legacy csv parser? ",
+        target="stranske/RepoB#1",
+        repo="stranske/RepoB",
+        expires=NOW + 5 * DAY,
+    )
+    # Settle q-set-a directly without having called owner_questions_for_session first.
+    feedback.record_owner_question_check(
+        "q-set-a", "codex", "settled", "PR #9801 merged", checked_ts=NOW, evaluate=False
+    )
+    res = feedback.record_owner_question_check(
+        "q-set-a", "gemini", "settled", "commit 1769d98a landed", checked_ts=NOW, evaluate=True
+    )
+    assert res["settled"] is True
+    with feedback._conn() as c:
+        b_row = c.execute(
+            "SELECT status, duplicate_of, settled_evidence FROM owner_questions "
+            "WHERE question_id='q-set-b'"
+        ).fetchone()
+    assert b_row is not None
+    assert b_row[0] == "settled"
+    assert b_row[1] == "q-set-a"
+    assert "PR #9801 merged" in str(b_row[2])
+
+    # After q-set-a expires, a new repeat arrives under RepoC: it must still be dropped as settled.
+    later = NOW + 2 * DAY
+    _insert_question(
+        brain,
+        "q-set-c",
+        "DROP LEGACY CSV PARSER?",
+        target="stranske/RepoC#1",
+        repo="stranske/RepoC",
+        ts=later - 60,
+        expires=later + 5 * DAY,
+    )
+    view = feedback.owner_questions_for_session(later)
+    assert view["selected"] == []
+    assert view["eligible"] == []
+    assert view["repeats_dropped"] >= 1
+    with feedback._conn() as c:
+        c_row = c.execute(
+            "SELECT status, duplicate_of FROM owner_questions WHERE question_id='q-set-c'"
+        ).fetchone()
+    assert c_row == ("settled", "q-set-a")
+
+
+def test_session_start_retains_fresh_snapshot_after_marking_repeats(brain, monkeypatch):
+    """When `owner_question_session_start` marks repeats, it must keep its newly-saved post-dedup
+    snapshot intact so a subsequent Brain lock serves the snapshot instead of printing unreadable.
+    """
+    monkeypatch.setattr(feedback, "OWNER_QUESTION_HOOK_READ_TIMEOUT_S", 0.1)
+    _insert_question(
+        brain,
+        "q-snap-a",
+        "Enable strict lock diagnostics?",
+        target="stranske/RepoA#55",
+        repo="stranske/RepoA",
+        expires=NOW + 3 * DAY,
+    )
+    _insert_question(
+        brain,
+        "q-snap-dup",
+        "enable  strict lock diagnostics?",
+        target="offload:/tmp/snap-wt",
+        repo=None,
+        expires=NOW + 3 * DAY,
+        status="informational",
+    )
+    out1 = feedback.owner_question_session_start(
+        env=TOP_LEVEL, stream=io.StringIO('{"session_id": "s-snap-1"}'), now=NOW
+    )
+    assert "[q-snap-a]" in out1
+    assert "1 waiting, 1 repeats dropped" in out1
+
+    holder = sqlite3.connect(brain, timeout=0, isolation_level=None)
+    holder.execute("BEGIN EXCLUSIVE")
+    try:
+        out2 = feedback.owner_question_session_start(
+            env=TOP_LEVEL, stream=io.StringIO('{"session_id": "s-snap-2"}'), now=NOW + 60
+        )
+    finally:
+        holder.rollback()
+        holder.close()
+    assert "[q-snap-a]" in out2
+    assert "unreadable" not in out2
+    assert "Brain was busy" in out2

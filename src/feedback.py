@@ -5212,9 +5212,10 @@ def evaluate_owner_question_checks(
     settled_evidence: str | None = None
     with _conn(timeout=timeout) as c:
         row = c.execute(
-            "SELECT status FROM owner_questions WHERE question_id=?", (question_id,)
+            "SELECT status, question FROM owner_questions WHERE question_id=?", (question_id,)
         ).fetchone()
         current_status = str(row[0]) if row else None
+        question_text = str(row[1]) if row and row[1] is not None else ""
         latest = _latest_checks_by_model_in_conn(c, question_id, since_ts=since_ts)
         valid_settled = _should_close_as_settled(latest)
         if valid_settled and current_status in ("open", "informational"):
@@ -5240,6 +5241,22 @@ def evaluate_owner_question_checks(
                 "WHERE duplicate_of=? AND status IN ('open','informational','duplicate')",
                 (settled_evidence, question_id),
             )
+            norm = normalize_owner_question_text(question_text)
+            if norm:
+                peers = c.execute(
+                    "SELECT question_id, question FROM owner_questions "
+                    "WHERE question_id!=? AND status IN ('open','informational','duplicate')",
+                    (question_id,),
+                ).fetchall()
+                for peer_qid, peer_text in peers:
+                    if normalize_owner_question_text(peer_text) == norm:
+                        c.execute(
+                            "UPDATE owner_questions "
+                            "SET status='settled', settled_evidence=?, "
+                            "duplicate_of=COALESCE(duplicate_of, ?) "
+                            "WHERE question_id=?",
+                            (settled_evidence, question_id, peer_qid),
+                        )
             c.execute(
                 "UPDATE owner_question_events SET still_open=0 "
                 "WHERE question_id=? AND event='surfaced' AND still_open IS NULL "
@@ -5494,11 +5511,16 @@ def owner_questions_for_session(
         oq_cols = {row[1] for row in c.execute("PRAGMA table_info(owner_questions)").fetchall()}
         has_dup_col = "duplicate_of" in oq_cols
         dup_expr = "duplicate_of" if has_dup_col else "NULL"
+        dup_ask_filter = " AND (duplicate_of IS NULL OR duplicate_of = '')" if has_dup_col else ""
         rows = c.execute(
             "SELECT question_id, ts, target, repo, question, default_action, options, expires_ts, "
             f"status, {dup_expr} FROM owner_questions "
             "WHERE status IN ('open','informational','duplicate','settled') AND expires_ts >= ?",
             (now,),
+        ).fetchall()
+        prior_settled_rows = c.execute(
+            "SELECT question_id, question FROM owner_questions "
+            f"WHERE status='settled'{dup_ask_filter}"
         ).fetchall()
         deferred = {
             q
@@ -5506,7 +5528,6 @@ def owner_questions_for_session(
                 "SELECT DISTINCT question_id FROM owner_question_events WHERE event='deferred'"
             ).fetchall()
         }
-        dup_ask_filter = " AND (duplicate_of IS NULL OR duplicate_of = '')" if has_dup_col else ""
         ask_ts = [
             int(ts)
             for (ts,) in c.execute(
@@ -5542,6 +5563,10 @@ def owner_questions_for_session(
     existing_dup_n = 0
     settled_n = 0
     settled_by_norm: dict[str, str] = {}
+    for s_qid, s_question in prior_settled_rows:
+        norm_q = normalize_owner_question_text(s_question)
+        if norm_q and norm_q not in settled_by_norm:
+            settled_by_norm[norm_q] = str(s_qid)
     for qid, ts, target, repo, question, default, options, expires, status, dup_of in rows:
         if status == "settled":
             if dup_of:
@@ -6221,7 +6246,6 @@ def owner_question_session_start(env=None, stream=None, now: int | None = None) 
     recorded = "recorded"
     busy = from_snapshot
     if not from_snapshot:
-        _save_owner_question_snapshot(view)
         # The read just found the owner tables, so the writes below skip `_conn`'s full-length
         # schema wait (it retries the schema step at SCHEMA_RETRY_BUSY_MS instead).
         key = _schema_key(DB_PATH)
@@ -6238,6 +6262,9 @@ def owner_question_session_start(env=None, stream=None, now: int | None = None) 
             # Still queued. The Brain is busy, so this run's record is queued too rather than
             # waiting a second time: one write wait per run keeps the hook inside its 15 s.
             busy = True
+        # Save the fresh post-dedup snapshot AFTER mark_owner_question_repeats (which drops any
+        # pre-dedup snapshot) so a subsequent Brain lock still has this live read available.
+        _save_owner_question_snapshot(view)
     if view["selected"]:
         ids = [r["question_id"] for r in view["selected"]]
         try:
