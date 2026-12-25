@@ -681,7 +681,12 @@ def _overwritten_log_sha(c: dict) -> str | None:
     follow the log's content; every other fingerprint is unchanged and the trial is not reset.
     """
     log = (c.get("stall") or {}).get("log")
-    if c.get("source") != "closer" or not log or not Path(log).with_name("attempt.diff").is_file():
+    if (
+        kind_of(c) != "stall"
+        or c.get("source") != "closer"
+        or not log
+        or not Path(log).with_name("attempt.diff").is_file()
+    ):
         return None
     try:
         return hashlib.sha256(Path(log).read_bytes()).hexdigest()[:16]
