@@ -152,7 +152,7 @@ homebrew/local PATH exported (ccusage, vibe, cursor-agent live outside the defau
   paths outside that scope ask the orchestrator to inspect before redirecting. `policy_decision` can escalate
   repeated stalls/drift to `decompose`, and `redirect_plan` shows the concrete stop/release/redelegate sequence
   with mutating steps marked as requiring confirmation.
-- **Automatic local watch sweep (NEW)** — `python3 src/redirect_sweep.py [--write path] [--json]` scans
+- **Automatic local watch sweep (NEW; `role-redirect` RETIRED 2026-11-28, `capabilities.DECLARED_RETIREMENTS`)** — `python3 src/redirect_sweep.py [--write path] [--json]` scans
   active local claims, reconstructs watch inputs from dispatcher-stamped metadata, and emits a shadow-only
   advisory report. `orchestrate.sh` writes `$ORCH_STATE_DIR/redirect-sweep.json` every tick. By default it
   never kills processes, releases claims, delegates, dispatches RedirectAgent, or runs `redirect_plan --apply`;
@@ -168,7 +168,7 @@ homebrew/local PATH exported (ccusage, vibe, cursor-agent live outside the defau
   commands, and a retry/decomposition prompt. Add `--apply --confirm-target <exact-target>` only after
   inspecting the plan; apply writes the prompt first, refuses placeholder commands, skips `kill` if the PID
   is already gone, releases the claim, then runs the delegated retry/decomposed slice.
-- **Run an agent-role in shadow (NEW)** — `python3 src/roles.py route --role redirect` shows the
+- **Run an agent-role in shadow (RETIRED 2026-11-28: `role-redirect`; `capabilities.DECLARED_RETIREMENTS`)** — `python3 src/roles.py route --role redirect` shows the
   router-chosen backend for a role; `python3 src/roles.py redirect --report-json <watch-report>.json
   --ac "<acceptance criteria>" [--proposal-json p.json | --dispatch]` runs **RedirectAgent**: it routes
   a backend (via `route_role` — same capacity + learned weights, claude reserved), authors a corrected
@@ -179,7 +179,7 @@ homebrew/local PATH exported (ccusage, vibe, cursor-agent live outside the defau
   `python3 src/roles.py link-outcome --role-run-id RID --influenced-run-id DOWNSTREAM_RID` so the learner can
   update `role:<name>` backend fit. Roles are typed contracts with swappable backends; see
   [`ARCHITECTURE.md`](ARCHITECTURE.md). Selftest: `python3 src/roles.py --selftest`.
-- **Measure RedirectAgent before promoting it (NEW)** — use
+- **Measure RedirectAgent before promoting it (shadow corpus only; `role-redirect` RETIRED 2026-11-28, `capabilities.DECLARED_RETIREMENTS`)** — use
   `python3 src/redirect_shadow.py record --report-json <watch-report>.json --ac "<acceptance criteria>" --dispatch`
   on real stalls to append a local, shadow-only proposal event; use
   `python3 src/redirect_shadow.py summarize` / `python3 src/roles.py summarize-proposals` to review proposal
@@ -192,7 +192,7 @@ homebrew/local PATH exported (ccusage, vibe, cursor-agent live outside the defau
   `redirect_sweep.py --record-corpus --dispatch-redirect-agent` is the automatic watch-sweep bridge for
   collecting these fresh proposal rows; entries are tagged `source=redirect-sweep-live`.
   Autonomous redirect remains OFF until enough synced outcome evidence exists.
-- **Plan post-escalation keepalive supervision (NEW)** — `python3 src/keepalive_supervisor.py --list-live
+- **Plan post-escalation keepalive supervision (NEW; `role-redirect` RETIRED 2026-11-28, `capabilities.DECLARED_RETIREMENTS`)** — `python3 src/keepalive_supervisor.py --list-live
   [--write-report-dir DIR] [--json]` finds only open `agents:keepalive` PRs already escalated with
   `needs-human` or `agent:needs-attention`, then emits eligibility, blockers, a RedirectAgent report JSON,
   a review-only proposal command, a Stage 2 corpus-record command, and an outcome-link template. It is
@@ -209,13 +209,13 @@ homebrew/local PATH exported (ccusage, vibe, cursor-agent live outside the defau
   (for example while Gemini/AGY is unhealthy). Invalid live dispatches remain retryable and keep bounded
   backend diagnostics in the RedirectAgent corpus. The periodic report and dashboard summarize the Stage 2
   proposal corpus so promotion waits on linked proposal evidence.
-- **Run PromptAgent in shadow (NEW)** — `python3 src/roles.py route --role prompt` shows the router-chosen
+- **Run PromptAgent in shadow (RETIRED 2026-11-28: `role-prompt`; `capabilities.DECLARED_RETIREMENTS`)** — `python3 src/roles.py route --role prompt` shows the router-chosen
   backend for prompt authoring; `python3 src/roles.py prompt --target owner/repo#N --goal "..." --task-type
   implement --target-detail "<issue/PR context>" [--proposal-json p.json | --dispatch]` returns a
   dispatch-ready prompt with definition-of-done, acceptance criteria, validation, expected paths,
   out-of-scope boundaries, and risks. It NEVER delegates or mutates. The emitted `task_type` must match the
   deterministic input task type; PromptAgent cannot replace router selection or dispatcher execution.
-- **Run DecomposerAgent in shadow (NEW)** — `python3 src/roles.py route --role decomposer` shows the
+- **Run DecomposerAgent in shadow (RETIRED 2026-11-28: `role-decomposer`; `capabilities.DECLARED_RETIREMENTS`)** — `python3 src/roles.py route --role decomposer` shows the
   router-chosen backend for decomposition; `python3 src/roles.py decompose --goal "..." --repo owner/repo
   [--target owner/repo#N] [--subtask-count N] [--proposal-json plan.json | --dispatch]` returns a validated
   `epic_lane.py` plan plus dispatch-prompt records. It NEVER delegates or mutates. Invalid plans fall back
@@ -670,11 +670,14 @@ uses conservative ε exploration to keep deprioritized agents' posteriors fresh.
 `ORCH_EXPLORATION_RATE=0` for a fully exploitative run. Exploration only chooses within the current
 winner's operating tier (same under-cap, non-late/paygo, and ok/warn class), so it does not jump to a
 late/paygo seat while normal capacity exists. The default challenger selector is `epsilon-greedy`, which
-prefers least-observed eligible agents; set `ORCH_EXPLORATION_MODE=thompson-hybrid` to run the posterior
-sampling challenger selector for a bounded review.
+prefers least-observed eligible agents. `thompson-hybrid-routing` was RETIRED on 2026-12-22 (owner
+decision, `capabilities.DECLARED_RETIREMENTS`); `ORCH_EXPLORATION_MODE=thompson-hybrid` no longer runs —
+restore only by deleting that ledger entry and an evidenced transition.
 
 **Supervised exploration evidence windows (built 2026-06-22):** use
-`python3 src/exploration_evidence_plan.py` to inspect remaining ε-greedy / Thompson-hybrid evidence deficits,
+`python3 src/exploration_evidence_plan.py` to inspect remaining ε-greedy evidence deficits (Thompson-hybrid
+collection ended with the 2026-12-22 retirement of `thompson-hybrid-routing` in
+`capabilities.DECLARED_RETIREMENTS`),
 then `python3 src/exploration_collection.py` to dry-run a bounded collection window. Active dispatch is never
 implicit: it requires `ORCH_EXPLORATION_EVIDENCE=1 python3 src/exploration_collection.py --apply
 --confirm-window`. The command filters to low-risk opener work, caps the temporary exploration rate, and
