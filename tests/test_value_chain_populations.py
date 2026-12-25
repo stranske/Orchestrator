@@ -2444,3 +2444,47 @@ def test_acted_on_index_cross_repo_unmeasured_without_pr_bodies(tmp_path, monkey
     )
     index, _ = monitor.acted_on_index(db, NOW, [cid])
     assert index[cid] is None
+
+
+def test_acted_on_index_stall_hook_deliberate_break_miscounts_without_branch(tmp_path, monkeypatch):
+    """Orchestrator#2099 acceptance: without the STALL_HOOK branch, Brain edges miscount acted_on."""
+    import feedback
+
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    sup = monitor.STALL_HOOK_CAPABILITIES[0]
+    rounds_path = tmp_path / "closer-core" / "rounds.jsonl"
+    rounds_path.parent.mkdir(parents=True)
+    rounds_path.write_text(
+        json.dumps(
+            {
+                "ts": _iso(IN),
+                "items": [
+                    {
+                        "action": "repair-dispatch",
+                        "verdict": "UNMERGED",
+                        "target": "o/r#1",
+                        "stall_hook": {"hook": "closer:stall", "invoke": [sup]},
+                    }
+                ],
+                "summary": "",
+            }
+        )
+        + "\n"
+    )
+    db = tmp_path / "brain.db"
+    monkeypatch.setattr(feedback, "DB_PATH", db)
+    miscount_edges = [{"capability_id": sup, "accepted": 1, "created_ts": IN} for _ in range(5)]
+    monkeypatch.setattr(
+        monitor,
+        "_brain",
+        lambda _db, _since, _now: {"edges": miscount_edges, "errors": [], "populations": {}},
+    )
+    hooks = monitor._closer_hook_populations(NOW, rounds_path)
+    want = hooks[sup]["situation_chain"]["acted_on"]
+    index, _ = monitor.acted_on_index(db, NOW, [sup])
+    assert index[sup] == want
+    assert index[sup] != len(miscount_edges)
+
+    own = monitor.own_edges_of(miscount_edges, sup)
+    edge_only = int(monitor.outcome_counts(sup, own)["acted_on"] or 0)
+    assert edge_only == len(miscount_edges)
