@@ -1,0 +1,12 @@
+{
+  "as_of": 1795532127,
+  "evidence_class": "usage store + rate-limit ledger",
+  "goal": "capacity-pacing/G3",
+  "graded_cells": {
+    "codex/shed": true
+  },
+  "measure": "feature_goals.py:pacing_share",
+  "pass_numbers_value": 1.0,
+  "reason": "3: PASS (target: own warn and shed share each <=1/2 of own ok share): codex ok 120/120=1.000; warn none; shed 0/120=0.000 PASS [over 1 period] | claude ok 120/240=0.500; warn none; shed none [over 1 period]; coverage=24/24 ticks (poll ticks=600s); longest poll gap=600s/1800s allowance; uncovered=0 slots; drain: valid polls and fresh capacity snapshots throughout a completed period [usage store + rate-limit ledger]",
+  "value": 1.0
+}
