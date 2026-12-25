@@ -566,9 +566,9 @@ global `~/.claude/human-involvement-check` skill, available only on the owner's 
 
 ## 4. Safety switches
 
-Default-OFF `ORCH_*` flags are deliberate (live keepalive apply, Thompson routing, runtime-AC
-execution, strategy campaigns, range-lane live dispatch, and since 2026-09-03 the tick's own
-remote dispatch lane and heartbeat, `ORCH_DISPATCH_LANE`).
+Default-OFF `ORCH_*` flags are deliberate (`ORCH_RESEARCH_ARM` for opt-in research launches, and
+since 2026-09-03 `ORCH_DISPATCH_LANE` for the tick's own remote dispatch lane and heartbeat). See
+`orchestrate.sh` as the source of truth for all other switch defaults and retired flags.
 
 **Moratorium on new instruments — LIFTED 2026-09-21 by the owner.** The 2026-09-03 assessment's
 item 8 held every new capability, ledger, measurement surface and instrument until one of its items
