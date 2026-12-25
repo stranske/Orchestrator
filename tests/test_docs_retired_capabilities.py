@@ -219,6 +219,19 @@ _ORCHESTRATOR_667_PRE_RETIREMENT = (
 )
 
 
+def _orchestrator_667_pre_retirement_text(text: str) -> str:
+    """Return doc text with the ORCHESTRATOR.md exploration retirement note reverted (#1985)."""
+    return text.replace(_ORCHESTRATOR_667_RETIREMENT, _ORCHESTRATOR_667_PRE_RETIREMENT)
+
+
+def test_retired_capabilities_named_guard_fails_on_pre_retirement_exploration_text() -> None:
+    """Pre-retirement ORCHESTRATOR exploration copy must fail the named retirement guard."""
+    path = REPO_ROOT / "ORCHESTRATOR.md"
+    broken = _orchestrator_667_pre_retirement_text(path.read_text(encoding="utf-8"))
+    with pytest.raises(AssertionError, match="thompson-hybrid-routing"):
+        _assert_operator_docs_mark_retirements(text_overrides={path: broken})
+
+
 def test_retired_capabilities_deliberate_break_orchestrator_667_reverted(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -226,7 +239,7 @@ def test_retired_capabilities_deliberate_break_orchestrator_667_reverted(
     path = REPO_ROOT / "ORCHESTRATOR.md"
     text = path.read_text(encoding="utf-8")
     assert _ORCHESTRATOR_667_RETIREMENT in text
-    broken = text.replace(_ORCHESTRATOR_667_RETIREMENT, _ORCHESTRATOR_667_PRE_RETIREMENT)
+    broken = _orchestrator_667_pre_retirement_text(text)
     violations = _violations_for_doc(path, text=broken)
     assert any("thompson-hybrid-routing" in entry for entry in violations)
     monkeypatch.setattr(sys.modules[__name__], "_DOC_TEXT_OVERRIDES", {path: broken})
