@@ -815,3 +815,163 @@ def test_unchecked_informational_waiting_question_shows_in_u_and_summary_prints_
     ledger_reconcile._print_summary(summary, as_json=False)
     printed = capsys.readouterr().out
     assert "owner questions check: checked 0, settled 0, first-time 0/8" in printed
+
+
+def test_answering_canonical_with_repeats_counts_as_one_weekly_ask_and_covers_unmarked_repeats(
+    brain,
+):
+    """Answering a question that has repeat rows must count as 1 weekly ask (never N), and must
+    also close an unmarked repeat with the same normalised text (e.g. after a locked-Brain read)."""
+    import time as _time
+
+    now = int(_time.time())
+    _insert_question(
+        brain,
+        "q-ask-a",
+        "Keep strict webhook signature checks?",
+        target="stranske/RepoA#10",
+        repo="stranske/RepoA",
+        ts=now - DAY,
+        expires=now + 5 * DAY,
+    )
+    _insert_question(
+        brain,
+        "q-ask-b",
+        "  keep   strict webhook signature checks? ",
+        target="stranske/RepoB#10",
+        repo="stranske/RepoB",
+        ts=now - DAY,
+        expires=now + 5 * DAY,
+    )
+    _insert_question(
+        brain,
+        "q-ask-c",
+        "KEEP STRICT WEBHOOK SIGNATURE CHECKS?",
+        target="offload:/tmp/worktree-ask",
+        repo=None,
+        ts=now - DAY,
+        expires=now + 5 * DAY,
+        status="informational",
+    )
+    # Simulate a locked Brain: repeats were collapsed in memory but NOT marked in the DB yet.
+    view_ro = feedback.owner_questions_for_session(now, mark_repeats=False)
+    assert [r["question_id"] for r in view_ro["selected"]] == ["q-ask-a"]
+
+    # Owner answers q-ask-a; all three rows get the answer and the weekly budget uses only 1 ask.
+    assert feedback.answer_owner_question("q-ask-a", "keep strict checks") is True
+    after = feedback.owner_questions_for_session(now + 60)
+    assert after["selected"] == []
+    assert after["asks"] == 1
+    assert feedback.owner_decisions_for(repo="stranske/RepoB")[0]["decision"] == (
+        "keep strict checks"
+    )
+    assert feedback.owner_decisions_for(target="offload:/tmp/worktree-ask")[0]["decision"] == (
+        "keep strict checks"
+    )
+
+
+def test_repeat_of_deferred_or_settled_question_is_never_reoffered(brain):
+    """A new repeat arriving for an already-deferred or already-settled question must never cause
+    that question to be shown a second time, and settled repeats stay counted in repeats_dropped."""
+    # Case 1: deferred question + higher-priority repeat arrives later.
+    _insert_question(
+        brain,
+        "q-def-orig",
+        "Rotate legacy audit logs weekly?",
+        target=None,
+        repo="stranske/RepoA",
+        expires=NOW + 4 * DAY,
+    )
+    assert feedback.record_owner_question_events(["q-def-orig"], "deferred", ts=NOW) == 1
+    _insert_question(
+        brain,
+        "q-def-repeat",
+        "rotate  legacy audit logs weekly?",
+        target="switch:ORCH_AUDIT_ROTATE",
+        repo="stranske/Orchestrator",
+        expires=NOW + 5 * DAY,
+    )
+    view = feedback.owner_questions_for_session(NOW + 60)
+    assert view["selected"] == []
+    assert view["eligible"] == []
+    assert view["repeats_dropped"] == 1
+
+    # Case 2: settled question + repeat arrives later (and existing repeat after settlement).
+    _insert_question(
+        brain,
+        "q-set-orig",
+        "Drop deprecated v1 metrics table?",
+        target="stranske/Orchestrator#950",
+        expires=NOW + 5 * DAY,
+    )
+    feedback.record_owner_question_check(
+        "q-set-orig", "codex", "settled", "PR #951 merged", checked_ts=NOW, evaluate=False
+    )
+    feedback.record_owner_question_check(
+        "q-set-orig", "gemini", "settled", "commit 1769d98a landed", checked_ts=NOW, evaluate=True
+    )
+    _insert_question(
+        brain,
+        "q-set-repeat",
+        "  DROP DEPRECATED V1 METRICS TABLE? ",
+        target="stranske/Other#950",
+        repo="stranske/Other",
+        expires=NOW + 5 * DAY,
+    )
+    view2 = feedback.owner_questions_for_session(NOW + 120)
+    assert view2["selected"] == []
+    assert view2["settled"] == 1
+    # 1 deferred repeat + 1 settled repeat = 2 repeats dropped.
+    assert view2["repeats_dropped"] == 2
+    with feedback._conn() as c:
+        rep_row = c.execute(
+            "SELECT status, duplicate_of, settled_evidence FROM owner_questions "
+            "WHERE question_id='q-set-repeat'"
+        ).fetchone()
+    assert rep_row is not None
+    assert rep_row[0] == "settled"
+    assert rep_row[1] == "q-set-orig"
+    assert "PR #951 merged" in str(rep_row[2])
+
+
+def test_queued_surfaced_event_flushed_after_answer_retains_still_open_when_shown(brain):
+    """When a Brain lock queues a `surfaced` event and the owner answers the question before the
+    queue flushes, flushing at the original shown timestamp must still record `still_open=1`."""
+    _insert_question(
+        brain,
+        "q-queued-open",
+        "Enable nightly schema vacuum?",
+        target="stranske/Orchestrator#960",
+        expires=NOW + 5 * DAY,
+    )
+    feedback.record_owner_question_check(
+        "q-queued-open", "codex", "open", "still open", checked_ts=NOW - 300, evaluate=False
+    )
+    feedback.record_owner_question_check(
+        "q-queued-open", "gemini", "open", "still open", checked_ts=NOW - 300, evaluate=True
+    )
+    # Queue a surfaced event at NOW (simulating a locked Brain when the question was shown).
+    assert feedback._queue_owner_question_events(["q-queued-open"], "surfaced", "s-locked", NOW)
+    # Owner answers the question AFTER it was shown (at NOW + 120).
+    with feedback._conn() as c:
+        c.execute(
+            "UPDATE owner_questions SET status='answered', answer='yes', answered_ts=? "
+            "WHERE question_id='q-queued-open'",
+            (NOW + 120,),
+        )
+    # Flush runs later: at NOW the question was open and verified open by two models.
+    assert feedback.flush_owner_question_pending_events() == 1
+    with feedback._conn() as c:
+        flag = c.execute(
+            "SELECT still_open FROM owner_question_events "
+            "WHERE question_id='q-queued-open' AND event='surfaced' AND session='s-locked'"
+        ).fetchone()[0]
+    assert flag == 1
+
+
+def test_format_owner_question_status_line_legacy_snapshot_counts_all_waiting_as_unchecked():
+    """A legacy snapshot lacking `unchecked` must count all waiting questions in U."""
+    line = feedback.format_owner_question_status_line(
+        {"open": 5, "eligible": [{"question_id": "q-1"}], "repeats_dropped": 0, "settled": 0}
+    )
+    assert line == "5 waiting, 0 repeats dropped, 0 settled, 5 not yet checked"
