@@ -26,13 +26,23 @@ import dispatcher
 
 # Reviewer auth/PATH handled by dispatcher.offload (read-only). Severity that counts as a veto.
 VETO_SEVERITIES = {"high", "critical", "fatal"}
-# One reviewer, chosen per run by the router (ability on the `review` route first, then capacity and
-# load, with its exploration re-testing the alternatives), never the agent that wrote the change, and
-# vibe only when no other agent is selectable. The panel key carries this token instead of a name,
+# One reviewer per run, never the agent that wrote the change. The seat is offered in REVIEW_SEAT_TIERS
+# order, a fixed list (owner decision 2026-12-25), and the router chooses only within a tier (ability
+# on the `review` route first, then capacity and load). The panel key carries this token instead of a name,
 # so a head is judged once whichever agent took the seat.
 AUTO_REVIEWER = "auto"
 REVIEW_TASK_TYPE = "review"
-LAST_RESORT_REVIEWERS = frozenset({"vibe"})
+# claude late: 8 of the 17 merges it had passed held a real fault (Orchestrator audit 2026-12-23,
+# section 8). codex first: it blocks nearly everything (39 of 39 in the same trials) and about half
+# of its findings stand, so its cost is follow-ups to check, not faults passed in silence. vibe last:
+# it vetoed 30 of 33, so its verdict says nothing. An agent on the route and in no tier sits in the open tier
+# (None), so a new agent is offered the seat without an edit here.
+REVIEW_SEAT_TIERS: tuple[tuple[str, frozenset[str] | None], ...] = (
+    ("first seat", frozenset({"codex"})),
+    ("open seat", None),
+    ("late seat", frozenset({"claude"})),
+    ("last resort", frozenset({"vibe"})),
+)
 MAX_REVIEWER_ATTEMPTS = 3
 HIGH_STAKES_LABELS = {
     # Fleet risk vocabulary. `risk:major` was ABSENT until 2026-08-20 while being the label the
@@ -843,10 +853,10 @@ def choose_reviewer(
     learned: dict | None = None,
     select_fn=None,
 ) -> dict:
-    """ONE reviewer for the panel, by the router's own rule: ability on the `review` route (its
-    learned ranks), then capacity and load, with its exploration re-testing the others. Never an
-    agent in `exclude` (the change's authors, and any that already failed this run); vibe only when
-    nothing else is selectable. Returns {agent, reason}; agent None when no seat is available."""
+    """ONE reviewer for the panel: the first tier of REVIEW_SEAT_TIERS with a selectable agent, and
+    within a tier the router's own rule (learned ability on the `review` route, then capacity and
+    load). Never an agent in `exclude` (the change's authors, and any that already failed this run).
+    Returns {agent, reason}; agent None when no seat is available."""
     import router
 
     route = [e["agent"] for e in router.ROUTE_TABLE[REVIEW_TASK_TYPE]["agents"]]
@@ -855,10 +865,17 @@ def choose_reviewer(
     if learned is None:
         learned = (router.learned_ranks() or {}).get(REVIEW_TASK_TYPE)
     select = select_fn or router.select_agent
-    for tier, only in (
-        ("primary", {a for a in pool if a not in LAST_RESORT_REVIEWERS}),
-        ("last resort", {a for a in pool if a in LAST_RESORT_REVIEWERS}),
-    ):
+    named = frozenset().union(*(members for _, members in REVIEW_SEAT_TIERS if members))
+    tier_of = {
+        a: next(
+            i
+            for i, (_, members) in enumerate(REVIEW_SEAT_TIERS)
+            if (a in members if members is not None else a not in named)
+        )
+        for a in pool
+    }
+    for index, (tier, _) in enumerate(REVIEW_SEAT_TIERS):
+        only = {a for a in pool if tier_of[a] == index}
         if not only:
             continue
         picked = select(REVIEW_TASK_TYPE, cap, only=only, learned=learned)
@@ -871,14 +888,14 @@ def choose_reviewer(
             }
     # The router skips agents whose capacity is UNKNOWN as well as shed. A missing or stale snapshot
     # makes every agent unknown, and that must not leave every high-stakes merge unjudged: take the
-    # best-ranked agent not known to be shed, vibe still last. If it cannot run, the caller's
+    # best-ranked agent not known to be shed, the tiers still in order. If it cannot run, the caller's
     # attempts loop moves on to the next choice. (Found 2026-10-12 running the panel end to end.)
     ranks = learned or {}
     unshed = [a for a in pool if router._state(cap, a) != "shed"]
     ordered = sorted(
         unshed,
         key=lambda a: (
-            a in LAST_RESORT_REVIEWERS,
+            tier_of[a],
             (ranks.get(a) or {}).get("rank", len(route)),
             route.index(a),
         ),
@@ -886,7 +903,7 @@ def choose_reviewer(
     if ordered:
         return {
             "agent": ordered[0],
-            "reason": f"router selected none (capacity unknown); learned {REVIEW_TASK_TYPE} order, "
+            "reason": f"router selected none (capacity unknown); seat tiers, then learned {REVIEW_TASK_TYPE} order, "
             f"excluded {', '.join(sorted(exclude)) or 'none'}",
         }
     return {
@@ -1596,7 +1613,7 @@ def _selftest_one_reviewer() -> None:
     import feedback
 
     target, head = "o/r#7", "a" * 40
-    # --- choose_reviewer: the author is never offered, vibe only when nothing else is selectable
+    # --- choose_reviewer: the author is never offered, claude and vibe only after the others
     offered: list[set] = []
 
     def select(task, cap, *, only, learned):
@@ -1609,7 +1626,7 @@ def _selftest_one_reviewer() -> None:
     dead_primary = False
     pick = choose_reviewer({"codex"}, cap={}, learned={}, select_fn=select)
     assert pick["agent"] and pick["agent"] != "codex" and pick["agent"] != "vibe", pick
-    assert "codex" not in offered[0] and "vibe" not in offered[0], offered
+    assert not offered[0] & {"codex", "claude", "vibe"}, offered
     dead_primary = True
     last = choose_reviewer({"codex"}, cap={}, learned={}, select_fn=select)
     assert last["agent"] == "vibe" and "last resort" in last["reason"], last
@@ -1620,7 +1637,8 @@ def _selftest_one_reviewer() -> None:
         learned={"claude": {"rank": 0}, "gemini": {"rank": 1}},
         select_fn=lambda *a, **k: None,
     )
-    assert blind["agent"] == "claude" and "capacity unknown" in blind["reason"], blind
+    # claude is ranked first by the learner and still waits: the tiers outrank the learned order
+    assert blind["agent"] == "gemini" and "capacity unknown" in blind["reason"], blind
     everything_shed = {
         "agents": {a: {"state": "shed"} for a in ("cursor", "gemini", "claude", "muse")}
     }
@@ -1711,9 +1729,9 @@ def _selftest_one_reviewer() -> None:
             try:
                 globals()["_tree_changed"] = lambda after, h: False
                 broken = run(sha="c" * 40)
-                assert broken["reviewed_by"] == [
-                    "cursor"
-                ], "break did not change behaviour — vacuous"
+                assert broken["reviewed_by"] == ["cursor"], (
+                    "break did not change behaviour — vacuous"
+                )
             finally:
                 globals()["_tree_changed"] = saved_changed
             seen.clear()
@@ -1746,9 +1764,9 @@ def _selftest_one_reviewer() -> None:
                 return subprocess.CompletedProcess(cmd, 0, reply, "")
 
             filed = file_followup(target, head, out, gh=gh)
-            assert (
-                filed["filed"] and filed["issue"] == 90 and filed["label"] == "priority:high"
-            ), filed
+            assert filed["filed"] and filed["issue"] == 90 and filed["label"] == "priority:high", (
+                filed
+            )
             assert filed["closed_source"] == ["o/r#40"], filed
             create = next(c for c in calls if c[1:3] == ["issue", "create"])
             assert "## Acceptance criteria" in create[create.index("--body") + 1], create
@@ -1906,9 +1924,9 @@ def _selftest():
     # ---- FINDING coverage, the second shortfall axis ------------------------------------------
     # Unknown must stay unknown: with findings_submitted omitted, nothing is asserted and the
     # payload is byte-identical to before, so existing callers are untouched.
-    assert (
-        "findings_submitted" not in minority and "findings_unexamined_min" not in minority
-    ), minority
+    assert "findings_submitted" not in minority and "findings_unexamined_min" not in minority, (
+        minority
+    )
     assert minority["summary"].endswith("reviewers returned 3 of 3"), minority
 
     # 5 claims submitted, 3 reviewers returned -> at least 2 claims got NO verdict. Not a pass.
@@ -1922,7 +1940,7 @@ def _selftest():
     assert five["findings_unexamined_min"] == 2, five
     assert five["findings_attributed"] is False, five
     assert five["summary"] == (
-        "1 veto / threshold 2, reviewers returned 3 of 3, " "findings adjudicated at most 3 of 5"
+        "1 veto / threshold 2, reviewers returned 3 of 3, findings adjudicated at most 3 of 5"
     ), five
     assert "received no verdict" in five["inconclusive_reason"], five
     # The exact audit shape: 5 claims, 1 of 2 reviewers returned -> BOTH shortfalls named at once.
@@ -1938,9 +1956,9 @@ def _selftest():
         2,
         findings_submitted=1,
     )
-    assert (
-        one_of_one["verdict"] == "PASS" and one_of_one["findings_unexamined_min"] == 0
-    ), one_of_one
+    assert one_of_one["verdict"] == "PASS" and one_of_one["findings_unexamined_min"] == 0, (
+        one_of_one
+    )
     # A corroborated block still wins over incomplete coverage — a real blocker is actionable.
     blocked = aggregate_veto(
         [
@@ -1964,9 +1982,9 @@ def _selftest():
     finally:
         globals()["_coverage_floor"] = _saved_floor
     reverted = aggregate_veto(_panel, 2, findings_submitted=5)
-    assert (
-        reverted["verdict"] == INCONCLUSIVE and reverted["findings_unexamined_min"] == 2
-    ), "revert did not restore the coverage floor"
+    assert reverted["verdict"] == INCONCLUSIVE and reverted["findings_unexamined_min"] == 2, (
+        "revert did not restore the coverage floor"
+    )
 
     # DELIBERATE BREAK -> REVERT on the shortfall check, the correctness-critical half of the fix:
     # pretend the panel is always big enough and the 1-of-2 case reverts to the latched PASS.
@@ -1977,9 +1995,9 @@ def _selftest():
         assert broken["verdict"] == "PASS", "break did not change behaviour — test is vacuous"
     finally:
         globals()["_threshold_reachable"] = _saved_reachable
-    assert (
-        aggregate_veto(lone, 2, reviewers_requested=2)["verdict"] == INCONCLUSIVE
-    ), "revert did not restore the shortfall guard"
+    assert aggregate_veto(lone, 2, reviewers_requested=2)["verdict"] == INCONCLUSIVE, (
+        "revert did not restore the shortfall guard"
+    )
     assert (
         _first_json('noise {"blocker":true,"severity":"high","finding":"f"} tail')["severity"]
         == "high"
