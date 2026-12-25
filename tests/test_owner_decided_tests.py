@@ -531,7 +531,12 @@ class _Hub:
             got = {"total_count": 1, "jobs": [{"id": run, "conclusion": "failure"}]}
         elif "/compare/" in text:
             run = int(text.rsplit("sha", 1)[1])
-            got = {"files": [{"filename": name} for name in self.files[run]]}
+            names = [{"filename": name} for name in self.files[run]]
+            got = {"files": names[:300], "merge_base_commit": {"sha": "base"}}
+        elif "/contents/" in text:
+            name, ref = text.split("/contents/")[1].split("?ref=")
+            changed = ref != "base" and name in self.files[int(ref[len("sha") :])]
+            got = {"sha": f"{name} {'new' if changed else 'old'}"}
         elif "head=" in text:
             number = int(text.split("head=stranske:b")[1].split()[0])
             got = [self.pulls[number]] if number in self.pulls else []
@@ -629,7 +634,8 @@ def test_other_failures_and_changes_to_the_gate_itself_are_not_catches(kept):
     hub.files = {
         80: ["src/router.py"],
         90: ["src/capabilities.py", "src/capability_admission.py"],
-        100: ["src/capabilities.py"] + ["x"] * 299,  # cut short: the rest may edit the gate
+        # Cut short by GitHub before the edit to the gate.
+        100: ["src/capabilities.py", *["x"] * 299, "tests/test_capability_admission.py"],
     }
     hub.pulls = {n: {**hub.pulls[7], "number": n} for n in (7, 8, 9, 10)}
     admission_catches.scan(hub, now=NOW)
@@ -644,6 +650,13 @@ def test_the_run_names_the_catch_not_what_its_pull_request_changes_today(kept):
     assert _caught() == (1, 1, 0, 0)
     hub.pulls[7]["state"] = "open"
     admission_catches.scan(hub, now=NOW + DAY)
+    assert _caught() == (1, 0, 0, 0)
+
+
+def test_a_catch_in_a_file_list_github_cut_short_is_still_a_catch(kept):
+    hub = _Hub()
+    hub.files[70] = ["x"] * 300 + ["src/capabilities.py"]
+    admission_catches.scan(hub, now=NOW)
     assert _caught() == (1, 0, 0, 0)
 
 
@@ -684,7 +697,7 @@ def test_no_catch_in_five_new_capabilities_or_by_the_stop_retires_the_gate(kept,
     assert read(now=NOW)["state"] == "unmeasured"
     admission_catches.scan(hub, now=NOW)
     assert read(now=NOW)["state"] == "waiting"
-    assert read(now=NOW, stop=NOW)["state"] == "fail"
+    assert read(now=NOW, stop=NOW - 1)["state"] == "fail"
     new["n"] = 5
     assert read(now=NOW)["state"] == "fail"
     hub.logs = {71: None}
@@ -708,6 +721,8 @@ def test_none_caught_needs_a_scan_after_the_test_ended(kept, monkeypatch):
     admission_catches.scan(hub, now=NOW)
     read = admission_catches.reading
     assert read(now=NOW + DAY)["state"] == "fail"
+    at["ts"] = NOW  # the same second: the scan may have come first
+    assert read(now=NOW + DAY)["state"] == "unmeasured"
     at["ts"] = NOW + 9  # the fifth arrived after the last scan, which may have missed a catch
     assert read(now=NOW + DAY)["state"] == "unmeasured"
     admission_catches.scan(hub, now=NOW + DAY)

@@ -134,6 +134,20 @@ def _pull_state(pull: Mapping[str, Any]) -> str:
     return "MERGED" if pull.get("merged_at") else str(pull["state"]).upper()
 
 
+def _changed_files(gh: Gh, sha: str) -> set[str]:
+    """What the branch had changed at `sha`. GitHub cuts the list at DIFF_CAP files; past that the files
+    this module asks about are compared one by one, so a long list still gets an answer."""
+    diff = _json(gh, ["api", f"repos/{REPO}/compare/main...{sha}"])
+    if len(diff["files"]) < DIFF_CAP:
+        return {f["filename"] for f in diff["files"]}
+
+    def blob(name: str, ref: str) -> str:
+        return str(_json(gh, ["api", f"repos/{REPO}/contents/{name}?ref={ref}"])["sha"])
+
+    base = diff["merge_base_commit"]["sha"]
+    return {n for n in {DECLARATIONS, *GATE_FILES} if blob(n, sha) != blob(n, base)}
+
+
 def _judge(gh: Gh, run_id: str, run: Mapping[str, Any]) -> dict[str, Any]:
     """The kept answer for one red run. Raises when any part of it was not read.
 
@@ -141,8 +155,7 @@ def _judge(gh: Gh, run_id: str, run: Mapping[str, Any]) -> dict[str, Any]:
     catch, and a run that is red because main itself is broken is not one."""
     if not _run_failed_on_gate(gh, int(run_id)):
         return {**run, "failed_on_gate": False}
-    diff = _json(gh, ["api", f"repos/{REPO}/compare/main...{run['sha']}"])["files"]
-    files = {f["filename"] for f in diff}
+    files = _changed_files(gh, run["sha"])
     pulls = _json(
         gh,
         [
@@ -163,8 +176,7 @@ def _judge(gh: Gh, run_id: str, run: Mapping[str, Any]) -> dict[str, Any]:
     return {
         **run,
         "failed_on_gate": DECLARATIONS in files,
-        # A diff GitHub cut short may hide an edit to the gate, so it is never called a catch.
-        "gate_edited": bool(files & GATE_FILES) or len(diff) >= DIFF_CAP,
+        "gate_edited": bool(files & GATE_FILES),
         "pr": int(pull["number"]),
         "state": _pull_state(pull),
     }
@@ -306,7 +318,8 @@ def reading(*, now: int, stop: int | None = None) -> dict[str, str]:
     if not ends:
         return {"state": "waiting", "line": line}
     # The scan runs weekly and keeps its old answers when it fails: "none" needs one after the end.
-    if got["scanned_at"] < min(ends):
+    # A scan in the end's own second may have run before it.
+    if got["scanned_at"] <= min(ends):
         return {"state": "unmeasured", "line": f"{line}; not scanned since the test ended"}
     return {"state": "fail", "line": line}
 
