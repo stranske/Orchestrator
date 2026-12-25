@@ -1,0 +1,34 @@
+name: New module check
+
+# A pull request that adds a module under src/ says in that module's docstring how it differs from the
+# closest existing ones (owner decision 2026-12-23). The failure lists them. It runs only when a PR
+# touches a module, reads only the files that PR adds, and clears on the push that adds the line.
+# `value_chain_monitor.new_module_chain` reads the failures back to see whether a build changed course.
+
+on:
+  pull_request:
+    paths: ['src/*.py']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: new-module-check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  nearest:
+    name: new modules name their closest match
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # The PR's merge commit and its first parent, the main it was tested against.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+        with:
+          python-version: '3.14'
+      - name: Compare each added module with the closest existing ones
+        run: python src/feature_scan.py --new-modules HEAD^1

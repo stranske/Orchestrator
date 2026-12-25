@@ -787,6 +787,7 @@ def test_sweep_dry_run_stuck_truncated_and_unread(monkeypatch, tmp_path):
         _now=NOW,
         _state_fn=lambda _t: None,
         _verifier_fetch_fn=lambda *_a, **_k: {},
+        _review_fn=lambda _repo: ([], True),
     )
     assert summary["truncated"]["stuck"] >= 1
 
@@ -817,6 +818,7 @@ def test_sweep_dry_run_stuck_truncated_and_unread(monkeypatch, tmp_path):
         _now=NOW,
         _state_fn=lambda _t: None,
         _verifier_fetch_fn=lambda *_a, **_k: {},
+        _review_fn=lambda _repo: ([], True),
     )
     assert summary["truncated"]["waiting"] == 1
     assert summary["truncated"]["closed"] == 0
@@ -862,6 +864,7 @@ def test_sweep_dry_run_stuck_truncated_and_unread(monkeypatch, tmp_path):
         _state_fn=lambda _t: None,
         _verifier_fetch_fn=lambda *_a, **_k: {},
         _fix_fn=lambda *_a, **_k: ([], True),
+        _review_fn=lambda _repo: ([], True),
     )
     assert any(d.get("dry_run") for d in summary["details"])
 

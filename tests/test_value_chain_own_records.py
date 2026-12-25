@@ -72,9 +72,11 @@ def test_marked_test_events_are_excluded_from_every_column_and_counted_beside_th
     )
 
 
-def test_a_marked_event_reaches_no_ledger_reader_and_the_ledger_is_unchanged(tmp_path):
+def test_a_marked_event_reaches_no_ledger_reader_and_the_ledger_is_unchanged(tmp_path, monkeypatch):
     """research-scheduler's acted_on reads success refs from the ledger; a marked one that names a
     scored experiment must not count there either (the row and the acted-on index use one view)."""
+    # Its row left the report when it was retired (2026-12-25); restored, it must still read this way.
+    monkeypatch.delitem(monitor.capabilities.DECLARED_RETIREMENTS, "research-scheduler")
     events = [
         {"type": "success", "ref": "new-evaluation", "timestamp": IN},
         {"type": "success", "ref": "exp-real", "timestamp": IN},
@@ -120,7 +122,7 @@ def test_a_row_with_no_test_events_carries_no_count(tmp_path):
 # --- Brain own-record invocation counts ---------------------------------------------------------
 
 
-def test_brain_populations_read_adversarial_and_agy_invocations_from_their_own_records(tmp_path):
+def test_brain_populations_read_adversarial_invocations_from_their_own_records(tmp_path):
     con = sqlite3.connect(tmp_path / "b.db")
     con.executescript("""
         CREATE TABLE completion_events (
@@ -140,27 +142,19 @@ def test_brain_populations_read_adversarial_and_agy_invocations_from_their_own_r
             ("x1", "dispatcher", "accepted", "pass", IN),
         ],
     )
-    con.executemany(
-        "INSERT INTO influence_edges VALUES (?,?,?,?)",
-        [
-            ("agy-runtime-isolation", "g1", 1, IN),
-            ("agy-runtime-isolation", "g1", 1, IN),
-            ("agy-runtime-isolation", "g2", 0, IN),  # not accepted
-            ("agy-runtime-isolation", "g3", 1, OLD),
-        ],
-    )
     got = monitor._brain_populations(con, NOW - monitor.WINDOW_DAYS * 86400, NOW)
     assert got["adversarial-review"]["invocation_count"] == 2
     assert got["adversarial-review"]["usable"] == 1  # p1 only: an inconclusive panel is no verdict
-    assert got["agy-runtime-isolation"]["invocation_count"] == 1
-    assert "invocation_scope" in got["agy-runtime-isolation"]
 
 
 def test_an_unread_brain_leaves_own_record_invocations_unmeasured(tmp_path):
-    con = sqlite3.connect(tmp_path / "empty.db")
+    empty_db = tmp_path / "empty.db"
+    con = sqlite3.connect(empty_db)
     got = monitor._brain_populations(con, 0, NOW)
+    con.close()
     assert got["adversarial-review"]["invocation_count"] is None
-    assert got["agy-runtime-isolation"]["invocation_count"] is None
+    agy = monitor._agy_population_from_db(empty_db, 0, NOW)
+    assert agy["situation_chain"]["invocation_count"] is None
 
 
 def test_report_replaces_the_ledger_invocation_with_the_own_record_and_keeps_it_beside(tmp_path):

@@ -89,6 +89,19 @@ PIN_RULE = (
     "`*.lock`, or version pins in `pyproject.toml`. They have ONE writer "
     "(maint-auto-update-pypi-versions.yml); if a pin blocks you, say so in your final message."
 )
+DELIVERY_DOCUMENTS_RULE = (
+    "Keep the delivery to code and tests: do not add verification, evidence or acceptance documents "
+    "(docs/evidence/, docs/verification/, docs/acceptance/) or tests that assert on a source file's "
+    "bytes, unless a task names that file. Put the test commands you ran and the deliberate-break "
+    "result in the PR body."
+)
+REPORT_INSTRUCTION = (
+    "End your final message with ONE line `LOOP-TASKS-DONE: <ids>` naming the task/criterion ids "
+    "(e.g. T1, T3, A2) that are done AND verified on the head you pushed.\n"
+    "T1, T2 are the boxes under Tasks in order, and A1, A2 are the boxes under Acceptance Criteria. "
+    "If none are done, end with `LOOP-TASKS-DONE: none`."
+)
+UNCHECKED_BOXES_CAUSE = "task/criterion box(es) are unchecked"
 
 SEARCH = """query($q:String!,$after:String){search(query:$q,type:ISSUE,first:40,after:$after){
 pageInfo{hasNextPage endCursor} nodes{... on PullRequest{number state isDraft headRefName headRefOid
@@ -183,7 +196,11 @@ class GitHub:
                 continue
             by_repo.setdefault(repo, []).append((target, int(number)))
         for repo, items in by_repo.items():
-            owner, _, name = repo.partition("/")
+            owner, sep, name = repo.partition("/")
+            if not (owner and sep and name):
+                for tgt, _num in items:
+                    out[tgt] = None
+                continue
             target_by_num = {num: tgt for tgt, num in items}
             numbers = list(target_by_num)
             for start in range(0, len(numbers), PR_OUTCOME_CHUNK):
@@ -202,13 +219,15 @@ class GitHub:
                 )
                 try:
                     raw = json.loads(_gh(["api", "graphql", "-f", f"query={query}"], rest=False))
-                except RuntimeError:
+                except (RuntimeError, ValueError):
                     for n in chunk:
                         out[target_by_num[n]] = None
                     continue
                 if raw.get("errors"):
                     for n in chunk:
-                        out[target_by_num[n]] = None
+                        out[target_by_num[n]] = (
+                            self._pr_outcome_direct(repo, n) if len(chunk) > 1 else None
+                        )
                     continue
                 repo_data = (raw.get("data") or {}).get("repository")
                 if not isinstance(repo_data, dict):
@@ -592,8 +611,8 @@ def build_prompt(
         f"- {PIN_RULE}",
         "- Run only the focused tests for the files you change and the commands the acceptance criteria "
         "name. Never run the full test suite locally: CI runs it on your push.",
-        "- End your final message with ONE line `LOOP-TASKS-DONE: <ids>` naming the task/criterion ids "
-        "(e.g. T1, T3, A2) that are done AND verified on the head you pushed, or `LOOP-TASKS-DONE: none`.",
+        f"- {DELIVERY_DOCUMENTS_RULE}",
+        f"- {REPORT_INSTRUCTION}",
     ]
     return "\n".join(lines)
 
@@ -969,7 +988,7 @@ class Tick:
                 cause = f"CI is green; the acceptance commands could not run ({acceptance['detail'][:200]})."
             else:
                 cause = (
-                    f"CI is green but {len(remaining)} task/criterion box(es) are unchecked: "
+                    f"CI is green but {len(remaining)} {UNCHECKED_BOXES_CAUSE}: "
                     + ", ".join(i["id"] for i in remaining[:12])
                     + ". Finish them, or verify and report them."
                 )
@@ -1293,7 +1312,8 @@ def status(gh: Any) -> dict:
     needs_lookup = sorted(
         {st["target"] for st in rows if st["target"] not in merged and st["target"] not in closed}
     )
-    direct = gh.pr_outcomes_for_targets(needs_lookup) if needs_lookup else {}
+    lookup = getattr(gh, "pr_outcomes_for_targets", None)
+    direct = lookup(needs_lookup) if (needs_lookup and callable(lookup)) else {}
     out = []
     for st in rows:
         fb = sum(1 for r in st.get("rounds", [])[1:] if r.get("started"))
@@ -1323,12 +1343,31 @@ def status(gh: Any) -> dict:
     unknown_n = sum(r["outcome"] == "unknown" for r in out)
     merged_n = sum(r["merged"] for r in out)
     closed_n = sum(r["outcome"] == "closed unmerged" for r in out)
+    first_round_credited = sum(
+        1
+        for st in rows
+        if (rounds := st.get("rounds") or [])
+        and isinstance(rounds[0], dict)
+        and rounds[0].get("ticked")
+    )
+    unchecked_no_push_rounds = sum(
+        1
+        for st in rows
+        for r in st.get("rounds") or []
+        if isinstance(r, dict)
+        and UNCHECKED_BOXES_CAUSE in str(r.get("cause") or "")
+        and r.get("closed")
+        and not r.get("never_ran")
+        and r.get("pushed") is False
+    )
     return {
         "prs": out,
         "looped": len(out),
         "merged": merged_n,
         "closed_unmerged": closed_n,
         "unknown": unknown_n,
+        "first_round_credited": first_round_credited,
+        "unchecked_no_push_rounds": unchecked_no_push_rounds,
         "pass_a": len(passing),
         "pass_a_line": (
             f"pass (a): looped PRs merged with >= 2 CI-feedback rounds = {len(passing)} "

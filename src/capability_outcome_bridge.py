@@ -635,6 +635,8 @@ EXTERNAL_CI_CAPABILITIES = {
         "repo": "stranske/Workflows",
         "workflow": "maint-87-docs-drift-fix-agent.yml",
     },
+    # This repo's own pull-request check (owner decision 2026-12-23); it runs on GitHub, not in a tick.
+    "feature-scan": {"repo": "stranske/Orchestrator", "workflow": "new-module-check.yml"},
 }
 EXTERNAL_CI_LOOKBACK_RUNS = int(os.environ.get("ORCH_EXTERNAL_CI_LOOKBACK_RUNS", "10"))
 

@@ -152,7 +152,7 @@ def test_predicate_checks_turn_missing_dependencies_into_nonfiring_rows(monkeypa
         (recurrence._check_gemini_isolation, (), "adapters"),
         (recurrence._check_keepalive_escalation, (), "keepalive_supervisor"),
         (recurrence._check_synthesis_gate, (), "capabilities"),
-        (recurrence._check_model_trial_gate, (), "capabilities"),
+        (recurrence._check_model_trial_gate, (), "model_change_review"),
         (recurrence._check_thompson, (), "router"),
         (recurrence._check_rail_exercise_cadence, (), "rail_exercise"),
         (recurrence._check_route_weights_export, (), "route_weights_export"),

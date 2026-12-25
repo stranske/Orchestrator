@@ -68,11 +68,42 @@ def _slug(target: str) -> str:
     return s.strip("_") or "_"
 
 
-def _pid_alive(pid: int) -> bool:
-    if pid <= 0:
+def _pid_alive(pid: int | str) -> bool:
+    """Check if a process with the given pid is alive.
+
+    Args:
+        pid: Process ID as int or string. Must be a positive integer.
+
+    Returns:
+        True if the process is alive (os.kill succeeds or raises PermissionError),
+        False if the process is not alive, pid is <= 0, or pid cannot be converted to int.
+    """
+    # Only accept int or str types
+    if not isinstance(pid, (int, str)):
         return False
+
+    # For strings, try to convert to int
+    if isinstance(pid, str):
+        try:
+            pid_int = int(pid)
+        except ValueError:
+            return False
+    else:
+        # For ints, we need to check if it's actually an integer (not a bool or float)
+        # In Python, bool is a subclass of int, so we need to exclude it
+        if isinstance(pid, bool):
+            return False
+        # Check if it's a float or other numeric type that's not an int
+        # We can do this by checking if the type is exactly int
+        if type(pid) is not int:
+            return False
+        pid_int = pid
+
+    if pid_int <= 0:
+        return False
+
     try:
-        os.kill(pid, 0)
+        os.kill(pid_int, 0)
     except ProcessLookupError:
         return False
     except PermissionError:

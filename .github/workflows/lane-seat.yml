@@ -39,6 +39,12 @@ on:
     paths:
       - '.github/workflows/lane-seat.yml'
 
+# Pinned CLI version for the classifier (issue #2002). Exact, never a range; never below the release last shown
+# to answer the lane judges (issue #2066): 1.0.32 logged 3-8 'no valid answer from any judge backend' lines per
+# shadow pass, 2.1.358 logged 0. tests/test_lane_seat_workflow.py holds that floor.
+env:
+  CLAUDE_CODE_VERSION: 2.1.358
+
 permissions:
   contents: read
 
@@ -52,8 +58,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     env:
-      GH_TOKEN: ${{ secrets.OWNER_PR_PAT }}
-      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
       LANE_SEAT_NAME: hosted-github
       # No local agents on a runner: the router offloads opener starts to hosted keepalive and the closer defers local
       # repairs to a local seat (router.local_agent_cap). Without it the absent claims file fails toward LOCAL mode.
@@ -94,16 +98,47 @@ jobs:
       - name: Install the lane interpreter's packages (same versions as the local ~/.codex/py314)
         run: python -m pip install --quiet jsonschema==4.26.0 pydantic==2.14.1 PyYAML==6.0.3 requests==2.34.2
       - name: Authenticate git for the lanes state branch
+        env:
+          GH_TOKEN: ${{ secrets.OWNER_PR_PAT }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         run: gh auth setup-git
       - name: Decide
         id: decide
+        env:
+          GH_TOKEN: ${{ secrets.OWNER_PR_PAT }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         run: |
           args=()
           [ "$FORCE" = "true" ] && args+=(--force)
           python lanes/seat/hosted_seat.py decide "${args[@]}"
       - name: Install the classifier CLI
         if: steps.decide.outputs.run == 'true'
-        run: npm install -g @anthropic-ai/claude-code
+        run: npm install -g @anthropic-ai/claude-code@${{ env.CLAUDE_CODE_VERSION }}
       - name: Run one pass
         if: steps.decide.outputs.run == 'true'
-        run: python lanes/seat/hosted_seat.py run --mode "$MODE" --lanes "$LANES" --workflows "$GITHUB_WORKSPACE/workflows"
+        env:
+          GH_TOKEN: ${{ secrets.OWNER_PR_PAT }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          SEAT_PASS_LOG: ${{ runner.temp }}/seat-pass.log
+        run: |
+          set -o pipefail
+          python lanes/seat/hosted_seat.py run --mode "$MODE" --lanes "$LANES" --workflows "$GITHUB_WORKSPACE/workflows" \
+            2>&1 | tee "$SEAT_PASS_LOG"
+      # A shadow pass exits 0 even when every judge backend failed, so its rc proves nothing about the judges
+      # (issue #2066). Count the failures and print the count, zero included; a missing log is unmeasured, not zero.
+      - name: Check the shadow pass for judge failures
+        if: steps.decide.outputs.run == 'true' && env.MODE == 'shadow'
+        env:
+          SEAT_PASS_LOG: ${{ runner.temp }}/seat-pass.log
+        run: |
+          if [ ! -f "$SEAT_PASS_LOG" ]; then
+            echo "::error::judge failures UNMEASURED: no pass log at $SEAT_PASS_LOG"
+            exit 1
+          fi
+          failures=$(grep -c 'no valid answer from any judge backend' "$SEAT_PASS_LOG" || true)
+          echo "judge failures in this shadow pass: ${failures} (must be 0)"
+          if [ "$failures" -ne 0 ]; then
+            grep 'no valid answer from any judge backend' "$SEAT_PASS_LOG"
+            echo "::error::${failures} judge failure(s): the classifier CLI (claude-code@${CLAUDE_CODE_VERSION}) answered no judge"
+            exit 1
+          fi

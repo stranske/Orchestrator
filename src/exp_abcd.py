@@ -984,8 +984,18 @@ def _own_implementation_running(
     return False
 
 
+# Bump when `pair_review_prompt` changes what the reviewer is asked to do. The launcher stamps it on the
+# review seed, and the pair test counts only pairs reviewed under the current instructions.
+PAIR_REVIEW_INSTRUCTIONS = 2
+
+
 def pair_review_prompt(seed: Any, implementer: str, base: str, spec: str) -> str:
     """The pair arm's reviewer instruction.
+
+    Until 2026-12-23 it asked for "only bounded corrections needed for the spec", and none of the four
+    reviewers fielded corrected a line, though the judges named real defects in three of the four
+    patches. One reviewer named a defect itself and left it as "not a spec blocker" (Workflows#5985).
+    So it now asks for every real defect in the change to be fixed (owner decision 2026-12-23).
 
     A review that finds nothing to correct must leave the worktree EXACTLY as seeded, so the pair
     candidate equals the implementer's patch and the comparison measures what review adds. Until
@@ -997,9 +1007,15 @@ def pair_review_prompt(seed: Any, implementer: str, base: str, spec: str) -> str
     return (
         "Review the seeded implementation diff in this worktree against the frozen specification "
         f"below. Seed={seed}; implementer={implementer}; base={base}. "
-        "Make and commit only bounded corrections needed for the spec. If no correction is "
-        "needed, change nothing: add no note, log or other file to the worktree, and report the "
-        "validation you performed in your final message instead. Do not push or open a PR."
+        "Your contribution is the defects you correct, so look for them before you run the tests that "
+        "already pass: wrong results, inputs that crash the change or slip past its checks, tests that "
+        "would still pass without the change, and anything the specification requires or forbids that "
+        "the diff gets wrong, non-goals included. Correct and commit every real defect in what this "
+        "change adds or edits, including one you would call minor or non-blocking: do not report a "
+        "defect and leave it in. Stay inside the specification's scope: no restyling, renaming or new "
+        "features. If you find no defect, change nothing: add no note, log or other file to the "
+        "worktree. In your final message list each defect you corrected and the validation you "
+        "performed. Do not push or open a PR."
         "\n\nFROZEN SPECIFICATION:\n" + spec
     )
 
@@ -1142,6 +1158,7 @@ def launch_pending_reviews(repo: str, exp_id: str, *, stale_after_s: int = 6 * 3
             expected_seed["seed_commit"] = provision._run(
                 ["git", "-C", str(wt), "rev-parse", "HEAD"]
             ).stdout.strip()
+            expected_seed["instructions"] = PAIR_REVIEW_INSTRUCTIONS
             fleet_shapes.write_json_atomic(seed_receipt, expected_seed)
         log = edir / exp_log_path(agent, member_id)
         run_id = _member_run_id(exp_id, reviewer)

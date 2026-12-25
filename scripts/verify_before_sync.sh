@@ -202,6 +202,7 @@ for path in modules:
     add(f"mirror/{path.name}", path.read_bytes())
 for label, path in (
     ("mirror/orchestrate.sh", src / "orchestrate.sh"),
+    ("mirror/orchestrate-seat.sh", src / "orchestrate-seat.sh"),
     ("mirror/experiments/hypotheses.json", src / "experiments/hypotheses.json"),
     ("mirror/experiments/features.json", src / "experiments/features.json"),
     ("mirror/experiments/repo_knowledge.json", src / "experiments/repo_knowledge.json"),
@@ -216,6 +217,9 @@ for label, path in (
     ("mirror/ORCHESTRATOR.md", src / "ORCHESTRATOR.md"),
     ("mirror/IMPROVEMENT_BACKLOG.md", src / "IMPROVEMENT_BACKLOG.md"),
     ("mirror/orchestrator-loop.svg", src / "orchestrator-loop.svg"),
+    ("mirror/ARCHITECTURE.md", src / "ARCHITECTURE.md"),
+    ("mirror/PLANNING.md", src / "PLANNING.md"),
+    ("mirror/README.md", src / "README.md"),
 ):
     add(label, path.read_bytes() if path.is_file() else b"<absent>")
 config = src / "pyproject.toml"

@@ -224,6 +224,18 @@ def _record_producer_strategy(exp_id: str, target: str, arm_id: str) -> dict:
     return out
 
 
+def research_planner_retired() -> bool:
+    """research-scheduler's planner is off (owner decision 2026-12-25): one record, one restore step."""
+    return "research-scheduler" in capabilities.DECLARED_RETIREMENTS
+
+
+def _planner_heartbeat(event: str, *, ref: str, metadata: dict) -> None:
+    """Credit a launch to research-scheduler only while its planner is live. exp_abcd records every
+    launch under abcd-experiment, so an experiment the producer plans is still counted there."""
+    if not research_planner_retired():
+        capabilities.production_heartbeat("research-scheduler", event, ref=ref, metadata=metadata)
+
+
 def research_tick(
     items: list[dict],
     cap: dict,
@@ -242,7 +254,9 @@ def research_tick(
     unevaluated_cap: int = research_subjects.DEFAULT_UNEVALUATED_CAP,
     per_subject_cap: int = research_subjects.DEFAULT_PER_SUBJECT_CAP,
 ) -> dict:
-    """Capacity-gated opportunistic research. Shadow by default; active launch needs ORCH_RESEARCH_ARM=1."""
+    """Capacity-gated experiments, planned by experiment_producer. With the producer off nothing is
+    planned (`launcher_off`), unless research-scheduler's planner is restored: that one is shadow by
+    default and launches only under ORCH_RESEARCH_ARM=1."""
     env = os.environ if env is None else env
     if not dry_run:
         claims.reap_stale()
@@ -270,6 +284,8 @@ def research_tick(
             rng=rng,
             conn=conn,
         )
+    elif research_planner_retired():
+        plan_out = {"status": "launcher_off", "candidates": [], "planned": [], "skipped": []}
     else:
         plan_out = research_scheduler.build_research_plan(
             items,
@@ -411,8 +427,7 @@ def research_tick(
                     conn=conn,
                 )
                 continue
-            capabilities.production_heartbeat(
-                "research-scheduler",
+            _planner_heartbeat(
                 "match",
                 ref=subject_identity["subject_id"],
                 metadata={"target": target, "task_type": task_type},
@@ -440,8 +455,7 @@ def research_tick(
             spec_file.write_text(spec, encoding="utf-8")
             # prepare_arms, not prepare: the v2 manifest is what makes evaluations_v2 reachable.
             prepare = prepare_fn or exp_abcd.prepare_arms
-            capabilities.production_heartbeat(
-                "research-scheduler",
+            _planner_heartbeat(
                 "invocation",
                 ref=subject_identity["subject_id"],
                 metadata={"target": target, "task_type": task_type},
@@ -518,8 +532,7 @@ def research_tick(
                 reason="research_tick_launch",
                 conn=conn,
             )
-            capabilities.production_heartbeat(
-                "research-scheduler",
+            _planner_heartbeat(
                 "success",
                 ref=exp_id,
                 metadata={
@@ -972,6 +985,8 @@ def _selftest():
     old_handoff = os.environ.get("HANDOFF_DIR")
     old_feedback_db = feedback.DB_PATH
     old_claims_handoff = claims._handoff_dir
+    # The launch rail below is driven through research-scheduler's planner, so it is restored here.
+    old_planner = capabilities.DECLARED_RETIREMENTS.pop("research-scheduler", None)
     os.environ["ORCH_EXPLORATION_RATE"] = "0"
     tmp_handoff = tempfile.mkdtemp(prefix="tick-selftest-handoff-")
     os.environ["HANDOFF_DIR"] = tmp_handoff
@@ -1361,6 +1376,8 @@ def _selftest():
         subject_conn.close()
         shutil.rmtree(tmp_handoff, ignore_errors=True)
         claims._handoff_dir = old_claims_handoff  # type: ignore
+        if old_planner is not None:
+            capabilities.DECLARED_RETIREMENTS["research-scheduler"] = old_planner
         dispatcher._target_labels = old_target_labels  # type: ignore
         feedback.DB_PATH = old_feedback_db
 
