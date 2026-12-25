@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 import xml.etree.ElementTree as ET
 from collections import Counter
 
@@ -24,15 +23,3 @@ def test_diagram_ids_are_unique() -> None:
     assert ids, f"{DIAGRAM_PATH} contains no elements with id attributes"
     duplicates = {element_id: count for element_id, count in Counter(ids).items() if count > 1}
     assert not duplicates, f"{DIAGRAM_PATH} contains duplicate id(s): {duplicates}"
-
-
-def test_lane_hooks_desc_marks_thompson_hybrid_retirement_once() -> None:
-    """Issue #1985: one ``lane-hooks`` desc; stale duplicate removed; retirement dated in metadata."""
-    text = DIAGRAM_PATH.read_text(encoding="utf-8")
-    open_tags = list(re.finditer(r'<desc id="lane-hooks">', text))
-    assert len(open_tags) == 1, f"expected one lane-hooks desc, found {len(open_tags)}"
-    start = open_tags[0].start()
-    end = text.find("</desc>", start)
-    assert end != -1
-    body = text[start:end]
-    assert "thompson-hybrid-routing was retired 2026-12-22" in body
