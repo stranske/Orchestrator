@@ -1014,7 +1014,7 @@ def test_pacing_share_uses_each_pools_completed_period(tmp_path, monkeypatch, ea
     rows.append(
         {
             "event": "pacing_snapshot",
-            "ts": codex_reset,
+            "ts": codex_reset + 600,
             "agents": {
                 "claude": snapshots[-1]["agents"]["claude"],
                 "codex": {
@@ -1028,7 +1028,8 @@ def test_pacing_share_uses_each_pools_completed_period(tmp_path, monkeypatch, ea
             },
         }
     )
-    # These starts belong to Claude's completed period and Codex's active period.
+    # These starts belong to Claude's completed period and Codex's active period,
+    # even though they precede the first snapshot of the new Codex period.
     rows.extend(
         {"event": "start", "agent": "codex", "count": 1, "ts": codex_reset + offset}
         for offset in range(1, 121)

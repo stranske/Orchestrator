@@ -1607,14 +1607,14 @@ PERIOD_BOUNDARY_JITTER_SECONDS = pacing.TICK_SECONDS
 
 
 def source_confirmed_periods(
-    snapshots: list[dict], pool: str, now: float
+    snapshots: list[dict], pool: str, now: float | None
 ) -> list[tuple[float, float]]:
-    """Completed pool periods with both boundaries present in pacing evidence."""
+    """Pool periods with both boundaries present, optionally restricted to completed periods."""
     periods: list[tuple[float, float]] = []
     for snap in snapshots:
         p = (snap.get("agents", {}).get(pool) or {}).get("pacing") or {}
         begin, end = p.get("period_start"), p.get("period_end")
-        if begin is not None and end is not None and end <= now:
+        if begin is not None and end is not None and (now is None or end <= now):
             periods.append((float(begin), float(end)))
     return periods
 
@@ -1790,9 +1790,14 @@ def period_results(handoff: Path, snapshots: list[dict], now: float) -> dict:
         return observed_agents(snapshots, ts)
 
     periods_by_pool = {
-        pool: source_confirmed_periods(snapshots, pool, now) for pool in pacing.PACING_POOLS
+        pool: source_confirmed_periods(snapshots, pool, None) for pool in pacing.PACING_POOLS
     }
-    periods = [period for pool_periods in periods_by_pool.values() for period in pool_periods]
+    periods = [
+        period
+        for pool_periods in periods_by_pool.values()
+        for period in pool_periods
+        if period[1] <= now
+    ]
     if not periods:
         lines += [
             f"2: unmeasured — would need completed-period snapshots and rate-limit ledger coverage; coverage=0/unknown ticks; longest poll gap=unknown/1800s allowance; observed incidents={len(incidents)} [usage store + rate-limit ledger]",
@@ -1870,13 +1875,30 @@ def period_results(handoff: Path, snapshots: list[dict], now: float) -> dict:
     # unmeasured. A graded FAIL fails the pass whatever else is unmeasured; PASS needs every cell graded.
     # A peer's reset can occur while this pool's period is still in progress.
     share_periods: dict[str, list[tuple[float, float]]] = {}
-    for pool, pool_periods in periods_by_pool.items():
+    for pool, observed_periods in periods_by_pool.items():
+        pool_periods = set(observed_periods)
         windows: list[tuple[float, float]] = []
-        for begin, finish in sorted(set(pool_periods), key=lambda period: (-period[1], period[0])):
-            if all(abs(finish - e) > PERIOD_BOUNDARY_JITTER_SECONDS for _, e in windows):
-                windows.append((begin, finish))
-                if len(windows) == pacing.SHARE_POOL_PERIODS:
-                    break
+        scheduled_ends: list[float] = []
+        for begin, finish in sorted(pool_periods, key=lambda period: (-period[1], period[0])):
+            if finish > now or any(
+                abs(finish - other) <= PERIOD_BOUNDARY_JITTER_SECONDS for other in scheduled_ends
+            ):
+                continue
+            # A later snapshot can establish that the reset happened before the old scheduled end.
+            # Starts between that reset and the first new snapshot belong to the new period.
+            actual_end = min(
+                (
+                    later_begin
+                    for later_begin, later_end in pool_periods
+                    if begin < later_begin < finish
+                    and later_end > finish + PERIOD_BOUNDARY_JITTER_SECONDS
+                ),
+                default=finish,
+            )
+            windows.append((begin, actual_end))
+            scheduled_ends.append(finish)
+            if len(windows) == pacing.SHARE_POOL_PERIODS:
+                break
         share_periods[pool] = windows
     earliest = min(begin for windows in share_periods.values() for begin, _ in windows)
     floor = pacing.SHARE_MIN_DISPATCHES
