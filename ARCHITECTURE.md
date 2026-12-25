@@ -1960,7 +1960,8 @@ Owner decisions the same day, all data in `lane_hooks.py`:
   campaign trial), and testgen-lane at both hooks (its own testgen runs).
 - The deliberate-break owner bar now stops on 2027-06-30. No result had been read before the move.
 - closer:pre-merge is unbound (`NO_BINDING`). Its check was retired on 2026-12-16, and its
-  CONSULT_SITES entry stays.
+  CONSULT_SITES entry stays. The gate itself can still be disabled in the runtime-ac module by
+  `ORCH_RUN_RUNTIME_AC=0` or `ORCH_RUNTIME_AC_PREMERGE=0`.
 
 Owner decisions on 2026-12-21, for the six pairs that still could not reach a bar (all data in
 `lane_hooks.py`; no binding and no hook surface changed):
