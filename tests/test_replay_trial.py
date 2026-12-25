@@ -1801,11 +1801,17 @@ def test_a_generated_stall_never_replaces_the_log_of_a_real_one(monkeypatch, tmp
     assert gen_diff.read_text(encoding="utf-8") == generated_diff
 
 
-def test_only_an_overwritten_stall_gets_a_new_arm_fingerprint(tmp_path):
+def test_only_an_overwritten_stall_gets_a_new_arm_fingerprint(monkeypatch, tmp_path):
+    monkeypatch.setattr(rt, "venv_id", lambda v: "5000000000")
     folder = tmp_path / "stall-situations" / "o__r#7"
     folder.mkdir(parents=True)
     log = folder / "previous.log"
     log.write_text("real stall log\n", encoding="utf-8")
+
+    untouched_folder = tmp_path / "stall-situations" / "o__r#8"
+    untouched_folder.mkdir(parents=True)
+    untouched_log = untouched_folder / "previous.log"
+    untouched_log.write_text("untouched real stall log\n", encoding="utf-8")
 
     real = {
         "kind": "stall",
@@ -1818,6 +1824,11 @@ def test_only_an_overwritten_stall_gets_a_new_arm_fingerprint(tmp_path):
         "merge": "M",
         "commands": ["pytest tests/test_a.py"],
         "stall": {"pr": "o/r#9", "attempt": 1, "agents": ["vibe"], "log": str(log)},
+    }
+    untouched = {
+        **real,
+        "issue": 8,
+        "stall": {"pr": "o/r#10", "attempt": 1, "agents": ["vibe"], "log": str(untouched_log)},
     }
     expected_today = hashlib.sha256(
         json.dumps(
@@ -1836,6 +1847,7 @@ def test_only_an_overwritten_stall_gets_a_new_arm_fingerprint(tmp_path):
             sort_keys=True,
         ).encode()
     ).hexdigest()[:16]
+    untouched_fp = rt.arm_fingerprint(untouched)
 
     # Without attempt.diff beside the log, the arm fingerprint stays identical to today's
     # even if the log file changes.
@@ -1857,11 +1869,36 @@ def test_only_an_overwritten_stall_gets_a_new_arm_fingerprint(tmp_path):
     assert fp_real != fp_wrong
     assert rt.fingerprint(real) == ctl_fp
 
+    # Old arm rows recorded before this change stop counting for the overwritten stall, while
+    # untouched real stalls keep counting without resetting the rest of the trial.
+    stored_rows = [
+        {**row("o/r#7", "codex", [], True), "venv": "5000000000", "fp": expected_today},
+        {**row("o/r#8", "codex", [], True), "venv": "5000000000", "fp": untouched_fp},
+    ]
+    assert [r["key"] for r in rt.current_rows(stored_rows, [real, untouched])] == ["o/r#8"]
+
     # Other stall shapes (constructed attempt stalls, or real stalls with no log) are unchanged.
     constructed = {**real, "source": "attempt", "attempt_sha": "abc123"}
+    expected_constructed = hashlib.sha256(
+        json.dumps(
+            {
+                "base": constructed["base"],
+                "merge": constructed["merge"],
+                "commands": constructed["commands"],
+                "kind": "stall",
+                "attempt": constructed["attempt_sha"],
+                "title": constructed["title"],
+                "body": constructed["body"],
+                "stall": constructed["stall"],
+                "block": rt.BLOCK_VERSION,
+            },
+            sort_keys=True,
+        ).encode()
+    ).hexdigest()[:16]
     fp_constructed = rt.arm_fingerprint(constructed)
+    assert fp_constructed == expected_constructed
     log.write_text("another log\n", encoding="utf-8")
-    assert rt.arm_fingerprint(constructed) == fp_constructed
+    assert rt.arm_fingerprint(constructed) == expected_constructed
 
     no_log = {**real, "stall": {"pr": "o/r#9", "attempt": 1, "agents": ["vibe"]}}
     expected_no_log = hashlib.sha256(
