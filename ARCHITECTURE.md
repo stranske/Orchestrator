@@ -2007,7 +2007,10 @@ Owner decisions the same day, all data in `lane_hooks.py`:
   campaign trial), and testgen-lane at both hooks (its own testgen runs).
 - The deliberate-break owner bar now stops on 2027-06-30. No result had been read before the move.
 - closer:pre-merge is unbound (`NO_BINDING`). Its check was retired on 2026-12-16, and its
-  CONSULT_SITES entry stays.
+  CONSULT_SITES entry stays. If it is restored, two switches pause it: `ORCH_RUNTIME_AC_PREMERGE=0`
+  in the gate environment (`premerge_status` answers `off`), and `ORCH_RUN_RUNTIME_AC=0` from
+  `orchestrate.sh` (the same `off` answer plus `premerge_run` records `no_verdict` without running
+  shadow commands).
 
 **Own-situation rows (2026-12-09).** Three of the 18 have no lane decision to sit at, so an arm could
 never be drawn for them and `coverage` printed them `unbound` for good. `lane_hooks.OWN_SITUATION` is a

@@ -4427,8 +4427,12 @@ def _selftest() -> None:
 #   3. Window: one record per (PR, head), measured and drained by the same record.
 #   4. Drained output: `premerge_report` prints "confirmed merge-head failures F of H merge heads
 #      checked" with the added delay; H = 0 is printed as such, never as "no demand".
-# Kill switch: ORCH_RUNTIME_AC_PREMERGE=0 answers `off` and the closer merges exactly as before.
+# Kill switches: ORCH_RUNTIME_AC_PREMERGE=0 answers `off` and the closer merges exactly as before.
+# ORCH_RUN_RUNTIME_AC=0 (`orchestrate.sh` documents "pause") does the same in `premerge_status` and
+# makes `premerge_run` record `no_verdict` without executing checks. An unset ORCH_RUN_RUNTIME_AC is
+# left alone so a closer environment that does not carry the variable still runs the check.
 PREMERGE_FLAG = "ORCH_RUNTIME_AC_PREMERGE"
+RUNTIME_AC_PAUSE_FLAG = "ORCH_RUN_RUNTIME_AC"
 PREMERGE_RUN_TIMEOUT_S = 1800
 # How long the detached pre-merge run waits for a held Brain write lock before keeping its verdict
 # without the event. The run is detached and already took minutes, so waiting costs no merge time.
@@ -4552,6 +4556,8 @@ def premerge_status(
     the closer treats like `off` (merge as before)."""
     resolved = os.environ if env is None else env
     now = time.time() if now is None else float(now)
+    if str(resolved.get(RUNTIME_AC_PAUSE_FLAG, "")).strip() == "0":
+        return {"state": "off"}
     if str(resolved.get(PREMERGE_FLAG, "1")).strip() == "0":
         return {"state": "off"}
     try:
@@ -4744,10 +4750,28 @@ def premerge_run(
     disposable checkout, and write the record the closer reads. Records the Brain event as the
     shadow ingest does (run_id premerge:<head12>)."""
     resolved = dict(os.environ if env is None else env)
-    resolved["ORCH_RUN_RUNTIME_AC"] = "1"
     path = premerge_path(target, head, resolved)
     record = _read_record(path) or {"target": target, "head": head, "issue": issue}
     started = float(record["started_at"]) if record.get("started_at") is not None else time.time()
+    if str(resolved.get(RUNTIME_AC_PAUSE_FLAG, "")).strip() == "0":
+        finished = time.time()
+        result = {"state": "no_verdict", "reason": "paused by ORCH_RUN_RUNTIME_AC=0"}
+        with _record_lock(path):
+            current = _read_record(path)
+            if current is not None and current.get("state") != "running":
+                return current
+            record = current or record
+            record.update(
+                result,
+                finished_at=finished,
+                seconds=round(finished - started),
+                started_at=started,
+            )
+            record.pop("pid", None)
+            _write_record(path, record)
+        return record
+    if RUNTIME_AC_PAUSE_FLAG not in resolved:
+        resolved[RUNTIME_AC_PAUSE_FLAG] = "1"
     run_id = f"premerge:{str(head)[:12]}"
     # The run's OWN spec, authored now from the issue the closer named: never the shared shadow spec,
     # which may predate an edit to the issue's checks, or name the issue the PR body links first.

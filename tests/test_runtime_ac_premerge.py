@@ -36,6 +36,44 @@ def test_kill_switch_answers_off_and_spawns_nothing(tmp_path):
     assert got == {"state": "off"} and spawned == []
 
 
+def test_the_documented_pause_starts_no_premerge_run(tmp_path):
+    spawned = []
+    got = g.premerge_status(
+        "o/r#5",
+        HEAD,
+        issue="o/r#1",
+        issue_body=NODE_ISSUE,
+        env=_env(tmp_path, ORCH_RUN_RUNTIME_AC="0"),
+        spawn=lambda *a: spawned.append(a) or 1,
+    )
+    assert got == {"state": "off"} and spawned == []
+
+
+def test_a_paused_premerge_run_executes_nothing(tmp_path, monkeypatch):
+    env = _env(tmp_path, ORCH_RUN_RUNTIME_AC="0")
+    own = g.spec_path("o/r#5", spec_dir=g.premerge_spec_dir("o/r#5", HEAD, env), env=env)
+    own.parent.mkdir(parents=True, exist_ok=True)
+    own.write_text("{}")
+
+    class Prov:
+        @staticmethod
+        @contextlib.contextmanager
+        def temporary_exact_head_worktree(target, head):
+            raise AssertionError("provision must not run when runtime AC is paused")
+
+    observe_calls: list[tuple] = []
+
+    def observe(*args, **kwargs):
+        observe_calls.append((args, kwargs))
+        raise AssertionError("observe_shadow_spec must not run when paused")
+
+    monkeypatch.setattr(g, "observe_shadow_spec", observe)
+    rec = g.premerge_run("o/r#5", HEAD, "o/r#1", env=env, provision_mod=Prov)
+    assert observe_calls == []
+    assert rec["state"] == "no_verdict"
+    assert rec["reason"] == "paused by ORCH_RUN_RUNTIME_AC=0"
+
+
 def test_an_issue_with_no_executable_check_is_not_applicable_and_never_waits(tmp_path):
     spawned = []
     got = g.premerge_status(
