@@ -1363,15 +1363,14 @@ class _ClosingConnection(sqlite3.Connection):
             self.close()
 
 
-# Brain files whose schema this process has already ensured, by (path, device, inode). The schema
-# step is DDL plus migrations, a WRITE, and it still runs on every open (the migrations re-read rows
-# written since). But on a file this process has already ensured, a write lock held elsewhere no
-# longer fails the open: the step waits SCHEMA_RETRY_BUSY_MS, rolls back and the connection is used
-# as it is. Before, every read waited for the write lock, and the durability sweep's per-row read
-# died on "database is locked" (2026-12-10). A file another process already set up is read as it
-# is too; only a file with no tables yet raises on the lock.
+# Brain files whose schema is known to this process, by (path, device, inode). Cached files with
+# the current user_version skip DDL and migrations. On cached files both the version read and any
+# required schema work use the short timeout, so a lock can leave schema work for the next open.
+# An uncached file can also defer schema work if its tables can be read under the lock.
 _SCHEMA_ENSURED: set[tuple[str, int, int]] = set()
 SCHEMA_RETRY_BUSY_MS = 200
+# Increment when `_migrate_schema`, `SCHEMA`, or `execution_profiles.ensure_schema` change.
+BRAIN_SCHEMA_VERSION = 1
 
 
 def _schema_key(path: Path) -> tuple[str, int, int] | None:
@@ -1393,6 +1392,10 @@ def _has_schema(c: sqlite3.Connection) -> bool:
     return row is not None
 
 
+def _read_user_version(c: sqlite3.Connection) -> int:
+    return int(c.execute("PRAGMA user_version").fetchone()[0])
+
+
 def _conn(*, timeout: float = 5.0) -> sqlite3.Connection:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     c = sqlite3.connect(str(DB_PATH), timeout=timeout, factory=_ClosingConnection)
@@ -1402,12 +1405,15 @@ def _conn(*, timeout: float = 5.0) -> sqlite3.Connection:
         if ensured:
             c.execute(f"PRAGMA busy_timeout={SCHEMA_RETRY_BUSY_MS}")
         try:
-            c.executescript(SCHEMA)
-            _migrate_schema(c)
-            # Additive v2 profile tables live in the same durable Brain.  Import lazily
-            # to keep execution_profiles independent from this connection factory.
-            execution_profiles.ensure_schema(c)
-            c.commit()
+            skip_schema = ensured and _read_user_version(c) == BRAIN_SCHEMA_VERSION
+            if not skip_schema:
+                c.executescript(SCHEMA)
+                _migrate_schema(c)
+                # Additive v2 profile tables live in the same durable Brain.  Import lazily
+                # to keep execution_profiles independent from this connection factory.
+                execution_profiles.ensure_schema(c)
+                c.execute(f"PRAGMA user_version = {BRAIN_SCHEMA_VERSION}")
+                c.commit()
         except sqlite3.OperationalError as exc:
             if "locked" not in str(exc):
                 raise
@@ -10607,7 +10613,25 @@ def _selftest():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+_USAGE = (
+    "usage: feedback.py [-h | --help] | --selftest |\n"
+    "       journal-replay <journal>... | journal-coverage <journal> |\n"
+    "       migrate-execution-attempts [--apply] |\n"
+    "       restore-offload-subjects | restore-refusal-role-edges |\n"
+    "       restore-rejected-role-capability-edges |\n"
+    "       completion-events [--limit N] [--durable-only] [--json] |\n"
+    "       questions [--session-start | --funnel [--since DATE|EPOCH] [--raised] [--json] | defer <id>...] |\n"
+    "       answer <question_id> <answer...> | resume-hint <target>"
+)
+
+
 def main(argv):
+    for arg in argv:
+        if arg == "--":
+            break
+        if arg in ("-h", "--help"):
+            print(_USAGE)
+            return 0
     if "--selftest" in argv:
         _selftest()
         return 0

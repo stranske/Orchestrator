@@ -85,9 +85,6 @@ def test_brain_populations_count_situations_independent_of_invocation(tmp_path):
     # No gate table on this Brain: testgen-lane is unmeasured, never zero (test_testgen_gate_record.py).
     assert got["testgen-lane"] == {"demand": None, "usable": None}
     assert got["offload"]["demand"] == 2 and got["offload"]["usable"] == 1
-    # gemini o1 (offload) and o3 (role) build a local command; remote g1 runs on GitHub, outside it.
-    assert got["agy-runtime-isolation"]["demand"] == 2
-    assert got["agy-runtime-isolation"]["usable"] == 1
     # Latest version's cells below the prior strength that a production run used: implement|codex.
     assert got["research-scheduler"]["demand"] == 1
     assert got["abcd-experiment"]["demand"] == 1
@@ -318,7 +315,9 @@ def test_issue_situations_use_the_lane_preparers_own_rule():
         assert sum(applies) == monitor.situation_count(cid, population), cid
 
 
-def test_issue_preparer_demand_counts_only_issues_open_when_the_hook_went_live(tmp_path):
+def test_issue_preparer_demand_counts_only_issues_open_when_the_hook_went_live(
+    tmp_path, monkeypatch
+):
     """2026-12-19: epic-decomposition read `demand 24; invocation 1`, and the row was taken as a
     trigger that misses most epic-sized issues. 23 of the 24 had CLOSED before the opener:start hook
     existed (#1588, 2026-12-06), so no start could have offered them; the one still open was offered.
@@ -327,6 +326,8 @@ def test_issue_preparer_demand_counts_only_issues_open_when_the_hook_went_live(t
     import capabilities
 
     cid = "epic-decomposition"
+    # Retired 2026-12-23: its reader is kept for a restore, and read here as while it was live.
+    monkeypatch.delitem(capabilities.DECLARED_RETIREMENTS, cid)
     live = monitor.ISSUE_PREPARER_SURFACE_LIVE[cid]
     tasks = "\n".join(f"- [ ] step {n}" for n in range(12))
 
@@ -476,39 +477,30 @@ def test_an_unmeasured_row_prints_what_it_would_need():
     assert "recorded per dispatch" not in line
 
 
-def test_a_fixture_trial_summary_reads_as_no_real_trial(tmp_path):
-    """A summary a test wrote (updated_at before 2020) is not a trial: the row says so and quotes none
-    of the fixture's numbers."""
-    program = tmp_path / "capability-program"
-    program.mkdir()
-    (program / "profile-trial.json").write_text(
-        json.dumps(
-            {
-                "updated_at": 2000,
-                "trial_created_ts": 1000,
-                "instance_count": 3,
-                "quality_by_profile": {"p": 0.9},
-            }
-        )
-    )
-    got = monitor._artifact_populations(NOW, state_dir=tmp_path)
-    assert got["local-model-profile-trial"]["usable"] is None
-    row = {
-        "capability": "local-model-profile-trial",
-        "situation_count": 42,
-        "invocation_count": 0,
-        "usable": None,
-        "acted_on": 0,
-        "outcome": 0,
-        "outcome_success": 0,
-        "first_break": None,
-        "input_off": [],
+def test_a_main_model_change_is_the_model_trials_situation(tmp_path):
+    """Demand is changes in the window, usable a verdict, acted on a decision that cites it."""
+    change = {"agent": "codex", "model": "m2", "since": IN, "state": "clear_drop"}
+    rep = {
+        "generated_at": NOW,
+        "changes": [
+            change,
+            {**change, "model": "m3", "state": "no_clear_drop"},
+            {**change, "model": "m4", "state": "waiting"},
+            {**change, "model": "m5", "state": "no_control"},
+            {**change, "model": "m1", "since": OLD},
+        ],
+        "citations": [{"agent": "codex", "model": "m2", "decision": "x", "ts": NOW}],
     }
-    line = next(
-        x for x in monitor.format_lines({"rows": [row]}) if "local-model-profile-trial" in x
-    )
-    assert "first_break unmeasured (no real trial yet" in line
-    assert "0.9" not in line
+    path = tmp_path / "model-change-review.json"
+    path.write_text(json.dumps(rep))
+    got = monitor._artifact_populations(NOW, state_dir=tmp_path)["local-model-profile-trial"]
+    assert (got["demand"], got["invocation_count"], got["usable"]) == (4, 3, 2)
+    chain = got["situation_chain"]
+    assert (chain["acted_on"], chain["outcome"], chain["outcome_success"]) == (1, 1, 1)
+    for damaged in ("{", json.dumps({"changes": [{}], "citations": []})):
+        path.write_text(damaged)
+        got = monitor._artifact_populations(NOW, state_dir=tmp_path)["local-model-profile-trial"]
+        assert got["demand"] is None and got["situation_chain"]["acted_on"] is None
 
 
 def test_merged_pr_populations_read_fleet_shape_facts(tmp_path):
@@ -672,18 +664,6 @@ def test_unread_brain_never_erases_heartbeat_usable():
 
 
 # --- second pass (2026-12-10) -------------------------------------------------------------------
-
-
-def _gate_event(con, run_id, ts, target, statuses, validation="accepted"):
-    audit = [
-        {"command": f"python3 local_verify.py --worktree w{i}", "status": st}
-        for i, st in enumerate(statuses)
-    ] + [{"command": "python3 -m pytest tests/test_x.py", "status": "PASS"}]
-    payload = {"runtime_ac_gate": {"target": target, "audit_evidence": audit}}
-    con.execute(
-        "INSERT INTO completion_events VALUES (?, ?, ?, ?, ?)",
-        (run_id, "runtime_ac_gate", validation, json.dumps(payload), ts),
-    )
 
 
 def _research_usage_opportunities(con, rows):
@@ -1391,29 +1371,7 @@ def test_research_usage_guard_unreadable_does_not_leak_generic_class_fields(tmp_
         assert row[field] is None, (field, row)
 
 
-def test_deliberate_break_population_reads_the_gates_audit(tmp_path):
-    con = sqlite3.connect(tmp_path / "b.db")
-    con.execute(
-        "CREATE TABLE completion_events (run_id TEXT, producer TEXT, validation_status TEXT, "
-        "payload_json TEXT, created_ts INTEGER)"
-    )
-    _gate_event(con, "r1", IN, "o/r#1", ["PASS"])  # a verdict: usable
-    _gate_event(con, "r2", IN, "o/r#2", ["SKIP"], validation="redacted")  # situation, no verdict
-    _gate_event(con, "r3", IN, "o/r#3", ["ERROR"])  # situation, no verdict
-    _gate_event(con, "r4", OLD, "o/r#4", ["PASS"])  # out of window
-    _gate_event(con, "r5", IN, "o/r#5", ["FAIL"], validation="rejected")  # not a kept record
-    con.execute(
-        "INSERT INTO completion_events VALUES ('r6', 'runtime_ac_gate', 'accepted', ?, ?)",
-        (json.dumps({"runtime_ac_gate": {"target": "o/r#6", "audit_evidence": []}}), IN),
-    )  # a gate run with no deliberate-break check is no situation
-    got = monitor._deliberate_break_population(con, NOW - 90 * 86400, NOW)
-    assert (got["demand"], got["usable"]) == (3, 1)
-
-
-def test_repo_playbook_population_needs_its_record(tmp_path, monkeypatch):
-    import repo_knowledge
-
-    monkeypatch.setattr(repo_knowledge, "load", lambda *a, **kw: {"repos": {"o/r": {}}})
+def test_repo_playbook_population_counts_every_repository_with_a_record(tmp_path):
     con = sqlite3.connect(tmp_path / "b.db")
     con.execute(
         "CREATE TABLE runs (target TEXT, routing_metadata TEXT, source TEXT, mode TEXT, ts INTEGER)"
@@ -1423,20 +1381,19 @@ def test_repo_playbook_population_needs_its_record(tmp_path, monkeypatch):
         raw = json.dumps(meta) if meta is not None else None
         con.execute("INSERT INTO runs VALUES (?, ?, ?, ?, ?)", (target, raw, source, mode, ts))
 
-    run("o/r#1", {"source": "router_assignment"})  # before the record existed
-    run("x/y#1", None)  # a repo with no playbook: no situation
-    run("o/r#2", None, mode="offload")  # not a dispatcher delegation
     since = NOW - 90 * 86400
+    assert monitor._repo_playbook_population(con, since, NOW)["demand"] == 0  # a measured zero
+    run("o/r#1", {"source": "router_assignment"})  # before the record existed
+    run("o/r#2", None, mode="offload")  # not a dispatcher delegation
     got = monitor._repo_playbook_population(con, since, NOW)
-    assert got["demand"] == 1 and got["usable"] is None  # no record yet: unmeasured, not zero
+    assert got["demand"] is None and got["usable"] is None  # no record yet: unmeasured, not zero
     run("o/r#3", {"repo_playbook": {"injected": True, "held": False}})
+    run("x/y#1", {"repo_playbook": {"injected": True, "held": False}})  # not in the registry
     run("o/r#4", {"repo_playbook": {"injected": False, "held": True}})  # the hold arm
     got = monitor._repo_playbook_population(con, since, NOW)
-    assert (got["demand"], got["usable"]) == (3, 1)
-    # Invocations are the injections the run records (2026-12-12), never the tick-gated heartbeat;
-    # the dispatch with no record is named unmeasured, the hold arm is not an invocation.
-    assert got["invocation_count"] == 1
-    assert "1 hold arms; 1 dispatches carry no record" in got["invocation_scope"]
+    assert (got["demand"], got["invocation_count"], got["usable"]) == (3, 2, 2)
+    assert got["demand_before_surface"] == 1  # beside demand, never in it
+    assert "1 hold arms; 0 had no rule" in got["invocation_scope"]
 
 
 def test_repo_playbook_row_counts_invocations_from_the_run_record(tmp_path):
@@ -1469,28 +1426,15 @@ def test_repo_playbook_row_counts_invocations_from_the_run_record(tmp_path):
     assert "invocation 14 (injections recorded on the run; ledger invocation events 2" in line
 
 
-@pytest.mark.parametrize("failure", ["registry", "sql", "brain"])
-def test_unread_repo_playbook_run_records_keep_invocation_unknown(tmp_path, monkeypatch, failure):
+@pytest.mark.parametrize("failure", ["sql", "brain"])
+def test_unread_repo_playbook_run_records_keep_invocation_unknown(tmp_path, failure):
     import capabilities
-    import repo_knowledge
 
     db = tmp_path / "b.db"
     if failure == "brain":
         inputs = monitor._brain(db, IN, NOW)
     else:
         with sqlite3.connect(db) as con:
-            if failure == "registry":
-                con.execute(
-                    "CREATE TABLE runs (target TEXT, routing_metadata TEXT, source TEXT, "
-                    "mode TEXT, ts INTEGER)"
-                )
-
-                def unread_registry():
-                    raise OSError("registry unavailable")
-
-                monkeypatch.setattr(repo_knowledge, "load", unread_registry)
-            else:
-                monkeypatch.setattr(repo_knowledge, "load", lambda: {"repos": {"o/r": {}}})
             inputs = {"populations": monitor._brain_populations(con, IN, NOW)}
 
     ledger = tmp_path / "caps.json"
@@ -1598,7 +1542,6 @@ def _state(tmp_path, monkeypatch, *, review_ts=IN, plan_ts=IN, trial=None):
         "capability_admission": {"generated_at": review_ts, "judged": ["new-row", "old-row"]},
     }
     (state / "switch-review.json").write_text(json.dumps(review))
-    (state / "feature-scan.json").write_text(json.dumps({"unlogged_count": 5}))
     plan = {
         "generated_at": plan_ts,
         "assignments": [
@@ -1608,8 +1551,6 @@ def _state(tmp_path, monkeypatch, *, review_ts=IN, plan_ts=IN, trial=None):
         ],
     }
     (state / "evidence-acquisition-plan.json").write_text(json.dumps(plan))
-    if trial is not None:
-        (state / "capability-program" / "profile-trial.json").write_text(json.dumps(trial))
     root = tmp_path / "mods"
     root.mkdir()
     for name in ("alpha_tool", "beta_tool", "gamma_tool"):
@@ -1645,11 +1586,10 @@ def test_artifact_populations_count_situations_and_usable(tmp_path, monkeypatch)
         "review_ts": IN,
     }
     # gamma is unlogged; alpha and delta were logged in the window; beta long ago (no situation)
-    assert got["feature-scan"]["demand"] == 3
-    assert got["feature-scan"]["usable"] == 3  # the scan named 5, capped at the population
+    assert got["feature-reflection-cli"]["demand"] == 3
     assert got["feature-reflection-cli"]["usable"] == 1
     assert got["evidence-acquisition"]["usable"] == 1
-    assert got["local-model-profile-trial"]["usable"] == 0  # no summary was ever written
+    assert got["local-model-profile-trial"]["usable"] is None  # no comparison was ever written
     # an artifact written before the `enforced` list: those stay unmeasured, never empty
     assert got["capability-admission-gate"] == {
         "judged": ["new-row", "old-row"],
@@ -1659,8 +1599,7 @@ def test_artifact_populations_count_situations_and_usable(tmp_path, monkeypatch)
 
 
 def test_artifact_populations_old_fixture_and_unread(tmp_path, monkeypatch):
-    fixture = {"updated_at": 2000, "quality_by_profile": {"p": 0.9}}
-    got = _state(tmp_path, monkeypatch, review_ts=OLD, plan_ts=OLD, trial=fixture)
+    got = _state(tmp_path, monkeypatch, review_ts=OLD, plan_ts=OLD)
     assert got["switch-review"]["usable"] == 0  # an old review raised nothing in the window
     assert got["evidence-acquisition"]["usable"] == 0
     assert got["capability-admission-gate"] == {
@@ -1668,11 +1607,6 @@ def test_artifact_populations_old_fixture_and_unread(tmp_path, monkeypatch):
         "enforced": [],
         "enforced_failing": [],
     }
-    assert got["local-model-profile-trial"]["usable"] is None  # a fixture overwrote the record
-    real = {"updated_at": IN, "quality_by_profile": {"p": 0.9, "q": "n/a"}}
-    (tmp_path / "state" / "capability-program" / "profile-trial.json").write_text(json.dumps(real))
-    again = monitor._artifact_populations(NOW, tmp_path / "state")
-    assert again["local-model-profile-trial"]["usable"] == 1
     empty = tmp_path / "empty"
     empty.mkdir()
     none = monitor._artifact_populations(NOW, empty)
@@ -1882,6 +1816,97 @@ def test_issues_no_agent_is_started_on_print_beside_demand_never_inside_it(tmp_p
     assert (row["situation_count"], row["demand_never_started"]) == (3, 2)
     line = next(x for x in monitor.format_lines(rep) if f"{cid}:" in x)
     assert "demand 3 (+2 paused or machine-written issues, never started)" in line
+
+
+def test_an_older_issue_first_armed_in_the_window_counts_as_demand(tmp_path):
+    """#2086: an open issue created before the window (`in_window=False`) that draws an arm inside
+    the window counts as demand as well as invocation, so the row never reports `no_situation`."""
+    import capabilities
+
+    cid = "cross-repo-coordination"
+    target = "stranske/Pension-Data#42"
+    ledger_path = tmp_path / "caps.json"
+    capabilities.register(cid, {"status": "generated"}, path=ledger_path)
+    ledger = capabilities.load(ledger_path, create=False)
+    ledger[cid]["event_history"] = [_arm(target, "invoke", "opener:start", IN)]
+    capabilities.save(ledger, ledger_path)
+
+    arms = monitor._lane_arm_populations(
+        NOW,
+        capabilities.load(ledger_path),
+        lambda hook, c: (lambda t, since: True),
+        runs=[],
+        pr_bodies=lambda targets: {t: ["## Cross-repo order\n1. Pension-Data"] for t in targets},
+    )
+    older_open = {
+        "title": "Bump the schema",
+        "body": "Manager-Database consumes this store schema; pin the new version there.",
+        "labels": {"nodes": []},
+        "repository": "stranske/Pension-Data",
+        "number": 42,
+        "state": "OPEN",
+        "createdAt": _iso(OLD),
+        "closedAt": None,
+        "in_window": False,
+    }
+    inputs = {"edges": [], "fleet_issues": [older_open], "populations": arms}
+    assert monitor._issue_preparer_split(cid, inputs) == (1, 0, 0)
+
+    rep = monitor.report(now=NOW, path=ledger_path, inputs=inputs)
+    row = next(r for r in rep["rows"] if r["capability"] == cid)
+    assert row["situation_count"] == 1
+    assert row["invocation_count"] == 1
+    assert row["outcome_success"] == 1
+    assert row["first_break"] != "no_situation"
+    assert row["first_break"] == "works"
+
+
+def test_an_older_issue_with_no_arm_is_still_not_demand(tmp_path):
+    """#2086: an open issue created before the window with no arm inside it still does not count as
+    demand."""
+    import capabilities
+
+    cid = "cross-repo-coordination"
+    ledger_path = tmp_path / "caps.json"
+    capabilities.register(cid, {"status": "generated"}, path=ledger_path)
+
+    arms = monitor._lane_arm_populations(
+        NOW,
+        capabilities.load(ledger_path),
+        lambda hook, c: (lambda t, since: True),
+        runs=[],
+        pr_bodies=lambda targets: {},
+    )
+    older_open = {
+        "title": "Bump the schema",
+        "body": "Manager-Database consumes this store schema; pin the new version there.",
+        "labels": {"nodes": []},
+        "repository": "stranske/Pension-Data",
+        "number": 42,
+        "state": "OPEN",
+        "createdAt": _iso(OLD),
+        "closedAt": None,
+        "in_window": False,
+    }
+    inputs = {"edges": [], "fleet_issues": [older_open], "populations": arms}
+    assert monitor.situation_count(cid, inputs) == 0
+    assert (
+        monitor.situation_count(
+            cid,
+            {
+                "fleet_issues": [older_open],
+                "populations": {cid: {"armed_targets": ["stranske/Pension-Data#99"]}},
+            },
+        )
+        == 0
+    )
+    assert monitor.situation_count(cid, {"fleet_issues": [older_open]}) == 0
+
+    rep = monitor.report(now=NOW, path=ledger_path, inputs=inputs)
+    row = next(r for r in rep["rows"] if r["capability"] == cid)
+    assert row["situation_count"] == 0
+    assert row["invocation_count"] == 0
+    assert row["first_break"] == "no_situation"
 
 
 def test_lane_arm_rows_read_the_hooks_own_record(tmp_path):

@@ -222,9 +222,9 @@ failing output in the brief; the hold arm merges as before. Both arms wait for t
 does not differ between them. `premerge_outcome` scores the issue delivered (met, no post-merge FAIL
 reproduced on main's tip, no not-met disposition within 14 days). The arrival line
 (`runtime_ac_gate.py --premerge-report`: confirmed merge-head failures of merge heads checked, and the
-merge delay added) is what the arm waits on. Kill switches: `ORCH_RUNTIME_AC_PREMERGE=0` here,
-`runtime_ac_premerge_max_wait_s: 0` in closer-core's config; closer-core is inert until the mirror has
-`premerge_status` and `CLOSER_PRE_MERGE_HOOK`.
+merge delay added) is what the arm waits on. Kill switches: `ORCH_RUN_RUNTIME_AC=0` or
+`ORCH_RUNTIME_AC_PREMERGE=0` here, `runtime_ac_premerge_max_wait_s: 0` in closer-core's config;
+closer-core is inert until the mirror has `premerge_status` and `CLOSER_PRE_MERGE_HOOK`.
 **Non-blocking since 2026-12-15 (owner decision).** The replay design check measured how often an issue's
 named checks fail on the head that merges: live 0 of 19, shadow-gate heads where a check ran 2 of 43, the
 replay trial's controls 3 of 99. That is at most about 3%, while every population merge waited a median 14

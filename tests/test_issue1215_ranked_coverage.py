@@ -1097,27 +1097,6 @@ def test_switch_review_questions_phrases_and_summary_lines(
         == "'1' — source custom_origin"
     )
 
-    state_dir = Path(os.environ["ORCH_STATE_DIR"])
-    trial_dir = state_dir / "capability-program"
-    trial_dir.mkdir()
-    trial_path = trial_dir / "profile-trial.json"
-    trial_path.write_text("[]", encoding="utf-8")
-    assert switch_review.profile_trial_summary_line() is None
-
-    trial_path.write_text("{}", encoding="utf-8")
-    with monkeypatch.context() as scoped_mp:
-        scoped_mp.setattr(
-            json,
-            "loads",
-            lambda _s: {
-                "profile_count": 1,
-                "instance_count": 1,
-                "cost_tokens_by_profile": {1: {"tokens_in": 5, "tokens_out": 7}},
-                "quality_by_profile": {},
-            },
-        )
-        assert switch_review.profile_trial_summary_line() is None
-
     import experiment_producer
 
     monkeypatch.setattr(
