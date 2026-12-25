@@ -4693,29 +4693,42 @@ def answer_owner_question(question_id, answer) -> bool:
     now = int(time.time())
     with _conn() as c:
         row = c.execute(
-            "SELECT question FROM owner_questions WHERE question_id=? AND status='open'",
+            "SELECT question, status, duplicate_of FROM owner_questions WHERE question_id=?",
             (question_id,),
         ).fetchone()
         if row is None:
             return False
+        target_qid = question_id
+        question_text, status, dup_of = row
+        if status == "duplicate" and dup_of:
+            parent = c.execute(
+                "SELECT question, status FROM owner_questions WHERE question_id=?",
+                (dup_of,),
+            ).fetchone()
+            if parent is None or parent[1] != "open":
+                return False
+            target_qid = dup_of
+            question_text = parent[0]
+        elif status != "open":
+            return False
         cur = c.execute(
             "UPDATE owner_questions SET status='answered', answer=?, answered_ts=? "
             "WHERE question_id=? AND status='open'",
-            (ans, now, question_id),
+            (ans, now, target_qid),
         )
         answered = cur.rowcount > 0
         if answered:
             c.execute(
                 "UPDATE owner_questions SET status='answered', answer=?, answered_ts=? "
                 "WHERE duplicate_of=? AND status IN ('open','informational','duplicate')",
-                (ans, now, question_id),
+                (ans, now, target_qid),
             )
-            norm = normalize_owner_question_text(row[0])
+            norm = normalize_owner_question_text(question_text)
             if norm:
                 peers = c.execute(
                     "SELECT question_id, question FROM owner_questions "
                     "WHERE question_id!=? AND status IN ('open','informational','duplicate')",
-                    (question_id,),
+                    (target_qid,),
                 ).fetchall()
                 for peer_qid, peer_text in peers:
                     if normalize_owner_question_text(peer_text) == norm:
@@ -4724,7 +4737,7 @@ def answer_owner_question(question_id, answer) -> bool:
                             "SET status='answered', answer=?, answered_ts=?, "
                             "duplicate_of=COALESCE(duplicate_of, ?) "
                             "WHERE question_id=?",
-                            (ans, now, question_id, peer_qid),
+                            (ans, now, target_qid, peer_qid),
                         )
     if answered:
         _drop_owner_question_snapshot()
@@ -4986,20 +4999,36 @@ def classify_settlement_evidence(
     def _is_merged_pr() -> bool:
         if not _MERGED_PR_REF_RE.search(text):
             return False
-        if re.search(r"\b(?:unmerged|not\s+merged|still\s+open)\b", low):
+        if re.search(
+            r"\b(?:unmerged|not\s+merged|never\s+merged|without\s+merg\w*|"
+            r"still\s+open|is\s+open|remains\s+open|not\s+found|no\s+merged\s+pr)\b",
+            low,
+        ):
             return False
         return kind == "merged_pr" or bool(re.search(r"\bmerged\b", low))
 
     def _is_closed_issue() -> bool:
         if not _CLOSED_ISSUE_REF_RE.search(text):
             return False
-        if re.search(r"\b(?:still\s+open|reopened|not\s+closed)\b", low):
+        if re.search(
+            r"\b(?:still\s+open|is\s+open|remains\s+open|reopened|"
+            r"not\s+closed|never\s+closed|not\s+found)\b",
+            low,
+        ):
+            return False
+        # A closed/unmerged PR (without an explicit issue reference) is not a closed issue.
+        has_pr_only = bool(re.search(r"(?:/pull/\d+|\bpr\s*#?\d+)", text, re.IGNORECASE)) and not (
+            re.search(r"(?:/issues/\d+|\bissue\s*#?\d+)", text, re.IGNORECASE)
+        )
+        if has_pr_only:
             return False
         return kind == "closed_issue" or bool(re.search(r"\b(?:closed|resolved|completed)\b", low))
 
     def _is_commit() -> bool:
         match = _COMMIT_SHA_RE.search(low)
         if not match:
+            return False
+        if re.search(r"\b(?:no\s+commit|not\s+found|never\s+landed|not\s+landed)\b", low):
             return False
         sha = match.group(0)
         has_hex_letter = any(ch in "abcdef" for ch in sha)
@@ -5013,7 +5042,11 @@ def classify_settlement_evidence(
         )
 
     def _is_recorded_decision() -> bool:
-        if re.search(r"\b(?:not\s+decided|undecided|no\s+decision|not\s+recorded)\b", low):
+        if re.search(
+            r"\b(?:not\s+decided|undecided|no\s+decision|not\s+recorded|"
+            r"no\s+mention|nothing\s+found|not\s+found|no\s+evidence)\b",
+            low,
+        ):
             return False
         has_decision_word = bool(
             re.search(
@@ -5023,7 +5056,14 @@ def classify_settlement_evidence(
         )
         has_ref = bool(_DECISION_REF_RE.search(text))
         if kind == "recorded_decision":
-            return has_ref
+            has_strong_ref = bool(
+                re.search(
+                    r"(?:\b20\d{2}-\d{2}-\d{2}\b|\bq-[0-9a-f]{6,}\b|\badr[- ]?\d+\b)",
+                    text,
+                    re.IGNORECASE,
+                )
+            )
+            return has_ref and (has_decision_word or has_strong_ref)
         return has_decision_word and has_ref
 
     checks = (
@@ -5365,7 +5405,7 @@ def mark_owner_question_repeats(
     timeout: float = 2.0,
 ) -> int:
     """Mark repeat rows as `status='duplicate', duplicate_of=<canonical_id>` without deleting.
-    If the canonical row is already `settled`, propagate its settled status and evidence."""
+    If the canonical row is already `answered` or `settled`, propagate its decision immediately."""
     if not repeat_links:
         return 0
     marked = 0
@@ -5374,29 +5414,50 @@ def mark_owner_question_repeats(
             if not dup_qid or not canonical_qid or dup_qid == canonical_qid:
                 continue
             parent = c.execute(
-                "SELECT status, settled_evidence FROM owner_questions WHERE question_id=?",
+                "SELECT status, answer, answered_ts, settled_evidence "
+                "FROM owner_questions WHERE question_id=?",
                 (canonical_qid,),
             ).fetchone()
-            if parent and parent[0] == "settled":
+            if parent and parent[0] == "answered":
+                cur = c.execute(
+                    "UPDATE owner_questions SET status='answered', answer=?, answered_ts=?, "
+                    "duplicate_of=? WHERE question_id=? AND status IN ('open','informational')",
+                    (parent[1], parent[2], canonical_qid, dup_qid),
+                )
+                if cur.rowcount:
+                    c.execute(
+                        "UPDATE owner_questions SET status='answered', answer=?, answered_ts=?, "
+                        "duplicate_of=? WHERE duplicate_of=? AND question_id!=? "
+                        "AND status IN ('open','informational','duplicate')",
+                        (parent[1], parent[2], canonical_qid, dup_qid, canonical_qid),
+                    )
+            elif parent and parent[0] == "settled":
                 cur = c.execute(
                     "UPDATE owner_questions SET status='settled', settled_evidence=?, "
                     "duplicate_of=? WHERE question_id=? AND status IN ('open','informational')",
-                    (parent[1], canonical_qid, dup_qid),
+                    (parent[3], canonical_qid, dup_qid),
                 )
+                if cur.rowcount:
+                    c.execute(
+                        "UPDATE owner_questions SET status='settled', settled_evidence=?, "
+                        "duplicate_of=? WHERE duplicate_of=? AND question_id!=? "
+                        "AND status IN ('open','informational','duplicate')",
+                        (parent[3], canonical_qid, dup_qid, canonical_qid),
+                    )
             else:
                 cur = c.execute(
                     "UPDATE owner_questions SET status='duplicate', duplicate_of=? "
                     "WHERE question_id=? AND status IN ('open','informational')",
                     (canonical_qid, dup_qid),
                 )
-            if cur.rowcount:
-                # Flatten any existing repeats that pointed at `dup_qid` so answers and defaults
-                # on `canonical_qid` reach every asking scope in one hop.
-                c.execute(
-                    "UPDATE owner_questions SET duplicate_of=? "
-                    "WHERE duplicate_of=? AND question_id!=?",
-                    (canonical_qid, dup_qid, canonical_qid),
-                )
+                if cur.rowcount:
+                    # Flatten any existing repeats that pointed at `dup_qid` so answers and defaults
+                    # on `canonical_qid` reach every asking scope in one hop.
+                    c.execute(
+                        "UPDATE owner_questions SET duplicate_of=? "
+                        "WHERE duplicate_of=? AND question_id!=?",
+                        (canonical_qid, dup_qid, canonical_qid),
+                    )
             marked += cur.rowcount
     if marked:
         _drop_owner_question_snapshot()
@@ -5522,10 +5583,21 @@ def owner_questions_for_session(
             "SELECT question_id, question FROM owner_questions "
             f"WHERE status='settled'{dup_ask_filter}"
         ).fetchall()
+        prior_answered_rows = c.execute(
+            "SELECT question_id, question FROM owner_questions "
+            f"WHERE status='answered'{dup_ask_filter} "
+            "ORDER BY COALESCE(answered_ts, ts) DESC, question_id ASC"
+        ).fetchall()
         deferred = {
             q
             for (q,) in c.execute(
                 "SELECT DISTINCT question_id FROM owner_question_events WHERE event='deferred'"
+            ).fetchall()
+        }
+        surfaced = {
+            q
+            for (q,) in c.execute(
+                "SELECT DISTINCT question_id FROM owner_question_events WHERE event='surfaced'"
             ).fetchall()
         }
         ask_ts = [
@@ -5567,6 +5639,11 @@ def owner_questions_for_session(
         norm_q = normalize_owner_question_text(s_question)
         if norm_q and norm_q not in settled_by_norm:
             settled_by_norm[norm_q] = str(s_qid)
+    answered_by_norm: dict[str, str] = {}
+    for a_qid, a_question in prior_answered_rows:
+        norm_q = normalize_owner_question_text(a_question)
+        if norm_q and norm_q not in answered_by_norm:
+            answered_by_norm[norm_q] = str(a_qid)
     for qid, ts, target, repo, question, default, options, expires, status, dup_of in rows:
         if status == "settled":
             if dup_of:
@@ -5606,18 +5683,25 @@ def owner_questions_for_session(
 
     def _canonical_rank(row: dict) -> tuple:
         reachable = _is_reachable_row(row)
-        is_deferred = row["question_id"] in deferred
+        qid = row["question_id"]
+        is_deferred = qid in deferred
+        is_surfaced = qid in surfaced
+        has_recent_check = any(
+            v in ("settled", "open", "unclear") for v in recent_checks.get(qid, {}).values()
+        )
         decision = str(row["target"] or "").startswith(OWNER_QUESTION_PRIORITY_PREFIXES)
         has_subject = bool(work_item_subject(row["target"]))
         has_repo = bool(str(row["repo"] or "").strip())
         return (
             0 if reachable else 1,
             0 if is_deferred else 1,
+            0 if is_surfaced else 1,
+            0 if has_recent_check else 1,
             0 if decision else 1,
             0 if has_subject else (1 if has_repo else 2),
             row["expires_ts"],
             row["ts"],
-            row["question_id"],
+            qid,
         )
 
     groups: dict[str, list[dict]] = {}
@@ -5631,6 +5715,11 @@ def owner_questions_for_session(
             canonical_settled = settled_by_norm[norm_q]
             for dup in group:
                 repeat_links.append((dup["question_id"], canonical_settled))
+            continue
+        if norm_q in answered_by_norm:
+            canonical_answered = answered_by_norm[norm_q]
+            for dup in group:
+                repeat_links.append((dup["question_id"], canonical_answered))
             continue
         ordered = sorted(group, key=_canonical_rank)
         canonical = ordered[0]
@@ -5700,17 +5789,25 @@ def record_owner_question_events(
     added = 0
     with _conn(timeout=timeout) as c:
         for qid in ids:
-            if not c.execute(
-                "SELECT 1 FROM owner_questions WHERE question_id=?", (qid,)
-            ).fetchone():
+            q_row = c.execute(
+                "SELECT status, duplicate_of FROM owner_questions WHERE question_id=?", (qid,)
+            ).fetchone()
+            if not q_row:
                 continue
+            target_qid = (
+                str(q_row[1])
+                if event == "deferred" and q_row[0] == "duplicate" and q_row[1]
+                else qid
+            )
             still_open = (
-                _owner_question_still_open_in_conn(c, qid, now) if event == "surfaced" else None
+                _owner_question_still_open_in_conn(c, target_qid, now)
+                if event == "surfaced"
+                else None
             )
             cur = c.execute(
                 "INSERT OR IGNORE INTO owner_question_events "
                 "(question_id, event, session, ts, still_open) VALUES (?,?,?,?,?)",
-                (qid, event, str(session or ""), now, still_open),
+                (target_qid, event, str(session or ""), now, still_open),
             )
             added += cur.rowcount
     if event == "deferred":

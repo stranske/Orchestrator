@@ -1203,3 +1203,208 @@ def test_session_start_retains_fresh_snapshot_after_marking_repeats(brain, monke
     assert "[q-snap-a]" in out2
     assert "unreadable" not in out2
     assert "Brain was busy" in out2
+
+
+def test_late_repeat_of_already_answered_question_is_dropped_and_inherits_answer(brain):
+    """A repeat arriving under another scope AFTER the canonical question was already answered must
+    not be offered a second time, must receive the owner's answer, and must not add a weekly ask."""
+    _insert_question(
+        brain,
+        "q-ans-orig",
+        "Keep strict JSON schema checks enabled?",
+        target="stranske/RepoA#11",
+        repo="stranske/RepoA",
+        ts=NOW - 2 * DAY,
+        expires=NOW + 5 * DAY,
+    )
+    with feedback._conn() as c:
+        c.execute(
+            "UPDATE owner_questions SET status='answered', answer='keep strict', answered_ts=? "
+            "WHERE question_id='q-ans-orig'",
+            (NOW - 3600,),
+        )
+    _insert_question(
+        brain,
+        "q-ans-late",
+        "  keep  strict json schema checks enabled? ",
+        target="stranske/RepoB#11",
+        repo="stranske/RepoB",
+        ts=NOW - 60,
+        expires=NOW + 5 * DAY,
+    )
+
+    view = feedback.owner_questions_for_session(NOW)
+    assert view["selected"] == []
+    assert view["eligible"] == []
+    assert view["open"] == 0
+    assert view["repeats_dropped"] == 1
+    assert view["asks"] == 1  # inherited answer does not consume a second weekly ask
+
+    with feedback._conn() as c:
+        row = c.execute(
+            "SELECT status, answer, answered_ts, duplicate_of "
+            "FROM owner_questions WHERE question_id='q-ans-late'"
+        ).fetchone()
+    assert row == ("answered", "keep strict", NOW - 3600, "q-ans-orig")
+    assert feedback.owner_decisions_for(repo="stranske/RepoB")[0]["decision"] == "keep strict"
+
+    # Follow-up read still reports 1 weekly ask and offers nothing.
+    view2 = feedback.owner_questions_for_session(NOW + 60)
+    assert view2["selected"] == []
+    assert view2["asks"] == 1
+
+
+def test_already_surfaced_or_checked_canonical_is_not_demoted_by_late_repeat(brain):
+    """Once a reachable row has been shown to the owner (or checked), a later higher-priority
+    repeat must not demote it to duplicate — preventing double-surfacing and orphaned checks."""
+    _insert_question(
+        brain,
+        "q-shown",
+        "Enable nightly backup compression?",
+        target=None,
+        repo="stranske/RepoA",
+        expires=NOW + 4 * DAY,
+    )
+    feedback.record_owner_question_check("q-shown", "codex", "open", "still open", checked_ts=NOW)
+    feedback.record_owner_question_check("q-shown", "gemini", "open", "still open", checked_ts=NOW)
+    out1 = feedback.owner_question_session_start(
+        env=TOP_LEVEL, stream=io.StringIO('{"session_id": "s-first"}'), now=NOW
+    )
+    assert "[q-shown]" in out1
+
+    # Higher-priority work-item repeat arrives before the owner answers.
+    _insert_question(
+        brain,
+        "q-shown-late",
+        "  ENABLE NIGHTLY BACKUP COMPRESSION? ",
+        target="stranske/RepoB#99",
+        repo="stranske/RepoB",
+        expires=NOW + 5 * DAY,
+    )
+    out2 = feedback.owner_question_session_start(
+        env=TOP_LEVEL, stream=io.StringIO('{"session_id": "s-second"}'), now=NOW + 60
+    )
+    assert "[q-shown]" in out2
+    assert "[q-shown-late]" not in out2
+    assert "1 waiting, 1 repeats dropped, 0 settled, 0 not yet checked" in out2
+    assert feedback.owner_question_shown_pass(NOW)["repeats_shown"] == 0
+
+    # A checked-but-not-yet-surfaced reachable row also stays canonical over an unchecked repeat.
+    _insert_question(
+        brain,
+        "q-checked",
+        "Keep strict telemetry redaction?",
+        target=None,
+        repo="stranske/RepoC",
+        expires=NOW + 4 * DAY,
+    )
+    feedback.record_owner_question_check("q-checked", "codex", "open", "still live", checked_ts=NOW)
+    feedback.record_owner_question_check(
+        "q-checked", "gemini", "open", "still live", checked_ts=NOW
+    )
+    _insert_question(
+        brain,
+        "q-checked-late",
+        "keep  strict telemetry redaction?",
+        target="stranske/RepoD#100",
+        repo="stranske/RepoD",
+        expires=NOW + 5 * DAY,
+    )
+    view = feedback.owner_questions_for_session(NOW + 120)
+    assert [r["question_id"] for r in view["selected"]] == ["q-checked", "q-shown"]
+    assert view["unchecked"] == 0
+
+
+def test_answering_or_deferring_a_duplicate_id_routes_to_canonical_and_updates_all_rows(brain):
+    """If an owner answers or defers a repeat ID (e.g. from an earlier snapshot), the action
+    routes to its open canonical row so neither the decision nor the deferral is lost."""
+    import time as _time
+
+    now = int(_time.time())
+    _insert_question(
+        brain,
+        "q-route-dup",
+        "Keep strict retry jitter enabled?",
+        target=None,
+        repo="stranske/RepoA",
+        ts=now - DAY,
+        expires=now + 4 * DAY,
+    )
+    _insert_question(
+        brain,
+        "q-route-canon",
+        "keep  strict retry jitter enabled?",
+        target="stranske/RepoB#22",
+        repo="stranske/RepoB",
+        ts=now - DAY,
+        expires=now + 5 * DAY,
+    )
+    view = feedback.owner_questions_for_session(now)
+    assert [r["question_id"] for r in view["selected"]] == ["q-route-canon"]
+
+    # Answering the duplicate ID updates canonical + duplicate and uses 1 weekly ask.
+    assert feedback.answer_owner_question("q-route-dup", "keep jitter") is True
+    with feedback._conn() as c:
+        rows = dict(
+            c.execute(
+                "SELECT question_id, status || ':' || COALESCE(answer,'') "
+                "FROM owner_questions WHERE question_id IN ('q-route-canon','q-route-dup')"
+            ).fetchall()
+        )
+    assert rows == {
+        "q-route-canon": "answered:keep jitter",
+        "q-route-dup": "answered:keep jitter",
+    }
+    assert feedback.owner_questions_for_session(now + 60)["asks"] == 1
+
+    # Deferring a duplicate ID defers its canonical parent so the question is no longer offered.
+    _insert_question(
+        brain,
+        "q-def-dup",
+        "Rotate local cache snapshots weekly?",
+        target=None,
+        repo="stranske/RepoC",
+        ts=now - DAY,
+        expires=now + 4 * DAY,
+    )
+    _insert_question(
+        brain,
+        "q-def-canon",
+        "rotate  local cache snapshots weekly?",
+        target="stranske/RepoD#23",
+        repo="stranske/RepoD",
+        ts=now - DAY,
+        expires=now + 5 * DAY,
+    )
+    assert [
+        r["question_id"] for r in feedback.owner_questions_for_session(now + 60)["selected"]
+    ] == ["q-def-canon"]
+    assert feedback.record_owner_question_events(["q-def-dup"], "deferred", ts=now + 120) == 1
+    assert feedback.owner_questions_for_session(now + 180)["selected"] == []
+
+
+def test_classify_settlement_evidence_rejects_contradicting_and_absent_prose():
+    """Contradicting or absent-evidence prose must never qualify as concrete settlement evidence."""
+    assert (
+        feedback.classify_settlement_evidence("PR #1234 closed without merging", "merged_pr")
+        is None
+    )
+    assert feedback.classify_settlement_evidence("PR #1234 closed unmerged") is None
+    assert feedback.classify_settlement_evidence("PR #1234 is open", "merged_pr") is None
+    assert feedback.classify_settlement_evidence("issue #1234 is open", "closed_issue") is None
+    assert feedback.classify_settlement_evidence("no commit 1769d98a found", "commit") is None
+    assert (
+        feedback.classify_settlement_evidence(
+            "checked ARCHITECTURE.md, nothing found", "recorded_decision"
+        )
+        is None
+    )
+    assert (
+        feedback.classify_settlement_evidence("checked src/feedback.py", "recorded_decision")
+        is None
+    )
+    assert feedback.classify_settlement_evidence("PR #1234 merged", "merged_pr") == "merged_pr"
+    assert (
+        feedback.classify_settlement_evidence("2026-12-23 ARCHITECTURE.md", "recorded_decision")
+        == "recorded_decision"
+    )
