@@ -457,12 +457,13 @@ def _publish_generation(
     entries: list[Path],
     expected_digest: str,
     prior_docs: list[Path],
-) -> None:
+) -> str | None:
     """Publish a link to a complete, permanently named executable generation.
 
     Only initial migration exchanges a real directory. Later publications replace
     the live symlink, never the directory a pinned reader is using. All previously
     published directories remain available for readers and runtime backing links.
+    Returns the superseded retained tree name, if any.
     """
 
     entries_set = set(entries)
@@ -479,6 +480,15 @@ def _publish_generation(
     # During migration the real directory will land at retired. Once migrated,
     # runtime links can point directly to the old, permanently named generation.
     backing = mirror.resolve() if mirror.is_symlink() else retired
+    superseded: Path | None = None
+    if mirror.is_symlink():
+        incumbent_name = Path(os.readlink(mirror)).name
+        if _generation_pattern(mirror).fullmatch(incumbent_name):
+            candidate = mirror.parent / incumbent_name
+            if candidate.is_dir() and not candidate.is_symlink():
+                superseded = candidate
+    elif mirror.exists():
+        superseded = retired
     try:
         _copy_payload(payload, staging, entries)
         _merge_runtime_content(mirror, staging, entries_set, prior_docs, backing)
@@ -498,6 +508,13 @@ def _publish_generation(
             # A single exchange keeps the initial live path present and puts the
             # old runtime directory at its backing path in that same operation.
             _exchange_directories(mirror, retired)
+        # Record supersession time on the superseded directory so subsequent
+        # reclamation passes (including standalone --reclaim) preserve it for
+        # post-install rollback and the reader unlock-to-exec grace window.
+        if superseded is not None and superseded.is_dir() and not superseded.is_symlink():
+            with suppress(OSError):
+                os.utime(superseded, None)
+        return superseded.name if superseded is not None else None
     finally:
         if staging.exists():
             shutil.rmtree(staging)
@@ -559,14 +576,36 @@ def _created(path: Path) -> float:
     return getattr(status, "st_birthtime", status.st_mtime)
 
 
+def _last_active(path: Path) -> float:
+    status = path.stat()
+    return max(getattr(status, "st_birthtime", status.st_mtime), status.st_mtime)
+
+
+def _unmeasurable_walk_error(context: str):
+    def _on_error(error: OSError) -> None:
+        location = error.filename or context
+        raise ReclaimUnmeasurable(f"cannot scan {context} {location}: {error}") from error
+
+    return _on_error
+
+
 def _linked_names(tree: Path, pattern: re.Pattern[str]) -> set[str]:
     names: set[str] = set()
-    for directory, subdirectories, files in os.walk(tree, onerror=None):
+    for directory, subdirectories, files in os.walk(
+        tree, followlinks=False, onerror=_unmeasurable_walk_error("generation directory")
+    ):
         for name in (*subdirectories, *files):
             path = os.path.join(directory, name)
-            if not os.path.islink(path):
+            try:
+                mode = os.lstat(path).st_mode
+            except OSError as exc:
+                raise ReclaimUnmeasurable(f"cannot inspect generation entry {path}: {exc}") from exc
+            if not stat.S_ISLNK(mode):
                 continue
-            target = os.readlink(path)
+            try:
+                target = os.readlink(path)
+            except OSError as exc:
+                raise ReclaimUnmeasurable(f"cannot read symlink {path}: {exc}") from exc
             names.update(pattern.findall(target))
             if not os.path.isabs(target):
                 names.update(pattern.findall(os.path.normpath(os.path.join(directory, target))))
@@ -603,9 +642,17 @@ def _evidence_dirs(mirror: Path) -> list[Path]:
 def _evidence_names(directories: list[Path], pattern: re.Pattern[str]) -> set[str]:
     names: set[str] = set()
     for root in directories:
-        if not root.is_dir():
+        try:
+            root_stat = root.stat()
+        except (FileNotFoundError, NotADirectoryError):
             continue
-        for directory, _subdirectories, files in os.walk(root):
+        except OSError as exc:
+            raise ReclaimUnmeasurable(f"cannot inspect evidence directory {root}: {exc}") from exc
+        if not stat.S_ISDIR(root_stat.st_mode):
+            continue
+        for directory, _subdirectories, files in os.walk(
+            root, followlinks=False, onerror=_unmeasurable_walk_error("evidence directory")
+        ):
             for name in files:
                 if not name.endswith(EVIDENCE_SUFFIXES):
                     continue
@@ -645,11 +692,14 @@ def plan_reclamation(
     evidence_dirs: list[Path] | None = None,
     evidence: set[str] | None = None,
     links: dict[str, set[str]] | None = None,
+    superseded: str | None = None,
 ) -> ReclaimPlan:
     """Decide which retained trees no reference reaches. Read-only.
 
     ``evidence`` and ``links`` carry a previous pass's slow scans into the confirming pass: a
     published tree's symlinks do not change, and evidence files are written by hand-run proofs.
+    ``superseded`` pins the generation the current publication just replaced so post-install
+    rollback and the reader unlock-to-exec gap cannot lose it.
     """
     if not mirror.is_symlink():
         raise ReclaimUnmeasurable("the mirror is not a generation symlink")
@@ -662,12 +712,18 @@ def plan_reclamation(
     live = Path(os.readlink(mirror)).name
     if live in by_name:
         kept[live] = "live"
-    ordered = sorted(trees, key=_created)
+    activity = {tree.name: _last_active(tree) for tree in trees}
+    ordered = sorted(trees, key=lambda tree: activity[tree.name])
     for tree in ordered[-RECLAIM_KEEP_NEWEST:]:
         kept.setdefault(tree.name, "newest")
+    if superseded is not None and superseded in by_name:
+        kept.setdefault(superseded, "grace")
     for older, newer in zip(ordered, ordered[1:]):
-        if now - _created(newer) < RECLAIM_GRACE_SECONDS:
+        if now - activity[newer.name] < RECLAIM_GRACE_SECONDS:
             kept.setdefault(older.name, "grace")
+    for tree in ordered:
+        if now - activity[tree.name] < RECLAIM_GRACE_SECONDS:
+            kept.setdefault(tree.name, "grace")
     if all(name in kept for name in by_name):
         return ReclaimPlan(kept, [], set() if evidence is None else evidence, links)
     for name in process_names(pattern):
@@ -705,6 +761,7 @@ def reclaim_generations(
     now=time.time,
     process_names=None,
     evidence_dirs: list[Path] | None = None,
+    superseded: str | None = None,
 ) -> str:
     """Remove unreferenced generations; return the one status line.
 
@@ -717,7 +774,11 @@ def reclaim_generations(
         for leftover in leftovers:
             shutil.rmtree(leftover, ignore_errors=True)
     first = plan_reclamation(
-        mirror, now=now(), process_names=process_names, evidence_dirs=evidence_dirs
+        mirror,
+        now=now(),
+        process_names=process_names,
+        evidence_dirs=evidence_dirs,
+        superseded=superseded,
     )
     doomed: list[Path] = []
     failed = 0
@@ -730,6 +791,7 @@ def reclaim_generations(
                 process_names=process_names,
                 evidence=first.evidence,
                 links=first.links,
+                superseded=superseded,
             )
             for tree in confirmed.reclaimable:
                 if tree.name not in candidates:
@@ -783,10 +845,10 @@ def _not_reclaimed_line(mirror: Path, exc: BaseException) -> str:
     return f"generations: NOT RECLAIMED, {retained} retained, reclaimable unknown: {exc}"
 
 
-def reclaim_after_publication(mirror: Path) -> None:
+def reclaim_after_publication(mirror: Path, *, superseded: str | None = None) -> None:
     """Never fail an installed publication over reclamation; report the reason instead."""
     try:
-        print(reclaim_generations(mirror))
+        print(reclaim_generations(mirror, superseded=superseded))
     except (OSError, ReclaimUnmeasurable) as exc:
         print(_not_reclaimed_line(mirror, exc), file=sys.stderr)
 
@@ -925,12 +987,12 @@ def install(
                 )
             # The previous publisher may have changed the shipped-doc manifest.
             prior_docs = _shipped_docs(mirror / ".docs-shipped.txt")
-            _publish_generation(payload, mirror, entries, expected_digest, prior_docs)
+            superseded = _publish_generation(payload, mirror, entries, expected_digest, prior_docs)
             if runtime_registry is not None and registry.is_file():
                 _write_runtime_registry(registry, runtime_registry)
 
     # After the publication lock is released: reclamation takes it only briefly itself.
-    reclaim_after_publication(mirror)
+    reclaim_after_publication(mirror, superseded=superseded)
 
     module_count = len(list(mirror.glob("*.py")))
     test_count = len(list((mirror / "tests").glob("*.py")))
