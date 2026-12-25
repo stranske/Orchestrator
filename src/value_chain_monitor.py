@@ -1579,7 +1579,11 @@ def chain_row(
     as `lane_hooks.coverage`, without a second store or a second classifier. None when the row is
     not live; its counts are None (unmeasured) when the Brain is unread."""
     now = int(time.time()) if now is None else now
-    inputs = _brain(db or feedback.DB_PATH, now - WINDOW_DAYS * 86400, now)
+    db_path = db or feedback.DB_PATH
+    since = now - WINDOW_DAYS * 86400
+    inputs = _brain(db_path, since, now)
+    if cid in (AGY_CAPABILITY, CAPABILITY_ID):
+        inputs["populations"][AGY_CAPABILITY] = _agy_population_from_db(db_path, since, now)
     rows = report(now=now, path=path, inputs=inputs)["rows"]
     return next((r for r in rows if r["capability"] == cid), None)
 
@@ -2065,6 +2069,9 @@ def _repo_playbook_population(con: sqlite3.Connection, since: int, now: int) -> 
 AGY_CAPABILITY = "agy-runtime-isolation"
 _AGY_WRITE_TOOLS = ("write_file", "edit_file")
 _AGY_START_WINDOW_S = (-60, 120)
+# Test-isolation override for the default isolated gemini dir (used when ORCH_GEMINI_DIR is unset
+# so tests do not have to export ORCH_GEMINI_DIR into subprocess dispatch checks).
+_AGY_ISOLATED_ROOT: Path | None = None
 
 
 class _AgyConversation(NamedTuple):
@@ -2175,7 +2182,9 @@ def agy_confinement(dispatches: list[tuple[str, int]], since: int) -> dict[str, 
     import adapters
 
     isolated = Path(
-        os.environ.get("ORCH_GEMINI_DIR") or adapters.AGENT_RUNTIME / "gemini" / ".gemini"
+        os.environ.get("ORCH_GEMINI_DIR")
+        or _AGY_ISOLATED_ROOT
+        or adapters.AGENT_RUNTIME / "gemini" / ".gemini"
     )
     app = adapters.AGY_HOME.name
     read: set[int] = set()
@@ -2206,8 +2215,8 @@ def agy_confinement(dispatches: list[tuple[str, int]], since: int) -> dict[str, 
             if wrote:
                 outside[i] = wrote[0]
         shared: set[int] = set()
-        if (adapters.AGY_HOME / "conversation_summaries.db").exists():
-            left = [i for i in range(len(dispatches)) if i not in matched]
+        left = [i for i in range(len(dispatches)) if i not in matched]
+        if left and (adapters.AGY_HOME / "conversation_summaries.db").exists():
             leaked = _agy_match(
                 [dispatches[i] for i in left], _agy_conversations(adapters.AGY_HOME, since)
             )
@@ -2232,6 +2241,18 @@ def _agy_population(con: sqlite3.Connection, since: int, now: int) -> dict[str, 
         "ORDER BY r.ts",
         (since, now),
     ).fetchall()
+    if not rows:
+        empty_chain: dict[str, Any] = {**_chain_fields(0), "invocation_count": 0}
+        empty_chain["success_scope"] = "no gemini local or offload dispatches in window"
+        return {
+            "demand": 0,
+            "demand_scope": "gemini dispatches that run a local command (offload and local)",
+            "invocation_count": 0,
+            "invocation_scope": "gemini runs the dispatcher isolated (dispatch tag)",
+            "usable": 0,
+            "usable_scope": "no isolated runs to check",
+            "situation_chain": empty_chain,
+        }
     found = agy_confinement([(str(target or ""), int(ts)) for target, ts, _ in rows], since)
     tagged = {i for i, row in enumerate(rows) if row[2]}
     chain: dict[str, Any] = {**_chain_fields(None)}
@@ -2275,6 +2296,20 @@ def _agy_population(con: sqlite3.Connection, since: int, now: int) -> dict[str, 
         f"{len(tagged - checked - unread)} left none"
     )
     return out
+
+
+def _agy_population_from_db(db: Path, since: int, now: int) -> dict[str, Any]:
+    """Read agy-runtime-isolation's Brain dispatches and Antigravity stores, read-only.
+
+    Kept out of `BRAIN_READERS` because `agy_confinement` scans external Antigravity conversation
+    stores on disk rather than Brain SQLite alone; called by `collect_inputs` and by `chain_row`
+    only when this row or the monitor's own row is requested.
+    """
+    try:
+        with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as con:
+            return _agy_population(con, since, now)
+    except (sqlite3.Error, OSError, ValueError):
+        return _unread_brain_population(AGY_CAPABILITY)
 
 
 # testgen-lane (owner decision 2026-12-23): graded on the test-generation gate's saved result, not on
@@ -2601,7 +2636,6 @@ def runtime_ac_hollow_chain(
 BRAIN_READERS: dict[str, Callable[[sqlite3.Connection, int, int], dict[str, Any]]] = {
     RUNTIME_AC_CAPABILITY: _runtime_ac_population,
     REPO_PLAYBOOK_CAPABILITY: _repo_playbook_population,
-    AGY_CAPABILITY: _agy_population,
     TESTGEN_CAPABILITY: _testgen_population,
     RESEARCH_USAGE_GUARD_CAPABILITY: _research_usage_guard_population,
 }
@@ -5176,6 +5210,9 @@ def collect_inputs(
         breaks = {"demand": None, "usable": None, "situation_chain": _chain_fields(None)}
         inputs["errors"].append(f"deliberate-break population unread: {type(exc).__name__}")
     inputs["populations"][DELIBERATE_BREAK_CAPABILITY] = breaks
+    inputs["populations"][AGY_CAPABILITY] = _agy_population_from_db(
+        db, now - WINDOW_DAYS * 86400, now
+    )
     hooks = _closer_hook_populations(now)
     if hooks is None:
         inputs["errors"].append("closer stall hook population unread (closer-core round journal)")
