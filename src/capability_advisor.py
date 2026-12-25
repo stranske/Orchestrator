@@ -1847,8 +1847,7 @@ SURFACE_BINDINGS: dict[str, dict[str, str]] = {
         "daily local anomaly report before optional evaluator work can consume capacity",
         "synthesis-promotion": "`{kind: experiment_phase, equals: evaluated}` -- the promotion step "
         "that reads what the followup above just evaluated",
-        "research-scheduler": "`{kind: tick_phase, name: research}`; the research arm fires on spare "
-        "capacity inside this same block",
+        # research-scheduler left this surface on 2026-12-25 (owner decision, retired).
         "strategy-experiments": "campaign-scale experiments share the phase's arm/member identity "
         "and its capacity reservation, so they are the same reasoning context",
     },

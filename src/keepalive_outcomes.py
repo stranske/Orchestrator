@@ -931,25 +931,23 @@ def _outcome_scores_for_learning(
     )
 
 
-def _closing_pr_for_issue(repo: str, issue_number: int) -> int | None:
-    issue = _gh_api_json(f"repos/{repo}/issues/{issue_number}")
-    if not isinstance(issue, dict):
-        return None
-    pull = issue.get("pull_request")
-    if not isinstance(pull, dict):
-        return None
-    url = str(pull.get("url") or "")
-    if "/pulls/" not in url:
-        return None
-    try:
-        return int(url.rstrip("/").rsplit("/", 1)[-1])
-    except ValueError:
-        return None
+def _closing_pr_for_issue(repo: str, issue_number: int, *, agent: str | None = None) -> int | None:
+    closing = outcomes._judge_closing_prs(repo, issue_number)
+    # The shared judge uses bare #N only for PRs in the issue's own repository.
+    candidates = [
+        int(ref[1:])
+        for ref in closing.get("closing_prs", ())
+        if ref.startswith("#") and ref != f"#{issue_number}"
+    ]
+    if agent and len(candidates) > 1:
+        for pr_number in candidates:
+            if _run_exists(_stable_run_id(repo, pr_number, agent)):
+                return pr_number
+    return candidates[0] if candidates else None
 
 
 def count_issue_keyed_double_scored_pairs(*, _closing_pr_fn=None) -> int:
     """How many issue-keyed remote / keepalive pairs both train route learners today."""
-    closing_pr_fn = _closing_pr_fn or _closing_pr_for_issue
     remote_sql = REMOTE_RUN_SQL.replace("run_id", "r.run_id")
     count = 0
     with feedback._conn() as c:
@@ -984,7 +982,11 @@ def count_issue_keyed_double_scored_pairs(*, _closing_pr_fn=None) -> int:
             verifier_verdict=verifier_verdict,
         ):
             continue
-        pr_number = closing_pr_fn(repo, issue_number)
+        pr_number = (
+            _closing_pr_fn(repo, issue_number)
+            if _closing_pr_fn
+            else _closing_pr_for_issue(repo, issue_number, agent=agent)
+        )
         if pr_number is None or pr_number == issue_number:
             continue
         keepalive_id = _stable_run_id(repo, pr_number, agent)
@@ -1012,7 +1014,6 @@ def backfill_issue_keyed_remote_duplicate_pairs(
     *, apply: bool = False, _closing_pr_fn=None
 ) -> dict[str, int]:
     """Mark keepalive rows excluded when the opener's issue-keyed remote row already scored."""
-    closing_pr_fn = _closing_pr_fn or _closing_pr_for_issue
     remote_sql = REMOTE_RUN_SQL.replace("run_id", "r.run_id")
     pairs_found = 0
     pairs_changed = 0
@@ -1049,7 +1050,11 @@ def backfill_issue_keyed_remote_duplicate_pairs(
             verifier_verdict=verifier_verdict,
         ):
             continue
-        pr_number = closing_pr_fn(repo, issue_number)
+        pr_number = (
+            _closing_pr_fn(repo, issue_number)
+            if _closing_pr_fn
+            else _closing_pr_for_issue(repo, issue_number, agent=agent)
+        )
         if pr_number is None or pr_number == issue_number:
             continue
         keepalive_id = _stable_run_id(repo, pr_number, agent)
@@ -1096,7 +1101,7 @@ def backfill_issue_keyed_remote_duplicate_pairs(
                 )
             if cur.rowcount:
                 pairs_changed += 1
-    still_double_scored = count_issue_keyed_double_scored_pairs(_closing_pr_fn=closing_pr_fn)
+    still_double_scored = count_issue_keyed_double_scored_pairs(_closing_pr_fn=_closing_pr_fn)
     summary = {
         "pairs_found": pairs_found,
         "pairs_changed": pairs_changed,
