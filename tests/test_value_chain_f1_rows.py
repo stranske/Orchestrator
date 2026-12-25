@@ -458,3 +458,104 @@ def test_the_test_check_row_is_unmeasured_without_its_records(tmp_path, monkeypa
     monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
     got = monitor._deliberate_break_population(NOW, {})
     assert got["demand"] is None and got["situation_chain"]["acted_on"] is None
+
+
+def test_agy_acted_on_index_matches_chain_row_not_influence_edges(stores, tmp_path, monkeypatch):
+    isolated, _, work = stores
+    _store(isolated, {"unread": (str(work), IN, None)})
+    db = _full_brain_db(tmp_path, monkeypatch, work, include_gemini=True)
+    ledger = tmp_path / "caps.json"
+    capabilities.register(monitor.AGY_CAPABILITY, {"status": "generated"}, path=ledger)
+    row = monitor.chain_row(monitor.AGY_CAPABILITY, now=NOW, path=ledger, db=db)
+    index, _ = monitor.acted_on_index(db, NOW, [monitor.AGY_CAPABILITY, "other-cap"])
+    assert row is not None and row["acted_on"] == 0
+    assert index == {monitor.AGY_CAPABILITY: 0, "other-cap": 0}
+
+
+def test_agy_acted_on_index_is_unmeasured_without_stores(stores, tmp_path, monkeypatch):
+    _, _, work = stores
+    db = _full_brain_db(tmp_path, monkeypatch, work, include_gemini=True)
+    index, _ = monitor.acted_on_index(db, NOW, [monitor.AGY_CAPABILITY])
+    assert index == {monitor.AGY_CAPABILITY: None}
+
+
+def test_agy_acted_on_index_leaves_other_capabilities_scan_free(stores, tmp_path, monkeypatch):
+    isolated, _, work = stores
+    _store(isolated, {"ok": (str(work), IN, [])})
+    db = _full_brain_db(tmp_path, monkeypatch, work, include_gemini=True)
+    calls: list[tuple[int, int]] = []
+
+    def fail_scan(dispatches, since):
+        calls.append((len(dispatches), since))
+        raise AssertionError("agy_confinement must not run for unrelated capabilities")
+
+    monkeypatch.setattr(monitor, "agy_confinement", fail_scan)
+    assert monitor.acted_on_index(db, NOW, ["repo-playbook"])[0] == {"repo-playbook": 0}
+    assert calls == []
+
+
+def test_agy_acted_on_window_index_bounds_the_store_scan(stores, tmp_path, monkeypatch):
+    isolated, _, work = stores
+    _store(isolated, {"ok": (str(work), IN, [])})
+    db = _full_brain_db(tmp_path, monkeypatch, work, include_gemini=True)
+    inside, _ = monitor.acted_on_window_index(db, {monitor.AGY_CAPABILITY: (IN - 1, NOW)})
+    after_run, _ = monitor.acted_on_window_index(db, {monitor.AGY_CAPABILITY: (IN + 1, NOW)})
+    assert inside == {monitor.AGY_CAPABILITY: 1}
+    assert after_run == {monitor.AGY_CAPABILITY: 0}
+
+
+def _minimal_brain_db(tmp_path, monkeypatch):
+    db = tmp_path / "brain.db"
+    monkeypatch.setattr(feedback, "DB_PATH", db)
+    feedback.record_run("r1", "o/r#1", "implement", "codex", mode="local", ts=IN)
+    return db
+
+
+def test_deliberate_break_acted_on_index_reads_population_not_edges(tmp_path, monkeypatch):
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    db = _minimal_brain_db(tmp_path, monkeypatch)
+    index, _ = monitor.acted_on_index(db, NOW, [monitor.DELIBERATE_BREAK_CAPABILITY])
+    assert index == {monitor.DELIBERATE_BREAK_CAPABILITY: None}
+
+
+def _register_deliberate_break_ledger(tmp_path, monkeypatch, arms):
+    ledger_path = tmp_path / "caps.json"
+    capabilities.register(
+        monitor.DELIBERATE_BREAK_CAPABILITY,
+        _arms(arms)[monitor.DELIBERATE_BREAK_CAPABILITY],
+        path=ledger_path,
+    )
+    monkeypatch.setattr(capabilities, "REG", ledger_path)
+
+
+def test_deliberate_break_acted_on_window_index_respects_start_end(tmp_path, monkeypatch):
+    items = [{"target": "o/r#1", "pr": 11, "action": "merge"}]
+    checks = [
+        _check("o/r#11", "FAIL_HOLLOW", hollow_nodes=["t.py::a"]),
+        _check("o/r#11", "PASS", ts=IN + 7200),
+    ]
+    _lane_state(tmp_path, monkeypatch, checks, items)
+    _register_deliberate_break_ledger(tmp_path, monkeypatch, [("o/r#1", "invoke")])
+    db = _minimal_brain_db(tmp_path, monkeypatch)
+    full, _ = monitor.acted_on_window_index(
+        db, {monitor.DELIBERATE_BREAK_CAPABILITY: (NOW - 90 * 86400, NOW)}
+    )
+    before_brief, _ = monitor.acted_on_window_index(
+        db, {monitor.DELIBERATE_BREAK_CAPABILITY: (NOW - 90 * 86400, IN + 100)}
+    )
+    assert full == {monitor.DELIBERATE_BREAK_CAPABILITY: 1}
+    assert before_brief == {monitor.DELIBERATE_BREAK_CAPABILITY: 0}
+
+
+def test_deliberate_break_acted_on_index_matches_population(tmp_path, monkeypatch):
+    items = [{"target": "o/r#1", "pr": 11, "action": "merge"}]
+    checks = [
+        _check("o/r#11", "FAIL_HOLLOW", hollow_nodes=["t.py::a"]),
+        _check("o/r#11", "PASS", ts=IN + 7200),
+    ]
+    _lane_state(tmp_path, monkeypatch, checks, items)
+    _register_deliberate_break_ledger(tmp_path, monkeypatch, [("o/r#1", "invoke")])
+    db = _minimal_brain_db(tmp_path, monkeypatch)
+    chain = monitor._deliberate_break_population(NOW)["situation_chain"]
+    index, _ = monitor.acted_on_index(db, NOW, [monitor.DELIBERATE_BREAK_CAPABILITY])
+    assert index == {monitor.DELIBERATE_BREAK_CAPABILITY: chain["acted_on"]}
