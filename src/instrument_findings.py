@@ -88,11 +88,16 @@ VALUE_CHAIN = "value-chain-monitor"
 # export crashed and nothing said so: past 14 days the hosted copy is ignored, and 7 of the 14 static
 # fallbacks in 90 days fell in those last days. Read from GitHub, so a crashing exporter cannot hide it.
 PUBLICATION = "route-weights-publication"
+# An agent whose real pass rate clearly fell when its main model changed (owner decision 2026-12-23).
+# Whether to go back is the owner's choice, so the issue is labelled `needs-human`: no agent starts it.
+MODEL_CHANGE = "model-change-review"
+EXTRA_LABELS = {MODEL_CHANGE: ("needs-human",)}
 ARTIFACTS = {
     ACTIVATION: "capability-activation.json",
     FIRING: "capability-firing-monitor.json",
     VALUE_CHAIN: "switch-review.json",
     PUBLICATION: "route-weights-publication.json",
+    MODEL_CHANGE: "model-change-review.json",
 }
 FIRING_KINDS = ("regressed", "never_fired", "retired_but_invoked")
 
@@ -262,6 +267,20 @@ def publication_findings(artifact: Mapping[str, Any]) -> list[dict]:
     ]
 
 
+def model_change_findings(artifact: Mapping[str, Any]) -> list[dict]:
+    """One finding per clear drop that no model decision has answered, keyed by agent and model."""
+    import model_change_review  # noqa: PLC0415 - the comparison's owner says what is still open
+
+    return [
+        {
+            "capability_id": row["agent"],
+            "kind": f"pass_rate_dropped_on_{row['model']}",
+            "detail": {k: v for k, v in row.items() if k != "read_at"},
+        }
+        for row in model_change_review.findings(artifact)
+    ]
+
+
 def read_findings(
     instrument: str, *, state_dir: Path | None = None, now: int | None = None
 ) -> dict:
@@ -302,6 +321,12 @@ def read_findings(
             "generated_at": stamp,
             "unmeasured_kinds": [],
         }
+    if instrument == MODEL_CHANGE:
+        try:
+            dropped = model_change_findings(artifact)
+        except (KeyError, TypeError, AttributeError) as exc:
+            return {"skipped": f"{path.name} unread ({type(exc).__name__})"}
+        return {"findings": dropped, "generated_at": stamp, "unmeasured_kinds": []}
     findings = (
         activation_findings(artifact) if instrument == ACTIVATION else firing_findings(artifact)
     )
@@ -339,6 +364,12 @@ _WHY = {
         "were last published more than half the policy's 14-day freshness limit ago. Past that limit "
         "the policy ignores them and falls back to its static order, silently. It happened from "
         "2026-10-24 to 2026-11-10, when every export crashed."
+    ),
+    MODEL_CHANGE: (
+        "`{cid}`'s share of implement runs rated PASS fell when its main model changed (`{kind}`), by "
+        "more than chance explains and after subtracting the change other agents saw in the same weeks "
+        "(`src/model_change_review.py`). Nothing has been switched: whether to keep the model is the "
+        "owner's decision."
     ),
 }
 _FIRING_MEANING = {
@@ -392,6 +423,13 @@ _TASKS[PUBLICATION] = [
     "Repair that break and add a test that fails on the old code (deliberate break and revert in the "
     "PR body). Never publish by hand and never loosen the publication guard.",
 ]
+_TASKS[MODEL_CHANGE] = [
+    "Read the comparison: `python3 src/model_change_review.py`, the `{cid}` line.",
+    "Decide whether `{cid}` keeps the model or goes back (Workflows `.github/agents/model-table.json`, "
+    "then its copy `src/model_table.py`).",
+    "Record the decision, either way: `python3 src/model_change_review.py cite --agent {cid} "
+    "--model <model> --decision <link>`. This issue then closes at the next weekly review.",
+]
 _NON_GOALS = [
     "Do not edit the observer that reported this (`capability_activation_audit.py`, "
     "`capability_firing_monitor.py`), its tolerances, or the row's declared cadence to make the "
@@ -418,6 +456,7 @@ _VALUE_CHAIN_NON_GOALS = [
 
 
 def issue_body(finding: Mapping[str, Any], instrument: str, generated_at: int) -> str:
+    owner_choice = instrument == MODEL_CHANGE
     cid, kind = finding["capability_id"], finding["kind"]
     fmt = {"cid": cid, "kind": kind, "meaning": _FIRING_MEANING.get(kind, "")}
     stamp = _utc(generated_at).strftime("%Y-%m-%d %H:%MZ")
@@ -436,7 +475,11 @@ def issue_body(finding: Mapping[str, Any], instrument: str, generated_at: int) -
         "",
         "## Scope",
         "",
-        f"The first broken step behind `{cid}`'s `{kind}` finding, in this repository.",
+        (
+            f"One decision: `{cid}`'s main model."
+            if owner_choice
+            else f"The first broken step behind `{cid}`'s `{kind}` finding, in this repository."
+        ),
         "",
         "## Tasks",
         "",
@@ -444,8 +487,15 @@ def issue_body(finding: Mapping[str, Any], instrument: str, generated_at: int) -
         "",
         "## Acceptance Criteria",
         "",
-        "- [ ] The PR body names the first broken step and the evidence for it (numbers, query).",
-        "- [ ] A test fails with the defect and passes with the fix (deliberate break, then revert).",
+        *(
+            ["- [ ] The decision and the comparison's numbers are recorded with `cite`."]
+            if owner_choice
+            else [
+                "- [ ] The PR body names the first broken step and the evidence for it (numbers, query).",
+                "- [ ] A test fails with the defect and passes with the fix (deliberate break, then "
+                "revert).",
+            ]
+        ),
         f"- [ ] After deploy, the next `{instrument}` run no longer reports `{cid}` as `{kind}`; "
         "this issue then closes by itself (`src/instrument_findings.py`).",
         "",
@@ -679,6 +729,7 @@ def reconcile(
                     f"labels[]={LABEL}",
                     "-f",
                     f"labels[]={PRIORITY_LABEL}",
+                    *[a for x in EXTRA_LABELS.get(instrument, ()) for a in ("-f", f"labels[]={x}")],
                 ]
             )
             if not ok:

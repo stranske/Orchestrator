@@ -315,7 +315,9 @@ def test_issue_situations_use_the_lane_preparers_own_rule():
         assert sum(applies) == monitor.situation_count(cid, population), cid
 
 
-def test_issue_preparer_demand_counts_only_issues_open_when_the_hook_went_live(tmp_path):
+def test_issue_preparer_demand_counts_only_issues_open_when_the_hook_went_live(
+    tmp_path, monkeypatch
+):
     """2026-12-19: epic-decomposition read `demand 24; invocation 1`, and the row was taken as a
     trigger that misses most epic-sized issues. 23 of the 24 had CLOSED before the opener:start hook
     existed (#1588, 2026-12-06), so no start could have offered them; the one still open was offered.
@@ -324,6 +326,8 @@ def test_issue_preparer_demand_counts_only_issues_open_when_the_hook_went_live(t
     import capabilities
 
     cid = "epic-decomposition"
+    # Retired 2026-12-23: its reader is kept for a restore, and read here as while it was live.
+    monkeypatch.delitem(capabilities.DECLARED_RETIREMENTS, cid)
     live = monitor.ISSUE_PREPARER_SURFACE_LIVE[cid]
     tasks = "\n".join(f"- [ ] step {n}" for n in range(12))
 
@@ -473,39 +477,30 @@ def test_an_unmeasured_row_prints_what_it_would_need():
     assert "recorded per dispatch" not in line
 
 
-def test_a_fixture_trial_summary_reads_as_no_real_trial(tmp_path):
-    """A summary a test wrote (updated_at before 2020) is not a trial: the row says so and quotes none
-    of the fixture's numbers."""
-    program = tmp_path / "capability-program"
-    program.mkdir()
-    (program / "profile-trial.json").write_text(
-        json.dumps(
-            {
-                "updated_at": 2000,
-                "trial_created_ts": 1000,
-                "instance_count": 3,
-                "quality_by_profile": {"p": 0.9},
-            }
-        )
-    )
-    got = monitor._artifact_populations(NOW, state_dir=tmp_path)
-    assert got["local-model-profile-trial"]["usable"] is None
-    row = {
-        "capability": "local-model-profile-trial",
-        "situation_count": 42,
-        "invocation_count": 0,
-        "usable": None,
-        "acted_on": 0,
-        "outcome": 0,
-        "outcome_success": 0,
-        "first_break": None,
-        "input_off": [],
+def test_a_main_model_change_is_the_model_trials_situation(tmp_path):
+    """Demand is changes in the window, usable a verdict, acted on a decision that cites it."""
+    change = {"agent": "codex", "model": "m2", "since": IN, "state": "clear_drop"}
+    rep = {
+        "generated_at": NOW,
+        "changes": [
+            change,
+            {**change, "model": "m3", "state": "no_clear_drop"},
+            {**change, "model": "m4", "state": "waiting"},
+            {**change, "model": "m5", "state": "no_control"},
+            {**change, "model": "m1", "since": OLD},
+        ],
+        "citations": [{"agent": "codex", "model": "m2", "decision": "x", "ts": NOW}],
     }
-    line = next(
-        x for x in monitor.format_lines({"rows": [row]}) if "local-model-profile-trial" in x
-    )
-    assert "first_break unmeasured (no real trial yet" in line
-    assert "0.9" not in line
+    path = tmp_path / "model-change-review.json"
+    path.write_text(json.dumps(rep))
+    got = monitor._artifact_populations(NOW, state_dir=tmp_path)["local-model-profile-trial"]
+    assert (got["demand"], got["invocation_count"], got["usable"]) == (4, 3, 2)
+    chain = got["situation_chain"]
+    assert (chain["acted_on"], chain["outcome"], chain["outcome_success"]) == (1, 1, 1)
+    for damaged in ("{", json.dumps({"changes": [{}], "citations": []})):
+        path.write_text(damaged)
+        got = monitor._artifact_populations(NOW, state_dir=tmp_path)["local-model-profile-trial"]
+        assert got["demand"] is None and got["situation_chain"]["acted_on"] is None
 
 
 def test_merged_pr_populations_read_fleet_shape_facts(tmp_path):
@@ -1547,7 +1542,6 @@ def _state(tmp_path, monkeypatch, *, review_ts=IN, plan_ts=IN, trial=None):
         "capability_admission": {"generated_at": review_ts, "judged": ["new-row", "old-row"]},
     }
     (state / "switch-review.json").write_text(json.dumps(review))
-    (state / "feature-scan.json").write_text(json.dumps({"unlogged_count": 5}))
     plan = {
         "generated_at": plan_ts,
         "assignments": [
@@ -1557,8 +1551,6 @@ def _state(tmp_path, monkeypatch, *, review_ts=IN, plan_ts=IN, trial=None):
         ],
     }
     (state / "evidence-acquisition-plan.json").write_text(json.dumps(plan))
-    if trial is not None:
-        (state / "capability-program" / "profile-trial.json").write_text(json.dumps(trial))
     root = tmp_path / "mods"
     root.mkdir()
     for name in ("alpha_tool", "beta_tool", "gamma_tool"):
@@ -1594,11 +1586,10 @@ def test_artifact_populations_count_situations_and_usable(tmp_path, monkeypatch)
         "review_ts": IN,
     }
     # gamma is unlogged; alpha and delta were logged in the window; beta long ago (no situation)
-    assert got["feature-scan"]["demand"] == 3
-    assert got["feature-scan"]["usable"] == 3  # the scan named 5, capped at the population
+    assert got["feature-reflection-cli"]["demand"] == 3
     assert got["feature-reflection-cli"]["usable"] == 1
     assert got["evidence-acquisition"]["usable"] == 1
-    assert got["local-model-profile-trial"]["usable"] == 0  # no summary was ever written
+    assert got["local-model-profile-trial"]["usable"] is None  # no comparison was ever written
     # an artifact written before the `enforced` list: those stay unmeasured, never empty
     assert got["capability-admission-gate"] == {
         "judged": ["new-row", "old-row"],
@@ -1608,8 +1599,7 @@ def test_artifact_populations_count_situations_and_usable(tmp_path, monkeypatch)
 
 
 def test_artifact_populations_old_fixture_and_unread(tmp_path, monkeypatch):
-    fixture = {"updated_at": 2000, "quality_by_profile": {"p": 0.9}}
-    got = _state(tmp_path, monkeypatch, review_ts=OLD, plan_ts=OLD, trial=fixture)
+    got = _state(tmp_path, monkeypatch, review_ts=OLD, plan_ts=OLD)
     assert got["switch-review"]["usable"] == 0  # an old review raised nothing in the window
     assert got["evidence-acquisition"]["usable"] == 0
     assert got["capability-admission-gate"] == {
@@ -1617,11 +1607,6 @@ def test_artifact_populations_old_fixture_and_unread(tmp_path, monkeypatch):
         "enforced": [],
         "enforced_failing": [],
     }
-    assert got["local-model-profile-trial"]["usable"] is None  # a fixture overwrote the record
-    real = {"updated_at": IN, "quality_by_profile": {"p": 0.9, "q": "n/a"}}
-    (tmp_path / "state" / "capability-program" / "profile-trial.json").write_text(json.dumps(real))
-    again = monitor._artifact_populations(NOW, tmp_path / "state")
-    assert again["local-model-profile-trial"]["usable"] == 1
     empty = tmp_path / "empty"
     empty.mkdir()
     none = monitor._artifact_populations(NOW, empty)
@@ -1831,6 +1816,97 @@ def test_issues_no_agent_is_started_on_print_beside_demand_never_inside_it(tmp_p
     assert (row["situation_count"], row["demand_never_started"]) == (3, 2)
     line = next(x for x in monitor.format_lines(rep) if f"{cid}:" in x)
     assert "demand 3 (+2 paused or machine-written issues, never started)" in line
+
+
+def test_an_older_issue_first_armed_in_the_window_counts_as_demand(tmp_path):
+    """#2086: an open issue created before the window (`in_window=False`) that draws an arm inside
+    the window counts as demand as well as invocation, so the row never reports `no_situation`."""
+    import capabilities
+
+    cid = "cross-repo-coordination"
+    target = "stranske/Pension-Data#42"
+    ledger_path = tmp_path / "caps.json"
+    capabilities.register(cid, {"status": "generated"}, path=ledger_path)
+    ledger = capabilities.load(ledger_path, create=False)
+    ledger[cid]["event_history"] = [_arm(target, "invoke", "opener:start", IN)]
+    capabilities.save(ledger, ledger_path)
+
+    arms = monitor._lane_arm_populations(
+        NOW,
+        capabilities.load(ledger_path),
+        lambda hook, c: (lambda t, since: True),
+        runs=[],
+        pr_bodies=lambda targets: {t: ["## Cross-repo order\n1. Pension-Data"] for t in targets},
+    )
+    older_open = {
+        "title": "Bump the schema",
+        "body": "Manager-Database consumes this store schema; pin the new version there.",
+        "labels": {"nodes": []},
+        "repository": "stranske/Pension-Data",
+        "number": 42,
+        "state": "OPEN",
+        "createdAt": _iso(OLD),
+        "closedAt": None,
+        "in_window": False,
+    }
+    inputs = {"edges": [], "fleet_issues": [older_open], "populations": arms}
+    assert monitor._issue_preparer_split(cid, inputs) == (1, 0, 0)
+
+    rep = monitor.report(now=NOW, path=ledger_path, inputs=inputs)
+    row = next(r for r in rep["rows"] if r["capability"] == cid)
+    assert row["situation_count"] == 1
+    assert row["invocation_count"] == 1
+    assert row["outcome_success"] == 1
+    assert row["first_break"] != "no_situation"
+    assert row["first_break"] == "works"
+
+
+def test_an_older_issue_with_no_arm_is_still_not_demand(tmp_path):
+    """#2086: an open issue created before the window with no arm inside it still does not count as
+    demand."""
+    import capabilities
+
+    cid = "cross-repo-coordination"
+    ledger_path = tmp_path / "caps.json"
+    capabilities.register(cid, {"status": "generated"}, path=ledger_path)
+
+    arms = monitor._lane_arm_populations(
+        NOW,
+        capabilities.load(ledger_path),
+        lambda hook, c: (lambda t, since: True),
+        runs=[],
+        pr_bodies=lambda targets: {},
+    )
+    older_open = {
+        "title": "Bump the schema",
+        "body": "Manager-Database consumes this store schema; pin the new version there.",
+        "labels": {"nodes": []},
+        "repository": "stranske/Pension-Data",
+        "number": 42,
+        "state": "OPEN",
+        "createdAt": _iso(OLD),
+        "closedAt": None,
+        "in_window": False,
+    }
+    inputs = {"edges": [], "fleet_issues": [older_open], "populations": arms}
+    assert monitor.situation_count(cid, inputs) == 0
+    assert (
+        monitor.situation_count(
+            cid,
+            {
+                "fleet_issues": [older_open],
+                "populations": {cid: {"armed_targets": ["stranske/Pension-Data#99"]}},
+            },
+        )
+        == 0
+    )
+    assert monitor.situation_count(cid, {"fleet_issues": [older_open]}) == 0
+
+    rep = monitor.report(now=NOW, path=ledger_path, inputs=inputs)
+    row = next(r for r in rep["rows"] if r["capability"] == cid)
+    assert row["situation_count"] == 0
+    assert row["invocation_count"] == 0
+    assert row["first_break"] == "no_situation"
 
 
 def test_lane_arm_rows_read_the_hooks_own_record(tmp_path):

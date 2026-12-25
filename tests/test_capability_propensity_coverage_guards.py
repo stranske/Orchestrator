@@ -85,6 +85,10 @@ def test_heartbeat_and_deliverable_validation_fail_closed(monkeypatch):
         raise OSError("offline")
 
     monkeypatch.setattr(propensity.capabilities, "production_heartbeat", offline)
+    # While the ordering is retired (2026-12-23) nothing is credited to its row.
+    assert propensity.ordering_retired()
+    assert propensity._capability_heartbeat("output", "test") is None and attempts == []
+    monkeypatch.delitem(propensity.capabilities.DECLARED_RETIREMENTS, "capability-propensity")
     assert propensity._capability_heartbeat("output", "test") is None
     # The heartbeat was really attempted, once, under this capability's own id. A swallow that
     # never has anything to swallow would pass even if the call did not exist.

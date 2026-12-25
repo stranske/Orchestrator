@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import linecache
 import os
 import re
 import sqlite3
@@ -151,7 +152,7 @@ def test_tick_evidence_selftest_drops_a_binding_it_installed() -> None:
                 key == propensity.TICK_SURFACE
                 and caller is not None
                 and caller.f_code.co_name == "_selftest_tick_evidence"
-                and caller.f_lineno == 3621
+                and "real_binding = " in linecache.getline(propensity.__file__, caller.f_lineno)
             ):
                 return None
             return super().get(key, default)

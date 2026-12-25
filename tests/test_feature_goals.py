@@ -61,7 +61,7 @@ def test_drained_ledger_prints_zero_drifting(monkeypatch):
     assert "feature goals: 6 features, 0 drifting" in rendered
     assert len(drained["goals"]) == len(fg.FEATURES)
     # Actual weekly formatter, including the drained state, immediately after value chain.
-    monkeypatch.setattr(switch_review, "profile_trial_summary_line", lambda: "")
+    monkeypatch.setattr(switch_review, "main_model_lines", lambda **_: [])
     import triage_shadow
 
     monkeypatch.setattr(triage_shadow, "summary_line", lambda: "")

@@ -53,6 +53,12 @@ on, outcome and durable success; the daily capability outcome bridge credits its
 as `invocation` heartbeats. No stage, component, rail/role classification or feedback surface
 moved; `orchestrator-loop.svg` is unchanged.
 
+**`feature-scan` runs on pull requests, not in the tick (owner decision 2026-12-23).**
+`.github/workflows/new-module-check.yml` fails a pull request that adds a `src/` module whose docstring has no
+`Nearest:` line naming one of its five closest modules, and lists them. The tick's daily list of unlogged modules
+is gone; nobody acted on it. `value_chain_monitor.new_module_chain` reads the failures back from GitHub and
+counts the modules that changed course. The loop's stages are the same and `orchestrator-loop.svg` is unchanged.
+
 **`testgen-lane` is graded on its gate's saved result (owner decision 2026-12-23).** `dispatcher.plan_dispatch`
 puts the exact `testgen_gate.py` command in every local test-writing brief (the lanes send their own brief, so
 the template that names it never arrived). The gate saves each verdict in the worktree's own git dir;
@@ -1099,6 +1105,18 @@ future launches. The diagnostic names blocking pools and coverage debt beside dr
 
 **Opener triage wait (2026-12-10).** role-triage's per-issue verdict reaches a start only if the role judged the issue before the opener started it, and the hourly cycle could not: 36 of 54 first local starts in two days had no verdict, 34 of them younger than an hour and 25 first listed by the opener in the round that started them. opener-core (config `triage_wait`) now holds a non-retry local start with no verdict for ONE round, as a `ready` row marked `triage_wait`, and starts it the next round whatever the verdict says, so the hold drains itself. The round that holds it fires `triage_shadow.py --pending <targets>` once, detached: the same role call as the hourly cycle over the held targets only, whose rows carry `pass: opener-wait` and are verdicts, not an ordering snapshot (no rule pick, no ranking, outside `summary()`). The opener never waits on the model. The role, its registry entry and the router are unchanged; this is a second caller of an existing role. Measure: `triage-verdict-reach.py --since <deploy>`, at least 80% of first local starts with a verdict once 20 have started. Kill switches: the opener's `triage_wait: false`, or `ORCH_TRIAGE_SHADOW=0` (the hold then still expires after one round).
 
+**Main-model changes are read on live work (2026-12-23, owner decision).** `model_change_review.py` is a
+rail: it reads the Brain's rated implement runs whose model is recorded, finds each change of an agent's
+main model from the runs themselves, and compares the new model's first 160 rated runs with up to 320 on
+the one it replaced. The change other agents saw in the same weeks, on a model they kept, is subtracted;
+where no other agent kept one, there is no verdict. Each change is read once and stored in
+`model-change-review.json`, which the weekly switch review prints and `instrument_findings` turns into one
+`needs-human` issue per clear drop. It replaces the lab task behind `local-model-profile-trial`, whose
+value-chain row now counts changes (demand), verdicts (usable) and decisions that cite one (acted on).
+Latched-gate answers: (1) an open drop is cleared by the next main-model change or a recorded decision;
+(2) both work while it is open, because it blocks nothing; (3) `model_change_review.findings` is the one
+predicate for opening and closing; (4) with no drop open the reconciler prints `findings 0`.
+
 **Codemod-campaign paired trial (2026-12-09, owner decision).** The owner's words: "Build a campaign
 detector; on the next fleet campaign, turn the range lane on for a random half of the repos only, with
 the usual route on the other half. Compare hours to close, rounds and repairs. Undo: flag off."
@@ -1720,11 +1738,20 @@ are ordered by when each starts working:
 | Layer | Mechanism | Works from |
 |---|---|---|
 | 1 | `capability_advisor.SURFACE_BINDINGS` — declared, per surface and per PHASE of a long surface, 3–7 entries each with its reason; `CONSULT_SITES`, which declares who actually ASKS at each surface; plus `CAPABILITY_PRECONDITIONS`, which explains an offer without changing it | day one; no classifier, no history |
-| 2 | `capability_propensity.rank` — orders *within* the bound set by measured usefulness | first resolved trials |
+| 2 | `capability_propensity.rank` — attaches each capability's measured usefulness and leaves the order alone: what the task names comes first, then the declared order | first resolved trials |
 | 3 | `capability_advisor.learned_associations` — corrects the table from what a surface actually reaches for | once observations accumulate |
 
 Layer 1 is a **rail**: a declared table plus a deterministic keyword classifier, no model call. The
 committed table is the seed (tool); instance promotions live in the ledger (evidence).
+
+**Layer 2 scores offers; it does not order them (owner decision, 2026-12-23).** Of 139 recorded consults with a choice of
+bound capabilities, 137 went to automated steps, which read every offer whatever its order, and 2 to
+sessions. The ranking changed the top offer 30 times, 3 of those were used, and none reached a judged
+outcome. `rank` still attaches the scores and returns the caller's order while
+`capabilities.DECLARED_RETIREMENTS` names `capability-propensity`
+(`capability_propensity.ordering_retired`); `advise` returns the bound capabilities the task's own words
+named first, then the rest in the order `SURFACE_BINDINGS` declares them. Removing that entry restores the ordering, which would matter if a step
+ever had to pick only some of its offers.
 
 **Layer 2's value chain (#1942).** The weekly switch review reads recorded advisor consults with at
 least two returned bound candidates, once per existing advice digest. The match records carry the
@@ -1950,6 +1977,24 @@ Owner decisions on 2026-12-21, for the six pairs that still could not reach a ba
   role-triage's to 2027-06-30. Both then reach their 56 per arm at 5 or more arrivals a week. The
   measure, the n and `CLEAN_FROM` are unchanged.
 
+Owner decisions on 2026-12-23:
+- **epic-decomposition** is in `capabilities.DECLARED_RETIREMENTS` and unbound from opener:start,
+  so its per-case bar is no longer read. Of 24 epic-sized issues in 90 days, 17 were coverage rounds and
+  one came after 2026-12-06; all 13 the closer judged were met (670 of 874 others). A stalled PR still gets
+  redirect-policy's `decompose` verdict (the smallest task first).
+- **`STOP_NOTES`: stall-watcher and live-keepalive-supervisor are one test.** Both notes tell the next
+  agent why the last run stopped: one reads a local run's log, the other a GitHub run's record. Through
+  `SHARED_DRAW` a stalled PR draws once for both, so it carries every note it has or none. Both rows
+  read one pooled bar (`_pooled_records`): each PR once, 56 judged a side on clean delivery, counted
+  from `STOP_NOTES_EPOCH` (2026-12-26) and stopped on 2027-06-30. The hold's reader is
+  `renewal_conditions.lane_verdict_bar`: PASS completes it, and NOT MET, or a bar still short at the
+  stop, fails it, which retires the row when the hold says `on_fail: retire`. redirect-policy and
+  redirect-plan keep their own draws.
+- **A condition may name its own `stop` date** (`capabilities.condition_stop`, at most `MAX_HOLD_DAYS`
+  ahead), and the hold then runs exactly to it. Holds used to end 90 days after their renewal, so a test
+  decided to run to 2027-06-30 would have been timed out in March. A row that carries no expiry can be
+  given one this way.
+
 **Own-situation rows (2026-12-09).** Three of the 18 have no lane decision to sit at, so an arm could
 never be drawn for them and `coverage` printed them `unbound` for good. `lane_hooks.OWN_SITUATION` is a
 table (data: capability -> the reader of its own comparison), and such a row prints `own_situation`
@@ -1979,7 +2024,7 @@ assigned and judged, and the decision, including `short: k of 30` and `none boun
 is `unmeasured`, never zero.
 
 **Wave 1 bindings (2026-12-06).** `repo-playbook` and `testgen-lane` join both hooks;
-`cross-repo-coordination`, `codemod-campaign` and `epic-decomposition` join `opener:start`. Each preparer
+`cross-repo-coordination`, `codemod-campaign` and `epic-decomposition` (unbound 2026-12-23) join `opener:start`. Each preparer
 reads the issue's label or a specific textual signal (the lanes now pass title and labels with the body).
 Applicability over the 227 local opener starts of the 30 days to 2026-12-06: repo-playbook 122,
 cross-repo 33, testgen 15, epic 1, codemod 0. `repo-playbook` is applied by `dispatcher.delegate` to every
@@ -2510,7 +2555,7 @@ records, `missed_selection()` reports all three, `propose_bindings()` / `propose
 the actions, and `record_promotion()` writes a `binding_promotion` event that `binding_for()` reads —
 so the loop closes as a **data change**, with no prompt rewritten. `detect` runs it across every
 surface whose records resolve on this machine; the tick calls it REPORT-ONLY (`--apply` exists and is
-deliberately not passed, matching how `feature_scan` is wired).
+deliberately not passed).
 
 Signal 3 is consumed, not recomputed: `capability_matcher_proposals.evaluate()` already scores
 "should work have been ROUTED here" against the Brain's run history and reports 6 capabilities across

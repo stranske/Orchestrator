@@ -810,15 +810,17 @@ def test_bridge_external_ci_dry_run_and_heartbeat_failure_are_visible(monkeypatc
             {"status": "in_progress"},
         ],
     )
-    cid = next(iter(bridge.EXTERNAL_CI_CAPABILITIES))
-    assert result["observed"] == {cid: {"runs_seen": 2, "completed": 1}}
+    cids = list(bridge.EXTERNAL_CI_CAPABILITIES)
+    assert result["observed"] == {cid: {"runs_seen": 2, "completed": 1} for cid in cids}
     assert result["credited"] == 0
     if dry_run:
         assert result["errors"] == []
         assert calls == []
     else:
-        assert result["errors"] == [{"capability_id": cid, "error": "fixture ledger unavailable"}]
-        assert len(calls) == 1
+        assert result["errors"] == [
+            {"capability_id": cid, "error": "fixture ledger unavailable"} for cid in cids
+        ]
+        assert len(calls) == len(cids)
         assert calls[0][1]["path"] == capabilities.REG
 
 

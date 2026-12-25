@@ -1103,6 +1103,7 @@ def test_feature_scan_declared_consumer_applies_the_scan_output():
     declaration = capabilities.KNOWN_DECLARATIONS["feature-scan"]
     resolution = admission.consumer_resolution(declaration)
     assert resolution["resolved"] == [
+        "value_chain_monitor.py:new_module_chain",
         "capability_admission.py:existing_structures",
         "feature_scan.py:apply_scan",
     ], resolution

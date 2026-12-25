@@ -780,19 +780,37 @@ def _check_synthesis_gate() -> dict:
 
 
 def _check_model_trial_gate() -> dict:
-    """DELIBERATELY unliftable: firing means the quarantine is correctly DECLARED."""
+    """A main model that got clearly worse is reported, and one that did not is left alone."""
     try:
-        import capabilities as caps_mod
+        import model_change_review as review
 
-        cap = caps_mod.load(caps_mod.REG)["local-model-profile-trial"]
-        spec = caps_mod.gate_policy(cap)
-        held = "atomic_brain_ingestion" in (spec["requires"] or [])
+        day, start = 86400, 1_790_000_000
+
+        def rated(agent: str, model: str, since: int, n: int, passes: int) -> list[dict]:
+            return [
+                {
+                    "agent": agent,
+                    "model": model,
+                    "ts": since + i * 40 * day // n,
+                    "ok": (i + 1) * passes // n > i * passes // n,
+                }
+                for i in range(n)
+            ]
+
+        def state(after: int) -> str:
+            change = start + 40 * day
+            runs = {
+                "codex": rated("codex", "old", start, 320, 256)
+                + rated("codex", "new", change, 160, after),
+                "cursor": rated("cursor", "same", start, 200, 160)
+                + rated("cursor", "same", change, 200, 160),
+            }
+            return review.compare(runs, "codex", review.main_models(runs["codex"]), 1)["state"]
+
+        worse, same = state(96), state(128)
         return {
-            "fires": held,
-            "detail": {
-                "requires": spec["requires"],
-                "note": "quarantine correctly declared; NOT a request to lift it",
-            },
+            "fires": worse == "clear_drop" and same == "no_clear_drop",
+            "detail": {"60% after 80%": worse, "80% after 80%": same},
         }
     except Exception as exc:  # noqa: BLE001
         return {"fires": False, "detail": {"error": str(exc)[:90]}}
@@ -1126,7 +1144,9 @@ PREDICATE_FIXTURES: tuple[dict[str, Any], ...] = (
     },
     {
         "capability": "capability-propensity",
-        "check": lambda: _predicate_heartbeat("capability-propensity"),
+        "check": lambda: _predicate_retired(
+            "capability-propensity", live=lambda: _predicate_heartbeat("capability-propensity")
+        ),
         "source": "every capability_advisor.advise call ranks its candidates by propensity, plus the "
         "CLI. Registered 2026-08-22 to close the loop the advisor left open: it recorded a "
         "`match` for each candidate and nothing recorded whether the candidate was then "
@@ -1191,8 +1211,8 @@ PREDICATE_FIXTURES: tuple[dict[str, Any], ...] = (
     {
         "capability": "local-model-profile-trial",
         "check": _check_model_trial_gate,
-        "source": "gpt-5.6-sol (15 runs) and terra (14) are in live use, so the identity question is "
-        "real; promotion stays quarantined until Brain ingestion is atomic.",
+        "source": "codex moved from gpt-6.1-sol to gpt-6.2-sol on 2026-11-19 and nothing compared them; "
+        "read on 2026-12-23: 82% before, 74% after, adjusted -8 points, not a clear drop.",
     },
     {
         "capability": "role-adjudicator",
