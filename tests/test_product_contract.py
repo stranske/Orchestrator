@@ -36,28 +36,25 @@ def _contract_sections(text: str) -> list[tuple[int, str]]:
     return sections
 
 
-_LABEL_LINE = re.compile(r"^\*\*[^*]+:\*\*\s*")
+_NEXT_FIELD = re.compile(r"^\*\*[^*\n]+:\*\*", re.MULTILINE)
 
 
 def _field(pattern: re.Pattern[str], body: str, label: str) -> str:
+    """Return a field's full block: from its value to the next `**...:**` field or section end."""
     found = pattern.search(body)
     assert found, f"missing {label} in section body:\n{body[:200]}"
-    lines = [found.group(1).strip()]
-    line_end = body.find("\n", found.start())
-    tail_lines = [] if line_end == -1 else body[line_end + 1 :].splitlines()
-    for line in tail_lines:
-        if not line.strip():
-            break
-        if _LABEL_LINE.match(line) or line.startswith("## "):
-            break
-        lines.append(line.strip())
-    return " ".join(part for part in lines if part)
+    rest = body[found.start(1) :]
+    following = _NEXT_FIELD.search(rest)
+    block = rest[: following.start()] if following else rest
+    return " ".join(block.split())
 
 
 def parse_product_contract(text: str) -> list[dict[str, str]]:
     rows: list[dict[str, str]] = []
     for number, body in _contract_sections(text):
-        module = _field(_MODULE, body, "Module")
+        module_match = _MODULE.search(body)
+        assert module_match, f"missing Module in section body:\n{body[:200]}"
+        module = module_match.group(1)
         check = _field(_CHECK, body, "Check")
         expected = _field(_EXPECTED, body, "Expected result")
         rows.append(
@@ -83,9 +80,8 @@ def assert_contract_entries_valid(entries: list[dict[str, str]]) -> None:
         ), f"contract #{row['number']} missing {module_path.relative_to(REPO_ROOT)}"
 
         command = row["command"]
-        stem = module.removesuffix(".py")
-        assert (
-            f"src/{module}" in command or f"src/{stem}" in command
+        assert re.search(
+            rf"\bsrc/{re.escape(module)}(?!\w)", command
         ), f"contract #{row['number']} check must name src/{module}: {command!r}"
 
         for cited in _SRC_MODULE_IN_TEXT.findall(command):
@@ -163,4 +159,23 @@ def test_every_contract_function_fails_on_missing_command_module() -> None:
     )
     entries = parse_product_contract(broken)
     with pytest.raises(AssertionError, match=r"__issue1998_missing_command_module__"):
+        assert_contract_entries_valid(entries)
+
+
+def test_every_contract_function_fails_on_missing_continuation_command_module() -> None:
+    """Deliberate-break guard: a missing src module on a continuation line must fail (#1998)."""
+    text = CONTRACT_PATH.read_text(encoding="utf-8")
+    anchor = '`python3 src/capability_advisor.py "fix flaky test" --surface keepalive --json`'
+    assert text.count(anchor) == 1
+    broken = text.replace(anchor, "`python3 src/__issue1998_missing_continuation__.py`", 1)
+    entries = parse_product_contract(broken)
+    with pytest.raises(AssertionError, match=r"__issue1998_missing_continuation__"):
+        assert_contract_entries_valid(entries)
+
+
+def test_every_contract_function_requires_exact_module_reference() -> None:
+    """A prefix match such as src/capacity_extra.py must not satisfy Module capacity.py."""
+    entries = parse_product_contract(CONTRACT_PATH.read_text(encoding="utf-8"))
+    entries[0]["command"] = "python3 src/capacity_extra.py"
+    with pytest.raises(AssertionError, match=r"check must name src/capacity\.py"):
         assert_contract_entries_valid(entries)
