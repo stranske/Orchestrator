@@ -116,7 +116,11 @@ def test_parse_product_contract_finds_eleven_rows() -> None:
 def test_every_contract_function_names_an_existing_command() -> None:
     """Each product function must cite an existing src module and a check command that names it."""
     text = CONTRACT_PATH.read_text(encoding="utf-8")
-    assert_contract_entries_valid(parse_product_contract(text))
+    entries = parse_product_contract(text)
+    for row in entries:
+        for key in ("module", "command", "expected"):
+            assert row[key].strip(), f"contract #{row['number']} empty {key}"
+    assert_contract_entries_valid(entries)
 
 
 def test_issue1998_deliberate_break_script_mutates_contract_then_restores() -> None:
