@@ -407,3 +407,44 @@ def test_a_green_dispatched_run_says_drained(tmp_path):
         runs_json='[{"id":77,"status":"in_progress","conclusion":null}]',
     )
     assert rc == 0 and not dispatched and "blocking 0, drainable 0" in log
+
+
+def test_a_run_on_another_branch_does_not_stop_the_reverify(tmp_path):
+    """Without &branch=main in the query, an in-flight run on another branch would stop the reverify.
+    With &branch=main, only runs on main count, so the reverify is dispatched."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    calls = tmp_path / "calls"
+    q_calls = shlex.quote(str(calls))
+    q_sha = shlex.quote(SHA)
+
+    script_lines = [
+        "#!/bin/bash",
+        f'echo "$*" >> {q_calls}',
+        'case "$*" in',
+        f"  *commits/main*) echo {q_sha} ;;",
+        "  *actions/workflows/ci.yml/runs*)",
+        '    if [[ "$*" == *branch=main* ]]; then',
+        '      printf \'[{"status":"completed","conclusion":"failure"}]\\n\'',
+        "    else",
+        '      printf \'[{"status":"completed","conclusion":"failure"},{"status":"in_progress","conclusion":null}]\\n\'',
+        "    fi",
+        "    ;;",
+        "  *'workflow run'*) exit 0 ;;",
+        "  *) exit 9 ;;",
+        "esac",
+    ]
+    (bin_dir / "gh").write_text("\n".join(script_lines) + "\n")
+    (bin_dir / "gh").chmod(0o755)
+    env = {
+        "PATH": f"{bin_dir}:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin",
+        "RUN_SHA": SHA,
+        "RUN_CONCLUSION": "failure",
+        "GITHUB_REPOSITORY": "o/r",
+    }
+    done = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True)
+    made = calls.read_text().splitlines() if calls.exists() else []
+    dispatched = [c for c in made if "workflow run" in c]
+    assert done.returncode == 0, f"stdout={done.stdout}, stderr={done.stderr}"
+    assert "blocking 1, drainable 1" in done.stdout + done.stderr
+    assert dispatched == ["workflow run ci.yml --repo o/r --ref main -f reverify=true"]
