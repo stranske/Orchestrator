@@ -14,6 +14,9 @@ Two records, both written where the gate runs:
 
 A PULL REQUEST THAT EDITED THE GATE ITSELF IS NOT A CATCH: there the gate was being changed, not obeyed.
 It is listed as `gate_edited`.
+
+Nearest: capability_admission.py - that one judges the capabilities as they stand now; this one reads
+which red CI runs and preflights it stopped, and keeps the answers after GitHub deletes the logs.
 """
 
 from __future__ import annotations
