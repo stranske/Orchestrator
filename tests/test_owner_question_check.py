@@ -515,6 +515,7 @@ def test_shown_still_open_recording_and_pass_number_running_count(brain):
     rendered = feedback.format_owner_question_funnel(funnel)
     assert "open-when-shown pass number: 9/10 still open when shown" in rendered
     assert "1 not open, 0 unchecked, 0 repeats" in rendered
+    assert feedback.owner_question_funnel(now=NOW + 60)["shown_pass"] is None
 
 
 def test_reconcile_runs_check_step_and_model_runner_enforces_read_only(brain, monkeypatch):
@@ -741,28 +742,66 @@ def test_duplicate_chain_flattens_when_higher_priority_canonical_arrives(brain):
     }
 
 
-def test_shown_pass_rejects_below_nine_tenths_ratio_and_catches_min_still_open(brain):
-    """9/20 open (45%) must not pass, and a later still_open=0 showing must not be masked by an
-    earlier still_open=1 showing."""
-    for i in range(20):
-        qid = f"q-ratio-{i:02d}"
+@pytest.mark.parametrize("open_count", [8, 9])
+def test_shown_pass_uses_first_ten_after_activation(brain, open_count):
+    for i in range(12):
+        qid = f"q-trial-{i:02d}"
         _insert_question(
             brain,
             qid,
-            f"Keep ratio check question number {i}?",
+            f"Keep trial question number {i}?",
             target=f"stranske/Orchestrator#{900 + i}",
             expires=NOW + 5 * DAY,
         )
-        feedback.record_owner_question_events([qid], "surfaced", f"s-{i}", ts=NOW + i)
-        feedback.record_owner_question_shown_open(qid, i < 9)
-    # Add a second showing of q-ratio-00 where it was no longer open.
-    feedback.record_owner_question_events(["q-ratio-00"], "surfaced", "s-late", ts=NOW + 100)
-    feedback.record_owner_question_shown_open("q-ratio-00", False, session="s-late")
+    feedback.record_owner_question_events(["q-trial-00"], "surfaced", "before", ts=NOW - 1)
+    feedback.record_owner_question_shown_open("q-trial-00", False)
+
+    # Reverse the IDs within a single batch so lexical order differs from display order.
+    batch = [f"q-trial-{i:02d}" for i in range(11, 0, -1)]
+    feedback.record_owner_question_events(batch[:9], "surfaced", "first", ts=NOW)
+    for qid in batch[:open_count]:
+        feedback.record_owner_question_shown_open(qid, True)
+    pending = feedback.owner_question_shown_pass(NOW)
+    assert pending["shown"] == 9
+    assert pending["pass_ready"] is pending["passed"] is False
+
+    feedback.record_owner_question_events(batch[9:], "surfaced", "second", ts=NOW + 1)
+    feedback.record_owner_question_shown_open(batch[10], True)
+    feedback.record_owner_question_events([batch[0]], "surfaced", "repeat", ts=NOW + 2)
+    feedback.record_owner_question_shown_open(batch[0], False, session="repeat")
 
     info = feedback.owner_question_shown_pass(NOW)
-    assert info["shown"] == 20
-    assert info["still_open"] == 8  # q-ratio-00 downgraded by MIN(still_open)
-    assert info["not_open"] == 12
+    assert info["shown"] == 10
+    assert info["still_open"] == open_count
+    assert info["unchecked"] == 10 - open_count
+    assert info["repeats_shown"] == 0
+    assert info["pass_ready"] is info["passed"] is (open_count == 9)
+
+    # An unknown can leave the result pending, while confirmed closure can make it fail.
+    if open_count == 8:
+        feedback.record_owner_question_shown_open(batch[8], False)
+        feedback.record_owner_question_shown_open(batch[9], False)
+        info = feedback.owner_question_shown_pass(NOW)
+        assert info["pass_ready"] is True
+        assert info["passed"] is False
+
+
+@pytest.mark.parametrize("repeat_id", ["q-original", "q-other-scope"])
+def test_shown_pass_counts_every_repeat_within_first_ten(brain, repeat_id):
+    for i in range(9):
+        qid = "q-original" if i == 0 else f"q-trial-{i}"
+        _insert_question(brain, qid, f"Keep option {i}?", target=f"stranske/Orchestrator#{900+i}")
+        feedback.record_owner_question_events([qid], "surfaced", "first", ts=NOW + i)
+        feedback.record_owner_question_shown_open(qid, True)
+    _insert_question(
+        brain, "q-other-scope", "  KEEP   option 0? ", target="stranske/Orchestrator#950"
+    )
+    feedback.record_owner_question_events([repeat_id], "surfaced", "second", ts=NOW + 9)
+    feedback.record_owner_question_shown_open(repeat_id, True, session="second")
+
+    info = feedback.owner_question_shown_pass(NOW)
+    assert info["shown"] == info["still_open"] == 10
+    assert info["repeats_shown"] == 1
     assert info["pass_ready"] is True
     assert info["passed"] is False
 
@@ -1256,7 +1295,7 @@ def test_late_repeat_of_already_answered_question_is_dropped_and_inherits_answer
 
 def test_already_surfaced_or_checked_canonical_is_not_demoted_by_late_repeat(brain):
     """Once a reachable row has been shown to the owner (or checked), a later higher-priority
-    repeat must not demote it to duplicate — preventing double-surfacing and orphaned checks."""
+    repeat must not replace it as canonical or orphan its existing checks."""
     _insert_question(
         brain,
         "q-shown",
@@ -1287,7 +1326,8 @@ def test_already_surfaced_or_checked_canonical_is_not_demoted_by_late_repeat(bra
     assert "[q-shown]" in out2
     assert "[q-shown-late]" not in out2
     assert "1 waiting, 1 repeats dropped, 0 settled, 0 not yet checked" in out2
-    assert feedback.owner_question_shown_pass(NOW)["repeats_shown"] == 0
+    # Both sessions displayed the canonical question, which is a repeat in the trial.
+    assert feedback.owner_question_shown_pass(NOW)["repeats_shown"] == 1
 
     # A checked-but-not-yet-surfaced reachable row also stays canonical over an unchecked repeat.
     _insert_question(

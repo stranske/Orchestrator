@@ -5494,40 +5494,29 @@ def owner_question_shown_pass(
     *,
     timeout: float = 5.0,
 ) -> dict:
-    """Running count for the open-when-shown pass number: of the next 10 questions shown, at least
-    9 are still open when shown and none appears twice."""
+    """Score the first 10 showings since the supplied live activation time."""
     with _conn(timeout=timeout) as c:
-        if since_ts is None:
-            rows = c.execute(
-                "SELECT e.question_id, MIN(e.ts) AS first_ts, MIN(e.still_open), q.question "
-                "FROM owner_question_events e "
-                "JOIN owner_questions q ON q.question_id = e.question_id "
-                "WHERE e.event='surfaced' "
-                "GROUP BY e.question_id ORDER BY first_ts ASC, e.question_id ASC"
-            ).fetchall()
-        else:
-            rows = c.execute(
-                "SELECT e.question_id, MIN(e.ts) AS first_ts, MIN(e.still_open), q.question "
-                "FROM owner_question_events e "
-                "JOIN owner_questions q ON q.question_id = e.question_id "
-                "WHERE e.event='surfaced' AND e.ts >= ? "
-                "GROUP BY e.question_id ORDER BY first_ts ASC, e.question_id ASC",
-                (int(since_ts),),
-            ).fetchall()
+        # A session records its whole batch at the same second, in display order.
+        rows = c.execute(
+            "SELECT e.still_open, q.question FROM owner_question_events e "
+            "JOIN owner_questions q ON q.question_id = e.question_id "
+            "WHERE e.event='surfaced' AND (:since IS NULL OR e.ts >= :since) "
+            "ORDER BY e.ts, e.rowid LIMIT :target",
+            {
+                "since": int(since_ts) if since_ts is not None else None,
+                "target": OWNER_QUESTION_PASS_MIN,
+            },
+        ).fetchall()
     shown = len(rows)
-    still_open = sum(1 for _, _, flag, _ in rows if flag == 1)
-    not_open = sum(1 for _, _, flag, _ in rows if flag == 0)
-    unchecked = sum(1 for _, _, flag, _ in rows if flag is None)
-    seen_texts: set[str] = set()
-    repeats_shown = 0
-    for _, _, _, text in rows:
-        norm = normalize_owner_question_text(text)
-        if norm in seen_texts:
-            repeats_shown += 1
-        else:
-            seen_texts.add(norm)
+    still_open = sum(1 for flag, _ in rows if flag == 1)
+    not_open = sum(1 for flag, _ in rows if flag == 0)
+    unchecked = sum(1 for flag, _ in rows if flag is None)
+    repeats_shown = shown - len({normalize_owner_question_text(text) for _, text in rows})
     measured = still_open + not_open
-    pass_ready = measured >= OWNER_QUESTION_PASS_MIN
+    enough_open = still_open >= OWNER_QUESTION_OPEN_PASS_MIN
+    pass_ready = shown == OWNER_QUESTION_PASS_MIN and (
+        repeats_shown > 0 or enough_open or still_open + unchecked < OWNER_QUESTION_OPEN_PASS_MIN
+    )
     return {
         "shown": shown,
         "still_open": still_open,
@@ -5538,11 +5527,7 @@ def owner_question_shown_pass(
         "target": OWNER_QUESTION_PASS_MIN,
         "min_open": OWNER_QUESTION_OPEN_PASS_MIN,
         "pass_ready": pass_ready,
-        "passed": (
-            pass_ready
-            and still_open * OWNER_QUESTION_PASS_MIN >= measured * OWNER_QUESTION_OPEN_PASS_MIN
-            and repeats_shown == 0
-        ),
+        "passed": pass_ready and enough_open and repeats_shown == 0,
     }
 
 
@@ -5974,10 +5959,12 @@ def owner_question_funnel(
     With no such event and no `since_ts`, the surface has never run: `measurable` is False and the
     share is None. That is not a zero. A zero is a measured share (questions resolved, none
     answered). The share is `pass_ready` once OWNER_QUESTION_PASS_MIN questions are resolved.
-    An answer counts wherever it was recorded, including by the session that raised it."""
+    An answer counts wherever it was recorded, including by the session that raised it.
+    The open-when-shown trial requires an explicit `since_ts` for its activation time."""
     if population not in OWNER_QUESTION_FUNNEL_POPULATIONS:
         raise ValueError(f"population must be one of {OWNER_QUESTION_FUNNEL_POPULATIONS}")
     now = int(now if now is not None else time.time())
+    trial_since_ts = since_ts
     with _conn(timeout=5.0) as c:
         if since_ts is None:
             first = c.execute(
@@ -6048,7 +6035,9 @@ def owner_question_funnel(
         "pass_ready": resolved >= OWNER_QUESTION_PASS_MIN,
         "pass_min": OWNER_QUESTION_PASS_MIN,
         "by_producer": by_producer,
-        "shown_pass": owner_question_shown_pass(since_ts),
+        "shown_pass": (
+            owner_question_shown_pass(trial_since_ts) if trial_since_ts is not None else None
+        ),
         "hook_runs": owner_question_hook_runs(),
     }
 
@@ -6096,6 +6085,10 @@ def format_owner_question_funnel(f: dict) -> str:
             f"still open when shown ({shown_pass['not_open']} not open, "
             f"{shown_pass['unchecked']} unchecked, {shown_pass['repeats_shown']} repeats; "
             f"target >= {shown_pass['min_open']}/{shown_pass['target']} open and 0 repeats)"
+        )
+    elif "shown_pass" in f:
+        lines.append(
+            "  Set --since to the feature's live activation time to score the first 10 showings."
         )
     lines.append(_format_owner_question_hook_runs(f.get("hook_runs")))
     for name, t in sorted(f["by_producer"].items()):
@@ -10841,6 +10834,12 @@ def _selftest():
             pass
         else:
             raise AssertionError("single-token question without spaces must raise ValueError")
+
+        shown_at = int(time.time())
+        record_owner_question_events([q1["question_id"]], "surfaced", "trial-first", ts=shown_at)
+        record_owner_question_events([q1["question_id"]], "surfaced", "trial-repeat", ts=shown_at)
+        shown_pass = owner_question_shown_pass(shown_at)
+        assert shown_pass["shown"] == 2 and shown_pass["repeats_shown"] == 1, shown_pass
 
         # Quality learner folds in production-only outcomes without requiring cross-evaluations.
         for i in range(3):
