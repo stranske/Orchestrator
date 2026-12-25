@@ -72,9 +72,11 @@ def test_marked_test_events_are_excluded_from_every_column_and_counted_beside_th
     )
 
 
-def test_a_marked_event_reaches_no_ledger_reader_and_the_ledger_is_unchanged(tmp_path):
+def test_a_marked_event_reaches_no_ledger_reader_and_the_ledger_is_unchanged(tmp_path, monkeypatch):
     """research-scheduler's acted_on reads success refs from the ledger; a marked one that names a
     scored experiment must not count there either (the row and the acted-on index use one view)."""
+    # Its row left the report when it was retired (2026-12-25); restored, it must still read this way.
+    monkeypatch.delitem(monitor.capabilities.DECLARED_RETIREMENTS, "research-scheduler")
     events = [
         {"type": "success", "ref": "new-evaluation", "timestamp": IN},
         {"type": "success", "ref": "exp-real", "timestamp": IN},
