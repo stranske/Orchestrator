@@ -583,7 +583,9 @@ def test_disabled_research_arm_defers_before_model_dispatch(tmp_path):
 
 def test_observed_usage_detector_catches_guard_bypasses_and_legacy_panels(tmp_path):
     db = sqlite3.connect(tmp_path / "observed.db")
-    db.execute("CREATE TABLE runs (run_id TEXT,ts INTEGER,task_type TEXT,experiment_id TEXT,agent TEXT)")
+    db.execute(
+        "CREATE TABLE runs (run_id TEXT,ts INTEGER,task_type TEXT,experiment_id TEXT,agent TEXT)"
+    )
     now = 1_700_000_000
     exp_id = "tick-1699999990-owner-repo-42"
     for agent in ("claude", "codex", "cursor", "vibe"):
@@ -631,7 +633,9 @@ def test_observed_usage_detector_fails_visible_without_runs_table(tmp_path):
 
 def test_observed_usage_detector_reports_invalid_config_without_crashing(tmp_path, monkeypatch):
     db = sqlite3.connect(tmp_path / "invalid-config.db")
-    db.execute("CREATE TABLE runs (run_id TEXT,ts INTEGER,task_type TEXT,experiment_id TEXT,agent TEXT)")
+    db.execute(
+        "CREATE TABLE runs (run_id TEXT,ts INTEGER,task_type TEXT,experiment_id TEXT,agent TEXT)"
+    )
     monkeypatch.setenv("ORCH_GUARD_MAX_PANELS_PER_SUBJECT_24H", "not-an-integer")
     observed = research_usage_guard.observe_recent_research_usage(
         conn=db,
@@ -650,7 +654,9 @@ def test_observed_usage_detector_reports_invalid_config_without_crashing(tmp_pat
 
 def test_stale_dispatch_stays_deduplicated_and_visible(tmp_path):
     db = sqlite3.connect(tmp_path / "stale.db")
-    db.execute("CREATE TABLE runs (run_id TEXT,ts INTEGER,task_type TEXT,experiment_id TEXT,agent TEXT)")
+    db.execute(
+        "CREATE TABLE runs (run_id TEXT,ts INTEGER,task_type TEXT,experiment_id TEXT,agent TEXT)"
+    )
     now = 1_700_000_000
     env = {"ORCH_RESEARCH_ARM": "1"}
     admitted = research_usage_guard.assess_and_record_opportunity(
