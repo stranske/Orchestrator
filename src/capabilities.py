@@ -3473,6 +3473,21 @@ DECLARED_RETIREMENTS = {
         ),
         "evidence_ref": "owner-decision:2026-12-23:epic-decomposition",
     },
+    # Owner decision 2026-12-25 (AskUserQuestion). Only the planner is retired: experiment_producer keeps
+    # using research_scheduler's capacity and starved-cell helpers. Restore: delete the entry
+    # (`tick.research_planner_retired` reads it), bind it again at `tick:experiments`, then an
+    # evidenced transition. Bring it back to the owner if mechanical/muse or review/muse is still
+    # below PRIOR_STRENGTH observations on 2027-01-31.
+    "research-scheduler": {
+        "reason": (
+            "Owner decision 2026-12-25: experiment_producer replaced it on 2026-10-18 and launched "
+            "all 43 experiments of the last 60 days, which this row was credited with. It planned "
+            "only while the producer was switched off. Of the 4 routed cells short of evidence, "
+            "ordinary work took mechanical/muse to 7 of 8 and review/muse to 6 of 8, and the "
+            "producer already seats a starved agent first."
+        ),
+        "evidence_ref": "owner-decision:2026-12-25:research-scheduler",
+    },
 }
 
 

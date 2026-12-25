@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import subprocess
+
 import feedback
 import keepalive_outcomes
 
@@ -86,6 +89,46 @@ def test_issue_keyed_start_and_keepalive_row_score_once(tmp_path, monkeypatch):
 
     version = feedback.relearn_quality({"implement": {AGENT: 0.5}})
     assert _route_n_obs(version) == 1
+
+
+def test_closing_pr_for_issue_uses_closed_by_refs(tmp_path, monkeypatch):
+    monkeypatch.setattr(feedback, "DB_PATH", tmp_path / "brain.db")
+    _seed_issue_keyed_start()
+    _seed_keepalive_outcome()
+    closed_at = "2026-09-18T12:00:00Z"
+    nodes = [
+        {
+            "number": number,
+            "state": "MERGED",
+            "mergedAt": merged_at,
+            "repository": {"nameWithOwner": repo},
+        }
+        for number, merged_at, repo in (
+            (ISSUE, closed_at, REPO),
+            (PR, closed_at, "other/repo"),
+            (PR + 1, "2026-09-18T13:00:00Z", REPO),
+            (PR + 2, closed_at, REPO),
+            (PR, closed_at, REPO),
+        )
+    ]
+    issue = {
+        "closedAt": closed_at,
+        "closedByPullRequestsReferences": {"nodes": nodes, "pageInfo": {"hasNextPage": False}},
+    }
+    pages = [{"data": {"repository": {"issueOrPullRequest": issue}}}]
+
+    def gh(args, **kwargs):
+        if args[:3] != ["gh", "api", "graphql"]:
+            return subprocess.CompletedProcess(args, 0, json.dumps(issue), "")
+        assert any("closedByPullRequestsReferences" in arg for arg in args)
+        assert f"number={ISSUE}" in args
+        return subprocess.CompletedProcess(args, 0, json.dumps(pages), "")
+
+    monkeypatch.setattr(subprocess, "run", gh)
+    assert keepalive_outcomes._closing_pr_for_issue(REPO, ISSUE) == PR + 2
+    assert keepalive_outcomes._closing_pr_for_issue(REPO, ISSUE, agent=AGENT) == PR
+    dry_run = keepalive_outcomes.backfill_issue_keyed_remote_duplicate_pairs()
+    assert dry_run["pairs_found"] == dry_run["pairs_both_scored_after"] == 1
 
 
 def test_backfill_excludes_historical_issue_keyed_keepalive_pairs(tmp_path, monkeypatch):
