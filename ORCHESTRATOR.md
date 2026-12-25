@@ -670,15 +670,14 @@ uses conservative ε exploration to keep deprioritized agents' posteriors fresh.
 `ORCH_EXPLORATION_RATE=0` for a fully exploitative run. Exploration only chooses within the current
 winner's operating tier (same under-cap, non-late/paygo, and ok/warn class), so it does not jump to a
 late/paygo seat while normal capacity exists. The default challenger selector is `epsilon-greedy`, which
-prefers least-observed eligible agents. `thompson-hybrid-routing` was RETIRED on 2026-12-22 (owner
-decision, `capabilities.DECLARED_RETIREMENTS`); `ORCH_EXPLORATION_MODE=thompson-hybrid` no longer runs —
-restore only by deleting that ledger entry and an evidenced transition.
+prefers least-observed eligible agents. The two-arm live trial ended on 2026-12-22, when the owner
+retired `thompson-hybrid-routing` in `capabilities.DECLARED_RETIREMENTS`.
 
 **Supervised exploration evidence windows (built 2026-06-22):** use
-`python3 src/exploration_evidence_plan.py` to inspect remaining ε-greedy evidence deficits (Thompson-hybrid
-collection ended with the 2026-12-22 retirement of `thompson-hybrid-routing` in
-`capabilities.DECLARED_RETIREMENTS`),
-then `python3 src/exploration_collection.py` to dry-run a bounded collection window. Active dispatch is never
+`python3 src/exploration_evidence_plan.py` to inspect exploration evidence deficits, then
+`python3 src/exploration_collection.py` to dry-run a bounded collection window. The planner still
+reports both modes after the 2026-12-22 retirement of `thompson-hybrid-routing` in
+`capabilities.DECLARED_RETIREMENTS`. Active dispatch is never
 implicit: it requires `ORCH_EXPLORATION_EVIDENCE=1 python3 src/exploration_collection.py --apply
 --confirm-window`. The command filters to low-risk opener work, caps the temporary exploration rate, and
 rejects late/paygo, backup, closer, and merge-critical assignments. It does not change the router default.

@@ -209,9 +209,8 @@ def test_retired_capabilities_are_marked_where_documented() -> None:
 
 
 _ORCHESTRATOR_667_RETIREMENT = (
-    "prefers least-observed eligible agents. `thompson-hybrid-routing` was RETIRED on 2026-12-22 (owner\n"
-    "decision, `capabilities.DECLARED_RETIREMENTS`); `ORCH_EXPLORATION_MODE=thompson-hybrid` no longer runs —\n"
-    "restore only by deleting that ledger entry and an evidenced transition."
+    "prefers least-observed eligible agents. The two-arm live trial ended on 2026-12-22, when the owner\n"
+    "retired `thompson-hybrid-routing` in `capabilities.DECLARED_RETIREMENTS`."
 )
 _ORCHESTRATOR_667_PRE_RETIREMENT = (
     "prefers least-observed eligible agents; set `ORCH_EXPLORATION_MODE=thompson-hybrid` to run the posterior\n"
