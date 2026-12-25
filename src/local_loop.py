@@ -439,6 +439,35 @@ def load_state(target: str) -> dict | None:
         return None
 
 
+def _waiting_since(state: dict | None) -> float | None:
+    if isinstance(state, dict) and state.get("status") == "active":
+        since = state.get("waiting_since")
+        if isinstance(since, (int, float)):
+            return since
+    return None
+
+
+def _wake_if_waiting() -> None:
+    """Request a single applied pass if any active PR is waiting for a slot."""
+    for path in STATE_DIR.glob("*.json"):
+        try:
+            state = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        if _waiting_since(state) is None:
+            continue
+        if not included_target(state.get("target") or ""):
+            continue
+        subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "tick", "--apply"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return
+
+
 def owns(target: str, now: float | None = None) -> dict | None:
     """closer-core's question: does the local loop own this PR right now? The state if it is active and
     fresh (the loop ticked it within FRESH), else None so the normal closer path applies."""
@@ -1200,9 +1229,15 @@ class Tick:
     # ---- the whole tick
     def run(self) -> str:
         prs = [p for p in self.gh.looped_prs() if included_repo(p["repository"]["nameWithOwner"])]
-        for pr in prs:  # drafts too: agents often open one, and CI still reports on it
-            if pr.get("state") == "OPEN":
-                self.step(pr)
+
+        def slot_order(pr: dict) -> float:
+            target = f"{pr['repository']['nameWithOwner']}#{pr['number']}"
+            since = _waiting_since(load_state(target))
+            return float("inf") if since is None else since
+
+        open_prs = (pr for pr in prs if pr.get("state") == "OPEN")
+        for pr in sorted(open_prs, key=slot_order):  # drafts also get CI feedback
+            self.step(pr)
         cap = self._cap or {}
         waiting = self.counts.get("wait-capacity", 0)
         return (
@@ -1333,9 +1368,13 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
     t = sub.add_parser("tick")
     t.add_argument("--apply", action="store_true")
+    sub.add_parser("_wake-if-waiting")
     s = sub.add_parser("status")
     s.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
+    if args.cmd == "_wake-if-waiting":
+        _wake_if_waiting()
+        return 0
     if args.cmd == "status":
         res = status(GitHub())
         print(json.dumps(res, indent=1) if args.json else res["pass_a_line"])

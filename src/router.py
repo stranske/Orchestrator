@@ -1523,6 +1523,7 @@ def select_remote_agent(
 # Dropbox I/O wait in load, so load alone is noisy and live claims are the direct measure).
 LOCAL_AGENT_CAP = 3
 LOCAL_LOAD_PER_CORE = 2
+LOCAL_RUN_LIMIT_S = 2 * 3600
 # A host with no local agents says so (owner decision 2026-11-24: the hosted GitHub seat runs the SAME lane
 # code). lane-seat.yml sets ORCH_LOCAL_AGENT_CAP=0, so the opener offloads every start to hosted keepalive and
 # the closer defers local repairs to a local seat, instead of failing toward a local start that cannot run there
@@ -1552,9 +1553,9 @@ def local_capacity(
     """Can one more local coding agent start without slowing the ones already running?
 
     `running` = live local delegate claims (claims.active_claims: an agent's claim is released by its
-    wrapper when it exits and a dead holder's claim is reaped), the SAME quantity that drains the gate,
-    so the line always says how much is drainable. Unknown inputs never close the gate (fail toward
-    motion). Returns {ok, running, cap, drainable, load1, load_limit, reason}.
+    wrapper when it exits and a dead holder's claim is reaped). Only runs within the wall-clock
+    limit count as drainable. Unknown inputs never close the gate (fail toward motion).
+    Returns {ok, running, cap, drainable, load1, load_limit, reason}.
 
     A host configured with no local agents (ORCH_LOCAL_AGENT_CAP=0, the hosted seat) is closed by
     configuration, not by load: nothing here drains it, so the line says drainable 0 and names the setting
@@ -1574,9 +1575,17 @@ def local_capacity(
                 "a seat with local agents runs local-only work"
             ),
         }
+    overdue = []
     if running is None:
         try:
-            running = len(claims.active_claims())
+            active = claims.active_claims(include_meta=True)
+            now = time.time()
+            for target, meta in active.items():
+                started = meta.get("started_ts")
+                age = now - started if isinstance(started, (int, float)) else meta.get("age_s", 0)
+                if age >= LOCAL_RUN_LIMIT_S:
+                    overdue.append((target, int(age)))
+            running = len(active)
         except Exception as exc:  # unreadable claims: unknown, not full -- but say the cap is off
             print(
                 f"router.local_capacity: claims unreadable ({type(exc).__name__}); "
@@ -1584,6 +1593,7 @@ def local_capacity(
                 file=sys.stderr,
             )
             running = None
+            overdue.clear()
     if load1 is None:
         try:
             load1 = os.getloadavg()[0]
@@ -1595,16 +1605,25 @@ def local_capacity(
     hot = load1 is not None and load1 >= limit
     agents = f"local agents {'?' if running is None else running}/{cap}"
     load_txt = f"load {'?' if load1 is None else f'{load1:.1f}'}/{limit}"
+    drainable = (running or 0) - len(overdue)
     parts = []
-    if full:
-        parts.append(f"{agents} (drainable {running}: each releases its slot on exit)")
+    if full or overdue:
+        parts.append(f"{agents} (drainable {drainable}: each releases its slot on exit)")
+    if overdue:
+        parts.append(
+            "at or past the local run limit: "
+            + ", ".join(
+                f"{target} ({age // 3600}h {age % 3600 // 60}m {age % 60}s)"
+                for target, age in sorted(overdue)
+            )
+        )
     if hot:
         parts.append(f"{load_txt} (2 x {cores} cores)")
     return {
         "ok": not (full or hot),
         "running": running,
         "cap": cap,
-        "drainable": running or 0,
+        "drainable": drainable,
         "load1": load1,
         "load_limit": limit,
         "reason": "; ".join(parts) or f"{agents}, {load_txt}",
