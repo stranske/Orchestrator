@@ -7,11 +7,13 @@ when fully drained, and that it reclaims nothing when a reference source cannot 
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import os
 import re
 import subprocess
 import sys
+from contextlib import suppress
 from pathlib import Path
 
 import pytest
@@ -70,6 +72,24 @@ def _reclaim(mirror: Path, tmp_path: Path, **overrides) -> str:
 
 def _names(mirror: Path) -> set[str]:
     return {tree.name for tree in installer._retained_trees(mirror)}
+
+
+def _enforces_dac_permissions(path: Path) -> bool:
+    probe = path / f".dac-probe-{os.getpid()}"
+    try:
+        probe.mkdir(exist_ok=True)
+        probe.chmod(0o000)
+        try:
+            probe.stat()
+            return False
+        except OSError:
+            return True
+    except OSError:
+        return False
+    finally:
+        with suppress(OSError):
+            probe.chmod(0o700)
+            probe.rmdir()
 
 
 def test_creation_time_follows_backdated_utime(tmp_path):
@@ -258,3 +278,268 @@ def test_cli_rejects_dry_run_without_reclaim(tmp_path):
     )
     assert result.returncode == 2
     assert "--dry-run applies only to --reclaim" in result.stderr
+
+
+def _minimal_snapshot(tmp_path: Path) -> Path:
+    snapshot = tmp_path / "snapshot"
+    (snapshot / "scripts").mkdir(parents=True)
+    (snapshot / "tests").mkdir()
+    (snapshot / "docs").mkdir()
+    (snapshot / "orchestrate.sh").write_text("#!/bin/sh\necho ok\n")
+    (snapshot / "orchestrate.sh").chmod(0o755)
+    (snapshot / "module.py").write_text("VALUE = 'new'\n")
+    (snapshot / "scripts" / INSTALLER.name).write_bytes(INSTALLER.read_bytes())
+    (snapshot / "scripts" / INSTALLER.name).chmod(0o755)
+    (snapshot / "docs" / "guide.md").write_text("guide\n")
+    (snapshot / ".docs-shipped.txt").write_text("docs/guide.md\n")
+    return snapshot
+
+
+def test_install_preserves_older_superseded_live_generation_with_newer_abandoned_trees(
+    tmp_path, monkeypatch
+):
+    """Publishing G3 while older G0 is live and newer abandoned G1/G2 (>6h) exist keeps G0."""
+    import time
+
+    mirror = tmp_path / "orchestrator-mirror"
+    now = time.time()
+    g0 = _generation(mirror, 0, now - 48 * HOUR)
+    g1 = _generation(mirror, 1, now - 36 * HOUR)
+    g2 = _generation(mirror, 2, now - 24 * HOUR)
+    _point(mirror, g0)
+
+    snapshot = _minimal_snapshot(tmp_path)
+    expected_digest = installer.snapshot_digest(snapshot)
+    monkeypatch.setattr(installer, "_process_names", _no_processes)
+    monkeypatch.setenv(installer.EVIDENCE_DIRS_ENV, str(tmp_path / "evidence"))
+
+    assert installer.install(snapshot, mirror, expected_digest) == 0
+
+    live_name = Path(os.readlink(mirror)).name
+    assert live_name not in {g0.name, g1.name, g2.name}
+    # G0 was just superseded: rollback target for step-5 smoke check and reader grace window.
+    assert g0.is_dir(), f"just-superseded generation {g0.name} was deleted immediately on install"
+
+    # A follow-up standalone reclaim right after install (during step-5 smoke or grace) also keeps G0.
+    line = installer.reclaim_generations(
+        mirror,
+        now=time.time,
+        process_names=_no_processes,
+        evidence_dirs=[tmp_path / "evidence"],
+    )
+    assert (
+        g0.is_dir()
+    ), f"just-superseded generation {g0.name} was deleted by follow-up reclaim: {line}"
+
+    # After 3+ newer generations and >6h past supersession, G0 is reclaimable (no permanent leak).
+    g4 = _generation(mirror, 4, now + 1 * HOUR)
+    g5 = _generation(mirror, 5, now + 2 * HOUR)
+    g6 = _generation(mirror, 6, now + 3 * HOUR)
+    _point(mirror, g6)
+    later = installer.reclaim_generations(
+        mirror,
+        now=lambda: now + 10 * HOUR,
+        process_names=_no_processes,
+        evidence_dirs=[tmp_path / "evidence"],
+    )
+    assert not g0.exists(), f"expired superseded generation {g0.name} was not reclaimed: {later}"
+    assert _names(mirror) == {g4.name, g5.name, g6.name}
+
+
+def test_linked_names_fails_closed_on_unreadable_directory(tmp_path, monkeypatch):
+    mirror, trees = _mirror(tmp_path, 6)
+    secret = trees[-1] / "docs" / "restricted"
+    secret.mkdir(parents=True)
+    (secret / "backing").symlink_to(trees[0] / "docs")
+    pattern = installer._generation_pattern(mirror)
+
+    def walk_invokes_onerror(top, *args, **kwargs):
+        onerror = kwargs.get("onerror")
+        error = PermissionError(errno.EACCES, "injected walk failure", str(top))
+        if onerror is None:
+            raise error
+        onerror(error)
+        raise AssertionError("onerror must raise ReclaimUnmeasurable")
+
+    monkeypatch.setattr(os, "walk", walk_invokes_onerror)
+    with pytest.raises(installer.ReclaimUnmeasurable):
+        installer._linked_names(trees[-1], pattern)
+
+    monkeypatch.undo()
+    real_lstat = os.lstat
+
+    def lstat_raises(path, *args, **kwargs):
+        if Path(path) == secret / "backing":
+            raise PermissionError("injected lstat failure")
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", lstat_raises)
+    with pytest.raises(installer.ReclaimUnmeasurable):
+        installer._linked_names(trees[-1], pattern)
+
+    real_readlink = os.readlink
+
+    def readlink_raises(path):
+        if Path(path) == secret / "backing":
+            raise PermissionError("injected readlink failure")
+        return real_readlink(path)
+
+    monkeypatch.setattr(os, "readlink", readlink_raises)
+    with pytest.raises(installer.ReclaimUnmeasurable):
+        installer._linked_names(trees[-1], pattern)
+
+    real_stat = Path.stat
+
+    def stat_raises(self, *args, **kwargs):
+        if self == secret:
+            raise PermissionError("injected stat failure")
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", stat_raises)
+    with pytest.raises(installer.ReclaimUnmeasurable):
+        installer._linked_names(trees[-1], pattern)
+
+    if _enforces_dac_permissions(tmp_path):
+        secret.chmod(0o000)
+        try:
+            with pytest.raises(installer.ReclaimUnmeasurable):
+                installer._linked_names(trees[-1], pattern)
+            with pytest.raises(installer.ReclaimUnmeasurable):
+                _reclaim(mirror, tmp_path)
+        finally:
+            secret.chmod(0o700)
+        assert _names(mirror) == {tree.name for tree in trees}
+
+        secret.chmod(0o444)
+        try:
+            with pytest.raises(installer.ReclaimUnmeasurable):
+                installer._linked_names(trees[-1], pattern)
+        finally:
+            secret.chmod(0o700)
+
+
+def test_evidence_names_fails_closed_on_unreadable_directory(tmp_path, monkeypatch):
+    mirror, trees = _mirror(tmp_path, 6)
+    evidence_root = tmp_path / "evidence"
+    restricted = evidence_root / "restricted"
+    restricted.mkdir(parents=True)
+    (restricted / "proof.json").write_text(f'{{"tree": "{trees[0]}"}}\n')
+    pattern = installer._generation_pattern(mirror)
+
+    def walk_invokes_onerror(top, *args, **kwargs):
+        onerror = kwargs.get("onerror")
+        error = PermissionError(errno.EACCES, "injected walk failure", str(top))
+        if onerror is None:
+            raise error
+        onerror(error)
+        raise AssertionError("onerror must raise ReclaimUnmeasurable")
+
+    monkeypatch.setattr(os, "walk", walk_invokes_onerror)
+    with pytest.raises(installer.ReclaimUnmeasurable):
+        installer._evidence_names([evidence_root], pattern)
+
+    monkeypatch.undo()
+    real_stat = Path.stat
+
+    def stat_raises(self, *args, **kwargs):
+        if self == evidence_root:
+            raise PermissionError("injected stat failure")
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", stat_raises)
+    with pytest.raises(installer.ReclaimUnmeasurable):
+        installer._evidence_names([evidence_root], pattern)
+
+    if _enforces_dac_permissions(tmp_path):
+        restricted.chmod(0o000)
+        try:
+            with pytest.raises(installer.ReclaimUnmeasurable):
+                installer._evidence_names([evidence_root], pattern)
+            with pytest.raises(installer.ReclaimUnmeasurable):
+                _reclaim(mirror, tmp_path)
+        finally:
+            restricted.chmod(0o700)
+        assert _names(mirror) == {tree.name for tree in trees}
+
+        evidence_root.chmod(0o000)
+        try:
+            with pytest.raises(installer.ReclaimUnmeasurable):
+                installer._evidence_names([evidence_root], pattern)
+            with pytest.raises(installer.ReclaimUnmeasurable):
+                installer._evidence_names([restricted], pattern)
+        finally:
+            evidence_root.chmod(0o700)
+
+
+def test_plan_reclamation_pins_superseded_and_its_transitive_links(tmp_path):
+    mirror = tmp_path / "orchestrator-mirror"
+    backing = _generation(mirror, 0, NOW - 96 * HOUR)
+    g0 = _generation(mirror, 1, NOW - 48 * HOUR)
+    g1 = _generation(mirror, 2, NOW - 36 * HOUR)
+    g2 = _generation(mirror, 3, NOW - 24 * HOUR)
+    g3 = _generation(mirror, 4, NOW)
+    _link(g0, "docs/reports", backing)
+    _point(mirror, g3)
+
+    plan = installer.plan_reclamation(
+        mirror,
+        now=NOW,
+        process_names=_no_processes,
+        evidence_dirs=[tmp_path / "evidence"],
+        superseded=g0.name,
+    )
+    assert plan.kept[g3.name] == "live"
+    assert plan.kept[g1.name] == "newest"
+    assert plan.kept[g2.name] == "newest"
+    assert plan.kept[g0.name] == "grace"
+    assert plan.kept[backing.name] == "linked"
+    assert plan.reclaimable == []
+
+
+def test_install_pins_superseded_even_if_utime_fails(tmp_path, monkeypatch):
+    import time
+
+    mirror = tmp_path / "orchestrator-mirror"
+    now = time.time()
+    g0 = _generation(mirror, 0, now - 48 * HOUR)
+    _generation(mirror, 1, now - 36 * HOUR)
+    _generation(mirror, 2, now - 24 * HOUR)
+    _point(mirror, g0)
+
+    snapshot = _minimal_snapshot(tmp_path)
+    expected_digest = installer.snapshot_digest(snapshot)
+    monkeypatch.setattr(installer, "_process_names", _no_processes)
+    monkeypatch.setenv(installer.EVIDENCE_DIRS_ENV, str(tmp_path / "evidence"))
+
+    real_utime = os.utime
+
+    def fail_utime(path, *args, **kwargs):
+        if Path(path) == g0:
+            raise PermissionError("injected utime failure")
+        return real_utime(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "utime", fail_utime)
+    assert installer.install(snapshot, mirror, expected_digest) == 0
+    assert g0.is_dir()
+    assert installer._superseded_record_path(mirror).is_file()
+
+    line = installer.reclaim_generations(
+        mirror,
+        now=time.time,
+        process_names=_no_processes,
+        evidence_dirs=[tmp_path / "evidence"],
+    )
+    assert g0.is_dir(), f"standalone reclaim deleted superseded {g0.name}: {line}"
+
+    g4 = _generation(mirror, 4, now + 1 * HOUR)
+    g5 = _generation(mirror, 5, now + 2 * HOUR)
+    g6 = _generation(mirror, 6, now + 3 * HOUR)
+    _point(mirror, g6)
+    later = installer.reclaim_generations(
+        mirror,
+        now=lambda: now + 10 * HOUR,
+        process_names=_no_processes,
+        evidence_dirs=[tmp_path / "evidence"],
+    )
+    assert not g0.exists(), f"expired superseded generation {g0.name} was not reclaimed: {later}"
+    assert _names(mirror) == {g4.name, g5.name, g6.name}
