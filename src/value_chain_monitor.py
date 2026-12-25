@@ -1582,7 +1582,7 @@ def chain_row(
     db_path = db or feedback.DB_PATH
     since = now - WINDOW_DAYS * 86400
     inputs = _brain(db_path, since, now)
-    if cid == AGY_CAPABILITY:
+    if cid in (AGY_CAPABILITY, CAPABILITY_ID):
         inputs["populations"][AGY_CAPABILITY] = _agy_population_from_db(db_path, since, now)
     rows = report(now=now, path=path, inputs=inputs)["rows"]
     return next((r for r in rows if r["capability"] == cid), None)
@@ -2302,8 +2302,8 @@ def _agy_population_from_db(db: Path, since: int, now: int) -> dict[str, Any]:
     """Read agy-runtime-isolation's Brain dispatches and Antigravity stores, read-only.
 
     Kept out of `BRAIN_READERS` because `agy_confinement` scans external Antigravity conversation
-    stores on disk rather than Brain SQLite alone; called by `collect_inputs` and `chain_row` only
-    when this row is requested.
+    stores on disk rather than Brain SQLite alone; called by `collect_inputs` and by `chain_row`
+    only when this row or the monitor's own row is requested.
     """
     try:
         with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as con:

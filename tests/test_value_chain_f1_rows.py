@@ -298,6 +298,37 @@ def test_chain_row_scans_agy_stores_only_for_agy_capability(stores, tmp_path, mo
     assert (agy["situation_count"], agy["usable"], agy["outcome_success"]) == (1, 1, 1)
 
 
+def test_chain_row_for_monitor_own_row_preserves_agy_usable_count(stores, tmp_path, monkeypatch):
+    isolated, _, work = stores
+    _store(isolated, {"ok": (str(work), IN, [])})
+    ledger = tmp_path / "caps.json"
+    capabilities.register(monitor.CAPABILITY_ID, {"status": "generated"}, path=ledger)
+    capabilities.register(monitor.AGY_CAPABILITY, {"status": "generated"}, path=ledger)
+
+    # Empty dispatch window: agy-runtime-isolation grades to no_situation without scanning disk.
+    empty_db = _full_brain_db(tmp_path / "empty", monkeypatch, work, include_gemini=False)
+    calls = 0
+
+    def spy(dispatches, since):
+        nonlocal calls
+        calls += 1
+        return real(dispatches, since)
+
+    real = monitor.agy_confinement
+    monkeypatch.setattr(monitor, "agy_confinement", spy)
+    own_empty = monitor.chain_row(monitor.CAPABILITY_ID, now=NOW, path=ledger, db=empty_db)
+    assert own_empty is not None
+    assert (own_empty["situation_count"], own_empty["usable"]) == (1, 1)
+    assert calls == 0
+
+    # With a gemini dispatch: monitor's own row loads the Antigravity population and grades it.
+    busy_db = _full_brain_db(tmp_path / "busy", monkeypatch, work, include_gemini=True)
+    own_busy = monitor.chain_row(monitor.CAPABILITY_ID, now=NOW, path=ledger, db=busy_db)
+    assert own_busy is not None
+    assert (own_busy["situation_count"], own_busy["usable"]) == (1, 1)
+    assert calls == 1
+
+
 def test_collect_inputs_populates_agy_isolation_row(stores, tmp_path, monkeypatch):
     isolated, _, work = stores
     _store(isolated, {"ok": (str(work), IN, [])})
