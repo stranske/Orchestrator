@@ -5315,8 +5315,12 @@ def _consumer_action_counts(*, now: int, path: Path, conn=None) -> dict[str, int
             if not db_name:
                 return {}
             db = Path(db_name)
-        inputs = value_chain_monitor._brain(
-            Path(db), now - value_chain_monitor.WINDOW_DAYS * 86400, now
+        since = now - value_chain_monitor.WINDOW_DAYS * 86400
+        inputs = value_chain_monitor._brain(Path(db), since, now)
+        # Outside `BRAIN_READERS` (it scans the Antigravity stores), so loaded here once: without
+        # it the isolation row's acted_on falls back to generic edges and disagrees with its row.
+        inputs.setdefault("populations", {})[value_chain_monitor.AGY_CAPABILITY] = (
+            value_chain_monitor._agy_population_from_db(Path(db), since, now)
         )
         report = value_chain_monitor.report(now=now, path=path, inputs=inputs)
         return {r["capability"]: r["acted_on"] for r in report["rows"]}

@@ -343,6 +343,21 @@ def test_collect_inputs_populates_agy_isolation_row(stores, tmp_path, monkeypatc
     assert unread["demand"] is None and unread["situation_chain"]["invocation_count"] is None
 
 
+def test_consumer_action_counts_read_the_isolation_row_from_its_own_population(
+    stores, tmp_path, monkeypatch
+):
+    isolated, _, work = stores
+    # An unreadable transcript: the dispatch edge is accepted, but no run was checked.
+    _store(isolated, {"unread": (str(work), IN, None)})
+    db = _full_brain_db(tmp_path, monkeypatch, work, include_gemini=True)
+    ledger = tmp_path / "caps.json"
+    capabilities.register(monitor.AGY_CAPABILITY, {"status": "generated"}, path=ledger)
+    row = monitor.chain_row(monitor.AGY_CAPABILITY, now=NOW, path=ledger, db=db)
+    counts = capabilities._consumer_action_counts(now=NOW, path=ledger)
+    assert row is not None and row["acted_on"] == 0
+    assert counts[monitor.AGY_CAPABILITY] == row["acted_on"]
+
+
 def test_conftest_isolates_agy_stores():
     assert adapters.AGY_HOME != adapters.HOME / ".gemini" / "antigravity-cli"
     assert adapters.AGY_HOME.name == "antigravity-cli"
