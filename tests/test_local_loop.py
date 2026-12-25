@@ -1252,6 +1252,9 @@ def test_status_says_what_became_of_each_pr_not_only_what_the_loop_last_did(monk
     node = lambda n: {"number": n, "repository": {"nameWithOwner": "o/r"}}  # noqa: E731
     monkeypatch.setattr(gh, "merged_prs", lambda: [node(1)], raising=False)
     monkeypatch.setattr(gh, "closed_unmerged_prs", lambda: [node(2)], raising=False)
+    monkeypatch.setattr(
+        gh, "pr_outcomes_for_targets", lambda targets: {t: "open" for t in targets}, raising=False
+    )
     res = ll.status(gh)
     assert {r["target"]: r["outcome"] for r in res["prs"]} == {
         "o/r#1": "merged",
@@ -1259,7 +1262,7 @@ def test_status_says_what_became_of_each_pr_not_only_what_the_loop_last_did(monk
         "o/r#3": "open",
     }
     assert (res["merged"], res["closed_unmerged"]) == (1, 1)
-    assert res["pass_a_line"].endswith("looped 3, merged 1, closed unmerged 1")
+    assert res["pass_a_line"].endswith("looped 3, merged 1, closed unmerged 1, unknown 0")
 
 
 def test_an_applied_tick_records_one_invocation_heartbeat_once_declared(tmp_path, monkeypatch):

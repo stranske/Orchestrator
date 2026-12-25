@@ -36,6 +36,7 @@ import argparse
 import fcntl
 import inspect
 import json
+import math
 import os
 import re
 import subprocess
@@ -81,6 +82,7 @@ FRESH = 2 * 3600  # closer-core honours the loop's ownership only while its stat
 MAX_FAIL_JOBS = 3
 LOG_LINES = 40
 START_ERRORS = 3  # consecutive failed round starts before hand-off
+PR_OUTCOME_CHUNK = 25  # batched direct PR reads in local_loop status (stranske/Orchestrator#1976)
 PENDING = {None, "PENDING", "EXPECTED"}
 FAILED_CONCLUSIONS = {"FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED", "CANCELLED"}
 PIN_RULE = (
@@ -184,6 +186,64 @@ class GitHub:
                 return out
             after = data["pageInfo"]["endCursor"]
 
+    def pr_outcomes_for_targets(self, targets: list[str]) -> dict[str, str | None]:
+        """Merged/closed/open for PRs the label search missed (hand-off removes the label). None = unread."""
+        by_repo: dict[str, list[tuple[str, int]]] = {}
+        out: dict[str, str | None] = {}
+        for target in targets:
+            repo, _, number = target.partition("#")
+            if not (included_repo(repo) and number.isdigit()):
+                out[target] = None
+                continue
+            by_repo.setdefault(repo, []).append((target, int(number)))
+        for repo, items in by_repo.items():
+            owner, sep, name = repo.partition("/")
+            if not (owner and sep and name):
+                for tgt, _num in items:
+                    out[tgt] = None
+                continue
+            target_by_num = {num: tgt for tgt, num in items}
+            numbers = list(target_by_num)
+            for start in range(0, len(numbers), PR_OUTCOME_CHUNK):
+                chunk = numbers[start : start + PR_OUTCOME_CHUNK]
+                fields = " ".join(
+                    f"p{n}:pullRequest(number:{n}){{number state mergedAt}}" for n in chunk
+                )
+                query = (
+                    "query{repository(owner:"
+                    + json.dumps(owner)
+                    + ",name:"
+                    + json.dumps(name)
+                    + "){"
+                    + fields
+                    + "}}"
+                )
+                try:
+                    raw = json.loads(_gh(["api", "graphql", "-f", f"query={query}"], rest=False))
+                except (RuntimeError, ValueError):
+                    for n in chunk:
+                        out[target_by_num[n]] = None
+                    continue
+                if raw.get("errors"):
+                    for n in chunk:
+                        out[target_by_num[n]] = (
+                            self._pr_outcome_direct(repo, n) if len(chunk) > 1 else None
+                        )
+                    continue
+                repo_data = (raw.get("data") or {}).get("repository")
+                if not isinstance(repo_data, dict):
+                    for n in chunk:
+                        out[target_by_num[n]] = None
+                    continue
+                for n in chunk:
+                    out[target_by_num[n]] = _outcome_from_pr_node(repo_data.get(f"p{n}"))
+                    if out[target_by_num[n]] is None and len(chunk) > 1:
+                        out[target_by_num[n]] = self._pr_outcome_direct(repo, n)
+        return out
+
+    def _pr_outcome_direct(self, repo: str, number: int) -> str | None:
+        return self.pr_outcomes_for_targets([f"{repo}#{number}"]).get(f"{repo}#{number}")
+
     def job_log(self, repo: str, job_id: str) -> str:
         return _gh(["api", f"repos/{repo}/actions/jobs/{job_id}/logs"], rest=True, timeout=60)
 
@@ -255,6 +315,19 @@ class GitHub:
 
 
 # --------------------------------------------------------------------------- pure helpers
+
+
+def _outcome_from_pr_node(pr: object) -> str | None:
+    if not isinstance(pr, dict) or pr.get("number") is None:
+        return None
+    state = str(pr.get("state") or "").upper()
+    if state == "MERGED":
+        return "merged"
+    if state == "CLOSED":
+        return "closed unmerged"
+    if state == "OPEN":
+        return "open"
+    return None
 
 
 def section(body: str, name: str) -> str:
@@ -437,6 +510,36 @@ def load_state(target: str) -> dict | None:
         return json.loads(state_path(target).read_text())
     except (OSError, ValueError):
         return None
+
+
+def _waiting_since(state: dict | None) -> float | None:
+    if isinstance(state, dict) and state.get("status") == "active":
+        since = state.get("waiting_since")
+        if isinstance(since, (int, float)) and not isinstance(since, bool) and math.isfinite(since):
+            return float(since)
+    return None
+
+
+def _wake_if_waiting() -> None:
+    """Request a single applied pass if any active PR is waiting for a slot."""
+    for path in STATE_DIR.glob("*.json"):
+        try:
+            state = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        if _waiting_since(state) is None:
+            continue
+        target = state.get("target")
+        if not isinstance(target, str) or not target or not included_target(target):
+            continue
+        subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "tick", "--apply"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return
 
 
 def owns(target: str, now: float | None = None) -> dict | None:
@@ -847,6 +950,7 @@ class Tick:
                 self.gh.remove_label(repo, pr["number"], lab)
                 labels.discard(lab)
         if self.running([t for t in (target, st.get("issue")) if t]):
+            st["waiting_since"] = None
             return {"action": "agent-running"}
         if self.apply:
             for pending in st["rounds"]:
@@ -867,12 +971,14 @@ class Tick:
                         labels,
                         f"no check reported on head {str(ci['head'])[:8]} for {NO_CI_WAIT // 60} min",
                     )
+                st["waiting_since"] = None
                 return {
                     "action": "wait-ci",
                     "reason": f"CI {ci['state'] or 'not started'} on {str(ci['head'])[:8]}",
                 }
             self.close_round(st, last, pr, issue, repo, ci)
             if not last.get("closed"):
+                st["waiting_since"] = None
                 return {
                     "action": "wait-dispatch-evidence",
                     "reason": (
@@ -883,6 +989,7 @@ class Tick:
         if (
             ci["state"] in PENDING
         ):  # a push from outside the loop (autofix, a person): wait for its CI
+            st["waiting_since"] = None
             return {
                 "action": "wait-ci",
                 "reason": f"CI {ci['state'] or 'not started'} on {str(ci['head'])[:8]}",
@@ -1101,7 +1208,9 @@ class Tick:
             cause = f"agent rotated after {STALL_ROUNDS} unproductive rounds. " + cause
         cap = self.cap()
         if not cap["ok"]:
-            since = st.get("waiting_since") or self.now()
+            since = _waiting_since(st)
+            if since is None:
+                since = self.now()
             st["waiting_since"] = since
             if self.now() - since >= CAPACITY_WAIT:
                 return self.handoff(
@@ -1174,6 +1283,7 @@ class Tick:
             if issue_ref and "#" in str(issue_ref):
                 self.gh.comment(repo, int(str(issue_ref).rsplit("#", 1)[1]), msg)
         st["status"] = "done"  # only after the writes: a failed write is retried next tick
+        st["waiting_since"] = None
         return {"action": "done", "reason": f"{rounds} rounds"}
 
     def handoff(self, st: dict, pr: dict, repo: str, labels: set[str], reason: str) -> dict:
@@ -1194,15 +1304,44 @@ class Tick:
                 f"after {len(st['rounds'])} round(s): {reason}.",
             )
             self.record_handoff(st["target"], agent or st["agent"], reason)
-        st.update(status="handed-off", handoff_reason=reason)
+        st.update(status="handed-off", handoff_reason=reason, waiting_since=None)
         return {"action": "handed-off", "reason": reason}
+
+    def _clear_stale_waits(self, open_targets: set[str]) -> None:
+        if not self.apply:
+            return
+        for path in STATE_DIR.glob("*.json"):
+            try:
+                state = json.loads(path.read_text())
+            except (OSError, ValueError):
+                continue
+            if _waiting_since(state) is None:
+                continue
+            target = state.get("target")
+            if (
+                not isinstance(target, str)
+                or not target
+                or not included_target(target)
+                or target in open_targets
+            ):
+                continue
+            state["waiting_since"] = None
+            self.save(state)
 
     # ---- the whole tick
     def run(self) -> str:
         prs = [p for p in self.gh.looped_prs() if included_repo(p["repository"]["nameWithOwner"])]
-        for pr in prs:  # drafts too: agents often open one, and CI still reports on it
-            if pr.get("state") == "OPEN":
-                self.step(pr)
+
+        def slot_order(pr: dict) -> float:
+            target = f"{pr['repository']['nameWithOwner']}#{pr['number']}"
+            since = _waiting_since(load_state(target))
+            return float("inf") if since is None else since
+
+        open_prs = [pr for pr in prs if pr.get("state") == "OPEN"]
+        for pr in sorted(open_prs, key=slot_order):  # drafts also get CI feedback
+            self.step(pr)
+        open_targets = {f"{pr['repository']['nameWithOwner']}#{pr['number']}" for pr in open_prs}
+        self._clear_stale_waits(open_targets)
         cap = self._cap or {}
         waiting = self.counts.get("wait-capacity", 0)
         return (
@@ -1237,28 +1376,40 @@ def status(gh: Any) -> dict:
 
     merged = ended(gh.merged_prs())
     closed = ended(gh.closed_unmerged_prs())
+    needs_lookup = sorted(
+        {st["target"] for st in rows if st["target"] not in merged and st["target"] not in closed}
+    )
+    lookup = getattr(gh, "pr_outcomes_for_targets", None)
+    direct = lookup(needs_lookup) if (needs_lookup and callable(lookup)) else {}
     out = []
     for st in rows:
         fb = sum(1 for r in st.get("rounds", [])[1:] if r.get("started"))
+        target = st["target"]
+        if target in merged:
+            outcome = "merged"
+        elif target in closed:
+            outcome = "closed unmerged"
+        else:
+            looked = direct.get(target)
+            outcome = looked if looked is not None else "unknown"
         out.append(
             {
-                "target": st["target"],
+                "target": target,
                 "status": st.get("status"),
                 "rounds": len(st.get("rounds", [])),
                 "feedback_rounds": fb,
                 "agents": st.get("tried"),
-                "merged": st["target"] in merged,
+                "merged": outcome == "merged",
                 # what became of the PR, beside what the loop last said: a loop "done" that was closed
                 # unmerged is not delivered work, and status must not read like it was
-                "outcome": (
-                    "merged"
-                    if st["target"] in merged
-                    else "closed unmerged" if st["target"] in closed else "open"
-                ),
+                "outcome": outcome,
                 "last": st.get("last"),
             }
         )
     passing = [r for r in out if r["merged"] and r["feedback_rounds"] >= 2]
+    unknown_n = sum(r["outcome"] == "unknown" for r in out)
+    merged_n = sum(r["merged"] for r in out)
+    closed_n = sum(r["outcome"] == "closed unmerged" for r in out)
     first_round_credited = sum(
         1
         for st in rows
@@ -1279,15 +1430,16 @@ def status(gh: Any) -> dict:
     return {
         "prs": out,
         "looped": len(out),
-        "merged": sum(r["merged"] for r in out),
-        "closed_unmerged": sum(r["outcome"] == "closed unmerged" for r in out),
+        "merged": merged_n,
+        "closed_unmerged": closed_n,
+        "unknown": unknown_n,
         "first_round_credited": first_round_credited,
         "unchecked_no_push_rounds": unchecked_no_push_rounds,
         "pass_a": len(passing),
         "pass_a_line": (
             f"pass (a): looped PRs merged with >= 2 CI-feedback rounds = {len(passing)} "
-            f"({'PASS' if passing else 'not yet'}); looped {len(out)}, merged {sum(r['merged'] for r in out)}, "
-            f"closed unmerged {sum(r['outcome'] == 'closed unmerged' for r in out)}"
+            f"({'PASS' if passing else 'not yet'}); looped {len(out)}, merged {merged_n}, "
+            f"closed unmerged {closed_n}, unknown {unknown_n}"
         ),
     }
 
@@ -1333,9 +1485,13 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
     t = sub.add_parser("tick")
     t.add_argument("--apply", action="store_true")
+    sub.add_parser("_wake-if-waiting")
     s = sub.add_parser("status")
     s.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
+    if args.cmd == "_wake-if-waiting":
+        _wake_if_waiting()
+        return 0
     if args.cmd == "status":
         res = status(GitHub())
         print(json.dumps(res, indent=1) if args.json else res["pass_a_line"])
