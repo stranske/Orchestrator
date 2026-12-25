@@ -1127,6 +1127,12 @@ def test_local_loop_row_reads_github_situations_its_own_rounds_and_brain_outcome
     for core in ("closer-core", "opener-core", "sync-core"):
         _core_journal_file(tmp_path, core, [])
     _coverage_autopilot_files(tmp_path)
+    # The offload row reads the lanes' own rounds: none of this machine's.
+    lane = tmp_path / "lane-rounds"
+    lane.mkdir()
+    (lane / "rounds.jsonl").write_text('{"ts": "2027-01-01T00:00:00Z", "items": []}\n')
+    monkeypatch.setattr(monitor.review_outcomes, "closer_state", lambda: lane)
+    monkeypatch.setattr(monitor.review_outcomes, "opener_state", lambda: lane)
     inputs = monitor.collect_inputs(
         now=stamp + 1, gh_fn=_local_loop_search(1, 2, 3, 4, 5), repos=[], db=feedback.DB_PATH
     )
