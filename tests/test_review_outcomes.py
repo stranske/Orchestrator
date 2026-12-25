@@ -138,7 +138,10 @@ def test_no_lane_file_is_read_inside_a_write_transaction(brain, monkeypatch):
             opener.resolve(),
         }:
             return True
-        return resolved.name == ro.HOSTED_ROUNDS and resolved.parent == brain.resolve()
+        return resolved.name == ro.HOSTED_ROUNDS and resolved.parent in {
+            brain.resolve(),
+            opener.resolve(),
+        }
 
     def parallel_write():
         with sqlite3.connect(str(feedback.DB_PATH), timeout=1.0) as probe:
@@ -146,10 +149,11 @@ def test_no_lane_file_is_read_inside_a_write_transaction(brain, monkeypatch):
             probe.execute("CREATE TABLE IF NOT EXISTS _lane_file_seatbelt_probe (x INTEGER)")
             probe.execute("INSERT INTO _lane_file_seatbelt_probe VALUES (1)")
             probe.commit()
-        lane_reads_under_lock.append(getattr(phase, "name", None))
+        if getattr(in_conn, "value", False):
+            lane_reads_under_lock.append(getattr(phase, "name", None))
 
     def read_text(self, *args, **kwargs):
-        if getattr(in_conn, "value", False) and lane_file(self):
+        if lane_file(self):
             parallel_write()
         return orig_read_text(self, *args, **kwargs)
 
