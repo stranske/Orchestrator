@@ -1047,7 +1047,9 @@ PREDICATE_FIXTURES: tuple[dict[str, Any], ...] = (
     },
     {
         "capability": "research-scheduler",
-        "check": lambda: _predicate_heartbeat("research-scheduler"),
+        "check": lambda: _predicate_retired(
+            "research-scheduler", live=lambda: _predicate_heartbeat("research-scheduler")
+        ),
         "source": "runs every tick via research_scheduler.build_research_plan.",
     },
     {
