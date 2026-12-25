@@ -162,14 +162,12 @@ def false_alarms(*, since: int, now: int, conn: sqlite3.Connection | None = None
         uri = Path(feedback.DB_PATH).resolve().as_uri() + "?mode=ro"
         with closing(sqlite3.connect(uri, uri=True)) as own:
             return false_alarms(since=since, now=now, conn=own)
-    admitted: dict[str, int] = defaultdict(int)
-    for exp_id, count in conn.execute(
-        "SELECT exp_id, evaluator_count FROM research_usage_opportunities WHERE decision='admitted'"
-    ):
-        admitted[str(exp_id)] += int(count or 0)
-    ran: dict[str, int] = defaultdict(int)
-    for exp_id, _agent, _ts in conn.execute(EVALUATOR_RUNS, (since, now)):
-        ran[str(exp_id)] += 1
+    # Both totals are taken as they stood at each alarm: a later admission or run changes neither.
+    requests = conn.execute(
+        "SELECT exp_id, ts, evaluator_count FROM research_usage_opportunities "
+        "WHERE decision='admitted'"
+    ).fetchall()
+    runs = conn.execute(EVALUATOR_RUNS, (0, now)).fetchall()
     out: dict[str, list[str]] = {"real": [], "false": []}
     for at in range(since + 86_400, now + 1, 86_400):
         got = observe_recent_research_usage(conn=conn, window_days=1, now=at)
@@ -177,6 +175,12 @@ def false_alarms(*, since: int, now: int, conn: sqlite3.Connection | None = None
             if not alert.get("active_panel_count"):
                 continue
             day = time.strftime("%Y-%m-%d", time.gmtime(at))
+            admitted: dict[str, int] = defaultdict(int)
+            for exp_id, ts, count in requests:
+                admitted[str(exp_id)] += int(count or 0) if int(ts) <= at else 0
+            ran: dict[str, int] = defaultdict(int)
+            for exp_id, _agent, ts in runs:
+                ran[str(exp_id)] += int(ts) <= at
             over = [e for e in alert.get("experiments") or [] if ran[e] > admitted[e]]
             kind = "false" if alert.get("experiments") and not over else "real"
             out[kind].append(f"{day} {alert['type']}")

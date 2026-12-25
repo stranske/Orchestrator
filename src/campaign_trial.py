@@ -160,7 +160,11 @@ def retired() -> bool:
 
     try:
         row = capabilities.load_declared(capabilities.REG).get(CAPABILITY_ID)
-    except Exception:  # noqa: BLE001 - fail toward motion; the weekly review names a broken ledger
+    except Exception as exc:  # noqa: BLE001 - fail toward motion, and say so
+        print(
+            f"campaign trial: ledger {capabilities.REG} unread, so not taken as retired: {exc!r}",
+            file=sys.stderr,
+        )
         return False
     return renewal_conditions._retired_by_decision(row)
 
@@ -1328,6 +1332,7 @@ def compare(rows: list[dict], *, now: int, first_ts: int) -> dict[str, Any]:
         arm_stats: dict[str, Any] = {
             "issues": len(mine),
             "closed": sum(1 for r in mine if r.get("closed")),
+            "closures_unread": sum(1 for r in mine if r.get("closed") is None),
             "median_hours_to_close": _median(hours),
             "rounds_per_issue": round(sum(rounds) / len(rounds), 2) if rounds else None,
             "rounds_unmeasured": len(mine) - len(rounds),
@@ -1453,6 +1458,11 @@ BAR_FROM = 1798156800  # 2026-12-25T00:00Z
 BAR_BATCHES = 3
 
 
+def bar_stop() -> int:
+    """The end of STOP_RULE's own day: a batch assigned after it is not one of the three."""
+    return _ts(STOP_RULE + "T00:00:00") + 86_400
+
+
 def batch_verdict(camp: Mapping[str, Any]) -> tuple[str, str]:
     """(verdict, line) for one batch of `read`: met, not_met, never_launched, open or unread."""
     ours, usual = camp["arms"]["range"], camp["arms"]["usual"]
@@ -1466,10 +1476,10 @@ def batch_verdict(camp: Mapping[str, Any]) -> tuple[str, str]:
         return "never_launched", line
     if not camp["complete"]:
         return "open", line
-    if None in repairs or hours[1] is None:
+    if None in repairs or ours["closures_unread"] or usual["closures_unread"]:
         return "unread", line
-    # A side with no closed issue 30 days on is slower than one that closed some.
-    faster = hours[0] is not None and hours[0] < hours[1]
+    # Every issue was read: a side with none closed 30 days on is slower than one that closed some.
+    faster = hours[0] is not None and (hours[1] is None or hours[0] < hours[1])
     return ("met" if faster and repairs[0] <= repairs[1] else "not_met"), line
 
 
@@ -1507,6 +1517,7 @@ def batch_verdicts(
 
 def bar_reading(batches: list[dict], *, now: int) -> dict[str, str]:
     """The owner's test on the first BAR_BATCHES batches that launched."""
+    batches = [b for b in batches if b["assigned_ts"] < bar_stop()]
     scored = [b for b in batches if b["verdict"] != "never_launched"][:BAR_BATCHES]
     met = sum(b["verdict"] == "met" for b in scored)
     line = (
@@ -1520,8 +1531,7 @@ def bar_reading(batches: list[dict], *, now: int) -> dict[str, str]:
         return {"state": "pass", "line": line}
     if any(b["verdict"] == "unread" for b in scored):
         return {"state": "unmeasured", "line": line}
-    over = now >= _ts(STOP_RULE + "T00:00:00")
-    return {"state": "fail" if over else "waiting", "line": line}
+    return {"state": "fail" if now >= bar_stop() else "waiting", "line": line}
 
 
 def format_read(result: dict) -> str:

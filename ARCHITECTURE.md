@@ -923,8 +923,8 @@ visible in surface counts without demoting the binding or rewriting past events.
 
 **What four rows count, and the test each is held to (owner decisions 2026-12-25).**
 capability-admission-gate counts incomplete capabilities it stopped: `admission_catches.scan`, called by
-the weekly review, reads each red `ci.yml` run on a PR that touches `capabilities.py` once and keeps the
-answer in `$ORCH_STATE_DIR/admission-catches.json`, beside preflights that named a missing part. CI judges
+the weekly review, reads every red pull request run of `ci.yml` once, counts one that failed the gate's
+test on a commit that changed `capabilities.py`, and keeps the answer in `$ORCH_STATE_DIR/admission-catches.json`, beside preflights that named a missing part. CI judges
 every row declared since then from the tree alone (`capability_admission.incomplete_new_declarations`),
 because its ledger is bootstrapped. research-usage-guard counts requests that met a limit, and only a
 refusal is a success. offload counts runs a lane acted on (`review_outcomes.lane_use`), issues closed on

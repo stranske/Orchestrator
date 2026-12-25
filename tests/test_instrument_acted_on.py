@@ -114,7 +114,7 @@ def test_the_monitor_row_reads_its_citations(tmp_path):
     path = tmp_path / "capabilities.json"
     for name in ("value-chain-monitor", "switch-review"):
         capabilities.register(name, {"status": "wired"}, path)
-    cites = [{"pr": 1, "rows": [("switch-review", "unusable")]}]
+    cites = [{"pr": 1, "merged_at": NOW, "rows": [("switch-review", "unusable")]}]
     rep = monitor.report(now=NOW, path=path, env={}, inputs={"monitor_citations": cites})
     own = next(r for r in rep["rows"] if r["capability"] == "value-chain-monitor")
     assert own["acted_on"] == 1, own

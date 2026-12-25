@@ -1106,6 +1106,7 @@ INSTRUMENT_FILES = frozenset(
         "capability_activation_audit",
         "capability_recurrence_check",
         "instrument_findings",
+        "admission_catches",
         "renewal_conditions",
         "capabilities",
         "review_outcomes",
@@ -1170,15 +1171,23 @@ def tests_passed(ledger: Mapping[str, Any], since: int, now: int) -> dict[str, t
     return out
 
 
-def tested_as_one(names: Iterable[str]) -> list[str]:
-    """One name per test: capabilities `lane_hooks.ONE_TEST` reads together are one improvement."""
+def tested_as_one(stamps: Mapping[str, int]) -> dict[str, int]:
+    """One entry per test, at its latest time: capabilities `lane_hooks.ONE_TEST` reads together are one
+    improvement."""
     import lane_hooks  # noqa: PLC0415 - heavy, and it imports this module's callers
 
     test_of = {cid: test for test, (pairs, _) in lane_hooks.ONE_TEST.items() for _, cid in pairs}
-    seen: dict[str, str] = {}
-    for name in sorted(names):
-        seen.setdefault(test_of.get(name, name), name)
-    return sorted(seen.values())
+    tests: dict[str, list[str]] = {}
+    for name in sorted(stamps):
+        tests.setdefault(test_of.get(name, name), []).append(name)
+    return {names[0]: max(stamps[name] for name in names) for names in tests.values()}
+
+
+def improvements_since(now: int) -> int:
+    """How far back the `improved` list reaches. The owner's test runs longer than WINDOW_DAYS, so an
+    improvement must outlive the window its counts use; the longest hold bounds it."""
+    longest = now - capabilities.MAX_HOLD_DAYS * 86400
+    return min(now - WINDOW_DAYS * 86400, max(IMPROVEMENT_HOLDS_SINCE, longest))
 
 
 def monitor_citations(gh_fn: Callable, since: int, now: int) -> list[dict] | None:
@@ -1236,10 +1245,12 @@ def monitor_citation_chain(
     citations: list[dict] | None,
     rows: list[dict],
     tests: Mapping[str, tuple[bool, int]] | None = None,
+    since: int = 0,
 ) -> dict[str, Any]:
     """acted_on / outcome / outcome_success for the monitor's own row (see MONITOR_CITATION_REPO).
 
-    `tests` is `tests_passed`: each settled test is a decision acted on, with its result."""
+    `tests` is `tests_passed`: each settled test is a decision acted on, with its result. The counts
+    take what happened since `since`; `improved` takes all of it (`improvements_since`)."""
     if citations is None:
         return {"acted_on": None, "outcome": None, "outcome_success": None}
     current: dict[str, int] = {
@@ -1255,25 +1266,27 @@ def monitor_citation_chain(
             for cap, then in cite["rows"]
             if then in BREAK_RANK and cap in current
         ]
-        graded += bool(pairs)
+        recent = int(cite.get("merged_at") or 0) >= since
+        graded += bool(pairs) and recent
         better = {cap for cap, before, after in pairs if after > before}
         if not better:
             continue
         changed = cite.get("changed_capability")
-        unread += changed is None
+        unread += changed is None and recent
         if changed:
-            moved += 1
+            moved += recent
             for cap in better:
                 improved[cap] = max(improved.get(cap, 0), int(cite.get("merged_at") or 0))
-    settled = tested_as_one(tests or {})
-    passed = tested_as_one(cid for cid, (ok, _) in (tests or {}).items() if ok)
-    for cid in passed:
-        improved[cid] = max(improved.get(cid, 0), (tests or {})[cid][1])
+    settled = tested_as_one({c: at for c, (_, at) in (tests or {}).items() if at >= since})
+    won = {c: at for c, (ok, at) in (tests or {}).items() if ok}
+    passed = tested_as_one({c: at for c, at in won.items() if at >= since})
+    for cid, at in won.items():
+        improved[cid] = max(improved.get(cid, 0), at)
     return {
-        "acted_on": len(citations) + len(settled),
+        "acted_on": sum(int(c.get("merged_at") or 0) >= since for c in citations) + len(settled),
         "outcome": graded + len(settled),
         "outcome_success": moved + len(passed),
-        "improved": {cid: improved[cid] for cid in tested_as_one(improved)},
+        "improved": tested_as_one(improved),
         "citations_unread": unread,
     }
 
@@ -5671,7 +5684,7 @@ def collect_inputs(
             )
     cite_scope = gh_fn is not None and MONITOR_CITATION_REPO in repos
     inputs["monitor_citations"] = (
-        monitor_citations(gh_fn, now - WINDOW_DAYS * 86400, now) if cite_scope else None
+        monitor_citations(gh_fn, improvements_since(now), now) if cite_scope else None
     )
     if cite_scope and inputs["monitor_citations"] is None:
         inputs["errors"].append("value-chain-monitor citations unread (merged PRs on GitHub)")
@@ -6325,7 +6338,8 @@ def report(
             graded = monitor_citation_chain(
                 inputs["monitor_citations"],
                 others,
-                tests_passed(ledger, now - WINDOW_DAYS * 86400, now),
+                tests_passed(ledger, improvements_since(now), now),
+                now - WINDOW_DAYS * 86400,
             )
             own.update(graded)
             names: list[str] = sorted(graded.get("improved") or {})

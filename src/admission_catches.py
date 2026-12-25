@@ -5,7 +5,7 @@ Until that date the gate's row counted every registered capability that stood co
 could only ever read `works`. Its work is a CATCH: an incomplete capability stopped before it landed.
 
 Two records, both written where the gate runs:
-- CI. A pull request that touches `src/capabilities.py` and whose ci.yml run failed on one of GATE_TESTS.
+- CI. A ci.yml run that failed on one of GATE_TESTS for a commit that changed `src/capabilities.py`.
   GitHub deletes job logs after 90 days and the owner's test runs to 2027-06-30, so each red run is read
   once, in the weekly review, and its answer is kept in `$ORCH_STATE_DIR/admission-catches.json`. A run
   whose log was not read stays `pending` and is tried again.
@@ -47,7 +47,11 @@ FAILED_LINE = re.compile(r"FAILED \S*::(?:" + "|".join(GATE_TESTS) + r")\b")
 DECLARATIONS = "src/capabilities.py"
 GATE_FILES = frozenset({"src/capability_admission.py", "tests/test_capability_admission.py"})
 NEEDED = 5
-SEARCH_CAP = 1000  # GitHub returns no more than this from one search
+SEARCH_CAP = 1000  # GitHub returns no more than this from one listing
+DIFF_CAP = 300  # nor more files than this from one comparison
+OVERLAP_S = (
+    7 * 86_400
+)  # a run listed by its creation may have ended, or been run again, after a scan
 Gh = Callable[[list[str]], tuple[bool, str, str]]
 
 
@@ -73,46 +77,6 @@ def _json(gh: Gh, args: list[str]) -> Any:
     return json.loads(raw)
 
 
-def _pull_requests(gh: Gh, since: int, updated_since: int) -> list[dict]:
-    """Every PR created since `since`, and touched since `updated_since`, that changes the declarations
-    file. A PR with more than 100 files is kept: the part of its list not returned may hold it."""
-
-    def day(ts: int) -> str:
-        return time.strftime("%Y-%m-%d", time.gmtime(ts))
-
-    text = f"repo:{REPO} is:pr created:>={day(since)} updated:>={day(updated_since)}"
-    out: list[dict] = []
-    cursor = ""
-    while True:
-        query = (
-            "query{search(type:ISSUE,first:50,query:"
-            + json.dumps(text)
-            + (f",after:{json.dumps(cursor)}" if cursor else "")
-            + "){issueCount pageInfo{hasNextPage endCursor}nodes{... on PullRequest{number state "
-            "headRefName files(first:100){pageInfo{hasNextPage}nodes{path}}}}}}"
-        )
-        data = _json(gh, ["api", "graphql", "-f", "query=" + query])
-        if data.get("errors"):
-            raise ValueError("pull request search returned errors")
-        page = data["data"]["search"]
-        if int(page["issueCount"]) > SEARCH_CAP:
-            raise ValueError(f"{page['issueCount']} pull requests, more than one search returns")
-        for node in page["nodes"]:
-            files = {f["path"] for f in node["files"]["nodes"]}
-            if DECLARATIONS in files or node["files"]["pageInfo"]["hasNextPage"]:
-                out.append(
-                    {
-                        "pr": int(node["number"]),
-                        "state": node["state"],
-                        "branch": node["headRefName"],
-                        "gate_edited": bool(files & GATE_FILES),
-                    }
-                )
-        if not page["pageInfo"]["hasNextPage"]:
-            return out
-        cursor = page["pageInfo"]["endCursor"]
-
-
 def _run_failed_on_gate(gh: Gh, run_id: int) -> bool:
     jobs = _json(gh, ["api", f"repos/{REPO}/actions/runs/{run_id}/jobs?per_page=100"])
     if int(jobs.get("total_count") or 0) > len(jobs["jobs"]):
@@ -128,30 +92,94 @@ def _run_failed_on_gate(gh: Gh, run_id: int) -> bool:
     return False
 
 
-def _red_runs(gh: Gh, branch: str) -> list[int]:
-    listed = _json(
+def _red_runs(gh: Gh, since: int) -> dict[str, dict]:
+    """Every pull request run of ci.yml created since `since` that ended red, by run id."""
+    created = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(since))
+    out: dict[str, dict] = {}
+    for page in range(1, SEARCH_CAP // 100 + 1):
+        listed = _json(
+            gh,
+            [
+                "api",
+                "-X",
+                "GET",
+                f"repos/{REPO}/actions/workflows/ci.yml/runs",
+                "-f",
+                "event=pull_request",
+                "-f",
+                "status=failure",
+                "-f",
+                f"created=>={created}",
+                "-f",
+                "per_page=100",
+                "-f",
+                f"page={page}",
+            ],
+        )
+        if int(listed["total_count"]) > SEARCH_CAP:
+            raise ValueError(f"{listed['total_count']} red runs, more than one listing returns")
+        for run in listed["workflow_runs"]:
+            out[str(run["id"])] = {
+                "branch": run["head_branch"],
+                "owner": run["head_repository"]["owner"]["login"],
+                "sha": run["head_sha"],
+                "created_at": run["created_at"],
+            }
+        if len(listed["workflow_runs"]) < 100:
+            break
+    return out
+
+
+def _pull_state(pull: Mapping[str, Any]) -> str:
+    return "MERGED" if pull.get("merged_at") else str(pull["state"]).upper()
+
+
+def _judge(gh: Gh, run_id: str, run: Mapping[str, Any]) -> dict[str, Any]:
+    """The kept answer for one red run. Raises when any part of it was not read.
+
+    The files are those the branch had changed AT THIS COMMIT: a declaration withdrawn since is still a
+    catch, and a run that is red because main itself is broken is not one."""
+    if not _run_failed_on_gate(gh, int(run_id)):
+        return {**run, "failed_on_gate": False}
+    diff = _json(gh, ["api", f"repos/{REPO}/compare/main...{run['sha']}"])["files"]
+    files = {f["filename"] for f in diff}
+    pulls = _json(
         gh,
         [
             "api",
             "-X",
             "GET",
-            f"repos/{REPO}/actions/workflows/ci.yml/runs",
+            f"repos/{REPO}/pulls",
             "-f",
-            f"branch={branch}",
+            f"head={run['owner']}:{run['branch']}",
             "-f",
-            "status=failure",
+            "state=all",
             "-f",
             "per_page=100",
         ],
     )
-    return [int(run["id"]) for run in listed["workflow_runs"]]
+    # A branch name can be used again: the run belongs to the newest PR opened before it.
+    pull = max((p for p in pulls if p["created_at"] <= run["created_at"]), key=_opened)
+    return {
+        **run,
+        "failed_on_gate": DECLARATIONS in files,
+        # A diff GitHub cut short may hide an edit to the gate, so it is never called a catch.
+        "gate_edited": bool(files & GATE_FILES) or len(diff) >= DIFF_CAP,
+        "pr": int(pull["number"]),
+        "state": _pull_state(pull),
+    }
+
+
+def _opened(pull: Mapping[str, Any]) -> str:
+    return str(pull["created_at"])
 
 
 def scan(gh: Gh, *, now: int | None = None, path: Path | None = None) -> dict[str, Any]:
     """Read every red ci.yml run not read yet and keep the answers. Called by the weekly review.
 
-    Only PRs touched since the last scan are listed, so the search stays small. A run whose log was not
-    read is kept as `pending` and tried again next time, whether or not its PR moves."""
+    It starts from the runs, never from what a pull request changes today, which may no longer include
+    the declaration the gate stopped. A run whose log was not read is kept as `pending` and tried again
+    next time."""
     from concurrent.futures import ThreadPoolExecutor
 
     now = int(time.time() if now is None else now)
@@ -159,27 +187,36 @@ def scan(gh: Gh, *, now: int | None = None, path: Path | None = None) -> dict[st
     state = load(path) or {"runs": {}}
     last = int(state.get("scanned_at") or DECIDED_AT)
     # A stamp from a clock ahead of this one would list nothing, for ever.
-    pulls = _pull_requests(gh, DECIDED_AT, last if last <= now else DECIDED_AT)
-    todo: dict[str, dict] = dict(state.get("pending") or {})
-    latest = {pull["pr"]: pull for pull in pulls}
+    since = max(DECIDED_AT, last - OVERLAP_S) if last <= now else DECIDED_AT
+    todo = {**(state.get("pending") or {}), **_red_runs(gh, since)}
+    todo = {run_id: run for run_id, run in todo.items() if run_id not in state["runs"]}
+
+    def read(entry: tuple[str, dict]) -> dict | None:
+        try:
+            return _judge(gh, *entry)
+        except (ValueError, KeyError, TypeError):
+            return None
+
+    def refresh(number: int) -> str:
+        return _pull_state(_json(gh, ["api", f"repos/{REPO}/pulls/{number}"]))
+
+    pending: dict[str, dict] = {}
     with ThreadPoolExecutor(max_workers=4) as pool:
-        for pull, runs in zip(pulls, pool.map(lambda p: _red_runs(gh, p["branch"]), pulls)):
-            todo.update({str(r): pull for r in runs if str(r) not in state["runs"]})
-
-        def read(entry: tuple[str, dict]) -> bool | None:
-            try:
-                return _run_failed_on_gate(gh, int(entry[0]))
-            except (ValueError, KeyError, TypeError):
-                return None
-
-        pending: dict[str, dict] = {}
-        for (run_id, pull), failed in zip(todo.items(), pool.map(read, todo.items())):
-            if failed is None:
-                pending[run_id] = pull
+        # A caught PR that has since merged, closed or opened again.
+        moving = {
+            int(run["pr"])
+            for run in state["runs"].values()
+            if run.get("failed_on_gate") and run.get("state") != "MERGED"
+        }
+        states = dict(zip(moving, pool.map(refresh, moving)))
+        for run in state["runs"].values():
+            if run.get("pr") in states:
+                run["state"] = states[run["pr"]]
+        for (run_id, run), judged in zip(todo.items(), pool.map(read, todo.items())):
+            if judged is None:
+                pending[run_id] = run
             else:
-                state["runs"][run_id] = {**pull, "failed_on_gate": failed}
-    for run in state["runs"].values():
-        run.update(latest.get(run["pr"]) or {})  # a PR that has since merged, closed or grown
+                state["runs"][run_id] = judged
     state.update(scanned_at=now, pending=pending)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
@@ -237,16 +274,16 @@ def catches(since: int, now: int, *, state: Mapping[str, Any] | None = None) -> 
     }
 
 
-def registered_since(ledger: Mapping[str, Any], since: int, now: int) -> list[str]:
-    return sorted(
-        cid
-        for cid, cap in ledger.items()
-        if any(
-            event.get("type") in ("declaration_registered", "gate_registered")
-            and since <= int(event.get("timestamp") or 0) <= now
-            for event in cap.get("event_history") or []
-        )
-    )
+def registered_since(ledger: Mapping[str, Any], since: int, now: int) -> dict[str, int]:
+    """{capability: when it was registered} for each one registered in the window."""
+    out: dict[str, int] = {}
+    for cid, cap in ledger.items():
+        for event in cap.get("event_history") or []:
+            at = int(event.get("timestamp") or 0)
+            if event.get("type") in ("declaration_registered", "gate_registered"):
+                if since <= at <= now:
+                    out[cid] = min(out.get(cid, at), at)
+    return out
 
 
 def reading(*, now: int, stop: int | None = None) -> dict[str, str]:
@@ -263,9 +300,15 @@ def reading(*, now: int, stop: int | None = None) -> dict[str, str]:
         return {"state": "pass", "line": line}
     if got["unread"]:
         return {"state": "unmeasured", "line": f"{line}; {got['unread']} red runs unread"}
-    if len(new) >= NEEDED or (stop is not None and now >= stop):
-        return {"state": "fail", "line": line}
-    return {"state": "waiting", "line": line}
+    ends = sorted(new.values())[NEEDED - 1 : NEEDED]
+    if stop is not None and now >= stop:
+        ends.append(stop)
+    if not ends:
+        return {"state": "waiting", "line": line}
+    # The scan runs weekly and keeps its old answers when it fails: "none" needs one after the end.
+    if got["scanned_at"] < min(ends):
+        return {"state": "unmeasured", "line": f"{line}; not scanned since the test ended"}
+    return {"state": "fail", "line": line}
 
 
 def main() -> int:

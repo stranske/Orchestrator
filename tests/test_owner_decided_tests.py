@@ -83,6 +83,28 @@ def test_an_alarm_is_false_only_when_every_evaluator_was_admitted(brain):
     assert (got["real"], len(got["false"])) == ([], 1)
 
 
+def test_a_later_admission_or_run_does_not_change_an_earlier_alarm(brain):
+    con, _ = brain
+    real, false = "tick-1799990000-owner-repo-7", "tick-1799990000-owner-repo-8"
+    for exp, count in ((real, 2), (false, 3)):
+        for agent in ("gemini", "muse", "cursor"):
+            _review(con, exp, f"{exp}:eval:{agent}", NOW - DAY - 100, agent)
+        _request(con, exp, NOW - DAY - 200, "admitted", exp=exp, count=count)
+
+    def replay():
+        got = guard.false_alarms(since=NOW - 2 * DAY, now=NOW, conn=con)
+        return len(got["real"]), len(got["false"])
+
+    before = replay()
+    assert before == (1, 0)  # one alarm names both; the experiment past its admission makes it real
+    _request(con, "later", NOW - 500, "admitted", exp=real, count=1)
+    assert replay() == before
+    con.execute("DELETE FROM runs WHERE experiment_id=?", (real,))
+    assert replay() == (0, 1)
+    _review(con, false, f"{false}:eval:vibe", NOW - 400, "vibe")
+    assert replay() == (0, 1)
+
+
 def test_the_guards_success_is_a_refusal_and_an_ordinary_admission_is_not_its_work(brain):
     con, _ = brain
     since = NOW - 90 * DAY
@@ -250,6 +272,20 @@ def test_unreadable_lane_rounds_leave_offload_unmeasured(brain, tmp_path, monkey
     assert monitor._offload_use(path, NOW, lambda args: (False, "", ""))["acted_on"] is None
 
 
+def test_rounds_nobody_could_parse_are_unread_and_an_empty_round_is_a_zero(
+    brain, tmp_path, monkeypatch
+):
+    con, _ = brain
+    state = tmp_path / "lane"
+    monkeypatch.setattr(review_outcomes, "closer_state", lambda: state)
+    monkeypatch.setattr(review_outcomes, "opener_state", lambda: tmp_path / "none")
+    _rounds(state, [])
+    (state / "rounds.jsonl").write_text("{cut\nnot json\n")
+    assert review_outcomes.lane_use(con, 0, NOW) is None
+    _rounds(state, [{"ts": _iso(NOW - DAY), "items": []}])
+    assert review_outcomes.lane_use(con, 0, NOW) == {"acted_on": 0, "closures": []}
+
+
 # ---------------------------------------------------------------- value-chain-monitor
 
 
@@ -261,6 +297,7 @@ def test_a_change_to_the_count_is_not_a_change_to_the_capability():
     changed = monitor.changed_capability
     assert changed(_files("src/dispatcher.py", "tests/test_dispatcher.py")) is True
     assert changed(_files("src/router.py", "src/value_chain_monitor.py")) is False
+    assert changed(_files("src/admission_catches.py")) is False
     assert changed(_files("tests/test_router.py", "ARCHITECTURE.md")) is False
     assert changed(_files("src/router.py", more=True)) is None
     assert changed(None) is None
@@ -290,6 +327,17 @@ def test_the_monitors_success_is_a_capability_changed_and_then_better():
     assert (got["acted_on"], got["outcome"], got["outcome_success"]) == (6, 6, 2)
     assert got["improved"] == {"one": NOW - 1, "three": NOW}
     assert got["citations_unread"] == 1
+    # Past the window's start only the list of improvements still holds them.
+    tests = {"three": (True, NOW), "four": (False, NOW - 9)}
+    late = monitor.monitor_citation_chain(cites, rows, tests, NOW)
+    assert (late["acted_on"], late["outcome"], late["outcome_success"]) == (1, 1, 1)
+    assert late["improved"] == got["improved"] and late["citations_unread"] == 0
+
+
+def test_an_improvement_outlives_the_window_until_the_owners_test_ends():
+    decided, stop = 1_798_156_800, 1_806_537_600  # 2026-12-25 to the end of 2027-03-31
+    assert monitor.improvements_since(stop + 9 * DAY) <= decided
+    assert monitor.improvements_since(decided) == decided - monitor.WINDOW_DAYS * DAY
 
 
 def test_only_a_settled_test_held_since_the_program_counts():
@@ -314,10 +362,8 @@ def test_only_a_settled_test_held_since_the_program_counts():
     }
     got = monitor.tests_passed(ledger, held, held + 2 * DAY)
     assert got == {"good": (True, held + DAY), "failed": (False, held + DAY)}
-    assert monitor.tested_as_one(["redirect-plan", "redirect-policy", "z"]) == [
-        "redirect-plan",
-        "z",
-    ]
+    stamps = {"redirect-plan": 5, "redirect-policy": 9, "z": 1}
+    assert monitor.tested_as_one(stamps) == {"redirect-plan": 9, "z": 1}
 
 
 def test_three_improvements_since_the_decision_is_the_monitors_test(tmp_path, monkeypatch):
@@ -340,7 +386,9 @@ def test_three_improvements_since_the_decision_is_the_monitors_test(tmp_path, mo
 # ---------------------------------------------------------------- codemod-campaign
 
 
-def _batch(name="b", ours=1.0, usual=2.0, repairs=(0, 0), dispatched=2, complete=True):
+def _batch(
+    name="b", ours=1.0, usual=2.0, repairs=(0, 0), dispatched=2, complete=True, unread=(0, 0)
+):
     def arm(hours, fixes, **extra):
         return {"median_hours_to_close": hours, "repairs": fixes, "issues": 3, **extra}
 
@@ -348,8 +396,8 @@ def _batch(name="b", ours=1.0, usual=2.0, repairs=(0, 0), dispatched=2, complete
         "campaign_id": name,
         "complete": complete,
         "arms": {
-            "range": arm(ours, repairs[0], dispatched=dispatched),
-            "usual": arm(usual, repairs[1]),
+            "range": arm(ours, repairs[0], dispatched=dispatched, closures_unread=unread[0]),
+            "usual": arm(usual, repairs[1], closures_unread=unread[1]),
         },
     }
 
@@ -363,7 +411,10 @@ def _batch(name="b", ours=1.0, usual=2.0, repairs=(0, 0), dispatched=2, complete
         (_batch(ours=None), "not_met"),
         (_batch(complete=False), "open"),
         (_batch(repairs=(None, 0)), "unread"),
-        (_batch(usual=None), "unread"),
+        (_batch(usual=None), "met"),  # read, and none of the usual side closed in 30 days
+        (_batch(ours=None, usual=None), "not_met"),
+        (_batch(ours=None, unread=(1, 0)), "unread"),
+        (_batch(usual=None, unread=(0, 3)), "unread"),
         (_batch(ours=9.0, dispatched=0), "never_launched"),
     ],
 )
@@ -372,11 +423,19 @@ def test_a_batch_is_met_only_when_faster_with_no_more_repairs(batch, verdict):
 
 
 def test_three_batches_in_a_row_or_the_recipe_retires():
-    def read(*verdicts, now=NOW):
-        rows = [{"verdict": v, "line": str(i)} for i, v in enumerate(verdicts)]
+    def read(*verdicts, now=NOW, at=NOW):
+        rows = [
+            {"verdict": v, "line": str(i), "assigned_ts": at + i} for i, v in enumerate(verdicts)
+        ]
         return campaign_trial.bar_reading(rows, now=now)["state"]
 
-    stop = campaign_trial._ts(campaign_trial.STOP_RULE + "T00:00:00")
+    stop = campaign_trial.bar_stop()
+    assert monitor.datetime.fromtimestamp(stop, tz=monitor.timezone.utc).isoformat() == (
+        "2027-04-01T00:00:00+00:00"
+    )
+    won = ("met", "met", "met")
+    assert read(*won, at=stop - 3, now=stop + DAY) == "pass"
+    assert read(*won, at=stop - 2, now=stop + DAY) == "fail"  # the third came after the stop
     assert read() == read("met", "met", "open") == "waiting"
     assert read("met", "never_launched", "met", "met") == "pass"
     assert read("met", "met", "met", "not_met") == "pass"  # only the first three are the test
@@ -417,6 +476,21 @@ def test_batches_are_read_from_the_trials_own_tables(brain):
     chain = monitor._campaign_chain(got)
     assert (chain["acted_on"], chain["outcome"], chain["outcome_success"]) == (1, 1, 1)
     assert monitor._campaign_chain(None)["acted_on"] is None
+    rows = [
+        {"arm": arm, "closed": closed} for arm in ("range", "usual") for closed in (None, False)
+    ]
+    arms = campaign_trial.compare(rows, now=NOW, first_ts=0)["arms"]
+    assert [arms[a]["closures_unread"] for a in ("range", "usual")] == [1, 1]
+
+
+def test_an_unread_ledger_leaves_the_trial_on_and_says_so(monkeypatch, capsys):
+    def broken(*_a, **_k):
+        raise ValueError("cut short")
+
+    monkeypatch.setattr(capabilities, "load_declared", broken)
+    assert campaign_trial.retired() is False
+    said = capsys.readouterr().err
+    assert "cut short" in said and str(capabilities.REG) in said
 
 
 def test_a_retirement_by_decision_ends_the_trial(monkeypatch):
@@ -431,48 +505,52 @@ def test_a_retirement_by_decision_ends_the_trial(monkeypatch):
 # ---------------------------------------------------------------- capability-admission-gate
 
 
+CAUGHT = "FAILED tests/test_capability_admission.py::" + admission_catches.GATE_TESTS[0]
+
+
 class _Hub:
-    """GitHub as the scan reads it: one PR, its red runs, their failing jobs and logs."""
+    """GitHub as the scan reads it: red runs, their failing job, its log, the commit's files, the PR."""
 
     def __init__(self):
-        self.pulls = [self.pull(7, "OPEN", "src/capabilities.py")]
-        self.logs = {
-            70: "FAILED tests/test_capability_admission.py::" + admission_catches.GATE_TESTS[0]
+        self.logs: dict[int, str | None] = {70: CAUGHT}
+        self.files = {70: ["src/capabilities.py"]}
+        self.pulls = {
+            7: {"number": 7, "state": "open", "created_at": "2027-01-01", "merged_at": None}
         }
-        self.asked: list[list[str]] = []
-
-    @staticmethod
-    def pull(number, state, *paths):
-        return {
-            "number": number,
-            "state": state,
-            "headRefName": f"b{number}",
-            "files": _files(*paths),
-        }
+        self.asked: list[str] = []
 
     def __call__(self, args):
-        self.asked.append(args)
         text = " ".join(args)
-        if "graphql" in text:
-            page = {
-                "issueCount": len(self.pulls),
-                "nodes": self.pulls,
-                "pageInfo": {"hasNextPage": False},
-            }
-            return True, json.dumps({"data": {"search": page}}), ""
+        self.asked.append(text)
+        got: object
         if text.endswith("/logs"):
             log = self.logs[int(text.split("/jobs/")[1].split("/")[0])]
             return log is not None, log or "", "gone"
         if "/jobs?" in text:
             run = int(text.split("/runs/")[1].split("/")[0])
-            return (
-                True,
-                json.dumps({"total_count": 1, "jobs": [{"id": run, "conclusion": "failure"}]}),
-                "",
-            )
-        branch = next(a for a in args if a.startswith("branch="))[len("branch=b") :]
-        runs = [{"id": run} for run in self.logs if str(run).startswith(branch)]
-        return True, json.dumps({"workflow_runs": runs}), ""
+            got = {"total_count": 1, "jobs": [{"id": run, "conclusion": "failure"}]}
+        elif "/compare/" in text:
+            run = int(text.rsplit("sha", 1)[1])
+            got = {"files": [{"filename": name} for name in self.files[run]]}
+        elif "head=" in text:
+            number = int(text.split("head=stranske:b")[1].split()[0])
+            got = [self.pulls[number]] if number in self.pulls else []
+        elif "/pulls/" in text:
+            got = self.pulls[int(text.rsplit("/", 1)[1])]
+        else:
+            page = int(text.rsplit("page=", 1)[1])
+            runs = [
+                {
+                    "id": run,
+                    "head_branch": f"b{run // 10}",
+                    "head_sha": f"sha{run}",
+                    "head_repository": {"owner": {"login": "stranske"}},
+                    "created_at": "2027-01-02",
+                }
+                for run in sorted(self.logs)
+            ]
+            got = {"total_count": len(runs), "workflow_runs": runs[100 * (page - 1) : 100 * page]}
+        return True, json.dumps(got), ""
 
 
 @pytest.fixture()
@@ -493,7 +571,7 @@ def test_a_red_run_on_the_gates_test_is_a_catch_and_is_kept(kept):
     hub = _Hub()
     admission_catches.scan(hub, now=NOW)
     assert _caught() == (1, 0, 0, 0)
-    hub.pulls = [hub.pull(7, "MERGED", "src/capabilities.py")]
+    hub.pulls[7]["merged_at"] = "2027-01-03"
     hub.logs = {}  # the log has expired; the answer was kept
     admission_catches.scan(hub, now=NOW + DAY)
     assert _caught() == (1, 1, 0, 0)
@@ -503,8 +581,11 @@ def test_a_stamp_from_the_future_does_not_end_the_search(kept):
     hub = _Hub()
     admission_catches.scan(hub, now=NOW + 99 * DAY)
     admission_catches.scan(hub, now=NOW)
-    asked = [a[-1] for a in hub.asked if "graphql" in a][-1]
-    assert "updated:>=2026-12-25" in asked
+    listed = [text for text in hub.asked if "created=" in text]
+    assert "created=>=2026-12-25T00:00:00Z" in listed[-1]
+    admission_catches.scan(hub, now=NOW + DAY)  # a run may end red after the scan that saw it start
+    listed = [text for text in hub.asked if "created=" in text]
+    assert f"created=>={_iso(NOW - admission_catches.OVERLAP_S)}" in listed[-1]
 
 
 def test_a_section_without_a_github_reader_writes_nothing(kept, monkeypatch):
@@ -525,20 +606,54 @@ def test_an_unread_log_is_tried_again_even_when_its_pull_request_never_moves(kep
     log, hub.logs[70] = hub.logs[70], None
     admission_catches.scan(hub, now=NOW)
     assert _caught() == (0, 0, 0, 1)
-    hub.pulls, hub.logs[70] = [], log
-    admission_catches.scan(hub, now=NOW + DAY)
+    hub.logs[70] = log
+    list_nothing = hub.__call__
+
+    def quiet(args):
+        if "created=" in " ".join(args):
+            return True, json.dumps({"total_count": 0, "workflow_runs": []}), ""
+        return list_nothing(args)
+
+    admission_catches.scan(quiet, now=NOW + DAY)
     assert _caught() == (1, 0, 0, 0)
 
 
 def test_other_failures_and_changes_to_the_gate_itself_are_not_catches(kept):
     hub = _Hub()
-    hub.logs = {70: "FAILED tests/test_capability_admission.py::test_waivers_are_bounded"}
-    hub.pulls.append(hub.pull(8, "MERGED", "src/router.py"))
-    hub.pulls.append(hub.pull(9, "MERGED", "src/capabilities.py", "src/capability_admission.py"))
-    hub.logs[90] = _Hub().logs[70]
-    hub.logs[80] = _Hub().logs[70]
+    hub.logs = {
+        70: "FAILED tests/test_capability_admission.py::test_waivers_are_bounded",
+        80: CAUGHT,  # red because main is: this commit declared nothing
+        90: CAUGHT,
+        100: CAUGHT,
+    }
+    hub.files = {
+        80: ["src/router.py"],
+        90: ["src/capabilities.py", "src/capability_admission.py"],
+        100: ["src/capabilities.py"] + ["x"] * 299,  # cut short: the rest may edit the gate
+    }
+    hub.pulls = {n: {**hub.pulls[7], "number": n} for n in (7, 8, 9, 10)}
     admission_catches.scan(hub, now=NOW)
-    assert _caught() == (0, 0, 1, 0)
+    assert _caught() == (0, 0, 2, 0)
+
+
+def test_the_run_names_the_catch_not_what_its_pull_request_changes_today(kept):
+    """A PR opened before the decision, whose declaration was withdrawn before the first scan."""
+    hub = _Hub()
+    hub.pulls[7].update(created_at="2026-12-20", state="closed")
+    admission_catches.scan(hub, now=NOW)
+    assert _caught() == (1, 1, 0, 0)
+    hub.pulls[7]["state"] = "open"
+    admission_catches.scan(hub, now=NOW + DAY)
+    assert _caught() == (1, 0, 0, 0)
+
+
+def test_a_red_run_past_the_first_page_is_read(kept):
+    hub = _Hub()
+    hub.logs = {**{run: "other" for run in range(1000, 1100)}, 7000: CAUGHT}
+    hub.files = {7000: ["src/capabilities.py"]}
+    hub.pulls = {700: {**hub.pulls[7], "number": 700}}
+    admission_catches.scan(hub, now=NOW)
+    assert _caught() == (1, 0, 0, 0)
 
 
 def test_a_preflight_that_named_a_missing_part_and_later_named_none_is_a_catch(kept, tmp_path):
@@ -575,9 +690,30 @@ def test_no_catch_in_five_new_capabilities_or_by_the_stop_retires_the_gate(kept,
     hub.logs = {71: None}
     admission_catches.scan(hub, now=NOW)
     assert read(now=NOW)["state"] == "unmeasured"  # an unread red run could be the catch
-    hub.logs = {71: _Hub().logs[70]}
+    hub.logs, hub.files = {71: CAUGHT}, {71: ["src/capabilities.py"]}
     admission_catches.scan(hub, now=NOW)
     assert read(now=NOW)["state"] == "pass"
+
+
+def test_none_caught_needs_a_scan_after_the_test_ended(kept, monkeypatch):
+    at = {"ts": NOW - 9}
+
+    def ledger(*_a, **_k):
+        event = {"type": "gate_registered", "timestamp": at["ts"]}
+        return {f"c{i}": {"event_history": [event]} for i in range(5)}
+
+    monkeypatch.setattr(capabilities, "load_declared", ledger)
+    hub = _Hub()
+    hub.logs = {}
+    admission_catches.scan(hub, now=NOW)
+    read = admission_catches.reading
+    assert read(now=NOW + DAY)["state"] == "fail"
+    at["ts"] = NOW + 9  # the fifth arrived after the last scan, which may have missed a catch
+    assert read(now=NOW + DAY)["state"] == "unmeasured"
+    admission_catches.scan(hub, now=NOW + DAY)
+    assert read(now=NOW + DAY)["state"] == "fail"
+    at["ts"] = NOW - 9_999 * DAY
+    assert read(now=NOW + 3 * DAY, stop=NOW + 2 * DAY)["state"] == "unmeasured"
 
 
 def test_the_gates_row_counts_its_catches_and_reads_not_acted_on_without_one():

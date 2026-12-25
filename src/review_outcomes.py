@@ -285,10 +285,8 @@ def lane_use(con, since: int, now: int) -> dict | None:
         (opener_state(), frozenset(OPENER_ACTED.values())),
     ):
         lines, _ = _read_round_lines(state)
-        read = read or bool(lines)
-        if not lines:
-            continue
-        for ts, _previous, item in _round_items(state, Counter(), judged_only=False, lines=lines):
+        counts: Counter = Counter()
+        for ts, _previous, item in _round_items(state, counts, judged_only=False, lines=lines):
             judge = item.get("judge") if isinstance(item.get("judge"), dict) else {}
             run_id = str(judge.get("run_id") or item.get("run_id") or "")
             if item.get("action") not in acts or run_id not in agents or not since <= ts <= now:
@@ -302,6 +300,7 @@ def lane_use(con, since: int, now: int) -> dict | None:
                     (target, run_id),
                     {"target": target, "run_id": run_id, "agent": agents[run_id], "ts": ts},
                 )
+        read = read or counts["round_unreadable"] < len(lines)
     return {"acted_on": len(acted), "closures": list(closures.values())} if read else None
 
 
