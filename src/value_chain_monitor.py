@@ -373,11 +373,13 @@ def _local_loop_situations(inputs: dict[str, Any]) -> int | None:
     return len(set(prs) | set((inputs.get("local_loop") or {}).get("invoked") or ()))
 
 
-def _core_journal(path: Path, now: int) -> list[dict[str, Any]] | None:
+def _core_journal(path: Path, now: int, *, since: int | None = None) -> list[dict[str, Any]] | None:
     """One external core's round journal (`~/.codex/orchestrator/<core>/rounds.jsonl`), the rounds in the
     window. A missing or unreadable file, a malformed line, or a round without a list of item dicts is
     None (unmeasured); a readable file with no rounds in the window is [] (a measured zero). Never one
     sentinel for both."""
+    if since is None:
+        since = now - WINDOW_DAYS * 86400
     try:
         rounds = []
         for line in path.read_text().splitlines():
@@ -385,7 +387,7 @@ def _core_journal(path: Path, now: int) -> list[dict[str, Any]] | None:
                 continue
             row = json.loads(line)
             stamp = int(datetime.fromisoformat(row["ts"].replace("Z", "+00:00")).timestamp())
-            if not now - WINDOW_DAYS * 86400 <= stamp <= now:
+            if not since <= stamp <= now:
                 continue
             if not isinstance(row["items"], list) or any(
                 not isinstance(item, dict) for item in row["items"]
@@ -1579,7 +1581,11 @@ def chain_row(
     as `lane_hooks.coverage`, without a second store or a second classifier. None when the row is
     not live; its counts are None (unmeasured) when the Brain is unread."""
     now = int(time.time()) if now is None else now
-    inputs = _brain(db or feedback.DB_PATH, now - WINDOW_DAYS * 86400, now)
+    db_path = db or feedback.DB_PATH
+    since = now - WINDOW_DAYS * 86400
+    inputs = _brain(db_path, since, now)
+    if cid in (AGY_CAPABILITY, CAPABILITY_ID):
+        inputs["populations"][AGY_CAPABILITY] = _agy_population_from_db(db_path, since, now)
     rows = report(now=now, path=path, inputs=inputs)["rows"]
     return next((r for r in rows if r["capability"] == cid), None)
 
@@ -1797,14 +1803,16 @@ BRAIN_POPULATIONS: dict[str, dict[str, str]] = {
 
 # Second pass (2026-12-10). Situations read from records other components write, and usable results
 # from the record each capability's own consumer keeps. Each reader returns None for an unread source.
-def _in_window(ts: Any, now: int) -> bool:
+def _in_window(ts: Any, now: int, *, since: int | None = None) -> bool:
+    if since is None:
+        since = now - WINDOW_DAYS * 86400
     if isinstance(ts, bool):
         return False
     try:
         value = float(ts)
     except (TypeError, ValueError):
         return False
-    return now - WINDOW_DAYS * 86400 <= value <= now
+    return since <= value <= now
 
 
 def _propensity_consult_counts(
@@ -1900,12 +1908,14 @@ _BREAK_CHECKED_ACTIONS = frozenset({"merge", "repair-dispatch"})
 _BREAK_ANSWERS = frozenset({"PASS", "FAIL_HOLLOW", "FAIL_BROKEN"})
 
 
-def _deliberate_break_population(now: int, ledger: dict | None = None) -> dict[str, Any]:
+def _deliberate_break_population(
+    now: int, ledger: dict | None = None, *, since: int | None = None
+) -> dict[str, Any]:
     import break_premerge  # noqa: PLC0415
     import lane_hooks  # noqa: PLC0415 - lane_hooks imports this module lazily too
 
     unread = {"demand": None, "usable": None, "situation_chain": _chain_fields(None)}
-    rounds = _core_journal(_state_dir() / "closer-core/rounds.jsonl", now)
+    rounds = _core_journal(_state_dir() / "closer-core/rounds.jsonl", now, since=since)
     if rounds is None or not break_premerge.store_path().exists():
         return {**unread, "usable_reason": "the closer's journal or the check's store is unread"}
     checks = [
@@ -1925,7 +1935,7 @@ def _deliberate_break_population(now: int, ledger: dict | None = None) -> dict[s
                 seen.add(f"{str(item.get('target')).rsplit('#', 1)[0]}#{item['pr']}")
     verdicts: dict[str, set[str]] = {}
     for r in checks:
-        if _in_window(int(float(r["ts"])), now):
+        if _in_window(int(float(r["ts"])), now, since=since):
             verdicts.setdefault(str(r.get("pr")), set()).add(str(r.get("verdict")))
     exempt = {pr for pr, got in verdicts.items() if got == {"NOT_APPLICABLE"}}
     demand = seen - exempt
@@ -1940,7 +1950,7 @@ def _deliberate_break_population(now: int, ledger: dict | None = None) -> dict[s
     briefed = [
         rec
         for rec in lane_hooks.arm_records(*lane_hooks.DBV_RESTART, ledger=caps)
-        if rec["arm"] == "invoke" and _in_window(rec["ts"], now)
+        if rec["arm"] == "invoke" and _in_window(rec["ts"], now, since=since)
     ]
     # A brief acts on an answer: one for an issue with no answered check is named, never counted. The
     # unit stays the PR, so two issues one PR answers are one act; an issue checked on several PRs
@@ -1950,7 +1960,7 @@ def _deliberate_break_population(now: int, ledger: dict | None = None) -> dict[s
         if (
             str(r.get("pr")) in answered
             and r.get("verdict") in _BREAK_ANSWERS
-            and _in_window(int(float(r["ts"])), now)
+            and _in_window(int(float(r["ts"])), now, since=since)
         ):
             answers.setdefault(str(r.get("issue")), []).append((float(r["ts"]), str(r.get("pr"))))
     unanswered = sum(rec["target"] not in answers for rec in briefed)
@@ -2065,6 +2075,9 @@ def _repo_playbook_population(con: sqlite3.Connection, since: int, now: int) -> 
 AGY_CAPABILITY = "agy-runtime-isolation"
 _AGY_WRITE_TOOLS = ("write_file", "edit_file")
 _AGY_START_WINDOW_S = (-60, 120)
+# Test-isolation override for the default isolated gemini dir (used when ORCH_GEMINI_DIR is unset
+# so tests do not have to export ORCH_GEMINI_DIR into subprocess dispatch checks).
+_AGY_ISOLATED_ROOT: Path | None = None
 
 
 class _AgyConversation(NamedTuple):
@@ -2175,7 +2188,9 @@ def agy_confinement(dispatches: list[tuple[str, int]], since: int) -> dict[str, 
     import adapters
 
     isolated = Path(
-        os.environ.get("ORCH_GEMINI_DIR") or adapters.AGENT_RUNTIME / "gemini" / ".gemini"
+        os.environ.get("ORCH_GEMINI_DIR")
+        or _AGY_ISOLATED_ROOT
+        or adapters.AGENT_RUNTIME / "gemini" / ".gemini"
     )
     app = adapters.AGY_HOME.name
     read: set[int] = set()
@@ -2206,8 +2221,8 @@ def agy_confinement(dispatches: list[tuple[str, int]], since: int) -> dict[str, 
             if wrote:
                 outside[i] = wrote[0]
         shared: set[int] = set()
-        if (adapters.AGY_HOME / "conversation_summaries.db").exists():
-            left = [i for i in range(len(dispatches)) if i not in matched]
+        left = [i for i in range(len(dispatches)) if i not in matched]
+        if left and (adapters.AGY_HOME / "conversation_summaries.db").exists():
             leaked = _agy_match(
                 [dispatches[i] for i in left], _agy_conversations(adapters.AGY_HOME, since)
             )
@@ -2232,6 +2247,18 @@ def _agy_population(con: sqlite3.Connection, since: int, now: int) -> dict[str, 
         "ORDER BY r.ts",
         (since, now),
     ).fetchall()
+    if not rows:
+        empty_chain: dict[str, Any] = {**_chain_fields(0), "invocation_count": 0}
+        empty_chain["success_scope"] = "no gemini local or offload dispatches in window"
+        return {
+            "demand": 0,
+            "demand_scope": "gemini dispatches that run a local command (offload and local)",
+            "invocation_count": 0,
+            "invocation_scope": "gemini runs the dispatcher isolated (dispatch tag)",
+            "usable": 0,
+            "usable_scope": "no isolated runs to check",
+            "situation_chain": empty_chain,
+        }
     found = agy_confinement([(str(target or ""), int(ts)) for target, ts, _ in rows], since)
     tagged = {i for i, row in enumerate(rows) if row[2]}
     chain: dict[str, Any] = {**_chain_fields(None)}
@@ -2275,6 +2302,20 @@ def _agy_population(con: sqlite3.Connection, since: int, now: int) -> dict[str, 
         f"{len(tagged - checked - unread)} left none"
     )
     return out
+
+
+def _agy_population_from_db(db: Path, since: int, now: int) -> dict[str, Any]:
+    """Read agy-runtime-isolation's Brain dispatches and Antigravity stores, read-only.
+
+    Kept out of `BRAIN_READERS` because `agy_confinement` scans external Antigravity conversation
+    stores on disk rather than Brain SQLite alone; called by `collect_inputs` and by `chain_row`
+    only when this row or the monitor's own row is requested.
+    """
+    try:
+        with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as con:
+            return _agy_population(con, since, now)
+    except (sqlite3.Error, OSError, ValueError):
+        return _unread_brain_population(AGY_CAPABILITY)
 
 
 # testgen-lane (owner decision 2026-12-23): graded on the test-generation gate's saved result, not on
@@ -2601,7 +2642,6 @@ def runtime_ac_hollow_chain(
 BRAIN_READERS: dict[str, Callable[[sqlite3.Connection, int, int], dict[str, Any]]] = {
     RUNTIME_AC_CAPABILITY: _runtime_ac_population,
     REPO_PLAYBOOK_CAPABILITY: _repo_playbook_population,
-    AGY_CAPABILITY: _agy_population,
     TESTGEN_CAPABILITY: _testgen_population,
     RESEARCH_USAGE_GUARD_CAPABILITY: _research_usage_guard_population,
 }
@@ -4762,6 +4802,19 @@ def acted_on_index(db: Path, now: int, capability_ids) -> tuple[dict[str, int | 
         elif cid == RESEARCH_USAGE_GUARD_CAPABILITY:
             chain = ((inputs.get("populations") or {}).get(cid) or {}).get("situation_chain")
             index[cid] = None if not isinstance(chain, Mapping) else chain.get("acted_on")
+        elif cid == AGY_CAPABILITY:
+            chain = _agy_population_from_db(db, now - WINDOW_DAYS * 86400, now).get(
+                "situation_chain"
+            )
+            index[cid] = None if not isinstance(chain, Mapping) else chain.get("acted_on")
+        elif cid == DELIBERATE_BREAK_CAPABILITY:
+            try:
+                pops = _deliberate_break_population(now)
+            except (OSError, ValueError, KeyError, TypeError):
+                index[cid] = None
+            else:
+                chain = pops.get("situation_chain")
+                index[cid] = None if not isinstance(chain, Mapping) else chain.get("acted_on")
         elif cid in CONSUMER_ACT_SCOPES:
             cap = production_ledger(capabilities.load_declared(capabilities.REG)).get(cid) or {}
             index[cid] = consumer_act_counts(cid, inputs, cap, now)["acted_on"]
@@ -4827,6 +4880,19 @@ def acted_on_window_index(
         if cid == RESEARCH_USAGE_GUARD_CAPABILITY:
             chain = _research_usage_guard_counts(db, start, end).get("situation_chain")
             index[cid] = None if not isinstance(chain, Mapping) else chain.get("acted_on")
+            continue
+        if cid == AGY_CAPABILITY:
+            chain = _agy_population_from_db(db, start, end).get("situation_chain")
+            index[cid] = None if not isinstance(chain, Mapping) else chain.get("acted_on")
+            continue
+        if cid == DELIBERATE_BREAK_CAPABILITY:
+            try:
+                pops = _deliberate_break_population(end, since=start)
+            except (OSError, ValueError, KeyError, TypeError):
+                index[cid] = None
+            else:
+                chain = pops.get("situation_chain")
+                index[cid] = None if not isinstance(chain, Mapping) else chain.get("acted_on")
             continue
         own = own_edges_of(edges, cid)
         bounded = [e for e in (own or []) if start <= int(e.get("created_ts") or 0) <= end]
@@ -5176,6 +5242,9 @@ def collect_inputs(
         breaks = {"demand": None, "usable": None, "situation_chain": _chain_fields(None)}
         inputs["errors"].append(f"deliberate-break population unread: {type(exc).__name__}")
     inputs["populations"][DELIBERATE_BREAK_CAPABILITY] = breaks
+    inputs["populations"][AGY_CAPABILITY] = _agy_population_from_db(
+        db, now - WINDOW_DAYS * 86400, now
+    )
     hooks = _closer_hook_populations(now)
     if hooks is None:
         inputs["errors"].append("closer stall hook population unread (closer-core round journal)")

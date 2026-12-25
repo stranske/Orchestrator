@@ -6,13 +6,15 @@ whether a new model is worth its place, by running a lab task on each candidate.
 trial in 120 days, while the lanes ran every new main model on hundreds of rated issues a month. The
 comparison is therefore read from that work.
 
-WHAT IT READS. The Brain's implement runs whose model is recorded (the hosted keepalive runs carry
-none), rated PASS or FAIL, without the failure classes no learner scores
+WHAT IT READS. The Brain's live (non-experiment, non-offload) implement runs whose model is recorded
+(the hosted keepalive runs carry none, and adapter placeholders such as `:default` name none), rated
+PASS or FAIL, without the failure classes no learner scores
 (`feedback.LEARNING_EXCLUDED_FAILURE_CLASSES`), and at least SETTLE_S old, because successes are
 recorded sooner than failures.
 
-- A CHANGE is the first run from which SUSTAIN_SHARE of an agent's next SUSTAIN_RUNS runs use a model
-  other than its current main one. It is read from the runs, so no table edit has to be reported.
+- A CHANGE is the first rated run from which SUSTAIN_SHARE of an agent's next SUSTAIN_RUNS rated
+  runs use a model other than its current main one. It is read from the runs, so no table edit has
+  to be reported.
 - BEFORE is the replaced model's last BEFORE_MAX rated runs; one replaced before it had BEFORE_MIN is
   topped up to that from the main models before it. AFTER is the new model's first AFTER_RUNS.
 - THE SAME WEEKS are allowed for: other agents that ran one unchanged model through both periods give
@@ -70,15 +72,27 @@ MIN_CONTROL = 30  # rated runs a period needs before another agent says anything
 NEXT_CHANGES = 3
 TEST_FROM = 1798243200  # 2026-12-26T00:00Z
 STOP = "2027-06-30"
-# An adapter's own tag (`codex:full:default`) names no model.
-_TAG = re.compile(r"^[a-z]+:(?!.*:)")
+# An adapter's own tag (`codex:full:default`, `vibe:default`, `agy:default`) names no model.
+_TAG = re.compile(r"^[a-z]+:(?!.*:)", re.IGNORECASE)
+
+
+def _is_placeholder(value: str) -> bool:
+    cleaned = value.strip()
+    if not cleaned or cleaned.startswith(("<", "[")):
+        return True
+    return cleaned.strip("<>[](){}").strip().lower() in feedback.MODEL_PLACEHOLDERS
 
 
 def model_name(raw: Any) -> str | None:
     text = str(raw or "").strip()
-    if not text or text.count(":") >= 2:
+    if not text or text.count(":") >= 2 or text.startswith(":"):
         return None
-    return _TAG.sub("", text) or None
+    if ":" in text and _is_placeholder(text.split(":", 1)[1]):
+        return None
+    name = _TAG.sub("", text).strip()
+    if _is_placeholder(name):
+        return None
+    return name
 
 
 def state_path() -> Path:
@@ -109,12 +123,15 @@ def _save(data: Mapping, path: Path | None = None) -> None:
 
 
 def read_runs(db: Path | None = None, *, now: int) -> list[dict]:
-    """Implement runs with a recorded model, oldest first. `ok` is None while a run is unrated."""
+    """Live implement runs with a recorded model, oldest first. `ok` is None while a run is unrated."""
     path = Path(db or feedback.DB_PATH)
     with contextlib.closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=30)) as con:
         rows = con.execute(
             "SELECT r.agent, r.model, r.ts, o.adjudicated_verdict, o.failure_class FROM runs r "
             "LEFT JOIN outcomes o ON o.run_id = r.run_id WHERE r.task_type = 'implement' "
+            "AND TRIM(COALESCE(r.experiment_id, '')) = '' "
+            "AND LOWER(TRIM(COALESCE(r.mode, ''))) != 'offload' "
+            "AND LOWER(TRIM(COALESCE(r.run_id, ''))) NOT LIKE 'offload:%' "
             "AND r.model IS NOT NULL AND r.ts BETWEEN ? AND ? ORDER BY r.ts, r.run_id",
             (now - LOOKBACK_S, now),
         ).fetchall()
@@ -132,11 +149,12 @@ def read_runs(db: Path | None = None, *, now: int) -> list[dict]:
 
 
 def main_models(runs: Sequence[Mapping]) -> list[dict]:
-    """One agent's main models in order: [{"model", "since"}]."""
+    """One agent's main models in order: [{"model", "since"}], read from rated runs only."""
+    rated = [r for r in runs if r.get("ok", True) is not None]
     held: list[dict] = []
-    for i, run in enumerate(runs):
+    for i, run in enumerate(rated):
         current = held[-1]["model"] if held else None
-        window = runs[i : i + SUSTAIN_RUNS]
+        window = rated[i : i + SUSTAIN_RUNS]
         if run["model"] == current or len(window) < SUSTAIN_RUNS:
             continue
         if sum(r["model"] == run["model"] for r in window) >= SUSTAIN_SHARE * SUSTAIN_RUNS:
