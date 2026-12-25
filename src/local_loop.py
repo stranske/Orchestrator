@@ -36,6 +36,7 @@ import argparse
 import fcntl
 import inspect
 import json
+import math
 import os
 import re
 import subprocess
@@ -442,7 +443,7 @@ def load_state(target: str) -> dict | None:
 def _waiting_since(state: dict | None) -> float | None:
     if isinstance(state, dict) and state.get("status") == "active":
         since = state.get("waiting_since")
-        if isinstance(since, (int, float)) and not isinstance(since, bool):
+        if isinstance(since, (int, float)) and not isinstance(since, bool) and math.isfinite(since):
             return float(since)
     return None
 
@@ -877,6 +878,7 @@ class Tick:
                 self.gh.remove_label(repo, pr["number"], lab)
                 labels.discard(lab)
         if self.running([t for t in (target, st.get("issue")) if t]):
+            st["waiting_since"] = None
             return {"action": "agent-running"}
         if self.apply:
             for pending in st["rounds"]:
@@ -897,12 +899,14 @@ class Tick:
                         labels,
                         f"no check reported on head {str(ci['head'])[:8]} for {NO_CI_WAIT // 60} min",
                     )
+                st["waiting_since"] = None
                 return {
                     "action": "wait-ci",
                     "reason": f"CI {ci['state'] or 'not started'} on {str(ci['head'])[:8]}",
                 }
             self.close_round(st, last, pr, issue, repo, ci)
             if not last.get("closed"):
+                st["waiting_since"] = None
                 return {
                     "action": "wait-dispatch-evidence",
                     "reason": (
@@ -913,6 +917,7 @@ class Tick:
         if (
             ci["state"] in PENDING
         ):  # a push from outside the loop (autofix, a person): wait for its CI
+            st["waiting_since"] = None
             return {
                 "action": "wait-ci",
                 "reason": f"CI {ci['state'] or 'not started'} on {str(ci['head'])[:8]}",
@@ -1131,7 +1136,9 @@ class Tick:
             cause = f"agent rotated after {STALL_ROUNDS} unproductive rounds. " + cause
         cap = self.cap()
         if not cap["ok"]:
-            since = st.get("waiting_since") or self.now()
+            since = _waiting_since(st)
+            if since is None:
+                since = self.now()
             st["waiting_since"] = since
             if self.now() - since >= CAPACITY_WAIT:
                 return self.handoff(
@@ -1204,6 +1211,7 @@ class Tick:
             if issue_ref and "#" in str(issue_ref):
                 self.gh.comment(repo, int(str(issue_ref).rsplit("#", 1)[1]), msg)
         st["status"] = "done"  # only after the writes: a failed write is retried next tick
+        st["waiting_since"] = None
         return {"action": "done", "reason": f"{rounds} rounds"}
 
     def handoff(self, st: dict, pr: dict, repo: str, labels: set[str], reason: str) -> dict:
@@ -1224,8 +1232,29 @@ class Tick:
                 f"after {len(st['rounds'])} round(s): {reason}.",
             )
             self.record_handoff(st["target"], agent or st["agent"], reason)
-        st.update(status="handed-off", handoff_reason=reason)
+        st.update(status="handed-off", handoff_reason=reason, waiting_since=None)
         return {"action": "handed-off", "reason": reason}
+
+    def _clear_stale_waits(self, open_targets: set[str]) -> None:
+        if not self.apply:
+            return
+        for path in STATE_DIR.glob("*.json"):
+            try:
+                state = json.loads(path.read_text())
+            except (OSError, ValueError):
+                continue
+            if _waiting_since(state) is None:
+                continue
+            target = state.get("target")
+            if (
+                not isinstance(target, str)
+                or not target
+                or not included_target(target)
+                or target in open_targets
+            ):
+                continue
+            state["waiting_since"] = None
+            self.save(state)
 
     # ---- the whole tick
     def run(self) -> str:
@@ -1236,9 +1265,11 @@ class Tick:
             since = _waiting_since(load_state(target))
             return float("inf") if since is None else since
 
-        open_prs = (pr for pr in prs if pr.get("state") == "OPEN")
+        open_prs = [pr for pr in prs if pr.get("state") == "OPEN"]
         for pr in sorted(open_prs, key=slot_order):  # drafts also get CI feedback
             self.step(pr)
+        open_targets = {f"{pr['repository']['nameWithOwner']}#{pr['number']}" for pr in open_prs}
+        self._clear_stale_waits(open_targets)
         cap = self._cap or {}
         waiting = self.counts.get("wait-capacity", 0)
         return (

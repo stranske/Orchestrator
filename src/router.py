@@ -1582,13 +1582,19 @@ def local_capacity(
             now = time.time()
             for target, meta in active.items():
                 started = meta.get("started_ts")
-                if isinstance(started, (int, float)) and not isinstance(started, bool):
+                if (
+                    isinstance(started, (int, float))
+                    and not isinstance(started, bool)
+                    and math.isfinite(started)
+                ):
                     age: float = now - started
                 else:
                     raw_age = meta.get("age_s", 0)
                     age = (
                         raw_age
-                        if isinstance(raw_age, (int, float)) and not isinstance(raw_age, bool)
+                        if isinstance(raw_age, (int, float))
+                        and not isinstance(raw_age, bool)
+                        and math.isfinite(raw_age)
                         else 0
                     )
                 if age >= LOCAL_RUN_LIMIT_S:

@@ -2834,7 +2834,7 @@ def _local_work_pushed(workspace: Path, started_ts: int, deadline: float) -> boo
     """Require this run's exact clean HEAD to have been pushed before the idle window."""
 
     def budget() -> float:
-        return min(5, max(0.001, deadline - time.monotonic()))
+        return min(30, max(0.001, deadline - time.monotonic()))
 
     try:
         head = worktree_git.run(workspace, ["rev-parse", "HEAD"], timeout=budget())
@@ -2895,12 +2895,16 @@ def _supervise_local(target: str, run_id: str, started_ts: int, command: str) ->
         signal.signal(signum, forward_signal)
     try:
         while not stopped_by:
-            claim = claims.holder(target) or {}
+            try:
+                claim = claims.holder(target) or {}
+            except OSError:
+                claim = {}
             claimed_start = claim.get("started_ts")
             if (
                 claim.get("run_id") == run_id
                 and isinstance(claimed_start, (int, float))
                 and not isinstance(claimed_start, bool)
+                and math.isfinite(claimed_start)
             ):
                 age = time.time() - claimed_start
                 deadline = min(deadline, time.monotonic() + LOCAL_RUN_LIMIT_S - age)

@@ -307,3 +307,50 @@ def test_wake_ignores_inactive_excluded_and_targetless_state(detached):
     assert detached.start("finish").wait(timeout=5) == 0
     assert claims.holder(TARGET) is None
     assert not detached.requests.exists()
+
+
+def test_wait_is_cleared_when_pr_leaves_queue_or_closes(detached):
+    pr = {
+        "number": 2,
+        "repository": {"nameWithOwner": "o/r"},
+        "state": "OPEN",
+        "headRefOid": "head",
+        "labels": {"nodes": []},
+        "commits": {
+            "nodes": [{"commit": {"oid": "head", "statusCheckRollup": {"state": "PENDING"}}}]
+        },
+    }
+    tick = local_loop.Tick(
+        SimpleNamespace(looped_prs=lambda: [pr]),
+        apply=True,
+        now=lambda: 1000,
+        capacity=lambda: {"ok": False, "reason": "full", "drainable": 1},
+        running=lambda _targets: False,
+    )
+    open_state = tick.new_state(pr, "o/r#2", None, "o/r")
+    open_state["rounds"][0]["closed"] = True
+    tick.save(dict(open_state, waiting_since=500))
+    closed_state = tick.new_state(pr, "o/r#9", None, "o/r")
+    tick.save(dict(closed_state, waiting_since=400))
+
+    tick.run()
+
+    assert local_loop.load_state("o/r#2")["waiting_since"] is None
+    assert local_loop.load_state("o/r#9")["waiting_since"] is None
+    assert detached.start("finish").wait(timeout=5) == 0
+    assert not detached.requests.exists()
+
+
+def test_non_finite_claim_age_does_not_crash_local_capacity(slot_state, monkeypatch):
+    monkeypatch.setenv("ORCH_LOCAL_AGENT_CAP", "2")
+    monkeypatch.setattr(
+        router.claims,
+        "active_claims",
+        lambda include_meta=False: {
+            "o/r#1": {"started_ts": float("nan"), "age_s": float("inf")},
+        },
+    )
+
+    result = router.local_capacity(load1=0)
+
+    assert (result["running"], result["drainable"], result["ok"]) == (1, 1, True)
