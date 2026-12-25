@@ -99,23 +99,23 @@ def test_stall_report_falls_back_when_the_local_log_path_is_missing(tmp_path):
     report, history = lh.stall_report(with_keepalive)
     assert report["source"] == "keepalive-state" and report["state"] != "missing"
     assert len(history) == 2
-    policy = lh.stall_policy_block(with_keepalive)
+    policy = lh.stall_recovery_note(with_keepalive)
     assert policy and "classification errors" not in policy
     assert (
         "Decision: decompose" in policy
     )  # attempt history + keepalive escalation, not inspect (low)
-    plan = lh.stall_plan_block(with_keepalive)
+    plan = lh.stall_recovery_note(with_keepalive)
     assert plan and "prior log lines below" not in plan
 
     closer_only = _ctx(log=str(missing), attempt=2, agents=["vibe", "codex"])
     report2, _ = lh.stall_report(closer_only)
     assert report2["source"] == "closer" and report2["state"] == "stalled"
-    assert "Decision: decompose" in lh.stall_policy_block(closer_only)
+    assert "Decision: decompose" in lh.stall_recovery_note(closer_only)
 
 
 def test_inspect_plan_omits_prior_log_phrase_when_the_log_path_is_absent(tmp_path):
     """#1617: attempt=1 with a stale log pointer must not promise log lines that were cleared."""
-    plan = lh.stall_plan_block(_ctx(log=str(tmp_path / "gone.log"), attempt=1, agents=["vibe"]))
+    plan = lh.stall_recovery_note(_ctx(log=str(tmp_path / "gone.log"), attempt=1, agents=["vibe"]))
     assert plan and "failing checks" in plan
     assert "prior log lines below" not in plan
     assert "classification errors" not in plan
@@ -149,7 +149,7 @@ def test_stall_report_falls_back_when_classify_lane_returns_missing(tmp_path, mo
     report, history = lh.stall_report(with_keepalive)
     assert report["source"] == "keepalive-state" and report["state"] != "missing"
     assert len(history) == 2
-    policy = lh.stall_policy_block(with_keepalive)
+    policy = lh.stall_recovery_note(with_keepalive)
     assert policy and "classification errors" not in policy
     assert "Decision: decompose" in policy
     assert lh.stall_watch_block(with_keepalive) is None
@@ -158,25 +158,28 @@ def test_stall_report_falls_back_when_classify_lane_returns_missing(tmp_path, mo
 def test_redirect_policy_decides_from_the_closers_history(tmp_path):
     log = tmp_path / "attempt.log"
     log.write_text("429 Too Many Requests\n")
-    text = lh.stall_policy_block(_ctx(log=str(log), attempt=1, agents=["vibe"]))
+    text = lh.stall_recovery_note(_ctx(log=str(log), attempt=1, agents=["vibe"]))
     assert "Decision: redirect" in text and "rate_limit" in text, text
     quiet = tmp_path / "quiet.log"
     quiet.write_text("thinking\n")
-    twice = lh.stall_policy_block(_ctx(log=str(quiet), attempt=2, agents=["vibe", "codex"]))
+    twice = lh.stall_recovery_note(_ctx(log=str(quiet), attempt=2, agents=["vibe", "codex"]))
     assert "Decision: decompose" in twice and "stalled 2 times" in twice, twice
-    assert "Decision: inspect" in lh.stall_policy_block(_ctx())  # the closer's decision alone
+    assert "Decision: inspect" in lh.stall_recovery_note(_ctx())  # the closer's decision alone
 
 
-def test_redirect_plan_builds_an_applyable_takeover_for_the_closers_agent(tmp_path):
+def test_the_recovery_note_is_one_text_for_both_capabilities(tmp_path):
     log = tmp_path / "attempt.log"
     log.write_text("429 Too Many Requests\n")
-    text = lh.stall_plan_block(_ctx(log=str(log), attempt=1, agents=["vibe"]))
-    assert (
-        text.startswith("## Takeover plan (redirect-plan)") and "Redirect action: redirect" in text
-    )
+    text = lh.stall_recovery_note(_ctx(log=str(log), attempt=1, agents=["vibe"]))
+    assert text.startswith("## Recovery note for this stalled PR") and "Decision: redirect" in text
+    prepare = lh.hook_preparers("closer:stall")
+    assert prepare["redirect-policy"] is prepare["redirect-plan"] is lh.stall_recovery_note
     assert "429" not in text  # the log lines are stall-watcher's block, not repeated here
-    inspect = lh.stall_plan_block(_ctx())  # inspect: a brief too, since the dispatch applies it
-    assert "naming what blocked it" in inspect, inspect
+    inspect = lh.stall_recovery_note(_ctx())  # inspect: a brief too, since the dispatch applies it
+    assert "naming what blocked the previous attempt" in inspect, inspect
+    # After two stalls the pair used to disagree: finish the tasks in turn, or split and hand back.
+    twice = lh.stall_recovery_note(_ctx(attempt=2, agents=["vibe", "codex"]))
+    assert "smallest remaining task" in twice and "2-3" not in twice, twice
 
 
 def test_keepalive_supervisor_reads_the_prs_keepalive_state_after_the_closers_takeover():
@@ -188,7 +191,7 @@ def test_keepalive_supervisor_reads_the_prs_keepalive_state_after_the_closers_ta
     assert "Supervisor's reading (churn)" in text and "recovery verdict" not in text, text
     # The keepalive report is what redirect-policy reads on a first continuation, too: keepalive's
     # own record (3 idle rounds, no failure past its threshold), not the closer's takeover.
-    assert "Decision: inspect" in lh.stall_policy_block(ctx)
+    assert "Decision: inspect" in lh.stall_recovery_note(ctx)
     assert lh.keepalive_supervisor_block(_ctx(pr_labels=["agents:keepalive"])) is None
     no_label = _ctx(keepalive_comment=KEEPALIVE, pr_labels=["agent:auto"])
     assert lh.keepalive_supervisor_block(no_label) is None  # not keepalive's PR: ineligible
@@ -219,10 +222,10 @@ def test_at_decision_puts_the_invoke_arms_blocks_into_the_append(tmp_path):
         state={},
     )
     assert sorted(got["invoke"] + got["hold"]) == STALL_FOUR, got
-    for cid in got["invoke"]:
-        assert f"({cid})" in got["append"], cid
-    for cid in got["hold"]:
-        assert f"({cid})" not in got["append"], cid
+    for cid in STALL_FOUR:
+        recovery = cid.startswith("redirect-")
+        mark = "## Recovery note" if recovery else f"({cid})"
+        assert got["append"].count(mark) == (1 if cid in got["invoke"] else 0), (cid, got)
 
 
 # ---- the breaks fixed so the four can produce a usable result (CLAUDE.md §6, 2026-10-04) ----
@@ -356,7 +359,7 @@ def _comment(**over) -> str:
 def test_the_keepalive_branch_decides_from_keepalives_record_not_the_takeover():
     def decision(labels=("agents:keepalive",), attempt=0, **over):
         ctx = _ctx(keepalive_comment=_comment(**over), pr_labels=list(labels), attempt=attempt)
-        text = lh.stall_policy_block(ctx)
+        text = lh.stall_recovery_note(ctx)
         return text.split("Decision: ", 1)[1].split(" ", 1)[0], text
 
     live, text = decision()  # keepalive's last round was live; the closer judged it stalled
@@ -369,7 +372,9 @@ def test_the_keepalive_branch_decides_from_keepalives_record_not_the_takeover():
     assert decision(attempt=2)[0] == "decompose"  # the closer's own history still counts
     churn, _ = decision(rounds_without_task_completion=3)
     assert churn == "inspect"
-    plan = lh.stall_plan_block(_ctx(keepalive_comment=_comment(), pr_labels=["agents:keepalive"]))
-    assert "Redirect action: inspect" in plan, plan
+    plan = lh.stall_recovery_note(
+        _ctx(keepalive_comment=_comment(), pr_labels=["agents:keepalive"])
+    )
+    assert "Decision: inspect" in plan, plan
     report, _ = lh.stall_report(_ctx(keepalive_comment=_comment(), pr_labels=["agents:keepalive"]))
     assert report["source"] == "keepalive-state" and report["keepalive_reading"] == "no_cause"
