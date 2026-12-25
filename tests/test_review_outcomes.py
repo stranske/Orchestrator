@@ -179,6 +179,15 @@ def test_no_lane_file_is_read_inside_a_write_transaction(brain, monkeypatch):
     assert lane_reads_under_lock == []
 
 
+def test_issue_2085_ingest_and_label_fixture_counts_unchanged(brain):
+    """Acceptance lock-in: prefetching lane files must not change ingest/label counters."""
+    judge_run("offload:gemini:1")
+    ledger(brain, "offload:gemini:1", "close")
+    merge("durable")
+    assert ro.ingest() == Counter({"recorded": 1})
+    assert ro.label()["graded"] == 1
+
+
 def test_close_on_a_durable_merge_is_a_pass(brain):
     judge_run("offload:gemini:1")
     ledger(brain, "offload:gemini:1", "close")
