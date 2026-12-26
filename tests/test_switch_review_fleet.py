@@ -95,6 +95,15 @@ class FleetDeliveryTests(unittest.TestCase):
         for key in ("merge_to_close", "oldest_canary", "released_flow", "opener_cap"):
             self.assertTrue(rows[key]["evidence_class"])
 
+    def test_small_order_inversion_still_measures_closure_time(self):
+        first, second = self.data["prs"][:2]
+        second["updated_at"] = "2026-11-04T11:59:00Z"
+        self.data["prs"][:2] = [second, first]
+
+        row = self.measure()["rows"]["merge_to_close"]
+        self.assertIsNotNone(row["value"], row["reason"])
+        self.assertIn("median 15 min (2 PR/issue pairs; 0 still open", row["value"])
+
     def test_the_prefetch_changes_no_row_and_reads_each_call_once(self):
         """The production reader warms the shared snapshot per repo in parallel (2026-12-11);
         the readers then answer from it, so the rows match and no read is made twice."""
@@ -565,51 +574,30 @@ class FleetDeliveryTests(unittest.TestCase):
         self.assertEqual(len(rows), 101)
         self.assertIn("page=2", calls[1][1])
 
-        old = copy.deepcopy(self.data["prs"][0])
-        old["number"] = 99
-        old["updated_at"] = "2026-11-01T00:00:00Z"
         recent = self.data["prs"][0]
-        for pages in (
-            [[old, recent]],
-            [[recent, old, recent]],
-            [
-                [{**pr, "updated_at": "2026-11-04T11:00:00Z"} for pr in first],
-                [recent],
-            ],
-        ):
-            with self.subTest(pages=len(pages), first=pages[0][0]["updated_at"]):
-                responses = iter(pages)
-                with self.assertRaisesRegex(review._FleetReadError, "descending updated PR order"):
-                    review._fleet_recent_prs(
-                        lambda args: (True, json.dumps(next(responses)), ""),
-                        "stranske/Orchestrator",
-                        self.now,
-                    )
-
-        # An old row cannot hide a newer row and turn the report into a numeric undercount.
-        self.data["prs"] = [old, recent]
-        rows = self.measure()["rows"]
-        for key in ("merge_to_close", "released_flow"):
-            self.assertIsNone(rows[key]["value"])
-            self.assertIn("descending updated PR order", rows[key]["reason"])
-        self.assertEqual(len(rows), 5)
-        self.assertIsNotNone(rows["oldest_canary"]["value"])
-        self.assertIsNotNone(rows["opener_cap"]["value"])
-
-        # Equal timestamps and the exact 48-hour boundary remain valid. Stop without
-        # another API read once a fully validated page reaches older PRs.
-        boundary = {**recent, "updated_at": "2026-11-03T00:00:00Z"}
-        batch = first[:98] + [{**boundary, "number": 200}, {**old, "number": 201}]
-        calls = []
+        boundary = {**recent, "number": 200, "updated_at": "2026-11-03T00:00:00Z"}
+        old = {**recent, "number": 201, "updated_at": "2026-11-02T23:39:59Z"}
+        mixed = first[:98] + [old, boundary]
+        wholly_old = [{**old, "number": n} for n in range(300, 400)]
+        at_cutoff = [{**old, "number": n} for n in range(400, 500)]
+        at_cutoff[-1]["updated_at"] = "2026-11-02T23:40:00Z"
 
         def gh_at_boundary(args):
             calls.append(args)
-            self.assertEqual(len(calls), 1)
-            return True, json.dumps(batch), ""
+            return True, json.dumps(next(responses)), ""
 
-        rows = review._fleet_recent_prs(gh_at_boundary, "stranske/Orchestrator", self.now)
-        self.assertEqual(len(rows), 99)
-        self.assertEqual(rows[-1], {**boundary, "number": 200})
+        # A full mixed page and a page exactly at the cutoff both require another
+        # read. A full page entirely before the cutoff ends the scan.
+        for pages in ([mixed, wholly_old], [mixed, at_cutoff, wholly_old]):
+            with self.subTest(pages=len(pages)):
+                responses = iter(pages)
+                calls.clear()
+                rows = review._fleet_recent_prs(gh_at_boundary, "stranske/Orchestrator", self.now)
+                self.assertEqual(rows, first[:98] + [boundary])
+                self.assertEqual(
+                    [call[1].rsplit("&page=", 1)[1] for call in calls],
+                    [str(page) for page in range(1, len(pages) + 1)],
+                )
 
         # Updated-order pagination can overlap when a PR moves during the read.
         # Neither a duplicate on one page nor at a page boundary proves a full population.
@@ -847,6 +835,11 @@ def _fleet_delivery(method: str) -> None:
 def test_gate_cancellation_share_prints_a_number() -> None:
     """Issue #1996 named node (bare ::test_* must collect outside unittest classes)."""
     _fleet_delivery("test_gate_cancellation_share_prints_a_number")
+
+
+def test_small_order_inversion_still_measures_closure_time() -> None:
+    """Expose the regression as a named acceptance node outside the class."""
+    _fleet_delivery("test_small_order_inversion_still_measures_closure_time")
 
 
 if __name__ == "__main__":
