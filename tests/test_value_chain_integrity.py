@@ -7,6 +7,9 @@ print zeros, and only an unread input may print None.
 
 import inspect
 import json
+import sqlite3
+from collections.abc import Mapping
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -265,36 +268,68 @@ def test_every_situation_chain_capability_is_counted_from_its_own_record():
     # cross-repo-coordination: PR-body fetch gates acted_on; must stay on the lane-arm path (#2099).
     assert monitor.PLAN_SECTION_CAPABILITY == "cross-repo-coordination"
     assert monitor.PLAN_SECTION_CAPABILITY in monitor.LANE_ARM_CAPABILITIES
-    # Derive capability set from the BRAIN_READERS populations that return situation_chain
-    # (Orchestrator#2126): each such capability must be in ACTED_ON_SITUATION_CHAIN_CAPABILITIES
-    # and must be routed before the fallback in both index functions.
-    # Use the constant names as they appear in the source code.
-    brain_reader_constants = {
-        "RUNTIME_AC_CAPABILITY",
-        "TESTGEN_CAPABILITY",
+    own_record_markers = (
+        "ROUTE_WEIGHTS_EXPORT_CAPABILITY",
+        "COMPARATIVE_TILT_CAPABILITY",
+        "REVIEW_OUTCOMES_CAPABILITY",
+        "COVERAGE_AUTOPILOT_CAPABILITY",
+        "CORPUS_REVIEW_CAPABILITY",
         "RESEARCH_USAGE_GUARD_CAPABILITY",
-    }
-    for const in brain_reader_constants:
-        assert const in before_rolling_fallback, f"{const} not routed in acted_on_index"
-        assert const in before_window_fallback, f"{const} not routed in acted_on_window_index"
-    # Also verify the corresponding capability IDs are in ACTED_ON_SITUATION_CHAIN_CAPABILITIES.
-    brain_readers_with_situation_chain = {
-        monitor.RUNTIME_AC_CAPABILITY,
-        monitor.TESTGEN_CAPABILITY,
-        monitor.RESEARCH_USAGE_GUARD_CAPABILITY,
-    }
-    for cid in brain_readers_with_situation_chain:
-        assert (
-            cid in monitor.ACTED_ON_SITUATION_CHAIN_CAPABILITIES
-        ), f"{cid} has situation_chain but is not in ACTED_ON_SITUATION_CHAIN_CAPABILITIES"
-    assert "STALL_HOOK_CAPABILITIES" in before_rolling_fallback
-    assert "STALL_HOOK_CAPABILITIES" in before_window_fallback
-    assert "LANE_ARM_CAPABILITIES" in before_rolling_fallback
-    assert "LANE_ARM_CAPABILITIES" in before_window_fallback
+        "AGY_CAPABILITY",
+        "DELIBERATE_BREAK_CAPABILITY",
+        "ROW_ACTS",
+        "CONSUMER_ACT_SCOPES",
+    )
+    for marker in own_record_markers:
+        assert marker in before_rolling_fallback, marker
     for body_fn in (monitor.acted_on_index, monitor.acted_on_window_index):
         body = inspect.getsource(body_fn)
         assert "_closer_hook_populations" in body
         assert "_lane_arm_populations" in body
+
+
+def _brain_readers_with_situation_chain(db: Path) -> set[str]:
+    """BRAIN_READERS whose population, read from a real Brain schema, carries a situation_chain."""
+    with closing(sqlite3.connect(db)) as con:
+        populations = monitor._brain_populations(con, NOW - monitor.WINDOW_DAYS * DAY, NOW)
+    return {
+        cid
+        for cid in monitor.BRAIN_READERS
+        if isinstance(populations.get(cid, {}).get("situation_chain"), Mapping)
+    }
+
+
+def test_every_brain_reader_with_a_situation_chain_ignores_miscounted_edges(tmp_path, monkeypatch):
+    """Orchestrator#2126: the set comes from the populations, never from a marker list."""
+    import feedback
+
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    db = tmp_path / "brain.db"
+    monkeypatch.setattr(feedback, "DB_PATH", db)
+    feedback._conn().close()
+    chained = _brain_readers_with_situation_chain(db)
+    assert monitor.TESTGEN_CAPABILITY in chained, chained
+    assert chained <= monitor.ACTED_ON_SITUATION_CHAIN_CAPABILITIES
+
+    # Edges deliberately miscounted: nine accepted edges per capability, never its own record.
+    miscounted = [
+        {"capability_id": cid, "accepted": 1, "created_ts": IN} for cid in chained for _ in range(9)
+    ]
+    populations = {cid: {"demand": 3, "situation_chain": {"acted_on": 2}} for cid in chained}
+    monkeypatch.setattr(
+        monitor,
+        "_brain",
+        lambda *_args: {"edges": miscounted, "errors": [], "populations": populations},
+    )
+    index, _ = monitor.acted_on_index(db, NOW, sorted(chained))
+    assert index == {cid: populations[cid]["situation_chain"]["acted_on"] for cid in chained}
+
+    window = (NOW - monitor.WINDOW_DAYS * DAY, NOW)
+    window_index, _ = monitor.acted_on_window_index(db, {cid: window for cid in chained})
+    with closing(sqlite3.connect(db)) as con:
+        rows = {cid: monitor.BRAIN_READERS[cid](con, *window) for cid in chained}
+    assert window_index == {cid: rows[cid]["situation_chain"]["acted_on"] for cid in chained}
+    assert window_index[monitor.TESTGEN_CAPABILITY] != 9
 
 
 def test_stalls_before_the_first_stall_hook_print_beside_demand(tmp_path):
