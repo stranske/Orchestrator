@@ -3216,9 +3216,13 @@ def _lane_arm_populations(
                 armed.add(rec["target"])
                 if rec["arm"] == "invoke" and rec["ts"] < cutoff:
                     early.add(rec["target"])
+            # A window's first invoke per target is the first INSIDE it (CodeRabbit on #2117):
+            # filtering after arm_records' first-per-target choice drops a target whose earlier
+            # invoke predates the window, so the window start is passed in with the cutoff.
+            floor = max(cutoff, since or 0) if since is not None else cutoff
             eligible = (
-                lane_hooks.arm_records(hook, cid, ledger=caps, since=cutoff)
-                if cutoff
+                lane_hooks.arm_records(hook, cid, ledger=caps, since=floor)
+                if floor
                 else lane_hooks.arm_records(hook, cid, ledger=caps)
             )
             for rec in eligible:

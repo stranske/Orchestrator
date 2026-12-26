@@ -2471,6 +2471,42 @@ def test_acted_on_window_index_matches_the_row_for_lane_and_stall_capabilities(
         assert index[cid] == want, (cid, index[cid], want)
 
 
+def test_acted_on_window_index_counts_a_targets_first_invoke_inside_the_window(
+    tmp_path, monkeypatch
+):
+    """CodeRabbit on #2117: a target invoked once before the window and once inside it is acted on
+    in the window. arm_records keeps the first invoke per target, so the window start must reach it
+    before that choice; filtering afterwards drops the target and reads 0."""
+    import capabilities
+    import feedback
+
+    cid = "epic-decomposition"
+    window = (IN - 100, NOW)
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    ledger_path = tmp_path / "caps.json"
+    for c in monitor.LANE_ARM_CAPABILITIES:
+        capabilities.register(c, {"status": "generated"}, path=ledger_path)
+    monkeypatch.setattr(capabilities, "REG", ledger_path)
+    ledger = capabilities.load(ledger_path, create=False)
+    ledger[cid]["event_history"] = [
+        _arm("o/r#10", "invoke", "closer:repair", window[0] - 500),  # before the window
+        _arm("o/r#10", "invoke", "closer:repair", IN),  # inside it
+    ]
+    capabilities.save(ledger, ledger_path)
+    db = tmp_path / "brain.db"
+    monkeypatch.setattr(feedback, "DB_PATH", db)
+    monkeypatch.setattr(
+        monitor,
+        "_brain",
+        lambda _db, _since, _now: {"edges": [], "errors": [], "populations": {}},
+    )
+
+    arms = monitor._lane_arm_populations(NOW, capabilities.load(ledger_path), since=window[0])
+    index, _ = monitor.acted_on_window_index(db, {cid: window})
+    assert arms[cid]["situation_chain"]["acted_on"] == 1
+    assert index[cid] == arms[cid]["situation_chain"]["acted_on"]
+
+
 def test_acted_on_index_cross_repo_unmeasured_without_pr_bodies(tmp_path, monkeypatch):
     """Orchestrator#2099: cross-repo acted_on is None without linked PR bodies, never a Brain edge count."""
     import capabilities
