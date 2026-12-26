@@ -657,6 +657,7 @@ FLEET_DELIVERY_NAMES = {
     "opener_cap": "Opener-owned PR count against cap",
     "released_flow": "Released-issue agent PRs per day (48 h)",
 }
+FLEET_RECENT_PR_PAGE_MARGIN_S = 20 * 60
 
 
 def _fleet_json(gh, args: list[str]):
@@ -714,8 +715,9 @@ def _fleet_gate_cancellations(gh, now: int) -> dict:
 
 def _fleet_recent_prs(gh, repo: str, now: int) -> list[dict]:
     """Complete updated population; no search ceiling or fixed `pr list --limit`."""
+    window_start = now - 48 * 3600
+    stop_before = window_start - FLEET_RECENT_PR_PAGE_MARGIN_S
     rows: list[dict] = []
-    oldest_updated: int | None = None
     seen: set[int] = set()
     for page in range(1, 11):
         batch = _fleet_json(
@@ -728,11 +730,10 @@ def _fleet_recent_prs(gh, repo: str, now: int) -> list[dict]:
         )
         if not isinstance(batch, list):
             raise _FleetReadError("gh PR list is not an array")
+        page_newest: int | None = None
         for pr in batch:
             updated = _fleet_stamp(pr["updated_at"])
-            if oldest_updated is not None and updated > oldest_updated:
-                raise _FleetReadError("would need consistent descending updated PR order")
-            oldest_updated = updated
+            page_newest = updated if page_newest is None else max(page_newest, updated)
             number = pr.get("number")
             if type(number) is not int or number <= 0:
                 raise _FleetReadError("would need complete GitHub PR numbers")
@@ -741,11 +742,11 @@ def _fleet_recent_prs(gh, repo: str, now: int) -> list[dict]:
             if number in seen:
                 raise _FleetReadError("would need consistent non-overlapping PR pages")
             seen.add(number)
-            if updated >= now - 48 * 3600:
+            if updated >= window_start:
                 rows.append(pr)
-        # Validate the whole page before trusting its cutoff. An old row followed
-        # by a recent one must not silently truncate either PR measurement.
-        if oldest_updated is not None and oldest_updated < now - 48 * 3600:
+        # Small inversions can leave recent PRs after old ones. Apply the margin
+        # to the whole page while keeping the reporting window at 48 hours.
+        if page_newest is not None and page_newest < stop_before:
             return rows
         if len(batch) < 100:
             return rows
@@ -4748,7 +4749,7 @@ def _selftest_fleet_gates() -> None:
 
 
 def _selftest_fleet_delivery_readers() -> None:
-    """Gate cancel share without labeled/synchronize split."""
+    """Gate cancellation share and out-of-order PR updates."""
     import re
 
     now = 1_793_836_800
@@ -4772,6 +4773,17 @@ def _selftest_fleet_delivery_readers() -> None:
     cancel = _fleet_gate_cancellations(gate_gh, now)
     assert re.search(r"\d+% cancelled \(\d+ runs;", cancel["value"]), cancel
     assert "split not available" in cancel["value"], cancel
+
+    prs = [
+        {"number": 1, "updated_at": "2026-11-04T11:59:00Z"},
+        {"number": 2, "updated_at": "2026-11-04T12:00:00Z"},
+    ]
+
+    def prs_gh(args, *, timeout_s=GH_TIMEOUT_S):
+        assert args[0] == "api" and args[1].endswith("&page=1"), args
+        return True, json.dumps(prs), ""
+
+    assert _fleet_recent_prs(prs_gh, "stranske/Orchestrator", now) == prs
 
 
 def _selftest() -> None:
