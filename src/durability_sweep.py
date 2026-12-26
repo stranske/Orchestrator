@@ -873,6 +873,50 @@ STATED_REPAIR_NOTE = "states it repairs"
 STATED_REPAIR_REREAD = "stated-repair reader re-read"
 READER_RECHECK_SWITCH = "ORCH_DURABILITY_STATED_REPAIR_READER_RECHECK"
 READER_BACKFILL_PER_RUN = 300
+READER_OFFLOADS_PER_RUN_ENV = "ORCH_DURABILITY_STATED_REPAIR_READER_OFFLOADS_PER_RUN"
+READER_WALL_SECONDS_ENV = "ORCH_DURABILITY_STATED_REPAIR_READER_WALL_S"
+# Paid reader offloads per sweep tick (two per pair). Rows left unread stay in DRAIN_REPAIR_READER.
+READER_OFFLOADS_PER_RUN = int(os.environ.get(READER_OFFLOADS_PER_RUN_ENV, "40"))
+READER_WALL_SECONDS_PER_RUN = int(os.environ.get(READER_WALL_SECONDS_ENV, "600"))
+
+
+class _ReaderOffloadBudget:
+    """Caps stated-repair reader offloads and optional wall time for one sweep run."""
+
+    def __init__(self, *, max_offloads: int, wall_seconds: int) -> None:
+        self._remaining = max(0, int(max_offloads))
+        self._deadline = (
+            time.monotonic() + wall_seconds if wall_seconds and wall_seconds > 0 else None
+        )
+        self.exhausted = False
+        self.offloads_used = 0
+
+    def take(self) -> bool:
+        if self.exhausted:
+            return False
+        if self._remaining <= 0:
+            self.exhausted = True
+            return False
+        if self._deadline is not None and time.monotonic() >= self._deadline:
+            self.exhausted = True
+            return False
+        self._remaining -= 1
+        self.offloads_used += 1
+        if self._remaining <= 0:
+            self.exhausted = True
+        return True
+
+
+def _gated_reader_fn(reader_fn, budget: _ReaderOffloadBudget):
+    def gated(agent: str, prompt: str):
+        if not budget.take():
+            return None
+        fn = reader_fn or stated_repair_reader._default_offload
+        return fn(agent, prompt)
+
+    return gated
+
+
 # A sentence that says what N is to this PR, and that it is not a repair: built on, rebased onto,
 # independent of, or named as background. Read before the repair vocabulary, so "#3728
 # independently repairs the verifier findings" stays a sibling.
@@ -1558,6 +1602,7 @@ def _stated_repair_reader_verdict(
     _reader_fn=None,
     reader_judgments: dict | None = None,
     now: int,
+    dry_run: bool = False,
 ) -> dict:
     """Turn a vocabulary stated repair into broke_later, a reader wait, or a non-training close."""
     earlier_number = int(pr.get("number") or 0)
@@ -1570,7 +1615,10 @@ def _stated_repair_reader_verdict(
         _offload_fn=_reader_fn,
         judgments=reader_judgments,
         now=now,
+        ask_readers=not dry_run,
     )
+    if reader_judgments is not None and not dry_run:
+        stated_repair_reader.save_judgments(reader_judgments)
     status = reader.get("status")
     reader_note = reader.get("note") or ""
     base = f"durability_sweep: {fix_note}; revert status: {revert_note}"
@@ -1821,6 +1869,7 @@ def classify_durability(
     reader_judgments: dict | None = None,
     review_cache: dict | None = None,
     _repair_pr_fn=None,
+    dry_run: bool = False,
 ) -> dict:
     """Pure-ish classifier. An undecided result (`durability` None) names its `drain`: what will
     decide it later (DRAINS), or None when nothing can, which the sweep closes as unjudgeable.
@@ -1911,6 +1960,7 @@ def classify_durability(
             _reader_fn=_reader_fn,
             reader_judgments=reader_judgments,
             now=now,
+            dry_run=dry_run,
         )
     if broke == UNSTATED_REFERENCE:
         # Named, never said how. No later read changes what a merged PR's text says, so nothing
@@ -2765,6 +2815,8 @@ def sweep_durability(
             "closed": 0,
             "role_runs": 0,
             "stuck": 0,
+            "deferred": 0,
+            "offloads_used": 0,
         },
         "review_followup": {
             "selected": 0,
@@ -2795,6 +2847,11 @@ def sweep_durability(
     revert_cache: dict = {}  # repo -> cached revert search, so a bulk sweep does 1 search/repo
     fix_cache: dict = {}  # repo -> its one fix-PR read this run (read_fix_window)
     reader_judgments = stated_repair_reader.load_judgments()
+    reader_budget = _ReaderOffloadBudget(
+        max_offloads=READER_OFFLOADS_PER_RUN,
+        wall_seconds=READER_WALL_SECONDS_PER_RUN,
+    )
+    gated_reader = _gated_reader_fn(_reader_fn, reader_budget)
     review_cache: dict = {}  # repo -> its one adversarial follow-up issue read this run
     clocks = _load_retry_clocks()  # run_id -> the first run that left the row unanswered
     clocks_before = dict(clocks)
@@ -2927,10 +2984,11 @@ def sweep_durability(
             _fix_fn=_fix_fn,
             fix_cache=fix_cache,
             fix_since=fix_since,
-            _reader_fn=_reader_fn,
+            _reader_fn=gated_reader,
             reader_judgments=reader_judgments,
             review_cache=review_cache,
             _repair_pr_fn=_repair_pr_fn,
+            dry_run=dry_run,
         )
         if verdict.get("fix_search") in ("covered", "uncovered"):
             summary["fix_search"][verdict["fix_search"]] += 1
@@ -3044,7 +3102,7 @@ def sweep_durability(
             clocks=clocks,
             now=now,
             _fix_fn=_fix_fn,
-            _reader_fn=_reader_fn,
+            _reader_fn=gated_reader,
             reader_judgments=reader_judgments,
             review_cache=review_cache,
             _repair_pr_fn=_repair_pr_fn,
@@ -3064,7 +3122,7 @@ def sweep_durability(
             now=now,
             _revert_fn=_revert_fn,
             _fix_fn=_fix_fn,
-            _reader_fn=_reader_fn,
+            _reader_fn=gated_reader,
             reader_judgments=reader_judgments,
             review_cache=review_cache,
             _repair_pr_fn=_repair_pr_fn,
@@ -3072,6 +3130,9 @@ def sweep_durability(
             how=found.get("how"),
         )
     for run, found in reader_backfill:
+        if reader_budget.exhausted:
+            summary["reader_backfill"]["deferred"] += 1
+            continue
         _recheck_reader_backfill(
             summary,
             run,
@@ -3084,13 +3145,14 @@ def sweep_durability(
             now=now,
             _revert_fn=_revert_fn,
             _fix_fn=_fix_fn,
-            _reader_fn=_reader_fn,
+            _reader_fn=gated_reader,
             reader_judgments=reader_judgments,
             review_cache=review_cache,
             _repair_pr_fn=_repair_pr_fn,
             dry_run=dry_run,
             how=found.get("how"),
         )
+    summary["reader_backfill"]["offloads_used"] = reader_budget.offloads_used
     for run in role_runs:
         acting = _acting_runs(run["run_id"])
         if _current_durability(run["run_id"]) != "pending":
@@ -3596,6 +3658,7 @@ def _recheck_truncated(
             _reader_fn=_reader_fn,
             reader_judgments=reader_judgments,
             now=now,
+            dry_run=dry_run,
         )
         _note_reader_status(summary, verdict)
         reread = f"re-read {_search_ts(now)[:10]} up to this verdict; the first read was cut short"
@@ -3856,6 +3919,7 @@ def _recheck_bare_reference(
         reader_judgments=reader_judgments,
         review_cache=review_cache,
         _repair_pr_fn=_repair_pr_fn,
+        dry_run=dry_run,
     )
     _note_reader_status(summary, verdict)
     durability = verdict.get("durability")
@@ -3949,6 +4013,7 @@ def _recheck_reader_backfill(
         reader_judgments=reader_judgments,
         review_cache=review_cache,
         _repair_pr_fn=_repair_pr_fn,
+        dry_run=dry_run,
     )
     _note_reader_status(summary, verdict)
     for key in ("confirmed", "rejected", "split"):
@@ -4183,7 +4248,13 @@ def summary_line(summary: dict) -> str:
             f"re-read {backfill['selected']} (confirmed {backfill.get('confirmed', 0)}, "
             f"rejected {backfill.get('rejected', 0)}, split {backfill.get('split', 0)}, "
             f"waiting {backfill.get('waiting', 0)}, durable {backfill.get('durable', 0)}, "
-            f"closed {backfill.get('closed', 0)})"
+            f"closed {backfill.get('closed', 0)}"
+            + (
+                f", deferred {backfill.get('deferred', 0)} (reader offload budget)"
+                if backfill.get("deferred")
+                else ""
+            )
+            + ")"
         )
     fixed = summary["restated"]
     if fixed["selected"] == 0:
