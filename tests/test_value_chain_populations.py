@@ -1832,7 +1832,7 @@ def test_an_older_issue_first_armed_in_the_window_counts_as_demand(tmp_path):
     arms = monitor._lane_arm_populations(
         NOW,
         capabilities.load(ledger_path),
-        lambda hook, c: (lambda t, since: True),
+        lambda hook, c: lambda t, since: True,
         runs=[],
         pr_bodies=lambda targets: {t: ["## Cross-repo order\n1. Pension-Data"] for t in targets},
     )
@@ -1871,7 +1871,7 @@ def test_an_older_issue_with_no_arm_is_still_not_demand(tmp_path):
     arms = monitor._lane_arm_populations(
         NOW,
         capabilities.load(ledger_path),
-        lambda hook, c: (lambda t, since: True),
+        lambda hook, c: lambda t, since: True,
         runs=[],
         pr_bodies=lambda targets: {},
     )
@@ -2026,7 +2026,7 @@ def test_frontend_row_never_counts_the_tick_doctors_heartbeat(tmp_path):
         arms = monitor._lane_arm_populations(
             NOW,
             capabilities.load(ledger_path),
-            lambda hook, c: (lambda target, since: target == "o/r#1"),
+            lambda hook, c: lambda target, since: target == "o/r#1",
             runs=runs,
         )
         populations = {cid: {"demand": 3, **arms[cid]}}
@@ -2073,7 +2073,7 @@ def test_frontend_arms_before_the_run_record_are_unmeasured_never_unusable(tmp_p
         ledger[cid]["event_history"] = events
         capabilities.save(ledger, ledger_path)
         arms = monitor._lane_arm_populations(
-            now, capabilities.load(ledger_path), lambda hook, c: (lambda t, since: True), runs=runs
+            now, capabilities.load(ledger_path), lambda hook, c: lambda t, since: True, runs=runs
         )
         populations = {cid: {"demand": 5, **arms[cid]}}
         report = monitor.report(
@@ -2608,3 +2608,79 @@ def test_acted_on_index_stall_hook_deliberate_break_miscounts_without_branch(tmp
     own = monitor.own_edges_of(miscount_edges, sup)
     edge_only = int(monitor.outcome_counts(sup, own)["acted_on"] or 0)
     assert edge_only == len(miscount_edges)
+
+
+def test_acted_on_index_matches_the_row_for_testgen(tmp_path, monkeypatch):
+    """Orchestrator#2126: testgen-lane acted_on must read from its own population, not Brain edges.
+
+    The weekly row for testgen-lane carries its acted_on in its situation_chain (its own
+    gate-run records).  acted_on_index must not fall through to Brain edge counts.
+    """
+    import feedback
+
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    db = tmp_path / "brain.db"
+    monkeypatch.setattr(feedback, "DB_PATH", db)
+
+    # Build a minimal Brain that _brain_populations can read for testgen-lane
+    con = sqlite3.connect(str(db))
+    con.execute("CREATE TABLE runs (run_id TEXT, ts INTEGER, task_type TEXT, mode TEXT)")
+    con.execute("CREATE TABLE testgen_gate_runs (run_id TEXT, status TEXT, results_json TEXT)")
+    con.execute("CREATE TABLE run_pushes (run_id TEXT, status TEXT, branches_json TEXT)")
+    con.execute(
+        "CREATE TABLE outcomes (run_id TEXT, adjudicated_verdict TEXT, verifier_verdict TEXT, durability TEXT, merged INTEGER, failure_class TEXT, durability_checked_ts INTEGER)"
+    )
+    con.execute(
+        "CREATE TABLE completion_events (run_id TEXT, payload_json TEXT, created_ts INTEGER, validation_status TEXT, producer TEXT, phase TEXT)"
+    )
+    con.execute(
+        "CREATE TABLE influence_edges (target_run_id TEXT, capability_id TEXT, accepted INTEGER, created_ts INTEGER, target_event_id TEXT, source_event_id TEXT)"
+    )
+
+    # Two testgen runs in the window, one acted_on (saved gate result ok and pushed)
+    acted_run, unused_run = "t1", "t2"
+    con.execute(
+        "INSERT INTO runs VALUES (?, ?, 'testgen', 'local'), (?, ?, 'testgen', 'local')",
+        (acted_run, IN, unused_run, IN),
+    )
+    con.execute(
+        "INSERT INTO testgen_gate_runs VALUES (?, 'saved', '[{\"ok\": true, \"measured\": true}]'), (?, 'saved', '[{\"ok\": false, \"measured\": true}]')",
+        (acted_run, unused_run),
+    )
+    # Both runs have push records, but only acted_run has non-empty branches (pushed)
+    con.execute(
+        "INSERT INTO run_pushes VALUES (?, 'read', '[\"x\"]'), (?, 'read', '[]')",
+        (acted_run, unused_run),
+    )
+    con.execute(
+        "INSERT INTO outcomes VALUES (?, 'PASS', 'PASS', 'durable', 1, '', 0), (?, 'FAIL', 'FAIL', 'durable', 0, '', 0)",
+        (acted_run, unused_run),
+    )
+    con.commit()
+    con.close()
+
+    # Read the population directly to know what acted_on should be
+    pop = monitor._testgen_population_from_db(db, NOW - monitor.WINDOW_DAYS * 86400, NOW)
+    want = pop.get("situation_chain", {}).get("acted_on")
+
+    # Mock _brain to return a minimal result with the population but empty edges
+    # This simulates a scenario where Brain edges might be miscounted but the population is correct
+    monkeypatch.setattr(
+        monitor,
+        "_brain",
+        lambda _db, _since, _now: {
+            "edges": [],  # Empty edges so fallthrough would give 0
+            "errors": [],
+            "populations": {monitor.TESTGEN_CAPABILITY: pop},
+        },
+    )
+
+    # Call acted_on_index: it should read from the population, not from Brain edges
+    index, _ = monitor.acted_on_index(db, NOW, [monitor.TESTGEN_CAPABILITY])
+
+    # The index value must match the population's situation_chain.acted_on
+    assert index[monitor.TESTGEN_CAPABILITY] == want
+    # Sanity: with our data, only the ok=1 run should be acted_on, so want should be 1
+    assert want == 1
+    # If we fell through to Brain edges, we'd get 0 (empty edges) instead of 1
+    assert index[monitor.TESTGEN_CAPABILITY] != 0
