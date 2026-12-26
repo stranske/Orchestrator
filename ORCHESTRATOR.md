@@ -597,8 +597,9 @@ homebrew/local PATH exported (ccusage, vibe, cursor-agent live outside the defau
 ## Local closer (outside this tree)
 
 Fleet merge → verify → close runs in **closer-core**, the local automation lane outside this
-repository. See [ARCHITECTURE.md](ARCHITECTURE.md) (**Local closer (outside this tree)** and
-**Retired closer entry-point caller inventory (2026-11-21)**). Archived in-tree closer contracts
+repository. See [ARCHITECTURE.md](ARCHITECTURE.md) (**Local closer (outside this tree)**) and
+[docs/archive/2026-12-24-architecture-history.md](docs/archive/2026-12-24-architecture-history.md)
+(**Retired closer entry-point caller inventory (2026-11-21)**). Archived in-tree closer contracts
 live under [docs/archive/closer/](docs/archive/closer/).
 
 ## Priors for *who does what* (override freely)

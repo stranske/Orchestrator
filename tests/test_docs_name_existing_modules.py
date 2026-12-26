@@ -14,7 +14,8 @@ import paths
 REPO_ROOT = paths.REPO_ROOT
 MODULE_DIR = paths.MODULE_DIR
 SRC_MODULE_RE = re.compile(r"\bsrc/[A-Za-z0-9_]+\.py\b")
-HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$", re.MULTILINE)
+HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
+_FENCE_RE = re.compile(r"^(```+|~~~+)")
 
 GOVERNING_ROOTS = (
     REPO_ROOT / "ARCHITECTURE.md",
@@ -55,19 +56,44 @@ class _Section:
 
 
 def _parse_sections(text: str) -> list[_Section]:
-    matches = list(HEADING_RE.finditer(text))
-    if not matches:
+    heading_spans: list[tuple[int, int, int, str]] = []
+    in_fence = False
+    fence_char: str | None = None
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        stripped = line.rstrip("\r\n")
+        fence_match = _FENCE_RE.match(stripped)
+        if fence_match:
+            marker = fence_match.group(1)
+            if not in_fence:
+                in_fence = True
+                fence_char = marker[0]
+            elif fence_char is not None and marker[0] == fence_char:
+                in_fence = False
+                fence_char = None
+        elif not in_fence:
+            heading_match = HEADING_RE.match(stripped)
+            if heading_match:
+                level = len(heading_match.group(1))
+                title = heading_match.group(2).strip()
+                line_start = offset
+                heading_end = offset + heading_match.end()
+                heading_spans.append((line_start, heading_end, level, title))
+        offset += len(line)
+
+    if not heading_spans:
         return [_Section(title="", level=0, retired=False, body=text)]
 
     sections: list[_Section] = []
     retired_stack: list[tuple[int, bool]] = []
 
-    for index, match in enumerate(matches):
-        level = len(match.group(1))
-        title = match.group(2).strip()
-        start = match.end()
-        end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
-        body = text[start:end]
+    for index, (_start, heading_end, level, title) in enumerate(heading_spans):
+        body_start = heading_end
+        if index + 1 < len(heading_spans):
+            body_end = heading_spans[index + 1][0]
+        else:
+            body_end = len(text)
+        body = text[body_start:body_end]
 
         while retired_stack and retired_stack[-1][0] >= level:
             retired_stack.pop()
@@ -77,7 +103,7 @@ def _parse_sections(text: str) -> list[_Section]:
         retired_stack.append((level, is_retired))
         sections.append(_Section(title=title, level=level, retired=is_retired, body=body))
 
-    preamble = text[: matches[0].start()]
+    preamble = text[: heading_spans[0][0]]
     if preamble.strip():
         sections.insert(0, _Section(title="", level=0, retired=False, body=preamble))
     return sections
@@ -98,7 +124,8 @@ def _missing_src_modules_in_text(
     for section in _parse_sections(text):
         if section.retired:
             continue
-        for module in sorted(set(SRC_MODULE_RE.findall(section.body))):
+        scan_text = f"{section.title}\n{section.body}"
+        for module in sorted(set(SRC_MODULE_RE.findall(scan_text))):
             if "*" in module:
                 continue
             if not _resolve_src_module(module, module_dir=module_dir).is_file():
@@ -186,6 +213,34 @@ def _architecture_with_pre_retirement_opening(text: str) -> str:
 
 def test_retired_heading_allows_missing_src_modules_in_body() -> None:
     text = "## Retired feature\n\nSee `src/removed_module.py`.\n"
+    problems = _missing_src_modules_in_text(path=Path("example.md"), text=text)
+    assert problems == []
+
+
+def test_heading_inside_fenced_code_block_is_not_a_section() -> None:
+    text = (
+        "## Current runtime\n\n"
+        "```markdown\n"
+        "## Retired example\n"
+        "```\n\n"
+        "Run `src/closer_campaign.py`.\n"
+    )
+    problems = _missing_src_modules_in_text(path=Path("example.md"), text=text)
+    assert problems == [
+        "example.md: section 'Current runtime' cites missing src/closer_campaign.py"
+    ]
+
+
+def test_active_heading_title_cites_missing_src_module() -> None:
+    text = "## Current runtime: src/closer_campaign.py\n\nNo body references.\n"
+    problems = _missing_src_modules_in_text(path=Path("example.md"), text=text)
+    assert problems == [
+        "example.md: section 'Current runtime: src/closer_campaign.py' cites missing src/closer_campaign.py"
+    ]
+
+
+def test_retired_heading_title_with_missing_module_stays_exempt() -> None:
+    text = "## Retired runtime: src/closer_campaign.py\n\nNo body references.\n"
     problems = _missing_src_modules_in_text(path=Path("example.md"), text=text)
     assert problems == []
 
