@@ -212,7 +212,50 @@ def test_partial_graphql_response_fails_closed() -> None:
         now_fn=lambda: NOW,
     )
 
-    assert result == {"blocked": True, "reason": "review-thread state is unknown or malformed"}
+    assert result == {"blocked": True, "reason": "review-thread GraphQL errors: timeout"}
+
+
+def test_graphql_retries_transient_gh_failure_once() -> None:
+    attempts = {"n": 0}
+    slept: list[float] = []
+
+    def run(cmd, capture_output=True, text=True):
+        if cmd[:3] == ["gh", "api", "graphql"]:
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                return subprocess.CompletedProcess(
+                    cmd, 1, stdout="", stderr="gh: API rate limit already exceeded for user ID 1"
+                )
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(_page()), stderr="")
+        stdout = json.dumps(_activity())
+        return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
+
+    result = gate.snapshot(
+        "o/r#5",
+        expected_head=HEAD,
+        run_fn=run,
+        sleep_fn=lambda seconds: slept.append(seconds),
+        now_fn=lambda: NOW,
+    )
+
+    assert result["blocked"] is False
+    assert attempts["n"] == 2
+    assert slept == [1.0]
+
+
+def test_graphql_non_transient_failure_surfaces_stderr() -> None:
+    result = gate.snapshot(
+        "o/r#5",
+        expected_head=HEAD,
+        run_fn=lambda cmd, capture_output=True, text=True: subprocess.CompletedProcess(
+            cmd, 1, stdout="", stderr="gh: Could not resolve to a Repository with the name 'o/r'"
+        ),
+        now_fn=lambda: NOW,
+    )
+
+    assert result["blocked"] is True
+    assert result["reason"].startswith("review-thread GraphQL query failed:")
+    assert "Could not resolve to a Repository" in result["reason"]
 
 
 def test_incomplete_pagination_fails_closed() -> None:
