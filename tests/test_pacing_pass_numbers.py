@@ -632,7 +632,13 @@ def pacing_g3_measurement_record(handoff, as_of, goal, measure):
     measured = measure(goal, as_of)
     assert fg.pacing_share(as_of) == measured
     direct = pacing_usage.pass_numbers(handoff, as_of)["constrained_pool_share_halved"]
+    snapshots = pacing_usage.pacing_snapshots(handoff, as_of)
+    graded_share = pacing_usage.period_results(handoff, snapshots, as_of)["share"]
+    assert graded_share is not None
+    # Independent grade from usage-store dispatches + ledger pacing snapshots.
     assert_pass3_warn_and_shed_halved_against_own_ok(handoff, as_of)
+    independent_value = 1.0 if graded_share["passed"] else 0.0
+    assert measured.value == independent_value == direct["value"]
     recorded = {
         "goal": f"{goal.feature}/{goal.goal_id}",
         "measure": goal.measure,
@@ -641,9 +647,7 @@ def pacing_g3_measurement_record(handoff, as_of, goal, measure):
         "evidence_class": measured.evidence_class,
         "reason": measured.reason,
         "pass_numbers_value": direct["value"],
-        "graded_cells": pacing_usage.period_results(
-            handoff, pacing_usage.pacing_snapshots(handoff, as_of), as_of
-        )["share"]["pools"],
+        "graded_cells": graded_share["pools"],
     }
     return recorded, measured, direct
 
@@ -986,14 +990,28 @@ def test_feature_goals_pacing_share_against_usage_store_and_rate_limit_ledger(
         assert measured == fg.measure(goal, as_of)
         assert measured.evidence_class == pacing_usage.PASS_EVIDENCE
         assert measured.value == expected, measured.reason
-        assert pass3_pool_shares_from_reason(measured.reason)["codex"] == {
+        direct = pacing_usage.pass_numbers(tmp_path, as_of)[pacing_usage.PASS3_SHARE_REPORT_KEY]
+        assert measured.value == direct["value"]
+        shares = pass3_pool_shares_from_reason(measured.reason)
+        assert shares["codex"] == {
             "ok": 40 / 60,
             "warn": warn / 60,
             "shed": shed / 60,
         }
-        assert pacing_usage.period_results(
+        graded = pacing_usage.period_results(
             tmp_path, pacing_usage.pacing_snapshots(tmp_path, as_of), as_of
-        )["share"]["pools"] == {"codex/warn": warn <= 20, "codex/shed": shed <= 20}
+        )["share"]
+        assert graded["pools"] == {"codex/warn": warn <= 20, "codex/shed": shed <= 20}
+        assert graded["passed"] is (expected == 1.0)
+        if expected == 1.0:
+            assert_pass3_warn_and_shed_halved_against_own_ok(tmp_path, as_of)
+        else:
+            ok_share = shares["codex"]["ok"]
+            max_constrained = ok_share / pacing.PASS_SHARE_MULTIPLIER
+            assert (
+                shares["codex"]["warn"] > max_constrained + 1e-9
+                or shares["codex"]["shed"] > max_constrained + 1e-9
+            )
 
 
 @pytest.mark.parametrize("early_reset", [False, True])
