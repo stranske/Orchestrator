@@ -514,6 +514,7 @@ class _Hub:
     def __init__(self):
         self.logs: dict[int, str | None] = {70: CAUGHT}
         self.files = {70: ["src/capabilities.py"]}
+        self.run_created: dict[int, str] = {}
         self.pulls = {
             7: {"number": 7, "state": "open", "created_at": "2027-01-01", "merged_at": None}
         }
@@ -550,7 +551,7 @@ class _Hub:
                     "head_branch": f"b{run // 10}",
                     "head_sha": f"sha{run}",
                     "head_repository": {"owner": {"login": "stranske"}},
-                    "created_at": "2027-01-02",
+                    "created_at": self.run_created.get(run, "2027-01-02"),
                 }
                 for run in sorted(self.logs)
             ]
@@ -705,7 +706,218 @@ def test_no_catch_in_five_new_capabilities_or_by_the_stop_retires_the_gate(kept,
     assert read(now=NOW)["state"] == "unmeasured"  # an unread red run could be the catch
     hub.logs, hub.files = {71: CAUGHT}, {71: ["src/capabilities.py"]}
     admission_catches.scan(hub, now=NOW)
+    # An open PR caught before the fifth registration has not been fixed or withdrawn yet.
+    assert read(now=NOW)["state"] == "waiting"
+    assert read(now=NOW, stop=NOW - 1)["state"] == "fail"
+    hub.pulls[7]["merged_at"] = "2027-01-03"
+    admission_catches.scan(hub, now=NOW)
     assert read(now=NOW)["state"] == "pass"
+
+
+def test_post_cutoff_or_open_catch_does_not_pass_the_renewal_test(kept, monkeypatch):
+    fifth = NOW - 10 * DAY
+    stop = NOW - 5 * DAY
+    after_both = NOW - DAY
+    new = {"n": 5}
+
+    def ledger(*_a, **_k):
+        event = {"type": "declaration_registered", "timestamp": fifth}
+        return {f"c{i}": {"event_history": [event]} for i in range(new["n"])}
+
+    monkeypatch.setattr(capabilities, "load_declared", ledger)
+    hub = _Hub()
+    hub.logs = {70: CAUGHT}
+    hub.files = {70: ["src/capabilities.py"]}
+    hub.run_created = {70: _iso(after_both)}
+    hub.pulls = {
+        7: {"number": 7, "state": "open", "created_at": _iso(after_both - 60), "merged_at": None}
+    }
+    admission_catches.scan(hub, now=NOW)
+    read = admission_catches.reading
+
+    # Five registrations and an open PR first rejected after both cutoffs must retire the gate.
+    assert read(now=NOW, stop=stop)["state"] == "fail"
+    assert read(now=NOW)["state"] == "fail"
+
+    # Even once fixed/merged or withdrawn/closed, a catch after the cutoff cannot pass.
+    hub.pulls[7]["merged_at"] = _iso(NOW)
+    admission_catches.scan(hub, now=NOW)
+    assert read(now=NOW, stop=stop)["state"] == "fail"
+    assert read(now=NOW)["state"] == "fail"
+    new["n"] = 4
+    assert read(now=NOW, stop=stop)["state"] == "fail"
+
+    # A rejection at the exact cutoff second is not before the cutoff.
+    hub.logs = {71: CAUGHT}
+    hub.files = {71: ["src/capabilities.py"]}
+    hub.run_created = {71: _iso(fifth)}
+    hub.pulls[7] = {
+        "number": 7,
+        "state": "closed",
+        "created_at": _iso(fifth - 60),
+        "merged_at": None,
+    }
+    new["n"] = 5
+    admission_catches.scan(hub, now=NOW)
+    assert read(now=NOW, stop=stop)["state"] == "fail"
+
+
+def test_open_pre_cutoff_catch_waits_until_fixed_or_withdrawn_and_retires_at_stop(
+    kept, monkeypatch
+):
+    fifth = NOW - 5 * DAY
+    before_fifth = NOW - 10 * DAY
+    new = {"n": 4}
+
+    def ledger(*_a, **_k):
+        event = {"type": "declaration_registered", "timestamp": fifth}
+        return {f"c{i}": {"event_history": [event]} for i in range(new["n"])}
+
+    monkeypatch.setattr(capabilities, "load_declared", ledger)
+    hub = _Hub()
+    hub.logs = {70: CAUGHT}
+    hub.files = {70: ["src/capabilities.py"]}
+    hub.run_created = {70: _iso(before_fifth)}
+    hub.pulls = {
+        7: {"number": 7, "state": "open", "created_at": _iso(before_fifth - 60), "merged_at": None}
+    }
+    admission_catches.scan(hub, now=NOW)
+    read = admission_catches.reading
+
+    # Still open before cutoffs: waiting, not pass.
+    assert read(now=NOW, stop=NOW + DAY)["state"] == "waiting"
+    # Five capabilities registered, stop not reached: still waiting for the pre-cutoff PR to settle.
+    new["n"] = 5
+    assert read(now=NOW, stop=NOW + DAY)["state"] == "waiting"
+    # Stop reached, but last scan was before the stop: unmeasured until PR state is refreshed.
+    assert read(now=NOW + 2 * DAY, stop=NOW + DAY)["state"] == "unmeasured"
+    # Stop reached and scanned after stop while still open: retires.
+    assert read(now=NOW, stop=NOW - DAY)["state"] == "fail"
+
+    # Withdrawing (closing) the pre-cutoff PR settles the catch and passes.
+    hub.pulls[7]["state"] = "closed"
+    admission_catches.scan(hub, now=NOW)
+    assert read(now=NOW, stop=NOW - DAY)["state"] == "pass"
+
+    # A PR first rejected before the cutoff and again after still counts; editing the gate disqualifies it.
+    hub.logs[71] = CAUGHT
+    hub.files[71] = ["src/capabilities.py"]
+    hub.run_created[71] = _iso(NOW - DAY)
+    admission_catches.scan(hub, now=NOW)
+    assert read(now=NOW, stop=NOW - DAY)["state"] == "pass"
+    hub.logs[72] = CAUGHT
+    hub.files[72] = ["src/capabilities.py", "src/capability_admission.py"]
+    hub.run_created[72] = _iso(before_fifth + 60)
+    admission_catches.scan(hub, now=NOW)
+    assert read(now=NOW, stop=NOW - DAY)["state"] == "fail"
+
+
+def test_unknown_catch_timestamp_is_unmeasured_and_gate_edit_on_other_run_disqualifies(
+    kept, monkeypatch
+):
+    fifth = NOW - 5 * DAY
+    before_fifth = NOW - 10 * DAY
+
+    def ledger(*_a, **_k):
+        event = {"type": "declaration_registered", "timestamp": fifth}
+        return {f"c{i}": {"event_history": [event]} for i in range(5)}
+
+    monkeypatch.setattr(capabilities, "load_declared", ledger)
+    # A recorded catch with an unparseable timestamp must leave the reading unmeasured, never fail.
+    kept.write_text(
+        json.dumps(
+            {
+                "scanned_at": NOW,
+                "pending": {},
+                "runs": {
+                    "70": {
+                        "failed_on_gate": True,
+                        "gate_edited": False,
+                        "pr": 7,
+                        "state": "MERGED",
+                        "created_at": "not-a-timestamp",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert admission_catches.reading(now=NOW)["state"] == "unmeasured"
+
+    # A PR that edited the gate on a separate red run (without touching capabilities.py) is
+    # disqualified even if an earlier red run on the same PR touched capabilities.py before cutoff.
+    kept.write_text(
+        json.dumps(
+            {
+                "scanned_at": NOW,
+                "pending": {},
+                "runs": {
+                    "70": {
+                        "failed_on_gate": True,
+                        "gate_edited": False,
+                        "pr": 7,
+                        "state": "MERGED",
+                        "created_at": _iso(before_fifth),
+                    },
+                    "71": {
+                        "failed_on_gate": False,
+                        "gate_edited": True,
+                        "pr": 7,
+                        "state": "MERGED",
+                        "created_at": _iso(before_fifth + 60),
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert admission_catches.reading(now=NOW)["state"] == "fail"
+
+
+def test_post_cutoff_preflight_and_post_cutoff_unread_do_not_override_cutoff(kept, monkeypatch):
+    import capability_admission
+
+    fifth = NOW - 5 * DAY
+
+    def ledger(*_a, **_k):
+        event = {"type": "declaration_registered", "timestamp": fifth}
+        return {f"c{i}": {"event_history": [event]} for i in range(5)}
+
+    monkeypatch.setattr(capabilities, "load_declared", ledger)
+    hub = _Hub()
+    hub.logs = {70: None}
+    hub.run_created = {70: _iso(fifth + DAY)}
+    admission_catches.scan(hub, now=NOW)
+    # A post-cutoff preflight catch cannot pass.
+    assert (
+        capability_admission.record_preflight_run(
+            {"capability_id": "late", "declarable_missing": ["kill_switch"]}, now=fifth + 10
+        )
+        is None
+    )
+    assert (
+        capability_admission.record_preflight_run(
+            {"capability_id": "late", "declarable_missing": []}, now=fifth + 20
+        )
+        is None
+    )
+    # Neither the post-cutoff preflight nor the post-cutoff unread run prevents retirement.
+    assert admission_catches.reading(now=NOW)["state"] == "fail"
+
+    # A pre-cutoff preflight catch passes.
+    assert (
+        capability_admission.record_preflight_run(
+            {"capability_id": "early", "declarable_missing": ["kill_switch"]}, now=fifth - 20
+        )
+        is None
+    )
+    assert (
+        capability_admission.record_preflight_run(
+            {"capability_id": "early", "declarable_missing": []}, now=fifth - 10
+        )
+        is None
+    )
+    assert admission_catches.reading(now=NOW)["state"] == "pass"
 
 
 def test_none_caught_needs_a_scan_after_the_test_ended(kept, monkeypatch):
