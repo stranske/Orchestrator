@@ -30,3 +30,25 @@ test('buildTaskProgressSnapshot ignores unchecked issue echoes of checked tasks'
   assert.equal(snap.total, 3, 'two tasks plus one acceptance, not issue echoes');
   assert.equal(snap.completed, 3);
 });
+
+test('buildTaskProgressSnapshot drops persisted Additional PR task echoes', () => {
+  const task1 =
+    'In `src/value_chain_monitor.py:4775`, take the count for `LANE_ARM_CAPABILITIES` and `STALL_HOOK_CAPABILITIES` from the same functions the weekly row uses, and only when one of them is asked for.';
+  const body = [
+    '### Tasks',
+    `- [x] ${task1}`,
+    `- [x] ${TASK_B}`,
+    '',
+    '### Additional PR tasks',
+    '',
+    `- [ ] ${task1}`,
+    `- [ ] ${TASK_B}`,
+    '',
+    '### Acceptance Criteria',
+    '- [x] Named test passes.',
+  ].join('\n');
+
+  const snap = buildTaskProgressSnapshot(body);
+  assert.equal(snap.total, 3);
+  assert.equal(snap.completed, 3);
+});

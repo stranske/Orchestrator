@@ -1710,6 +1710,77 @@ function isActionableChecklistItemText(text) {
   return !isStatusMetricChecklistItem(text) && !isPlaceholderChecklistItem(text);
 }
 
+function parseSingleLineChecklist(line) {
+  const match = String(line).match(/^\s*(?:[-*+]|\d+[.)])\s*\[( |x|X)\]\s*(.+)$/);
+  if (!match) {
+    return null;
+  }
+  const text = normaliseTaskText(match[2] || '');
+  if (!text) {
+    return null;
+  }
+  return { checked: (match[1] || '').toLowerCase() === 'x', text };
+}
+
+// Older rounds appended "### Additional PR tasks" with unchecked echoes of checked
+// items; collapse duplicate task keys so progress is not stuck at 8/12 (Orchestrator#2099).
+function dedupeChecklistMarkdownByTaskKey(markdown) {
+  const lines = String(markdown || '').split('\n');
+  const lineInfo = new Map();
+  const winners = new Map();
+
+  lines.forEach((line, lineIdx) => {
+    const parsed = parseSingleLineChecklist(line);
+    if (!parsed) {
+      return;
+    }
+    const actionable = isActionableChecklistItemText(parsed.text);
+    const key = normaliseTaskKey(parsed.text);
+    lineInfo.set(lineIdx, { key, actionable, checked: parsed.checked });
+    if (!actionable) {
+      return;
+    }
+    const prevIdx = winners.get(key);
+    if (prevIdx === undefined) {
+      winners.set(key, lineIdx);
+      return;
+    }
+    const prev = lineInfo.get(prevIdx);
+    if (!prev.checked && parsed.checked) {
+      winners.set(key, lineIdx);
+    }
+  });
+
+  const skip = new Set();
+  for (const [lineIdx, info] of lineInfo) {
+    if (info.actionable && winners.get(info.key) !== lineIdx) {
+      skip.add(lineIdx);
+    }
+  }
+
+  const out = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    if (/^### Additional PR tasks\s*$/i.test(lines[i])) {
+      let j = i + 1;
+      let hasKept = false;
+      while (j < lines.length && !/^#{1,6}\s/.test(lines[j])) {
+        if (!skip.has(j) && String(lines[j]).trim()) {
+          hasKept = true;
+        }
+        j += 1;
+      }
+      if (!hasKept) {
+        i = j - 1;
+        continue;
+      }
+    }
+    if (!skip.has(i)) {
+      out.push(lines[i]);
+    }
+  }
+  return out.join('\n');
+}
+
 function stripAutoStatusSummary(body) {
   return String(body || '').replace(
     /<!-- auto-status-summary:start -->[\s\S]*?<!-- auto-status-summary:end -->/g, '',
@@ -1751,6 +1822,7 @@ function parseKeepaliveChecklistSections(body) {
   for (const key of ['tasks', 'acceptance']) {
     sections[key] = visibleChecklistContent(sections[key]);
   }
+  sections.tasks = dedupeChecklistMarkdownByTaskKey(sections.tasks);
   sections.acceptance = stripTaskEchoesFromAcceptance(sections.tasks, sections.acceptance);
   const outside = withoutSummary;
   // Dedupe by task text only. Issue-body echoes reuse the same unchecked boxes even when the
