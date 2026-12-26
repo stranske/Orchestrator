@@ -31,7 +31,7 @@ def test_pytest_command_gets_n_from_env(monkeypatch, commands, workers):
     result = verify.run_pytest()
 
     if workers in ("4", "1"):
-        assert commands[0][-2:] == ["-n", workers]
+        assert commands[0][-3:] == ["-n", workers, "--dist=loadgroup"]
     else:
         assert "-n" not in commands[0]
     assert (result["collected"], result["passed"], result["skipped"], result["failed"]) == (
