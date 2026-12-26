@@ -96,6 +96,7 @@ SUPPORTED_NODE_SUITES = (
     ),
     NodeSuite("tests/test_capability_invocation_deadlines.js", gate_job=SCRIPT_TESTS),
     NodeSuite("tests/test_route_weights_export_cli.js", gate_job=ORCHESTRATOR_TESTS),
+    NodeSuite(".github/scripts/__tests__/keepalive_task_dedup.test.js", gate_job=SCRIPT_TESTS),
     NodeSuite("tests/test_switch_review_exploration.js", gate_job=ORCHESTRATOR_TESTS),
     NodeSuite(
         "tests/test_capture_mirror_deployment_evidence.js",

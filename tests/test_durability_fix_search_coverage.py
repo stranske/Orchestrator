@@ -28,8 +28,27 @@ import pytest
 
 import durability_sweep
 import feedback
+import stated_repair_reader
 
 NOW = 1_790_000_000  # 2026-09-21T14:13:20Z
+
+
+@pytest.fixture(autouse=True)
+def _readers_confirm_stated_repairs(monkeypatch):
+    def resolve(*_args, **_kwargs):
+        answers = {
+            agent: stated_repair_reader.RELATION_FAULT
+            for agent in stated_repair_reader.READER_AGENTS
+        }
+        return {
+            "status": "confirmed",
+            "answers": answers,
+            "note": stated_repair_reader.readers_note(answers),
+        }
+
+    monkeypatch.setattr(stated_repair_reader, "resolve", resolve)
+
+
 DAY = 86400
 RETRY = durability_sweep.RETRY_HORIZON_DAYS * DAY
 
@@ -356,7 +375,9 @@ def test_the_drained_line_states_coverage_by_count(brain):
     }
     # The post-merge recheck's segment sits between the backfill drains and the pending tail.
     assert (
-        "fix search covered 0, uncovered 0; truncated 0; bare-reference 0; "
+        "fix search covered 0, uncovered 0; truncated 0; "
+        "stated-repair readers confirmed 0, rejected 0, split 0, waiting 0; "
+        "stated-repair backfill fully drained; bare-reference 0; "
         "same-issue backfill fully drained; post-merge " in empty["line"]
         and "; review-followup backfill fully drained" in empty["line"]
     ), empty["line"]
@@ -364,7 +385,9 @@ def test_the_drained_line_states_coverage_by_count(brain):
     _merged("judged", "o/r", 101, NOW - 20 * DAY)
     judged = _sweep(PrView({("o/r", 101): _pr(101, NOW - 20 * DAY)}), FixSearch())
     assert (
-        "fix search covered 1, uncovered 0; truncated 0; bare-reference 0; "
+        "fix search covered 1, uncovered 0; truncated 0; "
+        "stated-repair readers confirmed 0, rejected 0, split 0, waiting 0; "
+        "stated-repair backfill fully drained; bare-reference 0; "
         "same-issue backfill fully drained; post-merge " in judged["line"]
         and "; review-followup backfill fully drained" in judged["line"]
     ), judged["line"]

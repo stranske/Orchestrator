@@ -35,6 +35,25 @@ from test_durability_fix_search_coverage import (
 
 import durability_sweep
 import feedback
+import stated_repair_reader
+
+
+@pytest.fixture(autouse=True)
+def _readers_confirm_fault_repairs(monkeypatch):
+    """Stated repairs in this module expect readers to confirm unless a test overrides them."""
+
+    def resolve(*_args, **_kwargs):
+        answers = {
+            agent: stated_repair_reader.RELATION_FAULT
+            for agent in stated_repair_reader.READER_AGENTS
+        }
+        return {
+            "status": "confirmed",
+            "answers": answers,
+            "note": stated_repair_reader.readers_note(answers),
+        }
+
+    monkeypatch.setattr(stated_repair_reader, "resolve", resolve)
 
 
 @pytest.fixture
@@ -133,6 +152,10 @@ def test_another_repositorys_number_is_not_this_one():
 
 def test_the_unstated_class_trains_nothing():
     assert feedback.BROKE_LATER_UNSTATED in feedback.LEARNING_EXCLUDED_FAILURE_CLASSES
+
+
+def test_reader_rejection_class_trains_nothing():
+    assert feedback.BROKE_LATER_NOT_REPAIRED in feedback.LEARNING_EXCLUDED_FAILURE_CLASSES
 
 
 def _fix_pr(case, merged_at: int) -> dict:
