@@ -284,9 +284,9 @@ def test_every_situation_chain_capability_is_counted_from_its_own_record():
         monitor.RESEARCH_USAGE_GUARD_CAPABILITY,
     }
     for cid in brain_readers_with_situation_chain:
-        assert cid in monitor.ACTED_ON_SITUATION_CHAIN_CAPABILITIES, (
-            f"{cid} has situation_chain but is not in ACTED_ON_SITUATION_CHAIN_CAPABILITIES"
-        )
+        assert (
+            cid in monitor.ACTED_ON_SITUATION_CHAIN_CAPABILITIES
+        ), f"{cid} has situation_chain but is not in ACTED_ON_SITUATION_CHAIN_CAPABILITIES"
     assert "STALL_HOOK_CAPABILITIES" in before_rolling_fallback
     assert "STALL_HOOK_CAPABILITIES" in before_window_fallback
     assert "LANE_ARM_CAPABILITIES" in before_rolling_fallback
