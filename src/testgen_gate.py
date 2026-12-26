@@ -754,9 +754,16 @@ def verdict_checks(
     ]
 
 
+def _pytest_cov_plugin_installed() -> bool:
+    """True only when pytest-cov's plugin is loadable, not a stale namespace directory."""
+    if importlib.util.find_spec("pytest_cov") is None:
+        return False
+    return importlib.util.find_spec("pytest_cov.plugin") is not None
+
+
 def repo_coverage_off() -> list[str]:
     """pytest-cov's own switch, when the plugin is there to read it (without it the option is an error)."""
-    return ["--no-cov"] if importlib.util.find_spec("pytest_cov") else []
+    return ["--no-cov"] if _pytest_cov_plugin_installed() else []
 
 
 def run_gate(
