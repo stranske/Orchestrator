@@ -758,7 +758,10 @@ def _pytest_cov_plugin_installed() -> bool:
     """True only when pytest-cov's plugin is loadable, not a stale namespace directory."""
     if importlib.util.find_spec("pytest_cov") is None:
         return False
-    return importlib.util.find_spec("pytest_cov.plugin") is not None
+    try:
+        return importlib.util.find_spec("pytest_cov.plugin") is not None
+    except ModuleNotFoundError:
+        return False
 
 
 def repo_coverage_off() -> list[str]:

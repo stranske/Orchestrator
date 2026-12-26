@@ -4,3 +4,7 @@ jsonschema==4.26.0
 psutil==7.2.2
 # Test-only: exercise retained native LLMUsage/LLMChunk validation without SDK imports.
 pydantic==2.13.4
+# Gate coverage-off shards: reusable-10-ci-python.yml appends --no-cov when import
+# pytest_cov succeeds. Pin the plugin via the always-installed lock so that flag is
+# valid; a namespace-only leftover from the shared uv cache used to fail collection.
+pytest-cov==7.1.0
