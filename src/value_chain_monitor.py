@@ -2933,9 +2933,9 @@ STALL_SUCCESS_SCOPE = "stalled PRs continued with its text that then merged (clo
 
 
 def _closer_hook_populations(
-    now: int, path: Path | None = None, outcomes: Path | None = None
+    now: int, path: Path | None = None, outcomes: Path | None = None, *, since: int | None = None
 ) -> dict[str, dict] | None:
-    rounds = _core_journal(path or _state_dir() / "closer-core/rounds.jsonl", now)
+    rounds = _core_journal(path or _state_dir() / "closer-core/rounds.jsonl", now, since=since)
     if rounds is None:
         return None
     stalls: set[str] = set()
@@ -3176,6 +3176,8 @@ def _lane_arm_populations(
     reader: Callable[[str, str], Callable[[str, int], bool | None]] | None = None,
     runs: list[dict] | None | bool = False,
     pr_bodies: Callable[[Iterable[str]], dict[str, list[str]] | None] | None = None,
+    *,
+    since: int | None = None,
 ) -> dict[str, dict]:
     """`runs`: frontend_verify.py's records (False: read them from the state dir; None: unread).
     `pr_bodies`: linked PR bodies per target; without it the delivered section is unmeasured."""
@@ -3209,18 +3211,22 @@ def _lane_arm_populations(
         early: set[str] = set()
         for hook in hooks:
             for rec in lane_hooks.arm_records(hook, cid, ledger=caps):
-                if not _in_window(rec["ts"], now):
+                if not _in_window(rec["ts"], now, since=since):
                     continue
                 armed.add(rec["target"])
                 if rec["arm"] == "invoke" and rec["ts"] < cutoff:
                     early.add(rec["target"])
+            # A window's first invoke per target is the first INSIDE it (CodeRabbit on #2117):
+            # filtering after arm_records' first-per-target choice drops a target whose earlier
+            # invoke predates the window, so the window start is passed in with the cutoff.
+            floor = max(cutoff, since or 0) if since is not None else cutoff
             eligible = (
-                lane_hooks.arm_records(hook, cid, ledger=caps, since=cutoff)
-                if cutoff
+                lane_hooks.arm_records(hook, cid, ledger=caps, since=floor)
+                if floor
                 else lane_hooks.arm_records(hook, cid, ledger=caps)
             )
             for rec in eligible:
-                if rec["arm"] == "invoke" and _in_window(rec["ts"], now):
+                if rec["arm"] == "invoke" and _in_window(rec["ts"], now, since=since):
                     seen = first_invoke.get(rec["target"])
                     if seen is None or rec["ts"] < seen[0]:
                         first_invoke[rec["target"]] = (rec["ts"], hook)
@@ -5035,6 +5041,32 @@ ROW_ACTS: dict[str, Callable[[Path, int], int | None]] = {
     CAPABILITY_ID: _monitor_acts,
 }
 
+# Weekly rows whose `situation_chain` is the acted_on source: `acted_on_index` must not count Brain
+# edges for these (owner decision 2026-12-25, Orchestrator#2099).
+ACTED_ON_SITUATION_CHAIN_CAPABILITIES = frozenset(
+    {
+        *STALL_HOOK_CAPABILITIES,
+        *LANE_ARM_CAPABILITIES,
+        ROUTE_WEIGHTS_EXPORT_CAPABILITY,
+        COMPARATIVE_TILT_CAPABILITY,
+        REVIEW_OUTCOMES_CAPABILITY,
+        COVERAGE_AUTOPILOT_CAPABILITY,
+        CORPUS_REVIEW_CAPABILITY,
+        RESEARCH_USAGE_GUARD_CAPABILITY,
+        AGY_CAPABILITY,
+        DELIBERATE_BREAK_CAPABILITY,
+        *ROW_ACTS,
+        *CONSUMER_ACT_SCOPES,
+    }
+)
+
+
+def _situation_chain_acted_on(population: Mapping[str, Any] | None) -> int | None:
+    if not isinstance(population, Mapping):
+        return None
+    chain = population.get("situation_chain")
+    return None if not isinstance(chain, Mapping) else chain.get("acted_on")
+
 
 def acted_on_index(db: Path, now: int, capability_ids) -> tuple[dict[str, int | None] | None, str]:
     """`acted_on` per capability over the window and edges the weekly report prints.
@@ -5049,6 +5081,10 @@ def acted_on_index(db: Path, now: int, capability_ids) -> tuple[dict[str, int | 
     if edges is None:
         return None, (inputs.get("errors") or ["Brain evidence unavailable"])[0]
     index: dict[str, int | None] = {}
+    capability_ids = list(capability_ids)
+    stall_hooks: dict[str, dict] | None = None
+    lane_arms: dict[str, dict] | None = None
+    stall_loaded = lane_loaded = False
     for cid in capability_ids:
         if cid == ROUTE_WEIGHTS_EXPORT_CAPABILITY:
             index[cid] = _route_weights_export_outcomes(inputs.get("policy_switches"))["acted_on"]
@@ -5092,6 +5128,23 @@ def acted_on_index(db: Path, now: int, capability_ids) -> tuple[dict[str, int | 
             else:
                 chain = pops.get("situation_chain")
                 index[cid] = None if not isinstance(chain, Mapping) else chain.get("acted_on")
+        elif cid in STALL_HOOK_CAPABILITIES:
+            if not stall_loaded:
+                stall_hooks = _closer_hook_populations(now)
+                stall_loaded = True
+            index[cid] = _situation_chain_acted_on(
+                None if stall_hooks is None else stall_hooks.get(cid)
+            )
+        elif cid in LANE_ARM_CAPABILITIES:
+            if not lane_loaded:
+                try:
+                    lane_arms = _lane_arm_populations(now)
+                except (OSError, ValueError, KeyError, TypeError):
+                    lane_arms = None
+                lane_loaded = True
+            index[cid] = _situation_chain_acted_on(
+                None if lane_arms is None else lane_arms.get(cid)
+            )
         elif cid in CONSUMER_ACT_SCOPES:
             cap = production_ledger(capabilities.load_declared(capabilities.REG)).get(cid) or {}
             index[cid] = consumer_act_counts(cid, inputs, cap, now)["acted_on"]
@@ -5170,6 +5223,18 @@ def acted_on_window_index(
             else:
                 chain = pops.get("situation_chain")
                 index[cid] = None if not isinstance(chain, Mapping) else chain.get("acted_on")
+            continue
+        if cid in STALL_HOOK_CAPABILITIES:
+            hooks = _closer_hook_populations(end, since=start)
+            index[cid] = _situation_chain_acted_on(None if hooks is None else hooks.get(cid))
+            continue
+        if cid in LANE_ARM_CAPABILITIES:
+            try:
+                arms = _lane_arm_populations(end, since=start)
+            except (OSError, ValueError, KeyError, TypeError):
+                index[cid] = None
+            else:
+                index[cid] = _situation_chain_acted_on(arms.get(cid))
             continue
         own = own_edges_of(edges, cid)
         bounded = [e for e in (own or []) if start <= int(e.get("created_ts") or 0) <= end]
