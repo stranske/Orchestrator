@@ -362,6 +362,12 @@ def test_gemini_brain_entries_expire_with_their_conversations(isolated_runtime_s
     assert report["bytes_removed"] == len("plan old-aaa")
 
 
+def test_a_live_gemini_run_cannot_reach_the_retention_age():
+    """Gemini entries carry no claim id, so age is the only guard: a run's lifetime must stay under it."""
+    assert disp_module.DEFAULT_GEMINI_OFFLOAD_TIMEOUT < AGENT_RUNTIME_RETENTION_DAYS_DEFAULT * 86400
+    assert disp_module.DEFAULT_OFFLOAD_TIMEOUT < AGENT_RUNTIME_RETENTION_DAYS_DEFAULT * 86400
+
+
 def test_symlinks_outside_agent_runtime_are_rejected(isolated_runtime_state):
     """Symlinks at agent_dir, folder, or entry pointing outside AGENT_RUNTIME_DIR are skipped."""
     tmp_path, agent_runtime, _handoff, _db_path = isolated_runtime_state

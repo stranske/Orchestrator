@@ -934,7 +934,11 @@ AGENT_HISTORY_FOLDERS: dict[str, list[tuple[str, bool]]] = {
         (".gemini/antigravity-cli/conversations", True),
         # brain/<conversation-id>/ holds that conversation's plans and artifacts. It was never pruned:
         # 2026-12-25 it held 11.6 GB back to 2026-11-16 while its conversations were cut at 30 days.
-        # Same name as the conversation, so the live-session protection covers it too.
+        # A live run is NOT protected by name here: Gemini claims record no conversation id and no
+        # resume token names one. What protects it is age: a run writes its entries while it runs,
+        # it is killed at DEFAULT_GEMINI_OFFLOAD_TIMEOUT (minutes), and Gemini conversations are
+        # never resumed, so a live run's entries are never near the retention age. A test pins
+        # timeout < retention, so raising the timeout past it fails loudly.
         (".gemini/antigravity-cli/brain", True),
         (".gemini/antigravity-cli/log", True),
     ],
