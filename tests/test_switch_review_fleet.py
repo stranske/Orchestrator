@@ -601,10 +601,13 @@ class FleetDeliveryTests(unittest.TestCase):
                     [str(page) for page in range(1, len(pages) + 1)],
                 )
 
-        # Updated-order pagination can overlap when a PR moves during the read.
-        # Neither a duplicate on one page nor at a page boundary proves a full population.
-        for pages in ([[recent, recent]], [first, [first[-1]]]):
-            with self.subTest(overlapping_pages=len(pages)):
+        # Check for overlap even on the wholly old page that would end the scan.
+        for overlap, pages in (
+            ("same page", [[recent, recent]]),
+            ("across pages", [first, [first[-1]]]),
+            ("wholly old page", [mixed, wholly_old[:-1] + [old]]),
+        ):
+            with self.subTest(overlap=overlap):
                 responses = iter(pages)
                 with self.assertRaisesRegex(review._FleetReadError, "non-overlapping PR pages"):
                     review._fleet_recent_prs(
@@ -624,12 +627,14 @@ class FleetDeliveryTests(unittest.TestCase):
 
         for number in (None, False, 0, -1, "10"):
             with self.subTest(invalid_pr_number=number):
+                responses = iter([[{**recent, "number": number}]])
                 with self.assertRaisesRegex(review._FleetReadError, "complete GitHub PR numbers"):
-                    review._fleet_recent_prs(
-                        lambda args: (True, json.dumps([{**recent, "number": number}]), ""),
-                        "stranske/Orchestrator",
-                        self.now,
-                    )
+                    review._fleet_recent_prs(gh_at_boundary, "stranske/Orchestrator", self.now)
+
+        missing_number = {"updated_at": old["updated_at"]}
+        responses = iter([mixed, wholly_old[:-1] + [missing_number]])
+        with self.assertRaisesRegex(review._FleetReadError, "complete GitHub PR numbers"):
+            review._fleet_recent_prs(gh_at_boundary, "stranske/Orchestrator", self.now)
 
     def test_pr_pagination_budget_is_not_reported_as_complete(self):
         def gh(args):
