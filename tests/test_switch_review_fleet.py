@@ -578,6 +578,8 @@ class FleetDeliveryTests(unittest.TestCase):
         boundary = {**recent, "number": 200, "updated_at": "2026-11-03T00:00:00Z"}
         old = {**recent, "number": 201, "updated_at": "2026-11-02T23:39:59Z"}
         mixed = first[:98] + [old, boundary]
+        next_recent = {**boundary, "number": 202, "updated_at": "2026-11-03T00:01:00Z"}
+        next_mixed = [{**old, "number": n} for n in range(500, 599)] + [next_recent]
         wholly_old = [{**old, "number": n} for n in range(300, 400)]
         at_cutoff = [{**old, "number": n} for n in range(400, 500)]
         at_cutoff[-1]["updated_at"] = "2026-11-02T23:40:00Z"
@@ -586,14 +588,14 @@ class FleetDeliveryTests(unittest.TestCase):
             calls.append(args)
             return True, json.dumps(next(responses)), ""
 
-        # A full mixed page and a page exactly at the cutoff both require another
-        # read. A full page entirely before the cutoff ends the scan.
-        for pages in ([mixed, wholly_old], [mixed, at_cutoff, wholly_old]):
+        # Retain recent rows from later mixed pages, including when a full page
+        # at the cutoff intervenes. End the scan on the first wholly old page.
+        for pages in ([mixed, next_mixed, wholly_old], [mixed, at_cutoff, next_mixed, wholly_old]):
             with self.subTest(pages=len(pages)):
                 responses = iter(pages)
                 calls.clear()
                 rows = review._fleet_recent_prs(gh_at_boundary, "stranske/Orchestrator", self.now)
-                self.assertEqual(rows, first[:98] + [boundary])
+                self.assertEqual(rows, first[:98] + [boundary, next_recent])
                 self.assertEqual(
                     [call[1].rsplit("&page=", 1)[1] for call in calls],
                     [str(page) for page in range(1, len(pages) + 1)],
