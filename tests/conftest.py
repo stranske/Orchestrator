@@ -903,11 +903,9 @@ def advisor_external_guard(request):
 
 def _pytest_cov_plugin_installed() -> bool:
     """True only when the pytest-cov plugin is importable, not a stale namespace dir."""
-    try:
-        from pytest_cov import plugin  # noqa: F401
-    except ImportError:
+    if importlib.util.find_spec("pytest_cov") is None:
         return False
-    return True
+    return importlib.util.find_spec("pytest_cov.plugin") is not None
 
 
 def pytest_runtest_setup(item: pytest.Item) -> None:
@@ -916,7 +914,10 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
     The CI coverage shards install it and set ORCH_REQUIRE_COVERAGE=1, so a missing module there is
     a failure rather than a silent loss of these tests.
     """
-    if item.get_closest_marker("needs_pytest_cov") is not None and not _pytest_cov_plugin_installed():
+    if (
+        item.get_closest_marker("needs_pytest_cov") is not None
+        and not _pytest_cov_plugin_installed()
+    ):
         pytest.skip(
             "pytest-cov plugin not installed (expected on Gate coverage-off shards; "
             "verify.py --coverage and CI exec-mirror shards install it)"
