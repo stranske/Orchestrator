@@ -291,16 +291,21 @@ def catches(since: int, now: int, *, state: Mapping[str, Any] | None = None) -> 
     gate_edited_prs = {
         int(run["pr"])
         for run in state["runs"].values()
-        if run.get("failed_on_gate") and run.get("gate_edited")
+        if run.get("gate_edited") and run.get("pr") is not None
     }
+    unknown_ts = 0
     hits: dict[int, dict] = {}
     for run in state["runs"].values():
         if not run.get("failed_on_gate"):
             continue
-        ts = _parse_ts(run.get("created_at"))
-        if ts is None or not (lo <= ts <= now):
-            continue
         pr = int(run["pr"])
+        ts = _parse_ts(run.get("created_at"))
+        if ts is None:
+            if not run.get("gate_edited") and pr not in gate_edited_prs:
+                unknown_ts += 1
+            continue
+        if not (lo <= ts <= now):
+            continue
         prev = hits.get(pr)
         prev_ts = _parse_ts(prev.get("created_at")) if prev is not None else None
         if prev is None or prev_ts is None or ts >= prev_ts:
@@ -311,7 +316,7 @@ def catches(since: int, now: int, *, state: Mapping[str, Any] | None = None) -> 
         if not run.get("gate_edited") and pr not in gate_edited_prs
     }
     early = preflight_catches(lo, now)
-    unread = sum(
+    unread = unknown_ts + sum(
         1
         for run in (state.get("pending") or {}).values()
         if (ts := _parse_ts(run.get("created_at"))) is None or lo <= ts <= now

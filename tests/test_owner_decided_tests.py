@@ -812,6 +812,68 @@ def test_open_pre_cutoff_catch_waits_until_fixed_or_withdrawn_and_retires_at_sto
     assert read(now=NOW, stop=NOW - DAY)["state"] == "fail"
 
 
+def test_unknown_catch_timestamp_is_unmeasured_and_gate_edit_on_other_run_disqualifies(
+    kept, monkeypatch
+):
+    fifth = NOW - 5 * DAY
+    before_fifth = NOW - 10 * DAY
+
+    def ledger(*_a, **_k):
+        event = {"type": "declaration_registered", "timestamp": fifth}
+        return {f"c{i}": {"event_history": [event]} for i in range(5)}
+
+    monkeypatch.setattr(capabilities, "load_declared", ledger)
+    # A recorded catch with an unparseable timestamp must leave the reading unmeasured, never fail.
+    kept.write_text(
+        json.dumps(
+            {
+                "scanned_at": NOW,
+                "pending": {},
+                "runs": {
+                    "70": {
+                        "failed_on_gate": True,
+                        "gate_edited": False,
+                        "pr": 7,
+                        "state": "MERGED",
+                        "created_at": "not-a-timestamp",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert admission_catches.reading(now=NOW)["state"] == "unmeasured"
+
+    # A PR that edited the gate on a separate red run (without touching capabilities.py) is
+    # disqualified even if an earlier red run on the same PR touched capabilities.py before cutoff.
+    kept.write_text(
+        json.dumps(
+            {
+                "scanned_at": NOW,
+                "pending": {},
+                "runs": {
+                    "70": {
+                        "failed_on_gate": True,
+                        "gate_edited": False,
+                        "pr": 7,
+                        "state": "MERGED",
+                        "created_at": _iso(before_fifth),
+                    },
+                    "71": {
+                        "failed_on_gate": False,
+                        "gate_edited": True,
+                        "pr": 7,
+                        "state": "MERGED",
+                        "created_at": _iso(before_fifth + 60),
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert admission_catches.reading(now=NOW)["state"] == "fail"
+
+
 def test_post_cutoff_preflight_and_post_cutoff_unread_do_not_override_cutoff(kept, monkeypatch):
     import capability_admission
 
