@@ -2,7 +2,7 @@
 
 A personal-scale multi-agent fleet controller. It coordinates subscription CLI coding agents
 (Claude Code, OpenAI codex, Cursor, Gemini via Antigravity `agy`, Mistral `vibe` and Meta `muse`) across
-~11 GitHub repos, routes work by **learned** per-agent×task-type weights under **expiring
+the GitHub repos in `SUPPORTED_REPOS` (`src/backlog.py`), routes work by **learned** per-agent×task-type weights under **expiring
 subscription-quota windows**, runs continuous A/B/C experiments on real tasks, and feeds every
 outcome back into a local SQLite "Brain." The 2026-07 field survey (six independent research
 briefs under `Code/Audits/Orchestrator/2026-07-03-research/`) found no published equivalent of the
@@ -185,7 +185,7 @@ safety switch, not dead code.
 ### Opener triage shadow
 
 `triage_shadow.py` extends the existing TriageAgent role. Each active cycle reads
-priority-labelled issues across the sixteen supported repos, excludes current
+priority-labelled issues across `SUPPORTED_REPOS` (`src/backlog.py`), excludes current
 scoped holds and open PR linkages, and records the model's top three beside the
 opener's priority/oldest rule. Fresh ranking data can be consumed through
 `--consume --candidates <targets.json>` behind `ORCH_TRIAGE_CONSUME` (default
@@ -210,7 +210,7 @@ The model role uses the existing read-only offload transport and a private cwd.
 
 Keepalive ingest executes existing issue-derived shadow specs only with `ORCH_RUN_RUNTIME_AC=1`,
 on private exact-head detached checkouts shared with the panel provisioning rail. The per-ingest
-`MAX_RUNTIME_AC_SHADOW_EXECUTIONS=3` bound includes failed provisioning; excess specs remain
+`ORCH_RUNTIME_AC_SHADOW_BUDGET` (default `12` in `orchestrate.sh`) bound includes failed provisioning; excess specs remain
 planned with `shadow_execution_budget`. `runtime_ac_checkout_failures` and per-target
 `runtime_ac_checkout_errors` distinguish checkout/cleanup failures from disabled execution.
 Disposable trees are removed after each observation. Command checks retain their separate
