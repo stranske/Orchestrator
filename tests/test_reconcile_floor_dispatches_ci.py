@@ -232,6 +232,7 @@ def _run_reverify(
     dispatch_rc: int = 0,
     self_run_id: str | None = None,
     runs_json_without_branch: str | None = None,
+    script: Path = SCRIPT,
 ) -> tuple[int, str, list[str]]:
     """Execute the real decision script with a fake `gh`. `head`/`runs_json` None = that call fails.
 
@@ -243,30 +244,38 @@ def _run_reverify(
     bin_dir.mkdir()
     calls = tmp_path / "calls"
     q_calls = shlex.quote(str(calls))
-    head_body = "exit 1" if head is None else f"echo {head}"
-    if runs_json is None:
-        runs_body_with = "exit 1"
-        runs_body_without = "exit 1"
-    elif runs_json_without_branch is None:
-        runs_body = f"printf '%s\\n' {shlex.quote(runs_json)}"
-        runs_body_with = runs_body
-        runs_body_without = runs_body
-    else:
-        runs_body_with = f"printf '%s\\n' {shlex.quote(runs_json)}"
-        runs_body_without = f"printf '%s\\n' {shlex.quote(runs_json_without_branch)}"
-    if head_runs_fail:
-        head_runs_body = "exit 1"
-    elif head_runs_json is None:
-        head_runs_body = runs_body_with
-    else:
-        head_runs_body = f"printf '%s\\n' {shlex.quote(head_runs_json)}"
-    meta_line = json.dumps({"msg": head_subject, "parent": head_parent})
-    q_meta = shlex.quote(meta_line)
-    commit_body = "exit 1" if head_commit_fail else f"printf '%s\\n' {q_meta}"
+
+    # The fake serves RAW GitHub-API-shaped bodies and applies the caller's own `--jq`, as the
+    # real `gh api --jq` does, so a wrong field in the script's projection reaches these tests.
+    def _fixture(name: str, body: object | None) -> str:
+        if body is None:
+            return "exit 1"
+        path = tmp_path / f"{name}.json"
+        path.write_text(json.dumps(body), encoding="utf-8")
+        return f"emit {shlex.quote(str(path))}"
+
+    def _runs(projected: str | None) -> object | None:
+        return None if projected is None else {"workflow_runs": json.loads(projected)}
+
+    head_body = _fixture("head", None if head is None else {"sha": head})
+    runs_body_with = _fixture("runs_with", _runs(runs_json))
+    runs_body_without = _fixture(
+        "runs_without",
+        _runs(runs_json if runs_json_without_branch is None else runs_json_without_branch),
+    )
+    head_runs_body = _fixture(
+        "head_runs",
+        None if head_runs_fail else _runs(runs_json if head_runs_json is None else head_runs_json),
+    )
+    commit = {"sha": head, "commit": {"message": head_subject}, "parents": [{"sha": head_parent}]}
+    commit_body = _fixture("commit", None if head_commit_fail else commit)
     head_pat = head or "no-head"
     (bin_dir / "gh").write_text(
         "#!/bin/bash\n"
         f'echo "$*" >> {q_calls}\n'
+        'jqx=""; prev=""\n'
+        'for a in "$@"; do [ "$prev" = "--jq" ] && jqx="$a"; prev="$a"; done\n'
+        'emit() { if [ -n "$jqx" ]; then jq -r "$jqx" "$1"; else cat "$1"; fi; }\n'
         'case "$*" in\n'
         f"  *commits/main*) {head_body} ;;\n"
         f"  *commits/*) {commit_body} ;;\n"
@@ -290,7 +299,7 @@ def _run_reverify(
     }
     if self_run_id is not None:
         env["SELF_RUN_ID"] = self_run_id
-    done = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True)
+    done = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True)
     made = calls.read_text().splitlines() if calls.exists() else []
     return done.returncode, done.stdout + done.stderr, [c for c in made if "workflow run" in c]
 
@@ -340,6 +349,25 @@ def test_a_floor_commit_without_a_run_is_dispatched(tmp_path):
     assert rc == 0 and "blocking 1, drainable 1" in log
     assert dispatched == ["workflow run ci.yml --repo o/r --ref main"]
     assert "reverify" not in (dispatched[0] if dispatched else "")
+
+
+def test_a_wrong_metadata_projection_disables_floor_recovery(tmp_path):
+    # The fake applies the script's own --jq to raw API bodies, so breaking the projection's
+    # field must change the verdict; were the fake to return pre-projected JSON, it could not.
+    good = SCRIPT.read_text(encoding="utf-8")
+    needle = "msg: .commit" + ".message"
+    assert good.count(needle) == 1, needle
+    broken = tmp_path / "ci_reverify_broken.sh"
+    broken.write_text(good.replace(needle, "msg: .commit.msg"), encoding="utf-8")
+    rc, _, dispatched = _run_reverify(
+        tmp_path,
+        head=FLOOR,
+        head_subject="chore(floor): reconcile the collection floor on main",
+        head_parent=SHA,
+        head_runs_json="[]",
+        script=broken,
+    )
+    assert dispatched != ["workflow run ci.yml --repo o/r --ref main"], (rc, dispatched)
 
 
 def test_a_new_merge_without_a_run_yet_is_left_alone(tmp_path):
