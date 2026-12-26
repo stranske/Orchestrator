@@ -229,9 +229,9 @@ def test_classify_stated_repair_routes_through_readers_wiring_pin():
     """Source pin: bypassing readers in classify_durability is the deliberate-break target."""
     text = (paths.MODULE_DIR / "durability_sweep.py").read_text(encoding="utf-8")
     needle = "return _stated_repair_reader_verdict("
-    assert text.count(needle) == 1, (
-        "classify_durability must return through stated-repair readers exactly once"
-    )
+    assert (
+        text.count(needle) == 1
+    ), "classify_durability must return through stated-repair readers exactly once"
 
 
 def test_stated_repair_sweep_calls_reader_verdict(brain, monkeypatch):
@@ -379,3 +379,199 @@ def _merged_pr(number: int, merged_at: int, *, title: str = "merged work") -> di
     base = _gh_pr(number, merged_at)
     base["title"] = title
     return base
+
+
+def _backfill_row(run_id: str, number: int, merged_at: int) -> None:
+    feedback.record_run(
+        run_id, f"{ORCH}#{number}", "implement", "codex", mode="remote", ts=merged_at
+    )
+    feedback.record_outcome(
+        run_id,
+        adjudicated_verdict="PASS",
+        merged=True,
+        durability="broke_later",
+        notes=(
+            "durability_sweep: later fix PR #1301 states it repairs this change; "
+            "revert status: no revert"
+        ),
+    )
+    with feedback._conn() as c:
+        c.execute(
+            "UPDATE outcomes SET durability_checked_ts=? WHERE run_id=?",
+            (NOW - 10 * DAY, run_id),
+        )
+
+
+def test_long_sentence_excerpt_keeps_the_pr_reference():
+    sentence = "word " * 300 + "and this repairs the regression introduced in #1297"
+    assert len(sentence) > 1300
+    excerpt = stated_repair_reader.mention_excerpt(sentence, 1297, ORCH)
+    assert len(excerpt) <= stated_repair_reader.CONTEXT_LIMIT
+    assert "#1297" in excerpt
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        "not fault_repaired; cannot determine the relation",
+        '{"relation": "fault_repaired" | "left_out" | "only_refer"}',
+        "fault_repaired | left_out | only_refer",
+        '{"relation": "fault_repaired"} but it could be left_out',
+        '{"relation": "fault_repaired"} {"relation": "left_out"}',
+        '{"relation": "maybe"}',
+        "fault_repaired",
+    ],
+)
+def test_ambiguous_reader_output_is_no_answer(output):
+    assert stated_repair_reader._parse_answer(output) is None
+
+
+@pytest.mark.parametrize(
+    ("output", "expected"),
+    [
+        ('{"relation": "left_out"}', stated_repair_reader.RELATION_LEFT_OUT),
+        ('Answer:\n{"relation": "fault_repaired"}\n', stated_repair_reader.RELATION_FAULT),
+        ('```json\n{"relation": "only_refer"}\n```', stated_repair_reader.RELATION_ONLY_REFER),
+    ],
+)
+def test_json_answer_inside_prose_is_read(output, expected):
+    assert stated_repair_reader._parse_answer(output) == expected
+
+
+def test_corrupt_judgments_are_reported_and_missing_ones_are_not(brain, capsys):
+    assert stated_repair_reader.load_judgments() == {}
+    assert capsys.readouterr().err == ""
+    (brain / stated_repair_reader.JUDGMENTS_FILE).write_text("{not json")
+    assert stated_repair_reader.load_judgments() == {}
+    err = capsys.readouterr().err
+    assert "load judgments failed (JSONDecodeError)" in err
+
+
+def test_reader_exception_is_reported_without_its_prompt(monkeypatch, capsys):
+    import dispatcher
+
+    def boom(*_a, **_k):
+        raise RuntimeError("secret prompt text")
+
+    monkeypatch.setattr(dispatcher, "offload", boom)
+    assert stated_repair_reader._default_offload("gemini", "secret prompt text") is None
+    err = capsys.readouterr().err
+    assert "reader gemini failed (RuntimeError)" in err and "secret" not in err
+
+
+def _one_reader_answers(monkeypatch):
+    def fake_offload(agent: str, _prompt: str) -> dict | None:
+        if agent == stated_repair_reader.READER_AGENTS[0]:
+            return {"exit": 0, "output": '{"relation": "fault_repaired"}'}
+        return None
+
+    monkeypatch.setattr(stated_repair_reader, "_default_offload", fake_offload)
+
+
+def test_pending_reader_note_keeps_the_named_pr(brain, monkeypatch):
+    _one_reader_answers(monkeypatch)
+    merged_at = NOW - 40 * DAY
+    feedback.record_run("run-issue", f"{ORCH}#1200", "implement", "codex", mode="local")
+    feedback.record_outcome(
+        "run-issue",
+        adjudicated_verdict="PASS",
+        merged=True,
+        durability="pending",
+        notes="local delegate PR #1297 merged on the branch this run pushed (fix/1200-x)",
+    )
+    view = PrView({(ORCH, 1297): _merged_pr(1297, merged_at)})
+    fix = _fix(1301, merged_at + DAY, TEXT_1297)
+    _sweep(view, FixSearch({ORCH: [fix]}))
+    durability, _failure_class, notes = _row("run-issue")
+    assert durability == "pending"
+    assert stated_repair_reader.READERS_NOTE in notes
+    assert f"{durability_sweep.JUDGED_PR_MARKER}1297 (" in notes, notes
+
+
+def test_horizon_close_keeps_its_unread_since_note(brain, monkeypatch):
+    _one_reader_answers(monkeypatch)
+    merged_at = NOW - 40 * DAY
+    _merged("run-partial-horizon", ORCH, 1297, merged_at)
+    view = PrView({(ORCH, 1297): _merged_pr(1297, merged_at)})
+    fix = _fix(1301, merged_at + DAY, TEXT_1297)
+    _sweep(view, FixSearch({ORCH: [fix]}))
+    _sweep(view, FixSearch({ORCH: [fix]}), now=NOW + RETRY)
+    durability, failure_class, notes = _row("run-partial-horizon")
+    assert (durability, failure_class) == (
+        feedback.DURABILITY_UNJUDGEABLE,
+        feedback.BROKE_LATER_UNCHECKED,
+    )
+    assert "unread since" in notes, notes
+
+
+def test_pending_backfill_row_is_counted_waiting_once(brain, monkeypatch):
+    monkeypatch.setattr(stated_repair_reader, "resolve", _pending_readers)
+    merged_at = NOW - 40 * DAY
+    _backfill_row("run-backfill-wait", 1297, merged_at)
+    view = PrView({(ORCH, 1297): _merged_pr(1297, merged_at)})
+    fix = _fix(1301, merged_at + DAY, TEXT_1297)
+    res = _sweep(view, FixSearch({ORCH: [fix]}))
+    assert res["reader_backfill"]["selected"] == 1, res["reader_backfill"]
+    assert res["reader_backfill"]["waiting"] == 1, res["reader_backfill"]
+
+
+def test_reader_backfill_skips_accepted_role_rows(brain):
+    merged_at = NOW - 40 * DAY
+    _backfill_row("run-acting", 1297, merged_at)
+    _backfill_row("run-role", 1297, merged_at)
+    feedback.record_influence_edge(
+        target_run_id="run-acting",
+        influence_type="role",
+        influence_id="run-role",
+        source_run_id="run-role",
+        accepted=True,
+    )
+    rows, remaining = durability_sweep._reader_backfill_runs(limit=5)
+    assert [row["run_id"] for row in rows] == ["run-acting"] and remaining == 1
+
+
+def test_unit_repair_resolves_a_stated_repair_through_the_readers(brain, monkeypatch):
+    import partitioned_review
+
+    ctx = {"number": 1301, "title": "fix: regression", "body": REGRESSION_3251, "sentence": ""}
+    monkeypatch.setattr(
+        durability_sweep,
+        "_fix_followup_status",
+        lambda *a, **k: (durability_sweep.STATED_REPAIR, "later fix PR #1301 states it", ctx),
+    )
+    facts = {
+        "repo": ORCH,
+        "number": 3251,
+        "merged_ts": NOW - 40 * DAY,
+        "merge_sha": "abc",
+        "closing_issues": [],
+    }
+
+    def readers(relation: str):
+        return lambda _agent, _prompt: {"exit": 0, "output": json.dumps({"relation": relation})}
+
+    repair, note = partitioned_review._unit_repair(
+        facts,
+        now=NOW,
+        fix_cache={},
+        since={},
+        _reader_fn=readers(stated_repair_reader.RELATION_FAULT),
+    )
+    assert repair is True and "confirmed" in note
+    truth = partitioned_review.unit_truth(
+        window_closed=True,
+        repair=repair,
+        break_component=False,
+        break_verdict=None,
+        break_hollow=None,
+    )
+    assert truth == partitioned_review.TRUTH_REAL
+    (brain / stated_repair_reader.JUDGMENTS_FILE).unlink()
+    repair, _note = partitioned_review._unit_repair(
+        facts,
+        now=NOW,
+        fix_cache={},
+        since={},
+        _reader_fn=readers(stated_repair_reader.RELATION_LEFT_OUT),
+    )
+    assert repair is None

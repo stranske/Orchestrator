@@ -1,11 +1,17 @@
 #!/usr/bin/env python3
-"""Two offload readers confirm a stated repair before `broke_later` trains the router."""
+"""Two offload readers confirm a stated repair before `broke_later` trains the router.
+
+Nearest: offload_guard.py, improvement_log.py - offload_guard decides whether an offload may run
+and improvement_log stores notes; this one asks two readers one question about a later fix pull
+request and stores their answers per pull-request pair.
+"""
 
 from __future__ import annotations
 
 import json
 import os
 import re
+import sys
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -43,6 +49,12 @@ def mention_excerpt(text: str, number: int, repo: str | None, *, limit: int = CO
         flat = (text or "").strip()
         return flat[:limit]
     body = text or ""
+    if len(sentence) > limit:
+        # A sentence longer than the excerpt: keep the reference to the earlier PR inside it.
+        ref = re.search(rf"#{number}\b", sentence) or re.search(rf"\b{number}\b", sentence)
+        centre = ref.start() if ref else 0
+        start = max(0, min(centre - limit // 2, len(sentence) - limit))
+        return sentence[start : start + limit]
     pos = body.find(sentence)
     if pos < 0:
         chunk = sentence
@@ -72,9 +84,14 @@ def reader_prompt(
 
 
 def _parse_answer(output: str) -> str | None:
+    """The reader's relation, only from a JSON object naming exactly one valid relation.
+
+    A bare mention of a label is never an answer: "not fault_repaired" or an echo of the three
+    options would otherwise read as a judgment the reader did not make."""
     text = (output or "").strip()
     if not text:
         return None
+    found: set[str] = set()
     for candidate in (text, *_json_candidates(text)):
         try:
             value = json.loads(candidate)
@@ -82,17 +99,14 @@ def _parse_answer(output: str) -> str | None:
             continue
         if not isinstance(value, dict):
             continue
-        relation = str(value.get("relation") or "").strip()
-        if relation in RELATIONS:
-            return relation
-    match = re.search(
-        r"\b(fault_repaired|left_out|only_refer)\b",
-        text,
-        flags=re.IGNORECASE,
-    )
-    if match:
-        return match.group(1).lower()
-    return None
+        relation = value.get("relation")
+        if not isinstance(relation, str) or relation.strip() not in RELATIONS:
+            return None
+        found.add(relation.strip())
+    if len(found) != 1:
+        return None
+    other_labels = {label for label in RELATIONS - found if re.search(rf"\b{label}\b", text)}
+    return None if other_labels else found.pop()
 
 
 def _json_candidates(text: str) -> list[str]:
@@ -117,7 +131,13 @@ def _load_judgments() -> dict[str, dict[str, Any]]:
     path = _judgments_path()
     try:
         raw = json.loads(path.read_text())
-    except (OSError, ValueError, TypeError):
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, TypeError) as exc:
+        print(
+            f"stated_repair_reader: load judgments failed ({type(exc).__name__})",
+            file=sys.stderr,
+        )
         return {}
     return raw if isinstance(raw, dict) else {}
 
@@ -143,7 +163,11 @@ def _default_offload(agent: str, prompt: str) -> dict | None:
             data_only=True,
             task_type="review",
         )
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 - a failed reader is an unavailable reader
+        print(
+            f"stated_repair_reader: reader {agent} failed ({type(exc).__name__})",
+            file=sys.stderr,
+        )
         return None
 
 

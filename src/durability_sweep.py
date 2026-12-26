@@ -2940,7 +2940,7 @@ def sweep_durability(
             if verdict.get("drain") in RETRY_HORIZON_CLOSE:
                 # GitHub did not answer: the fix-PR read did not reach this merge, or the revert
                 # check went unanswered. Pending, so the next run asks again, until the horizon.
-                _wait_or_close(
+                closed = _wait_or_close(
                     summary,
                     run,
                     verdict["reason"],
@@ -2952,11 +2952,22 @@ def sweep_durability(
                     how=found["how"],
                 )
                 if (
-                    not dry_run
+                    not closed
+                    and not dry_run
                     and verdict.get("drain") == DRAIN_REPAIR_READER
                     and verdict.get("notes")
                 ):
-                    feedback.record_outcome(run["run_id"], notes=verdict["notes"])
+                    # Only a row still pending takes the partial answers: a horizon close keeps
+                    # its "unread since" text, and the note keeps the PR the row is about.
+                    feedback.record_outcome(
+                        run["run_id"],
+                        notes=_keep_named_pr(
+                            run,
+                            verdict["notes"],
+                            pr_number=found["pr"].get("number"),
+                            how=found["how"],
+                        ),
+                    )
             elif verdict.get("drain") in DRAINS:
                 _leave_pending(
                     summary, run, verdict["reason"], verdict["drain"], verdict.get("drains_at")
@@ -3249,7 +3260,11 @@ def _reader_backfill_runs(
         "AND instr(COALESCE(o.notes,''), ?) > 0 "
         "AND instr(COALESCE(o.notes,''), ?) = 0 "
         "AND instr(COALESCE(o.notes,''), ?) = 0 "
-        "AND instr(COALESCE(o.notes,''), ?) = 0"
+        "AND instr(COALESCE(o.notes,''), ?) = 0 "
+        # A role row takes its verdict from its acting run (feedback.record_outcome), so it must
+        # not fill the batch ahead of the acting runs that would settle it.
+        "AND NOT EXISTS (SELECT 1 FROM influence_edges e WHERE e.source_run_id=r.run_id "
+        "AND e.influence_type='role' AND e.accepted=1)"
     )
     args = (STATED_REPAIR_NOTE, readers, STATED_REPAIR_REREAD, BARE_REFERENCE_NOTE)
     with feedback._conn() as c:
@@ -3936,7 +3951,7 @@ def _recheck_reader_backfill(
         _repair_pr_fn=_repair_pr_fn,
     )
     _note_reader_status(summary, verdict)
-    for key in ("confirmed", "rejected", "split", "waiting"):
+    for key in ("confirmed", "rejected", "split"):
         if verdict.get("reader_status") == key:
             bucket[key] += 1
     durability = verdict.get("durability")
@@ -4015,13 +4030,13 @@ def _wait_or_close(
     *,
     pr_number: int | None = None,
     how: str | None = None,
-) -> None:
+) -> bool:
     """Leave a row GitHub has not answered about pending in `drain` until its horizon, then close it
-    as unjudgeable with the class RETRY_HORIZON_CLOSE names for that drain."""
+    as unjudgeable with the class RETRY_HORIZON_CLOSE names for that drain. True when it closed."""
     since, closes_at = _retry_close_at(clocks, run["run_id"], now)
     if now < closes_at:
         _leave_pending(summary, run, reason, drain, closes_at)
-        return
+        return False
     failure_class, waited = RETRY_HORIZON_CLOSE[drain]
     if drain == DRAIN_FIX_SEARCH:
         summary["fix_search"]["closed"] += 1
@@ -4036,6 +4051,7 @@ def _wait_or_close(
         pr_number=pr_number,
         how=how,
     )
+    return True
 
 
 def _leave_pending(
@@ -4330,14 +4346,14 @@ def _selftest_live_revert_scan(now: int):
     try:
         globals()["BOOKKEEPING_PATH_RE"] = re.compile(r".")
         broken = _verdict_for([{"path": "dashboard/theme.py"}])
-        assert broken["durability"] == "abandoned", (
-            "break did not change behaviour — test is vacuous"
-        )
+        assert (
+            broken["durability"] == "abandoned"
+        ), "break did not change behaviour — test is vacuous"
     finally:
         globals()["BOOKKEEPING_PATH_RE"] = _saved_re
-    assert _verdict_for([{"path": "dashboard/theme.py"}])["durability"] == "durable", (
-        "revert did not restore the guard"
-    )
+    assert (
+        _verdict_for([{"path": "dashboard/theme.py"}])["durability"] == "durable"
+    ), "revert did not restore the guard"
 
     commit_paths = [args[2] for args in calls if len(args) >= 3 and args[:2] == ["gh", "api"]]
     assert commit_paths, calls
@@ -4432,9 +4448,9 @@ def _selftest_revert_search_cached_per_repo(now: int):
         # repo-wide searches — reverts, fix-titled PRs, and adversarial review follow-up issues —
         # because each is cached per repo and matched locally. Were any searched per PR this would
         # be 3 or 9, which is the regression this pins; the 30/min REST search limit matters.
-        assert search_calls["n"] == 3, (
-            f"expected 3 repo-wide searches (revert + fix + review) for 3 PRs, got {search_calls['n']}"
-        )
+        assert (
+            search_calls["n"] == 3
+        ), f"expected 3 repo-wide searches (revert + fix + review) for 3 PRs, got {search_calls['n']}"
         assert res["checked"] == 3 and res["durable"] == 3, res
     finally:
         feedback.DB_PATH = saved_db
