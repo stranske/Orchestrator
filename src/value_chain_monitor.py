@@ -2605,6 +2605,15 @@ def _testgen_population(con: sqlite3.Connection, since: int, now: int) -> dict[s
     return out
 
 
+def _testgen_population_from_db(db: Path, since: int, now: int) -> dict[str, Any]:
+    """Read testgen-lane's Brain dispatches, read-only."""
+    try:
+        with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as con:
+            return _testgen_population(con, since, now)
+    except (sqlite3.Error, OSError, ValueError):
+        return _unread_brain_population(TESTGEN_CAPABILITY)
+
+
 # research-usage-guard (owner revival 2026-12-20, #1941): every research follow-up consults
 # `research_usage_guard.assess_and_record_opportunity`, which appends one
 # `research_usage_opportunities` row. Demand: opportunities in the window with ts>0 (ts=0 rows are
@@ -5053,6 +5062,7 @@ ACTED_ON_SITUATION_CHAIN_CAPABILITIES = frozenset(
         COVERAGE_AUTOPILOT_CAPABILITY,
         CORPUS_REVIEW_CAPABILITY,
         RESEARCH_USAGE_GUARD_CAPABILITY,
+        TESTGEN_CAPABILITY,
         AGY_CAPABILITY,
         DELIBERATE_BREAK_CAPABILITY,
         *ROW_ACTS,
@@ -5110,6 +5120,10 @@ def acted_on_index(db: Path, now: int, capability_ids) -> tuple[dict[str, int | 
             # No request met a limit: there was nothing to act on, which is not a failure to act.
             acted = chain.get("acted_on") if isinstance(chain, Mapping) else None
             index[cid] = None if population.get("demand") == 0 else acted
+        elif cid == TESTGEN_CAPABILITY:
+            population = (inputs.get("populations") or {}).get(cid) or {}
+            chain = population.get("situation_chain")
+            index[cid] = chain.get("acted_on") if isinstance(chain, Mapping) else None
         elif cid in ROW_ACTS:
             try:
                 index[cid] = ROW_ACTS[cid](db, now)
@@ -5209,6 +5223,10 @@ def acted_on_window_index(
             continue
         if cid == RESEARCH_USAGE_GUARD_CAPABILITY:
             chain = _research_usage_guard_counts(db, start, end).get("situation_chain")
+            index[cid] = None if not isinstance(chain, Mapping) else chain.get("acted_on")
+            continue
+        if cid == TESTGEN_CAPABILITY:
+            chain = _testgen_population_from_db(db, start, end).get("situation_chain")
             index[cid] = None if not isinstance(chain, Mapping) else chain.get("acted_on")
             continue
         if cid == AGY_CAPABILITY:

@@ -272,6 +272,7 @@ def test_every_situation_chain_capability_is_counted_from_its_own_record():
         "COVERAGE_AUTOPILOT_CAPABILITY",
         "CORPUS_REVIEW_CAPABILITY",
         "RESEARCH_USAGE_GUARD_CAPABILITY",
+        "TESTGEN_CAPABILITY",
         "AGY_CAPABILITY",
         "DELIBERATE_BREAK_CAPABILITY",
         "ROW_ACTS",
