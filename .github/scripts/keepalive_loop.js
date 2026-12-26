@@ -1838,9 +1838,12 @@ function parseKeepaliveChecklistSections(body) {
   for (const line of visibleChecklistContent(outside).split('\n')) {
     const item = extractChecklistItems(line)[0];
     if (item) {
-      capturing = isActionableChecklistItemText(item.text)
-        && !representedKeys.has(normaliseTaskKey(item.text));
-      if (capturing) additional.push(line);
+      const key = normaliseTaskKey(item.text);
+      capturing = isActionableChecklistItemText(item.text) && !representedKeys.has(key);
+      if (capturing) {
+        representedKeys.add(key); // a second echo of the same extra task is not a second task
+        additional.push(line);
+      }
     } else if (capturing && /^\s+\S/.test(line)) {
       additional.push(line);
     } else {
@@ -6303,10 +6306,21 @@ async function autoReconcileTasks({ github: rawGithub, context, prNumber, baseSh
   for (const match of highConfidence) {
     // Escape special regex characters in task text
     const escaped = match.task.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const pattern = new RegExp(`(^|\\n)(\\s*(?:[-*+]|\\d+[.)])\\s*)\\[\\s*\\](\\s*${escaped})`, 'gi');
+    // Every copy of the task (#2099 echoes), but only the WHOLE task text and never a line in an
+    // acceptance section: a prefix match checked `Add x without regressions` for `Add x` (#2117).
+    const pattern = new RegExp(`^(\\s*(?:[-*+]|\\d+[.)])\\s*)\\[\\s*\\](\\s*${escaped}\\s*)$`, 'i');
+    let inAcceptance = false;
+    let replaced = false;
+    const lines = updatedBody.split('\n');
+    for (let index = 0; index < lines.length; index++) {
+      if (/^#{1,6}\s/.test(lines[index])) inAcceptance = isAcceptanceHeading(lines[index]);
+      if (inAcceptance || !pattern.test(lines[index])) continue;
+      lines[index] = lines[index].replace(pattern, '$1[x]$2');
+      replaced = true;
+    }
 
-    if (pattern.test(updatedBody)) {
-      updatedBody = updatedBody.replace(pattern, '$1$2[x]$3');
+    if (replaced) {
+      updatedBody = lines.join('\n');
       checkedCount++;
       if (match.source === 'llm') llmTasksChecked++;
       log(`Auto-checked task: ${match.task.slice(0, 50)}... (${match.reason})`);

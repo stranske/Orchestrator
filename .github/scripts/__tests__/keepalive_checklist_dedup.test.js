@@ -83,3 +83,60 @@ test('buildTaskAppendix omits echoed Additional PR tasks and reports deduped pro
   assert.doesNotMatch(appendix, /### Additional PR tasks/);
   assert.doesNotMatch(appendix, /^- \[ \]/m);
 });
+test('autoReconcileTasks checks every task copy but never an acceptance criterion', async () => {
+  const { autoReconcileTasks } = require('../keepalive_loop.js');
+  const task = 'Add widget.js';
+  let body = [
+    '### Tasks',
+    `- [ ] ${task}`,
+    `- [ ] ${task} tests`,
+    '',
+    '### Acceptance Criteria',
+    `- [ ] ${task} without regressions`,
+    `- [ ] ${task}`,
+    '',
+    '## Notes',
+    `- [ ] ${task}`,
+  ].join('\n');
+  const github = {
+    rest: {
+      pulls: {
+        get: async () => ({ data: { number: 1, body, head: { sha: 'h' }, base: { sha: 'b' } } }),
+        update: async ({ body: next }) => {
+          body = next;
+          return { data: {} };
+        },
+      },
+    },
+  };
+  const result = await autoReconcileTasks({
+    github,
+    context: { repo: { owner: 'o', repo: 'r' } },
+    prNumber: 1,
+    llmCompletedTasks: [task],
+    core: { info() {}, warning() {}, debug() {} },
+  });
+  assert.equal(result.updated, true, JSON.stringify(result));
+  const lines = body.split('\n');
+  assert.equal(lines[1], `- [x] ${task}`);
+  assert.equal(lines[2], `- [ ] ${task} tests`, 'a longer task is not a prefix match');
+  assert.equal(lines[5], `- [ ] ${task} without regressions`, 'acceptance stays unchecked');
+  assert.equal(lines[6], `- [ ] ${task}`, 'an acceptance line with the same text stays unchecked');
+  assert.equal(lines[9], `- [x] ${task}`, 'an echoed copy outside acceptance is checked');
+});
+
+test('buildTaskProgressSnapshot counts two copies of one additional task once', () => {
+  const body = [
+    '- [ ] Update documentation',
+    '- [ ] Update documentation',
+    '',
+    '### Tasks',
+    `- [x] ${TASK_A}`,
+    '',
+    '### Acceptance Criteria',
+    '- [x] Named test passes.',
+  ].join('\n');
+  const snap = buildTaskProgressSnapshot(body);
+  assert.equal(snap.total, 3, 'one task, one acceptance, one additional task');
+  assert.equal(snap.completed, 2);
+});
