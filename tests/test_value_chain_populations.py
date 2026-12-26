@@ -1832,7 +1832,7 @@ def test_an_older_issue_first_armed_in_the_window_counts_as_demand(tmp_path):
     arms = monitor._lane_arm_populations(
         NOW,
         capabilities.load(ledger_path),
-        lambda hook, c: (lambda t, since: True),
+        lambda hook, c: lambda t, since: True,
         runs=[],
         pr_bodies=lambda targets: {t: ["## Cross-repo order\n1. Pension-Data"] for t in targets},
     )
@@ -1871,7 +1871,7 @@ def test_an_older_issue_with_no_arm_is_still_not_demand(tmp_path):
     arms = monitor._lane_arm_populations(
         NOW,
         capabilities.load(ledger_path),
-        lambda hook, c: (lambda t, since: True),
+        lambda hook, c: lambda t, since: True,
         runs=[],
         pr_bodies=lambda targets: {},
     )
@@ -2026,7 +2026,7 @@ def test_frontend_row_never_counts_the_tick_doctors_heartbeat(tmp_path):
         arms = monitor._lane_arm_populations(
             NOW,
             capabilities.load(ledger_path),
-            lambda hook, c: (lambda target, since: target == "o/r#1"),
+            lambda hook, c: lambda target, since: target == "o/r#1",
             runs=runs,
         )
         populations = {cid: {"demand": 3, **arms[cid]}}
@@ -2073,7 +2073,7 @@ def test_frontend_arms_before_the_run_record_are_unmeasured_never_unusable(tmp_p
         ledger[cid]["event_history"] = events
         capabilities.save(ledger, ledger_path)
         arms = monitor._lane_arm_populations(
-            now, capabilities.load(ledger_path), lambda hook, c: (lambda t, since: True), runs=runs
+            now, capabilities.load(ledger_path), lambda hook, c: lambda t, since: True, runs=runs
         )
         populations = {cid: {"demand": 5, **arms[cid]}}
         report = monitor.report(
@@ -2612,7 +2612,7 @@ def test_acted_on_index_stall_hook_deliberate_break_miscounts_without_branch(tmp
 
 def test_acted_on_index_matches_the_row_for_testgen(tmp_path, monkeypatch):
     """Orchestrator#2126: testgen-lane acted_on must read from its own population, not Brain edges.
-    
+
     The weekly row for testgen-lane carries its acted_on in its situation_chain (its own
     gate-run records).  acted_on_index must not fall through to Brain edge counts.
     """
@@ -2627,9 +2627,15 @@ def test_acted_on_index_matches_the_row_for_testgen(tmp_path, monkeypatch):
     con.execute("CREATE TABLE runs (run_id TEXT, ts INTEGER, task_type TEXT, mode TEXT)")
     con.execute("CREATE TABLE testgen_gate_runs (run_id TEXT, status TEXT, results_json TEXT)")
     con.execute("CREATE TABLE run_pushes (run_id TEXT, status TEXT, branches_json TEXT)")
-    con.execute("CREATE TABLE outcomes (run_id TEXT, adjudicated_verdict TEXT, verifier_verdict TEXT, durability TEXT, merged INTEGER, failure_class TEXT, durability_checked_ts INTEGER)")
-    con.execute("CREATE TABLE completion_events (run_id TEXT, payload_json TEXT, created_ts INTEGER, validation_status TEXT, producer TEXT, phase TEXT)")
-    con.execute("CREATE TABLE influence_edges (target_run_id TEXT, capability_id TEXT, accepted INTEGER, created_ts INTEGER, target_event_id TEXT, source_event_id TEXT)")
+    con.execute(
+        "CREATE TABLE outcomes (run_id TEXT, adjudicated_verdict TEXT, verifier_verdict TEXT, durability TEXT, merged INTEGER, failure_class TEXT, durability_checked_ts INTEGER)"
+    )
+    con.execute(
+        "CREATE TABLE completion_events (run_id TEXT, payload_json TEXT, created_ts INTEGER, validation_status TEXT, producer TEXT, phase TEXT)"
+    )
+    con.execute(
+        "CREATE TABLE influence_edges (target_run_id TEXT, capability_id TEXT, accepted INTEGER, created_ts INTEGER, target_event_id TEXT, source_event_id TEXT)"
+    )
 
     # Two testgen runs in the window, one acted_on (saved gate result ok and pushed)
     acted_run, unused_run = "t1", "t2"

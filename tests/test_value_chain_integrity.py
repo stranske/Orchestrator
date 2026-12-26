@@ -265,10 +265,28 @@ def test_every_situation_chain_capability_is_counted_from_its_own_record():
     # cross-repo-coordination: PR-body fetch gates acted_on; must stay on the lane-arm path (#2099).
     assert monitor.PLAN_SECTION_CAPABILITY == "cross-repo-coordination"
     assert monitor.PLAN_SECTION_CAPABILITY in monitor.LANE_ARM_CAPABILITIES
-    # Derive capability set from ACTED_ON_SITUATION_CHAIN_CAPABILITIES, which enumerates
-    # all capabilities whose populations carry situation_chain (Orchestrator#2126).
-    # Check that each marker set appears before the fallback in both index functions,
-    # and that each non-set capability in ACTED_ON_SITUATION_CHAIN_CAPABILITIES is routed.
+    # Derive capability set from the BRAIN_READERS populations that return situation_chain
+    # (Orchestrator#2126): each such capability must be in ACTED_ON_SITUATION_CHAIN_CAPABILITIES
+    # and must be routed before the fallback in both index functions.
+    # Use the constant names as they appear in the source code.
+    brain_reader_constants = {
+        "RUNTIME_AC_CAPABILITY",
+        "TESTGEN_CAPABILITY",
+        "RESEARCH_USAGE_GUARD_CAPABILITY",
+    }
+    for const in brain_reader_constants:
+        assert const in before_rolling_fallback, f"{const} not routed in acted_on_index"
+        assert const in before_window_fallback, f"{const} not routed in acted_on_window_index"
+    # Also verify the corresponding capability IDs are in ACTED_ON_SITUATION_CHAIN_CAPABILITIES.
+    brain_readers_with_situation_chain = {
+        monitor.RUNTIME_AC_CAPABILITY,
+        monitor.TESTGEN_CAPABILITY,
+        monitor.RESEARCH_USAGE_GUARD_CAPABILITY,
+    }
+    for cid in brain_readers_with_situation_chain:
+        assert cid in monitor.ACTED_ON_SITUATION_CHAIN_CAPABILITIES, (
+            f"{cid} has situation_chain but is not in ACTED_ON_SITUATION_CHAIN_CAPABILITIES"
+        )
     assert "STALL_HOOK_CAPABILITIES" in before_rolling_fallback
     assert "STALL_HOOK_CAPABILITIES" in before_window_fallback
     assert "LANE_ARM_CAPABILITIES" in before_rolling_fallback
