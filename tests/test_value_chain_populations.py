@@ -26,8 +26,7 @@ OLD = NOW - (monitor.WINDOW_DAYS + 5) * 86400
 
 def _brain(path):
     con = sqlite3.connect(path)
-    con.executescript(
-        """
+    con.executescript("""
         CREATE TABLE runs (
             run_id TEXT, ts INTEGER, task_type TEXT, agent TEXT, mode TEXT, role_name TEXT
         );
@@ -35,8 +34,7 @@ def _brain(path):
         CREATE TABLE execution_attempts (run_id TEXT, operation_role TEXT, status TEXT);
         CREATE TABLE route_weights (version INTEGER, ts INTEGER, task_type TEXT, agent TEXT, n_obs REAL);
         CREATE TABLE research_subjects (subject_id TEXT, created_ts INTEGER);
-        """
-    )
+        """)
     runs = [
         ("t1", IN, "testgen", "codex", "local"),  # lane run, pushed: usable
         ("t2", IN, "testgen", "codex", "local"),  # lane run, empty push record: not usable
@@ -573,12 +571,10 @@ def test_capacity_ledger_torn_lines_never_read_as_a_measured_zero(tmp_path):
     assert len(runs["torn"]) == 1
     db = tmp_path / "brain.db"
     con = sqlite3.connect(db)
-    con.executescript(
-        """
+    con.executescript("""
         CREATE TABLE runs (run_id TEXT, ts INTEGER);
         CREATE TABLE completion_events (run_id TEXT, created_ts INTEGER, validation_status TEXT);
-        """
-    )
+        """)
     con.executemany("INSERT INTO runs VALUES (?, ?)", [("r1", IN)])
     con.executemany(
         "INSERT INTO completion_events VALUES (?, ?, ?)",
