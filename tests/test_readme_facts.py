@@ -37,6 +37,7 @@ _COUNT_WORDS = (
     "eighteen",
     "nineteen",
     "twenty",
+    "twenty-one",
 )
 _COUNT_TOKEN = r"(\d+|" + "|".join(_COUNT_WORDS) + r")"
 # One claim shape covers every ordering the fleet-scope sentences have used:
@@ -72,6 +73,7 @@ _WORD_TO_COUNT = {
     "eighteen": 18,
     "nineteen": 19,
     "twenty": 20,
+    "twenty-one": 21,
 }
 
 
@@ -111,9 +113,9 @@ def _readme_shadow_citation(readme: str, orchestrate: str) -> str:
 def _assert_readme_limits_match(readme: str, orchestrate: str) -> None:
     shadow_default = _shadow_budget_default_from_orchestrate(orchestrate)
 
-    assert "ORCH_RUNTIME_AC_SHADOW_BUDGET" in readme, (
-        "README.md must name ORCH_RUNTIME_AC_SHADOW_BUDGET for the runtime-AC shadow bound"
-    )
+    assert (
+        "ORCH_RUNTIME_AC_SHADOW_BUDGET" in readme
+    ), "README.md must name ORCH_RUNTIME_AC_SHADOW_BUDGET for the runtime-AC shadow bound"
     assert "MAX_RUNTIME_AC_SHADOW_EXECUTIONS" not in readme, (
         "README.md must not cite obsolete MAX_RUNTIME_AC_SHADOW_EXECUTIONS; "
         "use ORCH_RUNTIME_AC_SHADOW_BUDGET (see orchestrate.sh)"
@@ -159,9 +161,9 @@ def test_planning_archive_gemini_model_cites_model_table():
             "not presented as the current default"
         )
         nearby = "\n".join(lines[max(0, index - 3) : index + 4])
-        assert "`src/model_table.py`" in nearby, (
-            "the historical Gemini model note must point at `src/model_table.py` nearby"
-        )
+        assert (
+            "`src/model_table.py`" in nearby
+        ), "the historical Gemini model note must point at `src/model_table.py` nearby"
 
 
 def test_readme_limits_match_the_code():
@@ -178,6 +180,17 @@ def test_readme_limits_deliberate_break_obsolete_shadow_env():
     assert citation in readme
     broken = readme.replace(citation, "`MAX_RUNTIME_AC_SHADOW_EXECUTIONS=3`", 1)
     with pytest.raises(AssertionError, match="ORCH_RUNTIME_AC_SHADOW_BUDGET"):
+        _assert_readme_limits_match(broken, orchestrate)
+
+
+def test_readme_limits_deliberate_break_obsolete_shadow_env_coexists():
+    """Valid citation plus obsolete env name must fail on the obsolete check, not shadow name."""
+    readme = (paths.REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    orchestrate = (paths.REPO_ROOT / "orchestrate.sh").read_text(encoding="utf-8")
+    citation = _readme_shadow_citation(readme, orchestrate)
+    assert citation in readme
+    broken = f"{readme}\n\nMAX_RUNTIME_AC_SHADOW_EXECUTIONS=3\n"
+    with pytest.raises(AssertionError, match="must not cite obsolete"):
         _assert_readme_limits_match(broken, orchestrate)
 
 
@@ -239,6 +252,19 @@ def test_readme_limits_deliberate_break_low_word_repo_count():
     orchestrate = (paths.REPO_ROOT / "orchestrate.sh").read_text(encoding="utf-8")
     wrong_word = _wrong_low_count_word()
     for variant in (f"{wrong_word} supported repos", f"{wrong_word}-repo fleet"):
+        broken = f"{readme}\n\n{variant}\n"
+        with pytest.raises(AssertionError, match="SUPPORTED_REPOS has"):
+            _assert_readme_limits_match(broken, orchestrate)
+
+
+def test_readme_limits_deliberate_break_nine_and_twenty_one_repo_counts():
+    """Spelled-out nine / twenty-one must not bypass fleet-size checks."""
+    fleet_size = len(backlog.SUPPORTED_REPOS)
+    if fleet_size == 9:
+        pytest.skip("nine is the live fleet size")
+    readme = (paths.REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    orchestrate = (paths.REPO_ROOT / "orchestrate.sh").read_text(encoding="utf-8")
+    for variant in ("nine supported repos", "twenty-one supported GitHub repos"):
         broken = f"{readme}\n\n{variant}\n"
         with pytest.raises(AssertionError, match="SUPPORTED_REPOS has"):
             _assert_readme_limits_match(broken, orchestrate)
