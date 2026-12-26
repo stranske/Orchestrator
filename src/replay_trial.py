@@ -4133,6 +4133,30 @@ def selftest() -> int:
         and fingerprint(real) == fingerprint({**real, "source": "attempt"}),
         "a real stall's arms are a new population under the snapshot; its control is unchanged",
     )
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp) / "o__r#7"
+        d.mkdir()
+        p_log = d / "previous.log"
+        p_log.write_text("log-a\n", encoding="utf-8")
+        with_log = {**real, "stall": {"log": str(p_log)}}
+        clean_fp = arm_fingerprint(with_log)
+        clean_ctl = fingerprint(with_log)
+        p_log.write_text("log-b\n", encoding="utf-8")
+        ok(
+            arm_fingerprint(with_log) == clean_fp,
+            "without attempt.diff, a real stall's arm fingerprint is unchanged by log content",
+        )
+        (d / "attempt.diff").write_text("diff\n", encoding="utf-8")
+        over_b = arm_fingerprint(with_log)
+        p_log.write_text("log-a\n", encoding="utf-8")
+        over_a = arm_fingerprint(with_log)
+        ok(
+            over_b != clean_fp
+            and over_a != clean_fp
+            and over_a != over_b
+            and fingerprint(with_log) == clean_ctl,
+            "with attempt.diff beside the log, arm_fingerprint follows log content; control stays unchanged",
+        )
     # Live GitHub reads in arm logs, and the block every stall arm gets.
     with tempfile.TemporaryDirectory() as tmp:
         d = Path(tmp) / "o__r#1"
