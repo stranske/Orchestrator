@@ -912,8 +912,10 @@ def format_offload_retention(report: dict) -> str:
     return f"{head}; fully drained" if left == 0 else f"{head}; {left} expired copies remain"
 
 
-# Agent runtime retention configuration
-AGENT_RUNTIME_RETENTION_DAYS_DEFAULT = 30.0
+# Agent runtime retention configuration. Seven days, not 30 (owner, 2026-12-25): on 2026-12-25 the Gemini
+# runtime alone held ~4,200 conversations (~700 a day, ~1.5 GB a day) and the Mac's free disk sat near
+# its 30 GB alert line. A run older than a week is not resumed; its work lives in its PR and the Brain.
+AGENT_RUNTIME_RETENTION_DAYS_DEFAULT = 7.0
 AGENT_RUNTIME_RETENTION_ENV = "ORCH_AGENT_RUNTIME_RETENTION_DAYS"
 
 # Per-agent history folders that can be pruned
@@ -930,6 +932,10 @@ AGENT_HISTORY_FOLDERS: dict[str, list[tuple[str, bool]]] = {
     ],
     "gemini": [
         (".gemini/antigravity-cli/conversations", True),
+        # brain/<conversation-id>/ holds that conversation's plans and artifacts. It was never pruned:
+        # 2026-12-25 it held 11.6 GB back to 2026-11-16 while its conversations were cut at 30 days.
+        # Same name as the conversation, so the live-session protection covers it too.
+        (".gemini/antigravity-cli/brain", True),
         (".gemini/antigravity-cli/log", True),
     ],
     "muse": [],  # Muse uses antigravity-ai-pro which doesn't have session folders

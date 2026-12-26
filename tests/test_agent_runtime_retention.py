@@ -339,6 +339,29 @@ def test_regular_file_history_entries_pruned_and_protected(isolated_runtime_stat
     assert report["bytes_removed"] == len(b"expired conversation payload") + len("old log content")
 
 
+def test_gemini_brain_entries_expire_with_their_conversations(isolated_runtime_state):
+    """brain/<conversation-id>/ expires at its conversation's age; a live run's entry is kept."""
+    _tmp_path, agent_runtime, _handoff, _db_path = isolated_runtime_state
+    base = agent_runtime / "gemini" / ".gemini" / "antigravity-cli"
+    now = time.time()
+    entries = {}
+    for name, age_days in (("old-aaa", 8), ("recent-bbb", 2), ("live-ccc", 8)):
+        brain = base / "brain" / name
+        brain.mkdir(parents=True)
+        (brain / "task.md").write_text(f"plan {name}")
+        _set_tree_mtime(brain, now - age_days * 86400)
+        entries[name] = brain
+
+    assert AGENT_RUNTIME_RETENTION_DAYS_DEFAULT == 7.0
+    report = prune_agent_runtime(now=now, dry_run=False, active_sessions={"live-ccc"})
+
+    assert report["failed"] == 0
+    assert not entries["old-aaa"].exists(), "an 8-day-old brain entry goes under the 7-day default"
+    assert entries["recent-bbb"].exists(), "a 2-day-old brain entry must stay"
+    assert entries["live-ccc"].exists(), "a live run's brain entry must stay at any age"
+    assert report["bytes_removed"] == len("plan old-aaa")
+
+
 def test_symlinks_outside_agent_runtime_are_rejected(isolated_runtime_state):
     """Symlinks at agent_dir, folder, or entry pointing outside AGENT_RUNTIME_DIR are skipped."""
     tmp_path, agent_runtime, _handoff, _db_path = isolated_runtime_state
@@ -453,7 +476,7 @@ def test_agent_runtime_retention_env_override_and_disable(
         == AGENT_RUNTIME_RETENTION_DAYS_DEFAULT
     )
 
-    # Create a 10-day-old session (kept under 30d default, removed under 7d override)
+    # Create a 10-day-old session (removed under the 7d default; the 5d override below removes it too)
     chats_dir = agent_runtime / "cursor" / ".cursor" / "chats"
     chats_dir.mkdir(parents=True)
     ten_day_chat = chats_dir / "ten_day_chat"
