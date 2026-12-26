@@ -631,6 +631,11 @@ def pytest_configure(config: pytest.Config) -> None:
     )
     config.addinivalue_line(
         "markers",
+        "needs_pytest_cov: runs nested pytest with --cov; skipped where the pytest-cov plugin is not "
+        "installed (Gate coverage-off shards omit it by design)",
+    )
+    config.addinivalue_line(
+        "markers",
         "external_guard_direct: the test installs the external-operation guard itself, so the "
         "suite fixture stays out of its way and restoration can see the unpatched callables",
     )
@@ -899,12 +904,27 @@ def advisor_external_guard(request):
         guard.close(tally=True)
 
 
+def _pytest_cov_plugin_installed() -> bool:
+    """True only when the pytest-cov plugin is importable, not a stale namespace dir."""
+    if importlib.util.find_spec("pytest_cov") is None:
+        return False
+    return importlib.util.find_spec("pytest_cov.plugin") is not None
+
+
 def pytest_runtest_setup(item: pytest.Item) -> None:
     """Gate's sharded Python legs run with coverage OFF and do not install the tool.
 
     The CI coverage shards install it and set ORCH_REQUIRE_COVERAGE=1, so a missing module there is
     a failure rather than a silent loss of these tests.
     """
+    if (
+        item.get_closest_marker("needs_pytest_cov") is not None
+        and not _pytest_cov_plugin_installed()
+    ):
+        pytest.skip(
+            "pytest-cov plugin not installed (expected on Gate coverage-off shards; "
+            "verify.py --coverage and CI exec-mirror shards install it)"
+        )
     if item.get_closest_marker("needs_xdist") is not None and not importlib.util.find_spec("xdist"):
         # 2026-12-08: two tests that start `python -m pytest -n N` failed on the owner's laptop
         # with "unrecognized arguments: -n", because its interpreter has no pytest-xdist. Every CI

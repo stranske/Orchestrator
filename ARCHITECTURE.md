@@ -9,6 +9,17 @@
 
 ![Orchestrator loop: deterministic rails vs. callable agent-roles](orchestrator-loop.svg)
 
+## Local closer (outside this tree)
+
+Fleet merge → verify → close runs in **closer-core**, the local automation lane summarized under
+[Where this sits in the larger pipeline (READ FIRST)](#where-this-sits-in-the-larger-pipeline-read-first)
+below and in the owner's lane design document
+(`Audits/closer-lane-2026-11/design/lane-design.html`). This repository keeps merge-guard rails,
+review routing, and lane instrumentation; it does not host the retired in-tree `src/closer_*.py`
+coordinator stack (`src/closer_csv_completion.py` remains as the `feature_goals.py` completion reader).
+Caller inventory, removal commits, and surviving install scripts live in the dated architecture
+history archive linked below.
+
 Dated architecture history and retired components (legacy `src/closer_*.py` modules and caller inventory, retired `RedirectAgent` / `PromptAgent` / `DecomposerAgent` notes, and retired tick/premerge notes): [`docs/archive/2026-12-24-architecture-history.md`](docs/archive/2026-12-24-architecture-history.md).
 
 ## Where this sits in the larger pipeline (READ FIRST)
@@ -3804,7 +3815,7 @@ cannot repair a missed admission deadline, and timely evidence remains creditabl
 the weekly view. Missing Brain evidence remains unmeasured. Reads are cached per Brain path,
 hour, and first-invocation binding; this change does not activate the installed mirror.
 
-Native wrapper capability: `closer_native_observer.py` implements the separately versioned native-handoff mechanism, with canonical configured pause policy, owned-process observations, signed durable worker handoffs, and no-effect qualification. It never substitutes wrapper provenance for Desktop scheduler events. The preview exporter and deployment contract are documented in `docs/CLOSER_NATIVE_HANDOFF.md`. Exact admitted-domain continuation retains global stop and acceptance as false.
+Native wrapper capability: `closer_native_observer.py` implements the separately versioned native-handoff mechanism, with canonical configured pause policy, owned-process observations, signed durable worker handoffs, and no-effect qualification. It never substitutes wrapper provenance for Desktop scheduler events. The preview exporter and deployment contract are documented in the archived closer native-handoff note (see the architecture history archive). Exact admitted-domain continuation retains global stop and acceptance as false.
 
 ### Verification events and native control IO
 
@@ -3834,5 +3845,5 @@ control-plane-only report grants no model capacity. Exact pending execution reco
 requires a terminal attempt, complete authenticated jobs and skipped evaluator proof;
 uncertain execution remains scoped recovery. Existing operation receipts prevent
 repeating accepted requests. Request deadlines bound attribution/reservation locks,
-without clearing holders or changing concurrent reservation accounting. See
-`docs/CLOSER_EVIDENCE_RECOVERY.md` for the producer/consumer rollout contract.
+without clearing holders or changing concurrent reservation accounting. See the archived closer
+evidence-recovery note in the architecture history archive for the historical producer/consumer contract.

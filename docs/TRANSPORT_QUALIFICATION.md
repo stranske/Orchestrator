@@ -132,7 +132,7 @@ Compare against the current trusted workflow under the same evidence budget.
 Only independently measured served identity, confinement and shared-account usage
 can accompany those suitability observations; the harness has measured none.
 
-## Task-stratified synthetic corpus
+## Retired task-stratified synthetic corpus
 
 The retired synthetic corpus generator extended the initial four demonstrations
 into **48 cases per role**, 16 strata with three target/revision variants each.

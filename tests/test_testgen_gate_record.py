@@ -50,13 +50,13 @@ def brain(tmp_path, monkeypatch):
     return tmp_path / "brain.db"
 
 
+@pytest.mark.needs_pytest_cov
 def test_the_real_command_saves_its_verdict_where_completion_reads_it(worktree, brain):
     """End to end: the gate as a subprocess in a linked worktree, then the completion step's reader.
 
     The repo sets its own `--cov` and a minimum it can only reach on a full run, as at least five fleet
     repos do: until 2026-12-23 that took the measurement over and the gate failed whatever the tests.
     """
-    pytest.importorskip("pytest_cov")
     (worktree / "pyproject.toml").write_text(
         '[tool.pytest.ini_options]\naddopts = "--cov=mod"\n[tool.coverage.report]\nfail_under = 100\n'
     )

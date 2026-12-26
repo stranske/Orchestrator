@@ -111,7 +111,7 @@ The statements still missing at head, and why #650's tests did not execute them:
 - `src/capability_advisor.py:5261` — --surface contradiction assert. This statement is the body of the KNOWN_UNCONSULTED loop. At d477734 that table is intentionally empty, so the loop body does not run. A temporary entry also fails the selftest's stale-table assert unless the surface is bound and unconsulted.
 - `src/capability_advisor.py:5578` — main calls argparse's error when argv has no task. PR #650's CLI test always passes a task or --consult-tick-phases.
 
-## Deliberate breaks
+## Deliberate breaks (retired mutation log)
 
 Each break was applied only in `tests/issue1102_coverage_evidence.py`, then the file was restored to its original bytes. The command for every row was:
 

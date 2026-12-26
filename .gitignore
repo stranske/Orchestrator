@@ -219,6 +219,8 @@ workloop-state.md
 
 # Test/coverage artifacts
 coverage.xml
+# CI growth plugin writes this per shard run; must not be committed (autofix once staged shard-1 output).
+/pytest-collection.json
 
 # Per-run agent execution telemetry (HIGH conflict risk)
 # reusable-codex-run.yml writes langsmith-fleet-worker-attempt.json into the checkout

@@ -41,7 +41,7 @@ The public original request v1 stays byte-compatible. Already enrolled records r
 5. Reuse the bounded stdout/stderr collector and source process-group supervisor with the typed cleanup ceiling. Verify post-redaction final bytes **before every persistence and return**, including failure/partial-output and log paths. Bound the full serialized receipt before `_retain_provider_result` writes. Overflow, timeout, unknown cleanup, or retention failure keeps the provider intent and uncertainty/no-repeat fences; never retry automatically.
 6. Record only this session's actual captured/returned facts. Native attempts/tokens remain `UNKNOWN` without fresh qualified observations. Do not read personal past Codex session histories. These output limits do not bound all files written by the coding child or guarantee remote cancellation; enforceable child confinement remains a separate mandatory qualification.
 
-## Real missing WORKER caller
+## Retired real missing WORKER caller
 
 `src/closer_dispatcher.py::Closer.worker` is the nearest existing local worker surface. Its nested `invoke` builds original operation/frontier/deadline callbacks immediately before the existing offload call. However, `action == 'repair'` already returns `closer_mechanical_source.repair_from_source`, and `_execute_profile_route` supports bounded interpretation/classification tasks. The old coding-repair branch is not an available correction-coding owner. No production source invokes `final_provider_guard`.
 
