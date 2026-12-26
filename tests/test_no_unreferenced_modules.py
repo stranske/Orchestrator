@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import ast
 import re
+import sys
 from pathlib import Path
+
+import pytest
 
 import paths
 
@@ -36,7 +39,8 @@ def _stated_command(docstring: str | None, stem: str) -> bool:
 
 
 def _references_module(text: str, stem: str) -> bool:
-    if f"{stem}.py" in text:
+    # Boundary-matched so a longer filename (``test_<stem>.py``, ``x_<stem>.py``) is not a caller.
+    if re.search(rf"(?<![\w.-]){re.escape(stem)}\.py\b", text):
         return True
     if re.search(rf"\bimport\s+{re.escape(stem)}\b", text):
         return True
@@ -101,8 +105,8 @@ def unreferenced_src_modules() -> list[str]:
                 continue
             try:
                 text = caller.read_text(encoding="utf-8", errors="ignore")
-            except OSError:
-                continue
+            except OSError as exc:
+                raise AssertionError(f"cannot read caller file {caller}: {exc!r}") from exc
             if _references_module(text, stem):
                 found = True
                 break
@@ -117,3 +121,21 @@ def test_every_src_module_has_a_caller_or_a_stated_command():
         "src modules with no production/test caller and no `python3 src/<module>.py` in the "
         f"module docstring: {', '.join(missing)}"
     )
+
+
+def test_dedicated_test_filename_is_not_a_caller():
+    assert not _references_module('"tests/test_foo.py"', "foo")
+    assert not _references_module('"src/x_foo.py"', "foo")
+    assert _references_module('"src/foo.py"', "foo")
+
+
+def test_unreadable_caller_file_fails_loudly(tmp_path, monkeypatch):
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "lonely.py").write_text('"""No command here."""\n', encoding="utf-8")
+    unreadable = tmp_path / "caller_dir"
+    unreadable.mkdir()  # read_text on a directory raises an OSError
+    monkeypatch.setattr(sys.modules[__name__], "SRC_DIR", src)
+    monkeypatch.setattr(sys.modules[__name__], "_iter_caller_files", lambda stem: [unreadable])
+    with pytest.raises(AssertionError, match="cannot read caller file"):
+        unreferenced_src_modules()
