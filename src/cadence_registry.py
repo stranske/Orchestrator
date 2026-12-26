@@ -486,14 +486,14 @@ CADENCE_STEPS: tuple[dict[str, Any], ...] = (
     },
     {
         # Agent runtime session/chat history past retention. Removes session and chat entries older
-        # than ORCH_AGENT_RUNTIME_RETENTION_DAYS (30) from agent-runtime/<agent>, using the explicit
+        # than ORCH_AGENT_RUNTIME_RETENTION_DAYS (7) from agent-runtime/<agent>, using the explicit
         # list of history folders per agent.
         "key": "agent-runtime-retention",
         "success_stamp": ".last-agent-runtime-retention",
         "cadence_days": CADENCE_DAYS_FOR["hourly"],
         "artifact": "agent-runtime-retention.json",
         "log": "agent-runtime-retention.log",
-        "gate": "session/chat entry older than ORCH_AGENT_RUNTIME_RETENTION_DAYS (30)",
+        "gate": "session/chat entry older than ORCH_AGENT_RUNTIME_RETENTION_DAYS (7)",
         "next_transition": "retry next tick; only removes from the configured history folders",
     },
     {
