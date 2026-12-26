@@ -3267,6 +3267,12 @@ BROKE_LATER_UNCHECKED = "broke_later_unchecked"
 # 87 of 129 naming pairs behind the 134 live rows were not repairs.
 BROKE_LATER_UNSTATED = "broke_later_unstated"
 
+# What the durability sweep writes when two stated-repair readers agree the later PR did not repair
+# a fault the earlier merge introduced: it added something left out, only referred to it, or the
+# readers split. Whether the merge held is unknown for training, so it closes as
+# DURABILITY_UNJUDGEABLE and trains nothing. Until 2026-12-24 a wording match alone was `broke_later`.
+BROKE_LATER_NOT_REPAIRED = "broke_later_not_repaired"
+
 # What `review_outcomes` writes for a lane-judge run that no outcome rule can ever grade (2026-12-16):
 # a decision kind with no rule (closer `repair` / `evidence`, opener `park`), a `followup` the closer
 # never filed or routed to `[backlog]`, a closer `close` on a PR that closed unmerged, or a judge run
@@ -3305,7 +3311,8 @@ UNPRODUCTIVE_LOCAL_ROUND = "unproductive_local_round"
 # (`UNATTRIBUTED_REPLACEMENT`), a keepalive PR's work is carried by another PR whose own run holds
 # its verdict (`CARRIED_BY_OTHER_PR`), the merge a row recorded cannot be identified as the run's
 # own (`UNJUDGEABLE_MERGE`), no fix-PR read reached it (`BROKE_LATER_UNCHECKED`), or a fix PR
-# named it without stating a repair (`BROKE_LATER_UNSTATED`), or no outcome rule can grade a
+# named it without stating a repair (`BROKE_LATER_UNSTATED`), readers did not both confirm a fault
+# repair (`BROKE_LATER_NOT_REPAIRED`), or no outcome rule can grade a
 # lane-judge run (`NO_OUTCOME_RULE`), or the run came from a dry run or a test, not a production
 # seat (`NON_PRODUCTION_RUN`), or a local-loop round closed unproductive before a later round
 # merged the PR (`UNPRODUCTIVE_LOCAL_ROUND`). ONE set:
@@ -3325,6 +3332,7 @@ LEARNING_EXCLUDED_FAILURE_CLASSES = frozenset(
         UNJUDGEABLE_MERGE,
         BROKE_LATER_UNCHECKED,
         BROKE_LATER_UNSTATED,
+        BROKE_LATER_NOT_REPAIRED,
         NO_OUTCOME_RULE,
         NON_PRODUCTION_RUN,
         UNPRODUCTIVE_LOCAL_ROUND,
@@ -9838,7 +9846,7 @@ def relearn_quality(task_type_priors: dict, window_days: int = RELEARN_WINDOW_DA
                         f"eff_n={s['n_eff']:.1f} "
                         f"eval_runs={s['eval_runs']} outcome_runs={s['outcome_n']} "
                         f"local_loop_rows={s['local_loop_n']} local_loop_eff_n={s['local_loop_eff_n']:.1f} "
-                        f"superseded_model_runs={s['superseded_n']} meanq={(s['sq']/s['n_eff']) if s['n_eff'] else 0:.2f} "
+                        f"superseded_model_runs={s['superseded_n']} meanq={(s['sq'] / s['n_eff']) if s['n_eff'] else 0:.2f} "
                         f"mean_cost={cost:.4f} mean_tokens={mean_tokens:.0f} "
                         f"mean_latency_s={mean_latency_s:.1f} effort_penalty={effort_penalty:.4f} "
                         f"effort_src={cost_src}{tokens_src}{latency_src} half_life_d={half_life:g} "
@@ -11615,7 +11623,7 @@ def main(argv):
                 f"{row['question']}"
             )
             print(f"      default (applies in {days_left}d if unanswered): {row['default_action']}")
-            print(f"      answer: python3 {__file__} answer {row['question_id']} \"<your answer>\"")
+            print(f'      answer: python3 {__file__} answer {row["question_id"]} "<your answer>"')
         return 0
     if argv and argv[0] == "answer" and len(argv) >= 3:
         ok = answer_owner_question(argv[1], " ".join(argv[2:]))
