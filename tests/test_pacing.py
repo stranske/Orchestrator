@@ -287,7 +287,7 @@ def test_unmeasured_cursor_is_neutral_not_legacy():
     decision = result["pacing_decision"]
     assert decision["policy"] == "posterior*pacing"
     assert {r["agent"]: r["routing_weight"] for r in decision["candidates"]} == {
-        "codex": 0.8,
+        "codex": pacing.WARN_WEIGHT_CAP,
         "cursor": 1.0,
     }
     cursor = next(r for r in decision["candidates"] if r["agent"] == "cursor")
@@ -296,8 +296,24 @@ def test_unmeasured_cursor_is_neutral_not_legacy():
     assert cap == original
     # Relay log token must stay numeric even when Cursor has no nested pacing reading.
     fields = rate_incidents.relay_log_fields_from_decision(decision, candidates="codex,cursor")
-    assert fields["weights"] == "codex:0.8,cursor:1"
+    assert fields["weights"] == f"codex:{pacing.WARN_WEIGHT_CAP:g},cursor:1"
     assert "unknown" not in fields["weights"]
+
+
+def test_historical_warn_routing_weight_one_is_capped_for_g3_steering():
+    """#1045: ledger rows may still show routing_weight 1.0 in warn; router must cap before sampling."""
+    cap = cap_for(codex="warn", cw=1.0)
+    cap["agents"]["cursor"] = dict(state="ok")
+    result = router.select_agent(
+        "implement",
+        cap,
+        only={"codex", "cursor"},
+        exploration_rate=0,
+        rng=random.Random(0),
+        simulate=True,
+    )
+    weights = {r["agent"]: r["routing_weight"] for r in result["pacing_decision"]["candidates"]}
+    assert weights["codex"] == pacing.WARN_WEIGHT_CAP
 
 
 def test_unmeasured_cursor_is_sampled_beside_ok_codex():
@@ -498,9 +514,8 @@ def test_report_measured_zero_is_not_unmeasured(tmp_path, poll_history):
     end = START + pacing.PERIOD_SECONDS
     rows = []
     for ts in range(int(START), int(end), pacing.TICK_SECONDS):
-        state = "ok" if ts < START + 3 * pacing.DAY_SECONDS else "warn"
-        row = dict(
-            state=state,
+        codex_state = "ok" if ts < START + 3 * pacing.DAY_SECONDS else "warn"
+        base = dict(
             used_fraction=0.8,
             projected_fraction=0.8,
             effective_reserve=0.15,
@@ -515,8 +530,11 @@ def test_report_measured_zero_is_not_unmeasured(tmp_path, poll_history):
                 ts=ts,
                 event="pacing_snapshot",
                 agents={
-                    "codex": dict(state=state, pacing=row),
-                    "claude": dict(state="ok", pacing=row),
+                    "codex": dict(
+                        state=codex_state,
+                        pacing=dict(base, state=codex_state),
+                    ),
+                    "claude": dict(state="ok", pacing=dict(base, state="ok")),
                 },
             )
         )
@@ -944,7 +962,8 @@ def test_report_zero_share_and_missing_tick_are_unmeasured(
     assert f"coverage={1007 if missing else 1008}/1008 ticks" in text
     # Owner 2026-11-24 (#1045): with one or two dispatches every pool is under the per-side floor, gap or not;
     # the gap case with enough dispatches is test_share_is_measured_through_a_poll_gap_when_every_dispatch_is_classified.
-    assert "3: unmeasured — 1 cell(s) unmeasured (codex/warn)" in text
+    assert "3: unmeasured — 2 cell(s) unmeasured (codex/warn, claude)" in text
+    assert "claude unmeasured (no completed pool periods)" in text
     assert "codex ok 1/1=1.000; warn " in text  # the per-pool counts still print
 
 
@@ -1261,7 +1280,8 @@ def test_two_samples_minutes_apart_in_fresh_week():
     assert row["projected_fraction"] is None
     assert row["effective_projected_fraction"] is None
     assert row["state"] == "warn"  # 0.11 exceeds the unchanged early schedule band.
-    assert row["routing_weight"] >= 0.75
+    assert row["target_routing_weight"] >= 0.5
+    assert row["routing_weight"] == pacing.WARN_WEIGHT_CAP
     # Below the literal schedule threshold, the same cold start is ok.
     row = evaluate(
         now=now,
@@ -1478,7 +1498,7 @@ def test_repeated_fresh_short_history_ticks_protect_low_usage(tmp_path, monkeypa
         prior = 1.0
         recovery_prior = 0.0
         weights = []
-        data = observations([START + h * 3600 for h in (3, 4, 5)], [0, 0.075, 0.15])
+        data = observations([START + h * 3600 for h in (3, 4, 5)], [0, 0, 0.12])
         pacing_usage.append_rows(
             handoff / "pacing-usage-samples.ndjson",
             [dict(agent=pool, **sample) for pool in ("codex", "claude") for sample in data],
@@ -1486,17 +1506,18 @@ def test_repeated_fresh_short_history_ticks_protect_low_usage(tmp_path, monkeypa
         for tick in range(16):
             now = START + 5 * 3600 + tick * pacing.TICK_SECONDS
             if tick:
-                data.extend(observations([now], [0.15]))
+                data.extend(observations([now], [0.12]))
             row = evaluate(
                 now=now,
                 source_ts=now,
-                u=0.15,
+                u=0.12,
                 n=n,
                 previous_weight=prior,
                 samples=data,
             )
             weight = row["routing_weight"]
             weights.append(weight)
+            assert row["state"] == "ok"
             assert row["span_h"] == 2 + tick / 4 < 6 and not row["stale"]
             assert abs(weight - prior) <= pacing.MAX_WEIGHT_CHANGE
             assert weight >= 0.5, f"tick={tick}, resets={n}, weights={weights}"
@@ -1504,7 +1525,7 @@ def test_repeated_fresh_short_history_ticks_protect_low_usage(tmp_path, monkeypa
             recovering = evaluate(
                 now=now,
                 source_ts=now,
-                u=0.15,
+                u=0.12,
                 n=n,
                 previous_weight=recovery_prior,
                 samples=data,
@@ -1513,7 +1534,7 @@ def test_repeated_fresh_short_history_ticks_protect_low_usage(tmp_path, monkeypa
             assert abs(recovery_weight - recovery_prior) <= pacing.MAX_WEIGHT_CHANGE
             assert recovery_weight >= min(0.5, recovery_prior + pacing.MAX_WEIGHT_CHANGE)
             recovery_prior = recovery_weight
-            for failure in (dict(u=1), dict(u=0.15, exhausted_at=now)):
+            for failure in (dict(u=1), dict(u=0.12, exhausted_at=now)):
                 failed = evaluate(
                     now=now,
                     source_ts=now,
@@ -1525,7 +1546,7 @@ def test_repeated_fresh_short_history_ticks_protect_low_usage(tmp_path, monkeypa
                 assert failed["state"] == "shed" and failed["routing_weight"] == 0
             # Carry each recorded tick through the same persisted history as production.
             agents = {pool: dict(state="ok", reason="native") for pool in ("codex", "claude")}
-            usage = {pool: dict(used_fraction=0.15, ts=now, source=SOURCE) for pool in agents}
+            usage = {pool: dict(used_fraction=0.12, ts=now, source=SOURCE) for pool in agents}
             pacing_usage.integrate(agents, now=now, handoff=handoff, usage_data=usage, record=True)
             snapshot = dict(generated_at=now, agents=agents)
             (handoff / "capacity.json").write_text(json.dumps(snapshot))
@@ -1571,11 +1592,17 @@ def test_repeated_fresh_short_history_ticks_protect_low_usage(tmp_path, monkeypa
             assert entry["event"] == "pacing_snapshot"
             assert entry["ts"] == START + 5 * 3600 + tick * pacing.TICK_SECONDS
             for stored in entry["agents"].values():
-                assert stored["pacing"]["used_fraction"] == 0.15
+                assert stored["pacing"]["used_fraction"] == 0.12
                 assert stored["pacing"]["routing_weight"] == weights[tick] >= 0.5
                 assert stored["pacing_diagnostics"]["span_h"] == 2 + tick / 4 < 6
         assert weights[:2] == [0.75, 0.5]
         assert min(weights) == 0.5
+    # Crossing the early-spend band into warn still enforces WARN_WEIGHT_CAP (#1045) while keeping
+    # #698's target_routing_weight floor for ok recovery.
+    early_warn = live_pace(0, previous_weight=1.0)
+    assert early_warn["state"] == "warn"
+    assert early_warn["target_routing_weight"] == 0.5
+    assert early_warn["routing_weight"] == pacing.WARN_WEIGHT_CAP
     # Mature history may justify a lower target; actual failures always override.
     mature = evaluate(
         u=0.49,
@@ -1604,8 +1631,20 @@ def test_live_n_usable_raises_target_and_recovers_from_zero():
     target = max(0.5, (2.85 / 163) / 0.045)
     assert banked["target_routing_weight"] == pytest.approx(target)
     assert empty["target_routing_weight"] == 0.5
-    assert banked["routing_weight"] == 0.25
-    assert live_pace(2, 0.25)["routing_weight"] == pytest.approx(target)
+    assert banked["state"] == "warn"
+    assert banked["routing_weight"] == pacing.WARN_WEIGHT_CAP
+    assert live_pace(2, 0.25)["routing_weight"] == pacing.WARN_WEIGHT_CAP
+    # Once back in ok, recovery from zero climbs by MAX_WEIGHT_CHANGE toward the #698 floor.
+    ok_now = START + 5 * 3600
+    ok_samples = observations([ok_now - 7200, ok_now - 3600, ok_now], [0, 0.06, 0.12])
+    ok_step1 = evaluate(
+        now=ok_now, source_ts=ok_now, u=0.12, n=2, previous_weight=0, samples=ok_samples
+    )
+    ok_step2 = evaluate(
+        now=ok_now, source_ts=ok_now, u=0.12, n=2, previous_weight=0.25, samples=ok_samples
+    )
+    assert ok_step1["state"] == "ok" and ok_step1["routing_weight"] == 0.25
+    assert ok_step2["state"] == "ok" and ok_step2["routing_weight"] == pytest.approx(0.5)
     assert "oldest-expiring reset" in " ".join(banked["fyi"])
     # Full confidence retains the original reset-budget target proof.
     now = START + 7 * 3600
@@ -1744,3 +1783,70 @@ def test_the_warn_cap_halves_any_own_ok_share_up_to_two_thirds():
     w = pacing.WARN_WEIGHT_CAP
     for s in [k / 100 for k in range(1, 67)]:
         assert s * w / (1 - s + s * w) <= s / pacing.PASS_SHARE_MULTIPLIER + 1e-12, s
+
+
+def test_warn_steering_halves_codex_share_when_claude_shed_and_cursor_ok():
+    """#1045: codex warn share must stay <= 0.5 * own-ok share even when claude/vibe are shed and #698 applies."""
+    learned = {a: {"posterior": 0.7, "score": 0.7} for a in ("codex", "claude", "cursor", "vibe")}
+    draws = 2000
+
+    def sample_share(cap, only):
+        rng = random.Random(7)
+        picks = [
+            router.select_agent(
+                "implement",
+                cap,
+                only=only,
+                learned=learned,
+                exploration_rate=0,
+                rng=rng,
+                simulate=True,
+            )["agent"]
+            for _ in range(draws)
+        ]
+        return picks.count("codex") / draws
+
+    # Own-ok baseline: codex competes alongside ok peers (4-way ok gives ~0.25 share, 3-way gives ~0.33).
+    ok_cap = {
+        "agents": {
+            "codex": {"state": "ok", "pacing": {"state": "ok", "routing_weight": 1.0}},
+            "claude": {"state": "ok", "pacing": {"state": "ok", "routing_weight": 1.0}},
+            "cursor": {"state": "ok"},
+            "vibe": {"state": "ok"},
+        }
+    }
+    ok_share_4way = sample_share(ok_cap, {"codex", "claude", "cursor", "vibe"})
+    ok_share_3way = sample_share(ok_cap, {"codex", "claude", "cursor"})
+    assert 0.21 < ok_share_4way < 0.29
+    assert 0.29 < ok_share_3way < 0.37
+
+    # Warn scenarios: claude and vibe are shed, so codex competes directly against cursor alone.
+    # Cover (a) full-confidence banked-reset warn, (b) #698 low-usage warn via pacing.evaluate(),
+    # and (c) an uncapped historical warn snapshot weight (0.75) guarded by router._pacing_choice().
+    low_usage_warn = live_pace(0, previous_weight=1.0)
+    assert low_usage_warn["state"] == "warn"
+    assert low_usage_warn["routing_weight"] == pacing.WARN_WEIGHT_CAP
+    banked_warn = evaluate(day=4, u=0.56, n=1)
+    assert banked_warn["state"] == "warn"
+    assert banked_warn["routing_weight"] == pacing.WARN_WEIGHT_CAP
+    historical_warn = {"state": "warn", "routing_weight": 0.75}
+
+    for codex_pacing in (low_usage_warn, banked_warn, historical_warn):
+        warn_cap = {
+            "agents": {
+                "codex": {"state": "warn", "pacing": codex_pacing},
+                "claude": {"state": "shed", "pacing": {"state": "shed", "routing_weight": 0.0}},
+                "cursor": {"state": "ok"},
+                "vibe": {"state": "shed"},
+            }
+        }
+        warn_share = sample_share(warn_cap, {"codex", "claude", "cursor", "vibe"})
+        assert warn_share <= ok_share_4way / pacing.PASS_SHARE_MULTIPLIER, (
+            warn_share,
+            ok_share_4way,
+        )
+        assert warn_share <= ok_share_3way / pacing.PASS_SHARE_MULTIPLIER, (
+            warn_share,
+            ok_share_3way,
+        )
+        assert warn_share > 0.0, "capped warn pool must remain positive (fail toward motion)"

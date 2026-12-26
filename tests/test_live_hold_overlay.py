@@ -24,6 +24,8 @@ def scratch_state(tmp_path, monkeypatch):
     shed = handoff / "capacity-shed"
     shed.mkdir()
     monkeypatch.setenv("HANDOFF_DIR", str(handoff))
+    # The router explores on 5% of picks; these tests are about holds, so the pick must be its first choice.
+    monkeypatch.setenv("ORCH_EXPLORATION_RATE", "0")
     monkeypatch.setattr(router, "CAPACITY_JSON", handoff / "capacity.json")
     monkeypatch.setattr(rate_incidents, "HANDOFF", handoff)
     monkeypatch.setattr(rate_incidents, "INCIDENT_FILE", handoff / "rate-limit-incidents.ndjson")
