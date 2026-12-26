@@ -262,6 +262,9 @@ def test_every_situation_chain_capability_is_counted_from_its_own_record():
     assert monitor.ACTED_ON_SITUATION_CHAIN_CAPABILITIES >= frozenset(
         monitor.STALL_HOOK_CAPABILITIES
     ) | frozenset(monitor.LANE_ARM_CAPABILITIES)
+    # cross-repo-coordination: PR-body fetch gates acted_on; must stay on the lane-arm path (#2099).
+    assert monitor.PLAN_SECTION_CAPABILITY == "cross-repo-coordination"
+    assert monitor.PLAN_SECTION_CAPABILITY in monitor.LANE_ARM_CAPABILITIES
     own_record_markers = (
         "ROUTE_WEIGHTS_EXPORT_CAPABILITY",
         "COMPARATIVE_TILT_CAPABILITY",
