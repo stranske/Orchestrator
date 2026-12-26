@@ -231,20 +231,33 @@ def _run_reverify(
     head_runs_fail: bool = False,
     dispatch_rc: int = 0,
     self_run_id: str | None = None,
+    runs_json_without_branch: str | None = None,
 ) -> tuple[int, str, list[str]]:
     """Execute the real decision script with a fake `gh`. `head`/`runs_json` None = that call fails.
 
-    `self_run_id` set = the caller is ci.yml's `reverify-dispatched` job inside its own run."""
+    `self_run_id` set = the caller is ci.yml's `reverify-dispatched` job inside its own run.
+    If `runs_json_without_branch` is set, the fake gh returns `runs_json` when the query includes
+    `branch=main`, otherwise returns `runs_json_without_branch` (models an in-flight run on another branch).
+    """
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     calls = tmp_path / "calls"
     q_calls = shlex.quote(str(calls))
     head_body = "exit 1" if head is None else f"echo {head}"
-    runs_body = "exit 1" if runs_json is None else f"printf '%s\\n' {shlex.quote(runs_json)}"
+    if runs_json is None:
+        runs_body_with = "exit 1"
+        runs_body_without = "exit 1"
+    elif runs_json_without_branch is None:
+        runs_body = f"printf '%s\\n' {shlex.quote(runs_json)}"
+        runs_body_with = runs_body
+        runs_body_without = runs_body
+    else:
+        runs_body_with = f"printf '%s\\n' {shlex.quote(runs_json)}"
+        runs_body_without = f"printf '%s\\n' {shlex.quote(runs_json_without_branch)}"
     if head_runs_fail:
         head_runs_body = "exit 1"
     elif head_runs_json is None:
-        head_runs_body = runs_body
+        head_runs_body = runs_body_with
     else:
         head_runs_body = f"printf '%s\\n' {shlex.quote(head_runs_json)}"
     meta_line = json.dumps({"msg": head_subject, "parent": head_parent})
@@ -257,8 +270,13 @@ def _run_reverify(
         'case "$*" in\n'
         f"  *commits/main*) {head_body} ;;\n"
         f"  *commits/*) {commit_body} ;;\n"
-        f"  *actions/workflows/ci.yml/runs*)\n"
-        f'    case "$*" in *head_sha={head_pat}*) {head_runs_body} ;; *) {runs_body} ;; esac ;;\n'
+        "  *actions/workflows/ci.yml/runs*)\n"
+        '    if [[ "$*" == *"branch=main"* ]]; then\n'
+        f"      {runs_body_with}\n"
+        "    else\n"
+        f'      case "$*" in *head_sha={head_pat}*) {head_runs_body} ;; *) {runs_body_without} ;; esac\n'
+        "    fi\n"
+        "    ;;\n"
         f"  *'workflow run'*) exit {dispatch_rc} ;;\n"
         "  *) exit 9 ;;\n"
         "esac\n"
@@ -472,3 +490,14 @@ def test_a_green_dispatched_run_says_drained(tmp_path):
         runs_json='[{"id":77,"status":"in_progress","conclusion":null}]',
     )
     assert rc == 0 and not dispatched and "blocking 0, drainable 0" in log
+
+
+def test_a_run_on_another_branch_does_not_stop_the_reverify(tmp_path):
+    """Without &branch=main in the query, an in-flight run on another branch would stop the reverify.
+    With &branch=main, only runs on main count, so the reverify is dispatched."""
+    rc, log, dispatched = _run_reverify(
+        tmp_path,
+        runs_json_without_branch='[{"status":"completed","conclusion":"failure"},{"status":"in_progress","conclusion":null}]',
+    )
+    assert rc == 0 and "blocking 1, drainable 1" in log
+    assert dispatched == ["workflow run ci.yml --repo o/r --ref main -f reverify=true"]

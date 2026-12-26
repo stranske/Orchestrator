@@ -53,6 +53,7 @@ OWNED_FILES = (
     # copies. tests/test_build_exec_mirror.py fails any shipped file this tuple does not own.
     "AGENTS.md",
     "ORCHESTRATOR.md",
+    "FEEDBACK_LOOP.md",  # read by tests/test_docs_retired_capabilities.py
     "IMPROVEMENT_BACKLOG.md",
     "orchestrator-loop.svg",  # read by tests/test_orchestrator_loop_svg.js
     "ARCHITECTURE.md",  # read by tests/test_required_reading_is_current.py

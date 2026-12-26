@@ -810,3 +810,39 @@ def test_a_frozen_verdict_survives_a_later_review_and_a_veto_through_the_state_f
     assert second.endswith("PASS")
     assert lh.load_state(path)[hook][cid]["preregistered"]["invoke"] == [40, 56]
     assert lh.load_state(path)["closer:other"]["x"]["status"] == "vetoed"
+
+
+def test_the_documented_pause_starts_no_premerge_run(tmp_path):
+    """ORCH_RUN_RUNTIME_AC=0 pauses pre-merge: status answers off and spawns nothing."""
+    spawned = []
+    got = g.premerge_status(
+        "o/r#5",
+        HEAD,
+        issue="o/r#1",
+        issue_body=NODE_ISSUE,
+        env=_env(tmp_path, ORCH_RUN_RUNTIME_AC="0"),
+        spawn=lambda *a: spawned.append(a) or 1,
+    )
+    assert got == {"state": "off"} and spawned == []
+
+
+def test_a_paused_premerge_run_executes_nothing(tmp_path, monkeypatch):
+    """premerge_run with ORCH_RUN_RUNTIME_AC=0 writes a no_verdict record and does not call
+    observe_shadow_spec."""
+    observed_specs = []
+    original_observe = g.observe_shadow_spec
+
+    def track_observe(*args, **kwargs):
+        observed_specs.append((args, kwargs))
+        return original_observe(*args, **kwargs)
+
+    monkeypatch.setattr(g, "observe_shadow_spec", track_observe)
+    result = g.premerge_run(
+        "o/r#5",
+        HEAD,
+        "o/r#1",
+        env=_env(tmp_path, ORCH_RUN_RUNTIME_AC="0"),
+    )
+    assert observed_specs == []
+    assert result["state"] == "no_verdict"
+    assert "paused by ORCH_RUN_RUNTIME_AC=0" in result.get("reason", "")

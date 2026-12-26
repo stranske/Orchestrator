@@ -608,7 +608,77 @@ def value_chain_measured(params: Mapping, *, held_since: int, now: int) -> dict:
     return _reading("pass" if measured else "waiting", line)
 
 
+def admission_catches(params: Mapping, *, held_since: int, now: int) -> dict:
+    """capability-admission-gate (owner, 2026-12-25): one real catch before five new capabilities or the
+    stop, else it retires."""
+    import admission_catches as catches
+
+    got = catches.reading(now=now, stop=_stop_ts(params))
+    return _reading(got["state"], got["line"])
+
+
+def campaign_batches(params: Mapping, *, held_since: int, now: int) -> dict:
+    """codemod-campaign (owner, 2026-12-25): the recipe side faster, with no more repairs, in each of the
+    next three batches, else it retires."""
+    import campaign_trial
+
+    got = campaign_trial.bar_reading(
+        campaign_trial.batch_verdicts(now=now, since=campaign_trial.BAR_FROM), now=now
+    )
+    return _reading(got["state"], got["line"])
+
+
+def monitor_improvements(params: Mapping, *, held_since: int, now: int) -> dict:
+    """value-chain-monitor (owner, 2026-12-25): three capabilities changed and then better by the stop,
+    else it is cut back to a short list of what is broken. Reads the weekly review's own row."""
+    need, since = int(params.get("need", 3)), int(params["since"])
+    path = _state_dir() / SWITCH_REVIEW_ARTIFACT
+    chain = _load_json(path).get("value_chain") or {}
+    written = _evidence_timestamp(chain.get("generated_at"), now)
+    row: Mapping = next(
+        (r for r in chain.get("rows") or [] if r.get("capability") == "value-chain-monitor"), {}
+    )
+    improved = row.get("improved")
+    if written is None or not isinstance(improved, Mapping):
+        return _reading("unmeasured", f"{path.name}: no improvement list for the monitor's own row")
+    names = sorted(cid for cid, ts in improved.items() if int(ts) >= since)
+    line = (
+        f"capabilities improved {len(names)} of {need} ({', '.join(names) or 'none'}) in the "
+        f"{capabilities.utc_date(written)} weekly review"
+    )
+    if len(names) >= need:
+        return _reading("pass", line)
+    stop = _stop_ts(params)
+    return _reading("fail" if stop is not None and now >= stop else "waiting", line)
+
+
+def guard_no_false_alarm(params: Mapping, *, held_since: int, now: int) -> dict:
+    """research-usage-guard (owner, 2026-12-25): no false alarm for 30 days, from the Brain."""
+    import research_usage_guard
+
+    days = int(params.get("days", 30))
+    since = int(params["since"])
+    got = research_usage_guard.false_alarms(since=since, now=now)
+    seen = (now - since) // DAY
+    line = (
+        f"false alarms {len(got['false'])}, real alarms {len(got['real'])} in {seen} of {days} days"
+    )
+    if got["false"]:
+        return _reading("fail", f"{line}: {', '.join(got['false'][:5])}")
+    return _reading("pass" if seen >= days else "waiting", line)
+
+
+def _stop_ts(params: Mapping) -> int | None:
+    """The date after which a test still short has failed, from the condition's own params."""
+    stop = params.get("stop_at")
+    return None if stop is None else int(stop)
+
+
 PROBES: dict[str, Callable[..., dict]] = {
+    "admission_catches": admission_catches,
+    "campaign_batches": campaign_batches,
+    "monitor_improvements": monitor_improvements,
+    "guard_no_false_alarm": guard_no_false_alarm,
     "value_chain_measured": value_chain_measured,
     "completion_lineage_health": completion_lineage_health,
     "triage_shadow_pool": triage_shadow_pool,

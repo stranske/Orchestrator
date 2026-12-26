@@ -914,6 +914,84 @@ def _comparative_tilt_counts(
     return counts
 
 
+def _campaign_chain(batches: list[dict] | None) -> dict[str, Any]:
+    """acted_on: batches whose recipe side launched. outcome: those with a verdict. success: those that
+    met the owner's bar, faster with no more repairs (`campaign_trial.batch_verdicts`)."""
+    fields = ("acted_on", *CLASS_FIELDS.values(), "outcome_success")
+    if batches is None:
+        return dict.fromkeys(fields)
+    ran = [b for b in batches if b["verdict"] != "never_launched"]
+    judged = [b for b in ran if b["verdict"] in ("met", "not_met")]
+    return {
+        **dict.fromkeys(fields, 0),
+        "acted_on": len(ran),
+        "outcome": len(judged),
+        "outcome_open": len(ran) - len(judged),
+        "outcome_success": sum(b["verdict"] == "met" for b in judged),
+        "success_scope": "batches where the recipe side closed faster with no more repairs: "
+        + ("; ".join(b["line"] for b in batches) or "none"),
+    }
+
+
+# offload's use past usable (owner decision 2026-12-25). Until that date the row read the 35 delivery
+# edges tagged `offload`, while the closer and the opener acted on thousands of its answers. acted_on:
+# offload runs whose answer a lane acted on (`review_outcomes.lane_use`). outcome: issues the closer
+# closed on such an answer. success: those not reopened since. An issue GitHub did not answer about is
+# `outcome_open`, never a success. FYI by agent, with every agent past OFFLOAD_REOPEN_BAR named.
+OFFLOAD_REOPEN_BAR = 0.05
+OFFLOAD_REOPEN_MIN = 100
+
+
+def _offload_use(db: Path, now: int, gh_fn: Callable) -> dict[str, Any]:
+    chain: dict[str, Any] = {
+        "acted_on": None,
+        **{field: None for field in CLASS_FIELDS.values()},
+        "outcome_success": None,
+        "success_scope": "issues closed on a cheaper agent's judgement and not reopened since",
+    }
+
+    def gh(query: str) -> dict | None:
+        ok, raw, _err = gh_fn(["api", "graphql", "-f", "query=" + query])
+        try:
+            return json.loads(raw).get("data") if ok else None
+        except (ValueError, AttributeError):
+            return None
+
+    try:
+        with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as con:
+            use = review_outcomes.lane_use(con, now - WINDOW_DAYS * 86400, now)
+    except (sqlite3.Error, OSError, ValueError):
+        return chain
+    if use is None:
+        return chain
+    closures = review_outcomes.reopened_since(use["closures"], gh=gh)
+    agents: dict[str, list[int]] = {}
+    for closure in closures:
+        tally = agents.setdefault(closure["agent"], [0, 0])
+        tally[0] += closure["reopened"] is not None
+        tally[1] += closure["reopened"] is True
+    read = sum(n for n, _ in agents.values())
+    reopened = sum(bad for _, bad in agents.values())
+    over = sorted(
+        agent
+        for agent, (n, bad) in agents.items()
+        if n >= OFFLOAD_REOPEN_MIN and bad / n > OFFLOAD_REOPEN_BAR
+    )
+    by_agent = ", ".join(f"{a} {bad} of {n}" for a, (n, bad) in sorted(agents.items()))
+    chain.update({field: 0 for field in CLASS_FIELDS.values()})
+    chain.update(
+        acted_on=use["acted_on"],
+        outcome=read,
+        outcome_open=len(closures) - read,
+        outcome_success=read - reopened,
+    )
+    chain["success_scope"] += (
+        f"; reopened by agent: {by_agent or 'no closure read'}; over {OFFLOAD_REOPEN_BAR:.0%} on "
+        f"{OFFLOAD_REOPEN_MIN}+: {', '.join(over) or 'none'}"
+    )
+    return chain
+
+
 def _review_outcomes_counts(db: Path, since: int, now: int) -> dict[str, Any] | None:
     """review_outcomes.value_chain over [since, now], read-only; None when the Brain is unreadable."""
     try:
@@ -924,14 +1002,16 @@ def _review_outcomes_counts(db: Path, since: int, now: int) -> dict[str, Any] | 
 
 
 # docs-drift-fix-agent's own situation (2026-12-09). It is a Workflows GitHub Actions job, Maint 87,
-# that plans the repo's documentation drift weekly and, in stranske/Workflows (owner decision
-# 2026-12-08), files one `documentation` issue per repair batch. Its value chain is read from GitHub,
+# that plans a repo's documentation drift weekly and files a `documentation` issue to repair it: in
+# stranske/Workflows since 2026-12-08, in every fleet repo since DOCS_DRIFT_FLEET_SINCE (owner decision
+# 2026-12-25: the worst page first, one open repair per repo). Its value chain is read from GitHub,
 # never from a lane: a plan run (situation) -> a repair issue filed (usable) -> a PR linked to it
-# (acted on) -> that PR merged (outcome) -> the issue closed by it (success). Consumer repos run the
-# same file report-only, so they hold no chain. The issue marker is the script's own
+# (acted on) -> that PR merged (outcome) -> the issue closed by it (success). A plan run in another
+# repo before that date could file nothing, so it is no situation. The issue marker is the script's own
 # (`docs_drift_fix_agent._finding_marker`, and `_legacy_batch_marker` for the first release).
 DOCS_DRIFT_CAPABILITY = "docs-drift-fix-agent"
 DOCS_DRIFT_REPO = "stranske/Workflows"
+DOCS_DRIFT_FLEET_SINCE = 1798243200  # 2026-12-26T00:00Z
 DOCS_DRIFT_WORKFLOW = "maint-87-docs-drift-fix-agent.yml"
 DOCS_DRIFT_LABEL = "documentation"
 DOCS_DRIFT_MARKER = re.compile(r"<!-- docs-drift-(?:finding|fix-agent):[0-9a-f]+ -->")
@@ -955,8 +1035,10 @@ def _iso_s(value: Any) -> int | None:
         return None
 
 
-def _docs_drift_runs(gh_fn: Callable, since: int, now: int) -> int | None:
-    """Maint 87 runs created in the window in DOCS_DRIFT_REPO, every page; None when unread."""
+def _docs_drift_runs(
+    gh_fn: Callable, since: int, now: int, repo: str = DOCS_DRIFT_REPO
+) -> int | None:
+    """Maint 87 runs created in the window in `repo`, every page; None when unread."""
     day = datetime.fromtimestamp(since, tz=timezone.utc).strftime("%Y-%m-%d")
     count, page, seen = 0, 1, 0
     while True:
@@ -965,7 +1047,7 @@ def _docs_drift_runs(gh_fn: Callable, since: int, now: int) -> int | None:
                 "api",
                 "-X",
                 "GET",
-                f"repos/{DOCS_DRIFT_REPO}/actions/workflows/{DOCS_DRIFT_WORKFLOW}/runs",
+                f"repos/{repo}/actions/workflows/{DOCS_DRIFT_WORKFLOW}/runs",
                 "-f",
                 "per_page=100",
                 "-f",
@@ -1001,6 +1083,35 @@ def _docs_drift_runs(gh_fn: Callable, since: int, now: int) -> int | None:
 # Outcome: a citing PR whose quoted rows the current report still grades; success: one of those
 # rows' break now sits LATER in the chain than the quoted one. A quoted `unmeasured` row has no rank,
 # so a PR quoting only those reaches acted_on and never an outcome.
+#
+# A SUCCESS IS AN IMPROVED CAPABILITY (owner decision 2026-12-25). On 2026-12-21, 6 of the 7 successes
+# were PRs that changed only how a row is measured, so a corrected count credited the monitor with an
+# improvement. Two things count now:
+# - a citing PR whose row's break moved later, when it changed code and NO instrument
+#   (INSTRUMENT_FILES): a PR that also edits the count may have moved the count. Files unread, or read
+#   in part, are set beside the count and never counted;
+# - a capability that PASSED the test its renewal was held to (`condition_settled`, verdict pass),
+#   held since IMPROVEMENT_HOLDS_SINCE, when the holds began to be set from this report's breaks. A
+#   hold that only waited for a row to be measured (`value_chain_measured`) is not an improvement.
+# Capabilities tested as one count once. `improved` names them.
+IMPROVEMENT_HOLDS_SINCE = 1797811200  # 2026-12-21T00:00Z
+_MEASUREMENT_PROBES = frozenset({"value_chain_measured", "monitor_improvements"})
+INSTRUMENT_FILES = frozenset(
+    f"src/{name}.py"
+    for name in (
+        "value_chain_monitor",
+        "switch_review",
+        "capability_effectiveness",
+        "capability_firing_monitor",
+        "capability_activation_audit",
+        "capability_recurrence_check",
+        "instrument_findings",
+        "admission_catches",
+        "renewal_conditions",
+        "capabilities",
+        "review_outcomes",
+    )
+)
 MONITOR_CITATION_REPO = "stranske/Orchestrator"
 _ROW_QUOTE = re.compile(
     r"^[\s>*`-]*([a-z0-9][\w:.-]*): demand\b[^\n]*?first_break ([a-z_]+)", re.MULTILINE
@@ -1029,6 +1140,56 @@ def quoted_rows(body: str | None) -> list[tuple[str, str]]:
     return _ROW_QUOTE.findall(body or "")
 
 
+def changed_capability(files: Any) -> bool | None:
+    """Whether a PR changed code and no instrument; None when its file list is unread or cut short."""
+    if not isinstance(files, Mapping) or not isinstance(files.get("nodes"), list):
+        return None
+    paths = [str((node or {}).get("path") or "") for node in files["nodes"]]
+    if any(path in INSTRUMENT_FILES for path in paths):
+        return False
+    if (files.get("pageInfo") or {}).get("hasNextPage"):
+        return None
+    return any(
+        path.endswith((".py", ".sh", ".yml", ".js")) and not path.startswith(("tests/", "docs/"))
+        for path in paths
+    )
+
+
+def tests_passed(ledger: Mapping[str, Any], since: int, now: int) -> dict[str, tuple[bool, int]]:
+    """{capability: (passed, settled at)} for each held test settled in the window (see IMPROVEMENT_HOLDS_SINCE)."""
+    out: dict[str, tuple[bool, int]] = {}
+    for cid, cap in ledger.items():
+        for event in cap.get("event_history") or []:
+            if (
+                event.get("type") == capabilities.CONDITION_SETTLED_EVENT
+                and event.get("verdict") in ("pass", "fail")
+                and event.get("probe") not in _MEASUREMENT_PROBES
+                and int(event.get("held_since") or 0) >= IMPROVEMENT_HOLDS_SINCE
+                and since <= int(event.get("timestamp") or 0) <= now
+            ):
+                out[cid] = (event["verdict"] == "pass", int(event["timestamp"]))
+    return out
+
+
+def tested_as_one(stamps: Mapping[str, int]) -> dict[str, int]:
+    """One entry per test, at its latest time: capabilities `lane_hooks.ONE_TEST` reads together are one
+    improvement."""
+    import lane_hooks  # noqa: PLC0415 - heavy, and it imports this module's callers
+
+    test_of = {cid: test for test, (pairs, _) in lane_hooks.ONE_TEST.items() for _, cid in pairs}
+    tests: dict[str, list[str]] = {}
+    for name in sorted(stamps):
+        tests.setdefault(test_of.get(name, name), []).append(name)
+    return {names[0]: max(stamps[name] for name in names) for names in tests.values()}
+
+
+def improvements_since(now: int) -> int:
+    """How far back the `improved` list reaches. The owner's test runs longer than WINDOW_DAYS, so an
+    improvement must outlive the window its counts use; the longest hold bounds it."""
+    longest = now - capabilities.MAX_HOLD_DAYS * 86400
+    return min(now - WINDOW_DAYS * 86400, max(IMPROVEMENT_HOLDS_SINCE, longest))
+
+
 def monitor_citations(gh_fn: Callable, since: int, now: int) -> list[dict] | None:
     """Merged MONITOR_CITATION_REPO PRs in [since, now] that quote a row; None when a read fails."""
     day = datetime.fromtimestamp(since, tz=timezone.utc).strftime("%Y-%m-%d")
@@ -1042,7 +1203,8 @@ def monitor_citations(gh_fn: Callable, since: int, now: int) -> list[dict] | Non
             "query {search(type:ISSUE,first:100,query:"
             + json.dumps(search)
             + after
-            + "){pageInfo{hasNextPage endCursor}nodes{... on PullRequest{number mergedAt body}}}}"
+            + "){pageInfo{hasNextPage endCursor}nodes{... on PullRequest{number mergedAt body "
+            + "files(first:100){pageInfo{hasNextPage}nodes{path}}}}}}"
         )
         ok, raw, _err = gh_fn(["api", "graphql", "-f", "query=" + query])
         if not ok:
@@ -1060,7 +1222,14 @@ def monitor_citations(gh_fn: Callable, since: int, now: int) -> list[dict] | Non
                 )
                 rows = quoted_rows(node.get("body"))
                 if rows and since <= stamp <= now:
-                    out.append({"pr": int(node["number"]), "merged_at": stamp, "rows": rows})
+                    out.append(
+                        {
+                            "pr": int(node["number"]),
+                            "merged_at": stamp,
+                            "rows": rows,
+                            "changed_capability": changed_capability(node.get("files")),
+                        }
+                    )
             page = connection["pageInfo"]
             if not page["hasNextPage"]:
                 return sorted(out, key=lambda c: c["pr"])
@@ -1072,8 +1241,16 @@ def monitor_citations(gh_fn: Callable, since: int, now: int) -> list[dict] | Non
             return None
 
 
-def monitor_citation_chain(citations: list[dict] | None, rows: list[dict]) -> dict[str, Any]:
-    """acted_on / outcome / outcome_success for the monitor's own row (see MONITOR_CITATION_REPO)."""
+def monitor_citation_chain(
+    citations: list[dict] | None,
+    rows: list[dict],
+    tests: Mapping[str, tuple[bool, int]] | None = None,
+    since: int = 0,
+) -> dict[str, Any]:
+    """acted_on / outcome / outcome_success for the monitor's own row (see MONITOR_CITATION_REPO).
+
+    `tests` is `tests_passed`: each settled test is a decision acted on, with its result. The counts
+    take what happened since `since`; `improved` takes all of it (`improvements_since`)."""
     if citations is None:
         return {"acted_on": None, "outcome": None, "outcome_success": None}
     current: dict[str, int] = {
@@ -1081,20 +1258,64 @@ def monitor_citation_chain(citations: list[dict] | None, rows: list[dict]) -> di
         for r in rows
         if r.get("first_break") in BREAK_RANK
     }
-    graded = moved = 0
+    graded = moved = unread = 0
+    improved: dict[str, int] = {}  # capability -> when it was changed or passed its test
     for cite in citations:
         pairs = [
-            (BREAK_RANK[then], current[cap])
+            (cap, BREAK_RANK[then], current[cap])
             for cap, then in cite["rows"]
             if then in BREAK_RANK and cap in current
         ]
-        graded += bool(pairs)
-        moved += any(after > before for before, after in pairs)
-    return {"acted_on": len(citations), "outcome": graded, "outcome_success": moved}
+        recent = int(cite.get("merged_at") or 0) >= since
+        graded += bool(pairs) and recent
+        better = {cap for cap, before, after in pairs if after > before}
+        if not better:
+            continue
+        changed = cite.get("changed_capability")
+        unread += changed is None and recent
+        if changed:
+            moved += recent
+            for cap in better:
+                improved[cap] = max(improved.get(cap, 0), int(cite.get("merged_at") or 0))
+    settled = tested_as_one({c: at for c, (_, at) in (tests or {}).items() if at >= since})
+    won = {c: at for c, (ok, at) in (tests or {}).items() if ok}
+    passed = tested_as_one({c: at for c, at in won.items() if at >= since})
+    for cid, at in won.items():
+        improved[cid] = max(improved.get(cid, 0), at)
+    return {
+        "acted_on": sum(int(c.get("merged_at") or 0) >= since for c in citations) + len(settled),
+        "outcome": graded + len(settled),
+        "outcome_success": moved + len(passed),
+        "improved": tested_as_one(improved),
+        "citations_unread": unread,
+    }
 
 
-def docs_drift_chain(gh_fn: Callable, since: int, now: int) -> dict[str, int] | None:
-    """docs-drift-fix-agent's value chain in [since, now], from GitHub; None when any read fails.
+def docs_drift_fleet(
+    gh_fn: Callable, since: int, now: int, repos: Iterable[str]
+) -> dict[str, int] | None:
+    """docs_drift_chain summed over `repos`; None when any repo is unread, never a partial count."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def one(repo: str) -> dict[str, int] | None:
+        start = since if repo == DOCS_DRIFT_REPO else max(since, DOCS_DRIFT_FLEET_SINCE)
+        return docs_drift_chain(gh_fn, start, now, repo)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        chains = list(pool.map(one, dict.fromkeys(repos)))
+    out = dict.fromkeys(DOCS_DRIFT_FIELDS, 0)
+    for chain in chains:
+        if chain is None:
+            return None
+        for field in DOCS_DRIFT_FIELDS:
+            out[field] += chain[field]
+    return out
+
+
+def docs_drift_chain(
+    gh_fn: Callable, since: int, now: int, repo: str = DOCS_DRIFT_REPO
+) -> dict[str, int] | None:
+    """docs-drift-fix-agent's value chain in `repo` in [since, now]; None when any read fails.
 
     `runs`: Maint 87 runs created in the window (the situation). `filed`: issues carrying the
     `documentation` label and the script's marker, created in the window (usable). `acted_on`: filed
@@ -1103,12 +1324,12 @@ def docs_drift_chain(gh_fn: Callable, since: int, now: int) -> dict[str, int] | 
     linked PR still open. `outcome_success`: merged AND the issue closed. Every field is a count, so
     a measured zero prints 0 and an unread source prints None (unmeasured), never the same thing.
     """
-    runs = _docs_drift_runs(gh_fn, since, now)
+    runs = _docs_drift_runs(gh_fn, since, now, repo)
     if runs is None:
         return None
     out = dict.fromkeys(DOCS_DRIFT_FIELDS, 0)
     out["runs"] = runs
-    owner, name = DOCS_DRIFT_REPO.split("/", 1)
+    owner, name = repo.split("/", 1)
     cursor, seen = None, set()
     while True:
         after = ",after:" + json.dumps(cursor) if cursor else ""
@@ -1768,6 +1989,11 @@ BRAIN_POPULATIONS: dict[str, dict[str, str]] = {
         "usable": "SELECT COUNT(*) FROM runs r WHERE r.mode = 'offload' AND r.ts BETWEEN ? AND ? AND "
         + _COMPLETED_WORKER,
         "usable_scope": "offload runs whose worker attempt completed (execution_attempts)",
+        # OWN RECORD (2026-12-25): the ledger's heartbeat is written only inside ticks, and the lanes
+        # that make most offloads run outside them (1,650 heartbeats for 14,780 runs).
+        "invocation_count": "SELECT COUNT(*) FROM runs r WHERE r.mode = 'offload' "
+        "AND r.ts BETWEEN ? AND ?",
+        "invocation_scope": "offload runs the Brain recorded, every caller",
     },
     # A routing cell the learner has too little evidence on AND the router actually routes: the latest
     # route_weights version's (task_type, agent) cells below the prior's strength that a production
@@ -2400,13 +2626,12 @@ _RESEARCH_USAGE_REFUSALS = frozenset(
     {"duplicate", "blocked_by_anomaly", "blocked_by_limit", "missing-spec-objective-only"},
 )
 _RESEARCH_USAGE_DEFERRALS = frozenset({"deferred"})
-_RESEARCH_USAGE_ADMITTED_OPEN = frozenset({"dispatching", "unknown"})
-RESEARCH_USAGE_GUARD_SUCCESS_SCOPE = (
-    "admitted opportunities that completed plus duplicate refusals (evaluator calls avoided)"
-)
+# A postponement because the research arm is switched off is the switch's act, not a limit's.
+_RESEARCH_USAGE_NOT_A_LIMIT = "research_arm_disabled"
+RESEARCH_USAGE_GUARD_SUCCESS_SCOPE = "requests refused, so their evaluators never ran"
 RESEARCH_USAGE_GUARD_USABLE_SCOPE = (
-    "research follow-up opportunities with a recorded admission decision (ts>0; excludes "
-    "ts=0 missing-spec backfills)"
+    "requests that met a limit and were refused or postponed (ts>0; excludes ts=0 missing-spec "
+    "backfills); {admitted} admitted in the window, not counted"
 )
 
 
@@ -2414,8 +2639,9 @@ def _research_usage_guard_unreadable() -> dict[str, Any]:
     return {
         "demand": None,
         "usable": None,
-        "usable_scope": RESEARCH_USAGE_GUARD_USABLE_SCOPE,
+        "usable_scope": RESEARCH_USAGE_GUARD_USABLE_SCOPE.format(admitted="an unread number"),
         "situation_chain": {
+            "invocation_count": None,
             "acted_on": None,
             **{field: None for field in CLASS_FIELDS.values()},
             "outcome_success": None,
@@ -2436,52 +2662,50 @@ def _research_usage_guard_counts(db: Path, since: int, now: int) -> dict[str, An
 def _research_usage_guard_population(
     con: sqlite3.Connection, since: int, now: int
 ) -> dict[str, Any]:
+    """The guard in the situation it exists for (owner decision 2026-12-25): a request that meets a limit.
+
+    demand: requests refused or postponed by a limit, plus any admitted although its signature had
+    already been admitted (a limit that should have refused and did not). An ordinary admission is not
+    the guard's work: until 2026-12-25 every admitted experiment that completed was its success (51 of
+    54). A window with no such request reads `no_situation`, which is good news for a limit."""
     import research_usage_guard  # noqa: PLC0415 - schema owner checks its own table
 
     try:
         if not research_usage_guard._table_exists(con, "research_usage_opportunities"):
             return _research_usage_guard_unreadable()
         rows = con.execute(
-            "SELECT decision, terminal_outcome FROM research_usage_opportunities "
-            "WHERE ts > 0 AND ts BETWEEN ? AND ?",
-            (since, now),
+            "SELECT decision, reason, signature, ts FROM research_usage_opportunities "
+            "WHERE ts > 0 AND ts <= ? ORDER BY ts",
+            (now,),
         ).fetchall()
     except sqlite3.Error:
         return _research_usage_guard_unreadable()
-    demand = len(rows)
-    acted_on = outcome = outcome_open = outcome_no_merge = success = 0
-    for decision, terminal_outcome in rows:
+    refused = postponed = admitted = missed = 0
+    seen: set[str] = set()
+    for decision, reason, signature, ts in rows:
         kind = str(decision or "")
-        terminal = str(terminal_outcome or "")
-        if (
-            (kind == "admitted" and terminal != "unknown")
-            or kind in _RESEARCH_USAGE_REFUSALS
-            or kind in _RESEARCH_USAGE_DEFERRALS
-        ):
-            acted_on += 1
-            if kind == "admitted" and terminal not in _RESEARCH_USAGE_ADMITTED_OPEN:
-                outcome += 1
-            elif kind in _RESEARCH_USAGE_REFUSALS:
-                outcome += 1
-            elif kind in _RESEARCH_USAGE_DEFERRALS:
-                outcome_no_merge += 1
-            else:
-                outcome_open += 1
-        if kind == "admitted" and terminal == "completed":
-            success += 1
-        elif kind == "duplicate":
-            success += 1
+        inside = ts >= since
+        if kind == "admitted":
+            admitted += inside
+            missed += inside and signature in seen
+            seen.add(signature)
+        elif kind in _RESEARCH_USAGE_REFUSALS:
+            refused += inside
+        elif kind in _RESEARCH_USAGE_DEFERRALS and reason != _RESEARCH_USAGE_NOT_A_LIMIT:
+            postponed += inside
+    stopped = refused + postponed
     return {
-        "demand": demand,
-        "usable": demand,
-        "usable_scope": RESEARCH_USAGE_GUARD_USABLE_SCOPE,
+        "demand": stopped + missed,
+        "demand_scope": f"requests that met a limit; {missed} of them admitted anyway",
+        "usable": stopped,
+        "usable_scope": RESEARCH_USAGE_GUARD_USABLE_SCOPE.format(admitted=admitted),
         "situation_chain": {
-            "acted_on": acted_on,
+            "invocation_count": stopped,
+            "acted_on": stopped,
             **{field: 0 for field in CLASS_FIELDS.values()},
-            "outcome": outcome,
-            "outcome_no_merge": outcome_no_merge,
-            "outcome_open": outcome_open,
-            "outcome_success": success,
+            "outcome": refused,
+            "outcome_no_merge": postponed,
+            "outcome_success": refused,
             "success_scope": RESEARCH_USAGE_GUARD_SUCCESS_SCOPE,
         },
     }
@@ -4247,6 +4471,7 @@ def _artifact_populations(
                     )
                     for key in ("enforced", "enforced_failing")
                 },
+                "catches": section.get("catches"),
             }
         else:
             admission = {"judged": [], "enforced": [], "enforced_failing": []}
@@ -4263,9 +4488,8 @@ def _artifact_populations(
 # dedup history). Printed only while the row is unmeasured; a row that becomes measurable stops
 # printing it, so a stale entry is harmless and is removed with the fix that measures the row.
 UNMEASURED_REASONS: dict[str, str] = {
-    "capability-admission-gate": "usable is the weekly switch review's admission section (from "
-    "2026-12-10), acted_on its `enforced` list (from 2026-12-11); unmeasured until a review has "
-    "run on that code",
+    "capability-admission-gate": "usable is the weekly switch review's admission section, acted_on "
+    "the catches that review keeps (from 2026-12-25); unmeasured until a review has run on that code",
     # cross-repo-coordination and epic-decomposition left this table on 2026-12-13: their rows are
     # read from the lane hooks' arm records (`_lane_arm_populations`).
     "strategy-experiments": "demand is the experiment producer's implement launches, read from "
@@ -4363,8 +4587,9 @@ def _closed_ts(issue: Mapping[str, Any]) -> int | None:
 
 def _issue_preparer_split(cid: str, inputs: dict[str, Any]) -> tuple[int, int, int] | None:
     """(issues the preparer applies to that were open when its surface went live, those closed
-    before it, those since that the opener never starts) among the fleet issues filed in the window; None when the population is unread. An
-    issue whose close time is not in the record counts as demand: unknown is never "not offerable".
+    before it, those since that the opener never starts) among the fleet issues filed in the window
+    or open older issues armed in the window; None when the population is unread. An issue whose
+    close time is not in the record counts as demand: unknown is never "not offerable".
     """
     issues = inputs.get("fleet_issues")
     if issues is None:
@@ -4374,9 +4599,13 @@ def _issue_preparer_split(cid: str, inputs: dict[str, Any]) -> tuple[int, int, i
     applies = getattr(lane_hooks, ISSUE_PREPARER_SITUATIONS[cid])
     live = ISSUE_PREPARER_SURFACE_LIVE.get(cid, 0)
     armed = ((inputs.get("populations") or {}).get(cid) or {}).get("armed_targets")
+    armed_targets = frozenset(armed) if armed is not None else frozenset()
     offerable = before = held = 0
     for issue in issues:
-        if not issue.get("in_window", True) or not applies(issue_context(issue)):
+        context = issue_context(issue)
+        if (
+            not issue.get("in_window", True) and context["target"] not in armed_targets
+        ) or not applies(context):
             continue
         closed = _closed_ts(issue)
         if closed is not None and closed < live:
@@ -4566,44 +4795,46 @@ def _ledger_populations(ledger: dict, inputs: Mapping[str, Any], now: int) -> di
             judged = row.pop("judged")
             enforced = row.pop("enforced", None)
             failing = row.pop("enforced_failing", None)
+            catches = row.pop("catches", None)
             judged_new = None if judged is None else registered & set(judged)
             row["usable"] = None if judged_new is None else len(judged_new)
             row["usable_scope"] = "rows registered in the window the weekly admission review judged"
-            row["situation_chain"] = _admission_chain(judged_new, enforced, failing)
+            row["situation_chain"] = _admission_chain(judged_new, enforced, failing, catches)
     return populations
 
 
-# capability-admission-gate's chain past usable (2026-12-11), graded on `enforced_failing` directly.
-# The gate's consumer is enforcement: a verdict on an ENFORCED row (not legacy, not waived) binds,
-# because test_capability_admission fails the suite on it; a verdict on a legacy or waived row is
-# advice. acted_on: registered rows judged under a binding verdict. outcome: the same rows, read at
-# the review. success: those standing admitted complete (not in `enforced_failing`). A quiet window,
-# every new row binding and passing, therefore reads `works` and never `unusable`; a window of
-# legacy or waived rows only reads `not_acted_on`; binding rows that all fail read `no_success`.
-# No new first-break name: `first_break` and its consumers are unchanged. A catch (failing, then
-# passing at a later review) is not counted: the review artifact keeps one review, and a history
-# would be a second store.
+# capability-admission-gate's chain past usable (owner decision 2026-12-25). A gate's work is what it
+# stops. Until that date every registered row that stood complete was its success, so the row read
+# `works` whether or not it had ever stopped anything. acted_on and outcome: incomplete capabilities it
+# caught (`admission_catches`: a red CI run on the gate's test, or a preflight that named a missing
+# part). success: those since completed or withdrawn. A block where the gate itself was at fault is
+# listed and not counted. No catch reads `not_acted_on`.
 ADMISSION_SUCCESS_SCOPE = (
-    "registered rows under a binding verdict standing admitted complete; ledger-wide enforced "
-    "failing {failing}"
+    "incomplete capabilities it caught since 2026-12-25 and that were then completed or withdrawn: "
+    "{names}; blocks where the gate was at fault {gate_edited}; ledger-wide enforced failing {failing}"
 )
 
 
 def _admission_chain(
-    judged: set[str] | None, enforced: list[str] | None, failing: list[str] | None
+    judged: set[str] | None,
+    enforced: list[str] | None,
+    failing: list[str] | None,
+    catches: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     chain: dict[str, Any] = _chain_fields(None)
     if judged is None:
         return chain
     chain["invocation_count"] = len(judged)
-    if enforced is None or failing is None:
-        return chain  # an artifact from before the enforced list: unmeasured, never zero
-    bound = judged & set(enforced)
+    if enforced is None or failing is None or not isinstance(catches, Mapping):
+        return chain  # no kept scan of its catches: unmeasured, never zero
     chain.update({field: 0 for field in CLASS_FIELDS.values()})
-    chain["acted_on"] = len(bound)
-    chain["outcome"] = len(bound)
-    chain["outcome_success"] = len(bound - set(failing))
-    chain["success_scope"] = ADMISSION_SUCCESS_SCOPE.format(failing=len(failing))
+    chain["acted_on"] = chain["outcome"] = int(catches["caught"])
+    chain["outcome_success"] = int(catches["completed"])
+    chain["success_scope"] = ADMISSION_SUCCESS_SCOPE.format(
+        names=", ".join(catches.get("names") or []) or "none",
+        gate_edited=int(catches.get("gate_edited") or 0),
+        failing=len(failing),
+    )
     return chain
 
 
@@ -4767,6 +4998,44 @@ def own_edges_of(edges: list[dict] | None, cid: str) -> list[dict] | None:
     return [e for e in edges if e.get("capability_id") == cid and not e.get("counterfactual")]
 
 
+def _admission_acts(_db: Path, now: int) -> int | None:
+    import admission_catches  # noqa: PLC0415 - reads the kept answers, never GitHub
+
+    got = admission_catches.catches(admission_catches.DECIDED_AT, now)
+    # No catch yet is what its own test judges (it retires on that), never a renewal rule before it.
+    return got["caught"] or None if got else None
+
+
+def _offload_acts(db: Path, now: int) -> int | None:
+    with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as con:
+        use = review_outcomes.lane_use(con, now - WINDOW_DAYS * 86400, now)
+    return None if use is None else use["acted_on"]
+
+
+def _campaign_acts(db: Path, now: int) -> int | None:
+    import campaign_trial  # noqa: PLC0415 - it imports backlog
+
+    got = campaign_trial.value_chain_counts(db, now=now, window_s=WINDOW_DAYS * 86400)
+    return None if got is None else got["dispatched"]
+
+
+def _monitor_acts(_db: Path, _now: int) -> int | None:
+    rows = (_artifact(_state_dir(), "switch-review.json").get("value_chain") or {}).get(
+        "rows"
+    ) or []
+    return next((r.get("acted_on") for r in rows if r.get("capability") == CAPABILITY_ID), None)
+
+
+# Rows whose acted_on is not a Brain edge (owner decisions 2026-12-25): the renewal rule reads the same
+# record the printed row does, without GitHub.
+ROW_ACTS: dict[str, Callable[[Path, int], int | None]] = {
+    ADMISSION_CAPABILITY: _admission_acts,
+    "offload": _offload_acts,
+    "codemod-campaign": _campaign_acts,
+    CAPABILITY_ID: _monitor_acts,
+}
+
+
 def acted_on_index(db: Path, now: int, capability_ids) -> tuple[dict[str, int | None] | None, str]:
     """`acted_on` per capability over the window and edges the weekly report prints.
 
@@ -4800,8 +5069,16 @@ def acted_on_index(db: Path, now: int, capability_ids) -> tuple[dict[str, int | 
         elif cid == CORPUS_REVIEW_CAPABILITY:
             index[cid] = corpus_review_acted(now)
         elif cid == RESEARCH_USAGE_GUARD_CAPABILITY:
-            chain = ((inputs.get("populations") or {}).get(cid) or {}).get("situation_chain")
-            index[cid] = None if not isinstance(chain, Mapping) else chain.get("acted_on")
+            population = (inputs.get("populations") or {}).get(cid) or {}
+            chain = population.get("situation_chain")
+            # No request met a limit: there was nothing to act on, which is not a failure to act.
+            acted = chain.get("acted_on") if isinstance(chain, Mapping) else None
+            index[cid] = None if population.get("demand") == 0 else acted
+        elif cid in ROW_ACTS:
+            try:
+                index[cid] = ROW_ACTS[cid](db, now)
+            except (sqlite3.Error, OSError, ValueError, KeyError, TypeError):
+                index[cid] = None
         elif cid == AGY_CAPABILITY:
             chain = _agy_population_from_db(db, now - WINDOW_DAYS * 86400, now).get(
                 "situation_chain"
@@ -5349,11 +5626,11 @@ def collect_inputs(
     inputs["disputes"] = _dispute_count(db, now)
     if inputs["disputes"] is None:
         inputs["errors"].append("dispute population unavailable")
-    # Read only when its repo is in this run's GitHub scope (`repos`; the weekly review passes the
-    # fleet, which includes it). Out of scope it stays None: unmeasured, never a zero.
+    # Read only when its first repo is in this run's GitHub scope, over the repos in scope (the weekly
+    # review passes the fleet). Out of scope it stays None: unmeasured, never a zero.
     in_scope = gh_fn is not None and DOCS_DRIFT_REPO in repos
     inputs["docs_drift"] = (
-        docs_drift_chain(gh_fn, now - WINDOW_DAYS * 86400, now) if in_scope else None
+        docs_drift_fleet(gh_fn, now - WINDOW_DAYS * 86400, now, repos) if in_scope else None
     )
     if in_scope and inputs["docs_drift"] is None:
         inputs["errors"].append(
@@ -5383,9 +5660,31 @@ def collect_inputs(
     )
     if inputs["campaign_trial"] is None:
         inputs["errors"].append("codemod-campaign trial population unread (Brain)")
+    if gh_fn is not None:
+        # The trial's own record past usable (2026-12-25): the generic edges credited it with repairs
+        # that predate the trial, so acted_on (2) exceeded usable (1).
+        try:
+            batches = campaign_trial.batch_verdicts(db, now=now, since=now - WINDOW_DAYS * 86400)
+        except Exception as exc:  # noqa: BLE001 - an unread batch is unmeasured, never zero
+            batches = None
+            inputs["errors"].append(f"codemod-campaign batches unread ({type(exc).__name__})")
+        inputs.setdefault("populations", {}).setdefault(campaign_trial.CAPABILITY_ID, {})[
+            "situation_chain"
+        ] = _campaign_chain(batches)
+    if gh_fn is not None:
+        offload_use = _offload_use(db, now, gh_fn)
+        inputs.setdefault("populations", {}).setdefault("offload", {})[
+            "situation_chain"
+        ] = offload_use
+        if offload_use["acted_on"] is None:
+            inputs["errors"].append("offload use unread (lane rounds or Brain)")
+        elif offload_use["outcome_open"]:
+            inputs["errors"].append(
+                f"offload: {offload_use['outcome_open']} judged closures GitHub did not answer about"
+            )
     cite_scope = gh_fn is not None and MONITOR_CITATION_REPO in repos
     inputs["monitor_citations"] = (
-        monitor_citations(gh_fn, now - WINDOW_DAYS * 86400, now) if cite_scope else None
+        monitor_citations(gh_fn, improvements_since(now), now) if cite_scope else None
     )
     if cite_scope and inputs["monitor_citations"] is None:
         inputs["errors"].append("value-chain-monitor citations unread (merged PRs on GitHub)")
@@ -6036,9 +6335,23 @@ def report(
         own["usable_scope"] = "live capability rows graded to a first break"
         own.pop("usable_reason", None)
         if "monitor_citations" in inputs:
-            own.update(monitor_citation_chain(inputs["monitor_citations"], others))
+            graded = monitor_citation_chain(
+                inputs["monitor_citations"],
+                others,
+                tests_passed(ledger, improvements_since(now), now),
+                now - WINDOW_DAYS * 86400,
+            )
+            own.update(graded)
+            names: list[str] = sorted(graded.get("improved") or {})
             own["success_scope"] = (
-                "merged PRs quoting a row whose break has since moved later in the chain"
+                "capabilities changed and then better: a merged PR that quoted a row and touched no "
+                "instrument, whose row's break has since moved later, or a held test passed; improved:"
+                f" {', '.join(names) or 'none'}"
+                + (
+                    f"; {own['citations_unread']} with files unread, not counted"
+                    if own.get("citations_unread")
+                    else ""
+                )
             )
         own["integrity"] = integrity_of(own)
         own["first_break"] = first_break(own)
@@ -6328,7 +6641,7 @@ def _research_usage_guard_fixture() -> bool:
             )
         con.commit()
         got = _research_usage_guard_population(con, since, now)
-        assert got["demand"] == 9 and got["usable"] == 9, got
+        assert got["demand"] == 5 and got["usable"] == 5, got
         chain = got["situation_chain"]
         assert (
             chain["acted_on"],
@@ -6336,14 +6649,14 @@ def _research_usage_guard_fixture() -> bool:
             chain["outcome_open"],
             chain["outcome_no_merge"],
             chain["outcome_success"],
-        ) == (8, 6, 1, 1, 2), chain
+        ) == (5, 4, 0, 1, 4), chain
         for field in CLASS_FIELDS.values():
             if field not in ("outcome", "outcome_open", "outcome_no_merge"):
                 assert chain[field] == 0, (field, chain)
         for opp_id, want in (
-            ("opp-admitted-unknown", (1, 1, 0, 0, 0, 0, 0)),
-            ("opp-missing-spec", (1, 1, 1, 1, 0, 0, 0)),
-            ("opp-admitted-open", (1, 1, 1, 0, 1, 0, 0)),
+            ("opp-admitted-unknown", (0, 0, 0, 0, 0, 0, 0)),
+            ("opp-missing-spec", (1, 1, 1, 1, 0, 0, 1)),
+            ("opp-admitted-open", (0, 0, 0, 0, 0, 0, 0)),
             ("opp-deferred", (1, 1, 1, 0, 0, 1, 0)),
         ):
             con.execute(
@@ -6370,7 +6683,7 @@ def _research_usage_guard_fixture() -> bool:
                 RESEARCH_USAGE_GUARD_CAPABILITY,
                 {"populations": {RESEARCH_USAGE_GUARD_CAPABILITY: got}},
             )
-            == 9
+            == 5
         )
         unreadable = sqlite3.connect(":memory:")
         unread = _research_usage_guard_unreadable()
@@ -6396,7 +6709,7 @@ def _research_usage_guard_brain_reader_wiring_fixture() -> bool:
     in_window = now - 3600
     with sqlite3.connect(":memory:") as con:
         research_usage_guard.ensure_schema(con)
-        for opp_id, decision in (("w-one", "admitted"), ("w-two", "duplicate")):
+        for opp_id, decision in (("w-one", "deferred"), ("w-two", "duplicate")):
             con.execute(
                 "INSERT INTO research_usage_opportunities "
                 "(opportunity_id,ts,exp_id,repo,subject,signature,decision,"

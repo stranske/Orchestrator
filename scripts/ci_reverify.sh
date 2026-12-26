@@ -16,10 +16,11 @@
 # SELF_RUN_ID optional: that run is left out of the listed runs and counted by RUN_CONCLUSION.
 #
 # Rules, in order: a green run does nothing; a commit that is no longer main's head is left to its
-# successor; a green run on the head, or one in flight, does nothing (each completion decides
-# again); two red runs mean the red repeats and is reported, never re-run; otherwise dispatch
-# ci.yml with reverify=true once. An unreadable head or run list fails loudly, never dispatches
-# blind; a refused dispatch fails. Every outcome prints its blocking and drainable counts.
+# successor; a green run on the head, or one in flight (only runs on main count), does nothing (each
+# completion decides again); two red runs mean the red repeats and is reported, never re-run;
+# otherwise dispatch ci.yml with reverify=true once. An unreadable head or run list fails loudly,
+# never dispatches blind; a refused dispatch fails. Every outcome prints its blocking and drainable
+# counts.
 set -uo pipefail
 
 short="${RUN_SHA:0:8}"
@@ -55,7 +56,7 @@ if [ "$head" != "$RUN_SHA" ]; then
   echo "$short is no longer main's head ($head_short); that commit's own run judges it. blocking 0 for $short."
   exit 0
 fi
-if ! runs="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$RUN_SHA&per_page=100" \
+if ! runs="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$RUN_SHA&branch=main&per_page=100" \
       --jq '[.workflow_runs[] | {id, status, conclusion}]')"; then
   echo "::error::cannot read ci.yml runs for $short; not re-verifying blind."
   exit 1
