@@ -64,6 +64,24 @@ TOOLS: list[dict] = [
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
+        "name": "fleet_diagnose",
+        "description": (
+            "Fast read-only fleet doctor: hung local claims, deduped owner questions "
+            "(no test_value, no silent 20-row cap), and route_weights staleness vs newer "
+            "excluded outcomes, broke_later count, and local-loop status/handoff reasons. "
+            "Opens the Brain with SQLite mode=ro only."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {
+                    "type": "string",
+                    "description": "Optional owner/repo#N or repo scope to narrow the report",
+                }
+            },
+        },
+    },
+    {
         "name": "route_weights",
         "description": "Learned routing order for a task type (posterior/score/n_obs per agent).",
         "inputSchema": {
@@ -326,6 +344,15 @@ def _call_tool(name: str, args: dict):
         return _read_json_file(HANDOFF / "capacity.json") or {"error": "no capacity snapshot"}
     if name == "fleet_summary":
         return _fleet_summary()
+    if name == "fleet_diagnose":
+        import fleet_doctor
+
+        target = str(args.get("target") or "").strip() or None
+        return fleet_doctor.diagnose(
+            db_path=feedback.resolve_db_path(),
+            handoff_dir=HANDOFF,
+            target=target,
+        )
     if name == "route_weights":
         task_type_str = str(args["task_type"])
         valid_types = _get_valid_task_types()
@@ -753,6 +780,7 @@ def _selftest() -> None:
     assert {
         "capacity_status",
         "fleet_summary",
+        "fleet_diagnose",
         "owner_questions",
         "answer_owner_question",
         "resume_hint",
