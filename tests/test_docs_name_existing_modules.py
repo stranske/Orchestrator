@@ -15,7 +15,7 @@ REPO_ROOT = paths.REPO_ROOT
 MODULE_DIR = paths.MODULE_DIR
 SRC_MODULE_RE = re.compile(r"\bsrc/[A-Za-z0-9_]+\.py\b")
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
-_FENCE_RE = re.compile(r"^(```+|~~~+)")
+_FENCE_RE = re.compile(r"^ {0,3}(```+|~~~+)")
 
 GOVERNING_ROOTS = (
     REPO_ROOT / "ARCHITECTURE.md",
@@ -223,6 +223,20 @@ def test_heading_inside_fenced_code_block_is_not_a_section() -> None:
         "```markdown\n"
         "## Retired example\n"
         "```\n\n"
+        "Run `src/closer_campaign.py`.\n"
+    )
+    problems = _missing_src_modules_in_text(path=Path("example.md"), text=text)
+    assert problems == [
+        "example.md: section 'Current runtime' cites missing src/closer_campaign.py"
+    ]
+
+
+def test_heading_inside_indented_fenced_code_block_is_not_a_section() -> None:
+    text = (
+        "## Current runtime\n\n"
+        "   ```markdown\n"
+        "## Retired example\n"
+        "   ```\n\n"
         "Run `src/closer_campaign.py`.\n"
     )
     problems = _missing_src_modules_in_text(path=Path("example.md"), text=text)
