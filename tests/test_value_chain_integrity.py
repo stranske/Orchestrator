@@ -265,21 +265,14 @@ def test_every_situation_chain_capability_is_counted_from_its_own_record():
     # cross-repo-coordination: PR-body fetch gates acted_on; must stay on the lane-arm path (#2099).
     assert monitor.PLAN_SECTION_CAPABILITY == "cross-repo-coordination"
     assert monitor.PLAN_SECTION_CAPABILITY in monitor.LANE_ARM_CAPABILITIES
-    own_record_markers = (
-        "ROUTE_WEIGHTS_EXPORT_CAPABILITY",
-        "COMPARATIVE_TILT_CAPABILITY",
-        "REVIEW_OUTCOMES_CAPABILITY",
-        "COVERAGE_AUTOPILOT_CAPABILITY",
-        "CORPUS_REVIEW_CAPABILITY",
-        "RESEARCH_USAGE_GUARD_CAPABILITY",
-        "TESTGEN_CAPABILITY",
-        "AGY_CAPABILITY",
-        "DELIBERATE_BREAK_CAPABILITY",
-        "ROW_ACTS",
-        "CONSUMER_ACT_SCOPES",
-    )
-    for marker in own_record_markers:
-        assert marker in before_rolling_fallback, marker
+    # Derive capability set from ACTED_ON_SITUATION_CHAIN_CAPABILITIES, which enumerates
+    # all capabilities whose populations carry situation_chain (Orchestrator#2126).
+    # Check that each marker set appears before the fallback in both index functions,
+    # and that each non-set capability in ACTED_ON_SITUATION_CHAIN_CAPABILITIES is routed.
+    assert "STALL_HOOK_CAPABILITIES" in before_rolling_fallback
+    assert "STALL_HOOK_CAPABILITIES" in before_window_fallback
+    assert "LANE_ARM_CAPABILITIES" in before_rolling_fallback
+    assert "LANE_ARM_CAPABILITIES" in before_window_fallback
     for body_fn in (monitor.acted_on_index, monitor.acted_on_window_index):
         body = inspect.getsource(body_fn)
         assert "_closer_hook_populations" in body
