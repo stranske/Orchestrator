@@ -1,0 +1,257 @@
+"""The two "why it stopped" notes are one test (owner decision 2026-12-23): one draw, one pooled bar.
+The recovery note (redirect-policy and redirect-plan) is another (2026-12-25)."""
+
+import json
+
+import pytest
+
+import capabilities
+import lane_hooks as lh
+import renewal_conditions
+
+WATCH, KEEPALIVE = lh.STOP_NOTES
+DAY = 86400
+T0 = lh.STOP_NOTES_EPOCH + DAY
+LATE = T0 + 40 * DAY
+
+
+def _ledger(events):
+    """events: (capability, target, ts, arm or None for the arm the draw gives)."""
+    rows: dict = {cid: {"event_history": []} for _, cid in lh.STOP_NOTES}
+    for cid, target, ts, side in events:
+        meta = {"lane_hook": "closer:stall", "target": target}
+        meta["arm"] = side or lh.arm("closer:stall", cid, target)
+        rows[cid]["event_history"].append({"timestamp": ts, "metadata": meta})
+    return rows
+
+
+def _targets(n):
+    """n targets on each side of the shared draw."""
+    sides: dict = {"invoke": [], "hold": []}
+    i = 0
+    while min(map(len, sides.values())) < n:
+        target = f"o/r#{i}"
+        side = sides[lh.arm(*WATCH, target)]
+        if len(side) < n:
+            side.append(target)
+        i += 1
+    return sides
+
+
+def _read(ledger, clean, *, pair=WATCH, now=LATE, entry=None):
+    return lh.bar_reading(
+        *pair,
+        {},
+        status="active",
+        now=now,
+        entry=entry,
+        ledger=ledger,
+        reader=lambda target, ts: target in clean,
+    )
+
+
+def test_a_stalled_pr_carries_both_notes_or_neither():
+    targets = [f"o/r#{n}" for n in range(400)]
+    assert [lh.arm(*WATCH, t) for t in targets] == [lh.arm(*KEEPALIVE, t) for t in targets]
+    # The recovery note is its own test: one draw for its pair, independent of this one.
+    policy, plan = ([lh.arm(*pair, t) for t in targets] for pair in lh.RECOVERY_NOTES)
+    assert policy == plan and 160 < policy.count("invoke") < 240
+    both = sum(a == b == "invoke" for a, b in zip(policy, [lh.arm(*WATCH, t) for t in targets]))
+    assert 70 < both < 130  # a quarter of the PRs, not half (the same draw) or none
+
+
+@pytest.mark.parametrize("name", sorted(lh.ONE_TEST))
+def test_every_shared_test_has_one_bar_from_its_own_start_and_a_pooled_group(name):
+    group, epoch = lh.ONE_TEST[name]
+    bars = [lh.bar_for(*pair) for pair in group]
+    assert all(bar == bars[0] for bar in bars)
+    assert (bars[0]["group"], bars[0]["from"]) == (group, epoch)
+    assert bars[0]["invoke_n"] == bars[0]["hold_n"] == 56
+    assert {lh.ARM_EPOCHS[pair] for pair in group} == {epoch}
+
+
+def test_the_recovery_note_stops_on_the_date_the_owner_set():
+    assert {lh.bar_for(*pair)["stop"] for pair in lh.RECOVERY_NOTES} == {"2027-03-21"}
+
+
+def test_both_rows_read_one_bar_and_a_pr_with_both_notes_counts_once():
+    sides = _targets(3)
+    a, b, c = sides["invoke"]
+    x, y, _ = sides["hold"]
+    ledger = _ledger(
+        [
+            (WATCH[1], a, T0, None),
+            (KEEPALIVE[1], a, T0 + 5, None),  # both notes on one PR
+            (KEEPALIVE[1], b, T0, None),
+            (WATCH[1], x, T0, None),
+            (KEEPALIVE[1], y, T0, None),
+            (WATCH[1], c, lh.STOP_NOTES_EPOCH - DAY, None),  # before the shared test
+            (
+                WATCH[1],
+                "o/r#other",
+                T0,
+                "hold" if lh.arm(*WATCH, "o/r#other") == "invoke" else "invoke",
+            ),
+        ]
+    )
+    got = [_read(ledger, {a, x}, pair=pair) for pair in lh.STOP_NOTES]
+    for reading in got:
+        assert reading["counts"]["invoke"] == {"judged": 2, "success": 1, "pending": 0}
+        assert reading["counts"]["hold"] == {"judged": 2, "success": 1, "pending": 0}
+    assert "one test with live-keepalive-supervisor" in lh.format_bar(got[0])
+    assert "one test with stall-watcher" in lh.format_bar(got[1])
+
+
+def test_the_arrival_rate_counts_stalls_from_before_the_shared_test():
+    early = lh.STOP_NOTES_EPOCH - 3 * DAY
+    ledger = _ledger([(WATCH[1], f"o/r#{n}", early, "invoke") for n in range(28)])
+    got = _read(ledger, set(), now=lh.STOP_NOTES_EPOCH + 3600)
+    assert got["rate"] == pytest.approx(2.0) and got["counts"]["invoke"]["judged"] == 0
+    assert got["state"] == "reachable"  # not "no arrivals" on the day it starts
+
+
+def test_a_result_kept_under_the_earlier_separate_bar_is_not_reused():
+    (target, *_), _ = _targets(1).values()
+    entry = {"verdict_bar_results": {target: False}, "verdict_bar": {"verdict": "NOT MET"}}
+    got = _read(_ledger([(WATCH[1], target, T0, None)]), {target}, entry=entry)
+    assert got["counts"]["invoke"] == {"judged": 1, "success": 1, "pending": 0}
+    assert entry["pooled_bar_results"] == {target: True}
+
+
+def _condition(tmp_path, monkeypatch, clean_side, n, now, entry=None):
+    sides = _targets(n) if n else {"invoke": [], "hold": []}
+    events = [(WATCH[1], t, T0 + i, None) for i, t in enumerate(sides["invoke"] + sides["hold"])]
+    ledger = _ledger(events)
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    if entry is not None:
+        state = {"closer:stall": {WATCH[1]: entry}}
+        (tmp_path / "lane-hooks.json").write_text(json.dumps(state), encoding="utf-8")
+    monkeypatch.setattr(capabilities, "load_declared", lambda *a, **k: ledger)
+    monkeypatch.setattr(
+        lh, "clean_outcome", lambda hook, now: lambda t, ts: t in sides.get(clean_side, [])
+    )
+    params = {"hook": "closer:stall", "capability": WATCH[1]}
+    return renewal_conditions.lane_verdict_bar(params, held_since=T0, now=now)
+
+
+@pytest.mark.parametrize(
+    ("clean_side", "n", "now", "state"),
+    [
+        ("invoke", 56, LATE, "pass"),
+        ("none", 56, LATE, "fail"),  # judged in full, no gain
+        ("invoke", 55, LATE, "waiting"),
+        ("invoke", 55, lh._stop_ts("2027-06-30") + lh.CLEAN_READ_S + DAY, "fail"),  # still short
+    ],
+)
+def test_the_hold_follows_the_bar(tmp_path, monkeypatch, clean_side, n, now, state):
+    got = _condition(tmp_path, monkeypatch, clean_side, n, now)
+    assert got["state"] == state, got
+    assert "verdict bar (clean delivery" in got["line"]
+
+
+def test_the_hold_reads_the_frozen_verdict_and_never_writes_it(tmp_path, monkeypatch):
+    frozen = {"verdict": "NOT MET", "uplift": 0.0, "p": 0.6, "invoke": [20, 56], "hold": [20, 56]}
+    got = _condition(tmp_path, monkeypatch, "invoke", 56, LATE, entry={"pooled_bar": frozen})
+    assert got["state"] == "fail"  # what the review froze, not a fresh reading
+    before = {"closer:stall": {WATCH[1]: {"pooled_bar": frozen}}}
+    assert json.loads((tmp_path / "lane-hooks.json").read_text()) == before
+
+
+def test_an_unread_source_is_unmeasured_and_the_hold_validates(tmp_path, monkeypatch):
+    def broken(*a, **k):
+        raise OSError("ledger unreadable")
+
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(lh, "arm_records", broken)
+    params = {"hook": "closer:stall", "capability": KEEPALIVE[1]}
+    got = renewal_conditions.lane_verdict_bar(params, held_since=T0, now=LATE)
+    assert got["state"] == "unmeasured" and "ledger unreadable" in got["line"]
+    for bad in ({}, {"hook": "opener:start", "capability": "frontend-verifier"}):
+        got = renewal_conditions.lane_verdict_bar(bad, held_since=T0, now=LATE)
+        assert got["state"] == "unmeasured"
+    stored = capabilities.validate_condition(
+        {
+            "probe": "lane_verdict_bar",
+            "measure": "clean delivery with the note against without, 56 judged a side",
+            "source": "owner decision 2026-12-23",
+            "params": params,
+            "on_fail": "retire",
+        }
+    )
+    assert stored["on_fail"] == "retire"
+
+
+NOW = 1798300000  # 2026-12-26
+
+
+def _hold(stop="2027-07-16"):
+    return {
+        "probe": "lane_verdict_bar",
+        "measure": "clean delivery, 56 judged a side",
+        "source": "owner decision 2026-12-23",
+        "params": {"hook": "closer:stall", "capability": WATCH[1]},
+        "on_fail": "retire",
+        **({"stop": stop} if stop else {}),
+    }
+
+
+def _renew(path, condition, *, now=NOW):
+    return capabilities.renew(
+        WATCH[1],
+        reason="one test for both notes",
+        evidence_refs=["stranske/Orchestrator#2014"],
+        condition=condition,
+        path=path,
+        timestamp=now,
+    )
+
+
+def test_a_hold_runs_to_the_stop_its_condition_names(tmp_path):
+    path = tmp_path / "caps.json"
+    capabilities.register(WATCH[1], {"status": "generated"}, path=path)
+    # stall-watcher carries no expiry: without a stop there is nothing to renew.
+    with pytest.raises(ValueError, match="carries no expiry"):
+        _renew(path, _hold(stop=None))
+    got = _renew(path, _hold())
+    assert got["previous_expiry"] is None
+    row = json.loads(path.read_text())
+    row = row["capabilities"][WATCH[1]]
+    assert capabilities.utc_date(row["expiry"] - 1) == "2027-07-16"
+    assert row.get("activation_deadline") is None
+    assert capabilities.pending_condition(row)["condition"]["stop"] == "2027-07-16"
+    # Well past the 90 days a hold used to last, the row is still live; after the stop it is not.
+    assert not capabilities.capability_expired(row, now=NOW + 120 * DAY)
+    assert capabilities.capability_expired(row, now=row["expiry"])
+
+
+@pytest.mark.parametrize("stop", ["2026-12-01", "2028-01-01", "June 30"])
+def test_a_stop_is_a_date_ahead_and_never_open_ended(tmp_path, stop):
+    path = tmp_path / "caps.json"
+    capabilities.register(WATCH[1], {"status": "generated"}, path=path)
+    with pytest.raises(ValueError, match="stop"):
+        _renew(path, _hold(stop=stop))
+    assert "expiry" not in json.dumps(
+        json.loads(path.read_text())["capabilities"][WATCH[1]]["event_history"]
+    )
+
+
+@pytest.mark.parametrize("vetoed", [*lh.STOP_NOTES, *lh.RECOVERY_NOTES])
+def test_a_veto_holds_both_notes_and_clearing_it_releases_both(tmp_path, vetoed):
+    pair = lh.STOP_NOTES if vetoed in lh.STOP_NOTES else lh.RECOVERY_NOTES
+    path = tmp_path / "lane-hooks.json"
+    other = ("opener:start", "role-triage")
+
+    def sides():
+        state = lh.load_state(path)
+        return [
+            [lh.arm(h, c, f"o/r#{n}", lh.status_of(state, h, c)) for n in range(40)]
+            for h, c in pair
+        ]
+
+    assert lh.veto(*vetoed, path=path)["status"] == "vetoed"
+    assert sides() == [["hold"] * 40] * 2
+    lh.veto(*vetoed, path=path, clear=True)
+    assert sides()[0] == sides()[1] and "invoke" in sides()[0]
+    # A capability with its own draw is vetoed alone.
+    lh.veto(*other, path=path)
+    assert "invoke" in sides()[0]

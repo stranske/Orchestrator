@@ -579,6 +579,7 @@ def test_fetch_issue_body_returns_none_when_gh_fails(monkeypatch):
 def test_research_tick_handles_claim_race_and_meta_base_sha(
     monkeypatch, isolated_runtime, tmp_path
 ):
+    monkeypatch.delitem(tick.capabilities.DECLARED_RETIREMENTS, "research-scheduler")  # restore it
     monkeypatch.setattr(tick.claims, "claim", lambda *_a, **_k: False)
     monkeypatch.setattr(tick.claims, "release", lambda *_a, **_k: None)
     monkeypatch.setattr(tick.research_subjects, "record_event", lambda *_a, **_k: None)
@@ -1202,6 +1203,9 @@ def _research_plan():
 
 
 def _stub_research_runtime(monkeypatch):
+    monkeypatch.delitem(
+        tick.capabilities.DECLARED_RETIREMENTS, "research-scheduler"
+    )  # restore the planner
     monkeypatch.setattr(tick.claims, "reap_stale", lambda: None)
     monkeypatch.setattr(tick.claims, "active_claims", lambda: {})
     monkeypatch.setattr(tick.claims, "claim", lambda *_a, **_k: True)

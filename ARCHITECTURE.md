@@ -53,6 +53,12 @@ on, outcome and durable success; the daily capability outcome bridge credits its
 as `invocation` heartbeats. No stage, component, rail/role classification or feedback surface
 moved; `orchestrator-loop.svg` is unchanged.
 
+**`feature-scan` runs on pull requests, not in the tick (owner decision 2026-12-23).**
+`.github/workflows/new-module-check.yml` fails a pull request that adds a `src/` module whose docstring has no
+`Nearest:` line naming one of its five closest modules, and lists them. The tick's daily list of unlogged modules
+is gone; nobody acted on it. `value_chain_monitor.new_module_chain` reads the failures back from GitHub and
+counts the modules that changed course. The loop's stages are the same and `orchestrator-loop.svg` is unchanged.
+
 **`testgen-lane` is graded on its gate's saved result (owner decision 2026-12-23).** `dispatcher.plan_dispatch`
 puts the exact `testgen_gate.py` command in every local test-writing brief (the lanes send their own brief, so
 the template that names it never arrived). The gate saves each verdict in the worktree's own git dir;
@@ -438,9 +444,12 @@ a BLOCKED verdict. The owner decided: on by default, advisory, one reviewer, and
 (`adversarial.spawn_post_merge_panel`): the merged head is the head it judges, and a ~13-minute
 panel inside the merge call would stall the lane. The seat goes to ONE reviewer the router chooses on
 the `review` route (`adversarial.choose_reviewer` over `router.select_agent`: ability, then capacity
-and load, with exploration re-testing the others), never the change's author agent, vibe only when
-nothing else is selectable. A reviewer that returns nothing or changes the tree is replaced, up to
-three. The tree is checked after the panel as well as before, and a changed tree is restored with its
+and load), never the change's author agent. Since 2026-12-25 (owner decision) the seat is offered in a
+fixed order, `adversarial.REVIEW_SEAT_TIERS`: codex, then every other agent on the route, then claude,
+then vibe; the router chooses only within a tier. In the audit of 2026-12-23, 8 of the 17 merges claude
+had passed held a real fault. codex blocks nearly everything (39 of 39 there) and about half of its
+findings stand, so its cost is follow-ups to check. A reviewer that returns nothing or changes the tree
+is replaced, up to three. The tree is checked after the panel as well as before, and a changed tree is restored with its
 verdict discarded. A BLOCKED verdict files one follow-up issue in the target repo
 (`adversarial.file_followup`), idempotent per panel key, and closes the PR's still-open source issue so
 it is not left hanging. The checkout is the actual squash merge commit; the original PR head remains
@@ -915,6 +924,17 @@ still leaves that seam off, and the delegate CLI reports the unset gate once.
 Single-body, one-prompt, and no-batch declines are `wrong_moment`, so they remain
 visible in surface counts without demoting the binding or rewriting past events.
 
+**What four rows count, and the test each is held to (owner decisions 2026-12-25).**
+capability-admission-gate counts incomplete capabilities it stopped: `admission_catches.scan`, called by
+the weekly review, reads every red pull request run of `ci.yml` once, counts one that failed the gate's
+test on a commit that changed `capabilities.py`, and keeps the answer in `$ORCH_STATE_DIR/admission-catches.json`, beside preflights that named a missing part. CI judges
+every row declared since then from the tree alone (`capability_admission.incomplete_new_declarations`),
+because its ledger is bootstrapped. research-usage-guard counts requests that met a limit, and only a
+refusal is a success. offload counts runs a lane acted on (`review_outcomes.lane_use`), issues closed on
+such an answer, and those not reopened, by agent. value-chain-monitor counts capabilities changed and then
+better: a merged PR that quoted a row and touched no instrument (`INSTRUMENT_FILES`), or a held test
+passed. The probes `admission_catches`, `guard_no_false_alarm` and `monitor_improvements` read them.
+
 The weekly `switch_review` also consumes `value_chain_monitor`, a deterministic
 read-only rail beside Monitor and verify. It compares independent situation populations
 with ledger invocations and existing Brain influence edges, naming the earliest broken
@@ -947,6 +967,16 @@ never asks the owner about an `inconsistent` row; that row's reader goes to an a
 (below, `instrument_findings`, instrument `value-chain-monitor`). `blocking` is the inconsistent rows
 and `drainable` is the same rows, because every one is filed (owner decision 2026-12-22; until then
 only the rows an improvement question was waiting on were, and 9 of 12 had no drain).
+
+Three rows were re-pointed at their own records on 2026-12-23, under F1:
+- **agy-runtime-isolation** is graded on confinement (`agy_confinement`), not on whether gemini's PRs
+  merged. It matches each dispatch to its own conversation (folder and start time, one to one), reads
+  that transcript for files the write and edit tools put outside the run's folder, and looks for the
+  dispatch's conversation in the shared `~/.gemini` store. Conversations no dispatch owns are named, not
+  counted. Files a shell command writes do not appear in the transcript, and the row says so.
+- **deliberate-break-verifier** is read where it was restarted: PRs closer-core merged or repaired, the
+  checks in `break_premerge`'s store, the repair briefs that named hollow tests, and the next check.
+- **repo-playbook** counts every repository with a dispatch record, not only the six in the registry.
 
 The same weekly report's `stuck_lane_targets` section reads the last 200 lines of
 the opener-core and closer-core round journals under `ORCH_STATE_DIR` (default
@@ -1076,8 +1106,10 @@ is no longer open or has since been paused or given a writer, and the subject co
 launched 123 times because a new arm mix passed it). Live read after review: 7 eligible of 72 open
 issues in 16 repos, 6 of them owned or paused; a shadow tick planned 1. The 2026-10-17 owner decision supersedes that launch hold: the bounded producer below now supplies `tick:experiments`, independently of dispatch.
 
-**Comparative experiment producer (2026-10-17, #677).** This extends the existing
-research scheduler, ABCD members/evaluations, subject cooldown and claims, and delivery
+**Comparative experiment producer (2026-10-17, #677).** This is the only
+planner of experiments: with `ORCH_EXPERIMENT_PRODUCER=0` the tick plans none and says `launcher_off`
+(`tick.research_tick`). `research_scheduler` remains its library of capacity, starved-cell and
+posterior helpers. It extends the existing ABCD members/evaluations, subject cooldown and claims, and delivery
 rails; it is not another research program or capability registry. `experiment_producer`
 draws hourly with `p = 1 - exp(-λ Δt)`, default λ=2/day, hard cap 4 per UTC day.
 `experiment-producer.json` in `$ORCH_STATE_DIR` persists every draw under a lock;
@@ -1088,6 +1120,18 @@ future launches. The diagnostic names blocking pools and coverage debt beside dr
 **Opener intake reservation (2026-11-11, owner decision).** The producer's subjects had to be open, unowned issues at the hourly tick when its draw fired, but opener-core starts most new issues within about an hour of filing, so trial 1 launched 4 of a designed ~42 and trial 2 launched 0 with 20 `no_subject` ticks. opener-core now calls `experiment_producer.reservation_offer` before it starts an issue. The producer takes one at the design rate (a token bucket at `ORCH_EXPERIMENT_RATE_PER_DAY`, at most `DAILY_CAP` banked), only when the issue has acceptance criteria and at least two seats pace `ok`, and records it. The opener labels it `experiment:reserved` and holds it for `RESERVE_HOLD_SECONDS` (3 h). The research feed accepts it as an ordinary subject, `choose_subject` prefers it, and its launch skips the Bernoulli draw because the token was the draw (pacing and the daily cap still apply). A reservation not launched in time is released by the opener, which then starts the issue normally, so the hold always drains. This is a rail change to the producer's intake only: selection stays deterministic and the router is untouched.
 
 **Opener triage wait (2026-12-10).** role-triage's per-issue verdict reaches a start only if the role judged the issue before the opener started it, and the hourly cycle could not: 36 of 54 first local starts in two days had no verdict, 34 of them younger than an hour and 25 first listed by the opener in the round that started them. opener-core (config `triage_wait`) now holds a non-retry local start with no verdict for ONE round, as a `ready` row marked `triage_wait`, and starts it the next round whatever the verdict says, so the hold drains itself. The round that holds it fires `triage_shadow.py --pending <targets>` once, detached: the same role call as the hourly cycle over the held targets only, whose rows carry `pass: opener-wait` and are verdicts, not an ordering snapshot (no rule pick, no ranking, outside `summary()`). The opener never waits on the model. The role, its registry entry and the router are unchanged; this is a second caller of an existing role. Measure: `triage-verdict-reach.py --since <deploy>`, at least 80% of first local starts with a verdict once 20 have started. Kill switches: the opener's `triage_wait: false`, or `ORCH_TRIAGE_SHADOW=0` (the hold then still expires after one round).
+
+**Main-model changes are read on live work (2026-12-23, owner decision).** `model_change_review.py` is a
+rail: it reads the Brain's rated implement runs whose model is recorded, finds each change of an agent's
+main model from the runs themselves, and compares the new model's first 160 rated runs with up to 320 on
+the one it replaced. The change other agents saw in the same weeks, on a model they kept, is subtracted;
+where no other agent kept one, there is no verdict. Each change is read once and stored in
+`model-change-review.json`, which the weekly switch review prints and `instrument_findings` turns into one
+`needs-human` issue per clear drop. It replaces the lab task behind `local-model-profile-trial`, whose
+value-chain row now counts changes (demand), verdicts (usable) and decisions that cite one (acted on).
+Latched-gate answers: (1) an open drop is cleared by the next main-model change or a recorded decision;
+(2) both work while it is open, because it blocks nothing; (3) `model_change_review.findings` is the one
+predicate for opening and closing; (4) with no drop open the reconciler prints `findings 0`.
 
 **Codemod-campaign paired trial (2026-12-09, owner decision).** The owner's words: "Build a campaign
 detector; on the next fleet campaign, turn the range lane on for a random half of the repos only, with
@@ -1150,6 +1194,12 @@ and prints `blocker no_screen` when enabled `screen_runs` is 0; `lane_hooks.OWN_
 arms and distinguishes `no_screen` (detector uncalled) from `no_campaign` (detector ran and saw none).
 The loop diagram records the connection.
 
+*The bar (owner decision 2026-12-25).* In each of the first three batches assigned since that date the
+range side must close faster with no more repairs (`batch_verdict`); one miss, or fewer than three by the
+stop rule, retires the capability. A batch in which nothing launched is named and not scored. The renewal
+probe `campaign_batches` and the row's acted_on, outcome and success read the same `batch_verdicts`. A
+retirement by decision turns `enabled()` off, which releases every lease at the next screen.
+
 Released unowned feed issues retain the existing claim, fresh subject read, production
 reservation and per-issue cooldown gates. With probability 0.5 the oldest forum item
 (`experiment:forum` or at least nine checkboxes) wins; otherwise cells older than 21 days
@@ -1166,7 +1216,7 @@ do not. Model-version canaries remain follow-up work.
 
 **Strategy (pair) arm (2026-12-06, owner decision).** `strategy-experiments` had one supervised run
 (strategy434-20261006: pair 5.33 vs single 4.00 over 3+3 arms) and no automatic caller, because the
-tick plans from the producer and only `research_scheduler` read its switch. The producer now fields
+tick plans from the producer, which did not read its switch. The producer now fields
 the existing `pair` strategy itself: on every implement subject (`STRATEGY_PAIR_SHARE`, 1.0 since
 2026-12-23, half before; a hash of the target, so no rng is consumed and a re-plan agrees), `strategy_pair_arm` adds one arm
 whose implementer is the incumbent and whose reviewer is the challenger, so it compares against
@@ -1710,11 +1760,20 @@ are ordered by when each starts working:
 | Layer | Mechanism | Works from |
 |---|---|---|
 | 1 | `capability_advisor.SURFACE_BINDINGS` — declared, per surface and per PHASE of a long surface, 3–7 entries each with its reason; `CONSULT_SITES`, which declares who actually ASKS at each surface; plus `CAPABILITY_PRECONDITIONS`, which explains an offer without changing it | day one; no classifier, no history |
-| 2 | `capability_propensity.rank` — orders *within* the bound set by measured usefulness | first resolved trials |
+| 2 | `capability_propensity.rank` — attaches each capability's measured usefulness and leaves the order alone: what the task names comes first, then the declared order | first resolved trials |
 | 3 | `capability_advisor.learned_associations` — corrects the table from what a surface actually reaches for | once observations accumulate |
 
 Layer 1 is a **rail**: a declared table plus a deterministic keyword classifier, no model call. The
 committed table is the seed (tool); instance promotions live in the ledger (evidence).
+
+**Layer 2 scores offers; it does not order them (owner decision, 2026-12-23).** Of 139 recorded consults with a choice of
+bound capabilities, 137 went to automated steps, which read every offer whatever its order, and 2 to
+sessions. The ranking changed the top offer 30 times, 3 of those were used, and none reached a judged
+outcome. `rank` still attaches the scores and returns the caller's order while
+`capabilities.DECLARED_RETIREMENTS` names `capability-propensity`
+(`capability_propensity.ordering_retired`); `advise` returns the bound capabilities the task's own words
+named first, then the rest in the order `SURFACE_BINDINGS` declares them. Removing that entry restores the ordering, which would matter if a step
+ever had to pick only some of its offers.
 
 **Layer 2's value chain (#1942).** The weekly switch review reads recorded advisor consults with at
 least two returned bound candidates, once per existing advice digest. The match records carry the
@@ -1923,7 +1982,8 @@ Owner decisions the same day, all data in `lane_hooks.py`:
   campaign trial), and testgen-lane at both hooks (its own testgen runs).
 - The deliberate-break owner bar now stops on 2027-06-30. No result had been read before the move.
 - closer:pre-merge is unbound (`NO_BINDING`). Its check was retired on 2026-12-16, and its
-  CONSULT_SITES entry stays.
+  CONSULT_SITES entry stays. The gate itself can still be disabled in the runtime-ac module by
+  `ORCH_RUN_RUNTIME_AC=0` or `ORCH_RUNTIME_AC_PREMERGE=0`.
 
 Owner decisions on 2026-12-21, for the six pairs that still could not reach a bar (all data in
 `lane_hooks.py`; no binding and no hook surface changed):
@@ -1940,6 +2000,29 @@ Owner decisions on 2026-12-21, for the six pairs that still could not reach a ba
   role-triage's to 2027-06-30. Both then reach their 56 per arm at 5 or more arrivals a week. The
   measure, the n and `CLEAN_FROM` are unchanged.
 
+Owner decisions on 2026-12-23:
+- **epic-decomposition** is in `capabilities.DECLARED_RETIREMENTS` and unbound from opener:start,
+  so its per-case bar is no longer read. Of 24 epic-sized issues in 90 days, 17 were coverage rounds and
+  one came after 2026-12-06; all 13 the closer judged were met (670 of 874 others). A stalled PR still gets
+  redirect-policy's `decompose` verdict (the smallest task first).
+- **`STOP_NOTES`: stall-watcher and live-keepalive-supervisor are one test.** Both notes tell the next
+  agent why the last run stopped: one reads a local run's log, the other a GitHub run's record. Through
+  `SHARED_DRAW` a stalled PR draws once for both, so it carries every note it has or none. Both rows
+  read one pooled bar (`_pooled_records`): each PR once, 56 judged a side on clean delivery, counted
+  from `STOP_NOTES_EPOCH` (2026-12-26) and stopped on 2027-06-30. The hold's reader is
+  `renewal_conditions.lane_verdict_bar`: PASS completes it, and NOT MET, or a bar still short at the
+  stop, fails it, which retires the row when the hold says `on_fail: retire`.
+- **`RECOVERY_NOTES`: redirect-policy and redirect-plan are one note and one test** (owner decision
+  2026-12-25). Both carried the same recovery decision but drew apart, so 60 of the 70 stalled PRs denied
+  one got it through the other. `stall_recovery_note` now decides (`redirect_policy.decide`) and writes one
+  note (`redirect_plan.recovery_note`); a stalled PR gets it or does not, 50/50. The bar is the pooled
+  one above, counted from `RECOVERY_NOTES_EPOCH` (2026-12-27) and stopped on 2027-03-21. `ONE_TEST` lists
+  every shared draw.
+- **A condition may name its own `stop` date** (`capabilities.condition_stop`, at most `MAX_HOLD_DAYS`
+  ahead), and the hold then runs exactly to it. Holds used to end 90 days after their renewal, so a test
+  decided to run to 2027-06-30 would have been timed out in March. A row that carries no expiry can be
+  given one this way.
+
 **Own-situation rows (2026-12-09).** Three of the 18 have no lane decision to sit at, so an arm could
 never be drawn for them and `coverage` printed them `unbound` for good. `lane_hooks.OWN_SITUATION` is a
 table (data: capability -> the reader of its own comparison), and such a row prints `own_situation`
@@ -1950,9 +2033,10 @@ thompson-hybrid each have at least one draw, else `no_draw:<arm>`. The `thompson
 row was retired by owner decision on 2026-12-22, when its offline replay missed its bar: exploration
 draws are epsilon-greedy again, and `capabilities.DECLARED_RETIREMENTS` holds the numbers and the
 restore steps. `docs-drift-fix-agent`: Maint 87's
-repair chain in stranske/Workflows over the value-chain window (runs, issues filed with the script's
-marker, with a linked PR, PR merged, closed by the merged PR), read from GitHub by
-`value_chain_monitor.docs_drift_chain`, the same reader as its value-chain row; hooked at one filed
+repair chain across the fleet over the value-chain window (runs, issues filed with the script's
+marker, with a linked PR, PR merged, closed by the merged PR; repos other than stranske/Workflows count
+from 2026-12-26, when filing opened there), read from GitHub by
+`value_chain_monitor.docs_drift_fleet`, the same reader as its value-chain row; hooked at one filed
 issue, else `no_run` or `no_issue_filed`. `adversarial-review`: its post-merge verdicts against later
 ground truth, the value-chain row itself (`value_chain_monitor.chain_row`); about 8 calls a month would
 need some 19 months for 30 per arm, so it gets no arm; hooked at one verdict whose target reached a
@@ -1969,7 +2053,7 @@ assigned and judged, and the decision, including `short: k of 30` and `none boun
 is `unmeasured`, never zero.
 
 **Wave 1 bindings (2026-12-06).** `repo-playbook` and `testgen-lane` join both hooks;
-`cross-repo-coordination`, `codemod-campaign` and `epic-decomposition` join `opener:start`. Each preparer
+`cross-repo-coordination`, `codemod-campaign` and `epic-decomposition` (unbound 2026-12-23) join `opener:start`. Each preparer
 reads the issue's label or a specific textual signal (the lanes now pass title and labels with the body).
 Applicability over the 227 local opener starts of the 30 days to 2026-12-06: repo-playbook 122,
 cross-repo 33, testgen 15, epic 1, codemod 0. `repo-playbook` is applied by `dispatcher.delegate` to every
@@ -2010,7 +2094,11 @@ file (`local_verify.source_paths`; 20 of the 30 post-merge FAIL_HOLLOW PRs of Oc
 `runtime_ac` maps to a non-blocking PASS with its reason. (2) closer-core's `guarded_merge` calls
 `break_premerge.spawn` before merge_guard: one detached run per (PR, head) records the verdict on the exact
 head against the pre-delivery code (`$ORCH_STATE_DIR/runtime-ac/premerge-break.jsonl`); the merge never
-waits for it (`ORCH_BREAK_PREMERGE=0` stops new runs; at most 2 at a time, a stale lock drains). (3) At
+waits for it (`ORCH_BREAK_PREMERGE=0` stops new runs; at most 2 at a time, a stale lock drains). Since
+2026-12-23 (owner decision) a delivery is hollow only when no test it adds or edits fails without the change (`RULE` 2; a guard test that passes on the old code is not a flag), and records `NOT_APPLICABLE` for a
+PR that adds none or changes only settings and lock files: none of the first four merge-time `FAIL_HOLLOW`
+verdicts justified a send-back when read. Partitioned-review's trial keeps the issue-named reading it
+pre-registered (`record(issue_tests=True)`). (3) At
 `closer:repair` the preparer (`break_premerge.repair_block`) returns text only when the PR's verdict is
 hollow, naming the hollow tests; otherwise no arm is drawn. PRs merged before the wiring are read from the
 post-merge transcripts with the same source predicate. The `opener:start` binding was removed (no PR head
@@ -2044,9 +2132,8 @@ closer's stall decision, which is the advisor's `stalled_worker` precondition he
 the one point that exists for them). Bound, each with its own preparer: `stall-watcher` (the last local
 attempt classified by `watch.classify_lane` from its log: state, root-cause hints, last lines; from the
 second continuation on), `redirect-policy` (the recovery decision from that report and the closer's attempt
-history, two stalls meaning decompose, and what it asks of the next agent), `redirect-plan` (the takeover
-brief, built through `redirect_plan.takeover_brief` for the agent the closer chose, so a redirect names a
-real worker and is applyable; collect and inspect get a brief too, since the closer's dispatch is the
+history, two stalls meaning decompose, and what it asks of the next agent), `redirect-plan` (writes that
+decision up as the one recovery note, `redirect_plan.recovery_note`; the closer's dispatch is the
 application) and `live-keepalive-supervisor` (keepalive's own record on the PR: rounds, failures, tasks it
 attempted, its last action, and the supervisor's post-escalation verdict; the closer's continuation is the
 takeover it waits for, passed as `lane_takeover`). Scored by `HOOK_OUTCOME_READERS["closer:stall"] =
@@ -2060,8 +2147,8 @@ Three breaks between these four and a usable result were fixed with the hook: `r
 an `escalated` report (keepalive's surrender, or a lane's takeover) through its default branch as `inspect`,
 which no consumer applies, so every escalated PR the supervisor planned for ended `operator_inspect`; it now
 reads redirect, or decompose after two stalls. `redirect_plan.plan_or_inspect` is the one fallback for a
-redirect with no named worker (watch, the CLI; the CLI printed a traceback), and `takeover_brief` gives
-collect and inspect a worker brief. The rail exercises for `redirect-plan` (arm b) and
+redirect with no named worker (watch, the CLI; the CLI printed a traceback), and collect and inspect
+reach the next agent as a note too. The rail exercises for `redirect-plan` (arm b) and
 `live-keepalive-supervisor` (arm a), red before, pass; a null `switch_agent` was already routed to a worker by
 `roles.run_redirect_agent` (the 903-proposal finding of 2026-10-04 no longer holds there).
 
@@ -2496,7 +2583,7 @@ records, `missed_selection()` reports all three, `propose_bindings()` / `propose
 the actions, and `record_promotion()` writes a `binding_promotion` event that `binding_for()` reads —
 so the loop closes as a **data change**, with no prompt rewritten. `detect` runs it across every
 surface whose records resolve on this machine; the tick calls it REPORT-ONLY (`--apply` exists and is
-deliberately not passed, matching how `feature_scan` is wired).
+deliberately not passed).
 
 Signal 3 is consumed, not recomputed: `capability_matcher_proposals.evaluate()` already scores
 "should work have been ROUTED here" against the Brain's run history and reports 6 capabilities across

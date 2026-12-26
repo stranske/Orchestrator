@@ -248,6 +248,95 @@ ACTED_PASS = 20
 DECISION_RECORD_WINDOW_SECONDS = 86400
 
 
+# What the lanes did with an answer (value_chain_monitor's `offload` row, owner decision 2026-12-25).
+# A closer round item carries the run it judged from (`judge.run_id`, or `run_id`) and the action it
+# took; these are the actions that change something. `judge`, `wait-unmerged` and `deferred` do not.
+CLOSER_ACTS = frozenset(
+    {
+        "close-met",
+        "merge",
+        "repair-dispatch",
+        "repair-merge",
+        "pr-final",
+        "followup",
+        "orphan-close",
+    }
+)
+CLOSED_ON_JUDGEMENT = "close-met"
+
+
+def lane_use(con, since: int, now: int) -> dict | None:
+    """What the closer and opener did with offloaded answers in [since, now]; None when no lane round
+    is readable. `acted_on`: distinct offload runs a lane acted on. `closures`: every close the closer
+    made on an offloaded judgement (`target`, `run_id`, `agent`, `ts`), first recorded first, so an
+    issue closed, reopened and closed again keeps the judgement the reopen overturned."""
+    agents = {
+        str(run_id): str(agent)
+        for run_id, agent in con.execute(
+            "SELECT run_id, agent FROM runs WHERE mode='offload' AND ts BETWEEN ? AND ?",
+            (since, now),
+        )
+    }
+    acted: set[str] = set()
+    closures: dict[tuple[str, str], dict] = {}
+    read = False
+    for state, acts in (
+        (closer_state(), CLOSER_ACTS),
+        (opener_state(), frozenset(OPENER_ACTED.values())),
+    ):
+        lines, _ = _read_round_lines(state)
+        counts: Counter = Counter()
+        for ts, _previous, item in _round_items(state, counts, judged_only=False, lines=lines):
+            judge = item.get("judge") if isinstance(item.get("judge"), dict) else {}
+            run_id = str(judge.get("run_id") or item.get("run_id") or "")
+            if item.get("action") not in acts or run_id not in agents or not since <= ts <= now:
+                continue
+            if item.get("dry_run"):
+                continue
+            acted.add(run_id)
+            target = str(item.get("target") or "")
+            if item["action"] == CLOSED_ON_JUDGEMENT and TARGET_RE.match(target):
+                closures.setdefault(
+                    (target, run_id),
+                    {"target": target, "run_id": run_id, "agent": agents[run_id], "ts": ts},
+                )
+        read = read or counts["round_unreadable"] < len(lines)
+    return {"acted_on": len(acted), "closures": list(closures.values())} if read else None
+
+
+def reopened_since(closures: list[dict], *, gh=None) -> list[dict]:
+    """Each closure with `reopened`: True, False, or None when GitHub did not answer about it.
+
+    A round's time is written after its closes, so a reopen counts from the last close at or before it,
+    and only up to the issue's next closure here: one reopen overturns one judgement."""
+    fates = issue_fates([c["target"] for c in closures], _gh=gh)
+    later: dict[str, int] = {}
+    out = []
+    for closure in sorted(closures, key=lambda c: c["ts"], reverse=True):
+        target, ts = closure["target"], closure["ts"]
+        until = later.get(target)
+        later[target] = ts
+        issue = fates.get(target)
+        reopened: bool | None = None
+        if issue:
+            events = [
+                (n.get("__typename"), _gh_ts(n.get("createdAt")))
+                for n in issue["timelineItems"]["nodes"]
+                if n
+            ]
+            closes = [at for kind, at in events if kind == "ClosedEvent" and at is not None]
+            anchor = max((at for at in closes if at <= ts), default=ts)
+            reopened = any(
+                kind == "ReopenedEvent"
+                and at is not None
+                and at >= anchor
+                and (until is None or at < until)
+                for kind, at in events
+            )
+        out.append({**closure, "reopened": reopened})
+    return out[::-1]
+
+
 def graded_weights_since(con) -> int | None:
     """When the learned weights first carried the grades: the first relearn written after
     PASS_SINCE. Every grade was written after PASS_SINCE and the relearn window covers it, so that
@@ -603,8 +692,9 @@ def ingest(state: Path | None = None, *, now: int | None = None) -> Counter:
     state = state or closer_state()
     now = int(time.time()) if now is None else int(now)
     counts: Counter = Counter()
+    judgements = list(_ledger_judgements(state))
     with feedback._conn() as c:
-        for _path, key, judgement in _ledger_judgements(state):
+        for _path, key, judgement in judgements:
             if judgement is None:
                 counts["unreadable"] += 1
                 continue
@@ -654,19 +744,14 @@ def _round_ts(value) -> int | None:
         return None
 
 
-def _round_items(state: Path, counts: Counter, *, judged_only: bool = True):
-    """(round_ts, previous_round_ts, item) for every judged item in `<state>/rounds.jsonl` and the
-    hosted seat's `<state>/rounds-hosted.jsonl` (every item with `judged_only=False`), in time order.
-
-    The hosted seat's rounds reach this machine through the lanes' state branch (lane_state.py
-    `replay_hosted_rounds`, 2026-12-17), appended beside the lane's own file, which is never touched;
-    seats run one pass at a time, so the two files interleave by round time. Before that, a hosted
-    round's judgements never arrived, so a hosted opener's decisions could never be recorded."""
+def _read_round_lines(state: Path) -> tuple[list[str], Counter]:
+    """Lane round file bodies already in memory, and counts from reading them."""
+    counts: Counter = Counter()
     try:
         lines = (state / "rounds.jsonl").read_text().splitlines()
     except OSError:
         counts["rounds_missing"] += 1
-        return
+        return [], counts
     try:
         hosted = (state / HOSTED_ROUNDS).read_text().splitlines()
     except OSError:
@@ -674,6 +759,24 @@ def _round_items(state: Path, counts: Counter, *, judged_only: bool = True):
     if hosted:
         counts["hosted_round_lines"] += len(hosted)
         lines += hosted
+    return lines, counts
+
+
+def _round_items(
+    state: Path, counts: Counter, *, judged_only: bool = True, lines: list[str] | None = None
+):
+    """(round_ts, previous_round_ts, item) for every judged item in `<state>/rounds.jsonl` and the
+    hosted seat's `<state>/rounds-hosted.jsonl` (every item with `judged_only=False`), in time order.
+
+    The hosted seat's rounds reach this machine through the lanes' state branch (lane_state.py
+    `replay_hosted_rounds`, 2026-12-17), appended beside the lane's own file, which is never touched;
+    seats run one pass at a time, so the two files interleave by round time. Before that, a hosted
+    round's judgements never arrived, so a hosted opener's decisions could never be recorded."""
+    if lines is None:
+        lines, more = _read_round_lines(state)
+        counts.update(more)
+        if not lines:
+            return
     rounds = []
     for line in lines:
         try:
@@ -986,7 +1089,9 @@ def _grace_seconds() -> int:
     return int(GRACE_DAYS) * 86400
 
 
-def acted_followups(c, state: Path | None = None) -> tuple[dict, Counter]:
+def acted_followups(
+    c, state: Path | None = None, *, round_lines: list[str] | None = None
+) -> tuple[dict, Counter]:
     """{run_id: (follow-up issue, route)} for every closer `followup` decision the lane acted on.
 
     The closer writes the filed issue into the round item that filed it (`action` `followup`,
@@ -997,7 +1102,7 @@ def acted_followups(c, state: Path | None = None) -> tuple[dict, Counter]:
     state = state or closer_state()
     counts: Counter = Counter()
     out: dict = {}
-    for round_ts, _previous, item in _round_items(state, counts):
+    for round_ts, _previous, item in _round_items(state, counts, lines=round_lines):
         judge = item["judge"]
         if item.get("action") != "followup" or judge.get("decision") != "followup":
             continue
@@ -1055,7 +1160,9 @@ def _round_decision(c, judge: dict, target: str, review_of: str, round_ts: int, 
     return mine[0][0] if len(mine) == 1 and mine[0][1] == kind else None
 
 
-def closed_on_claim(c, state: Path | None = None) -> tuple[dict, Counter]:
+def closed_on_claim(
+    c, state: Path | None = None, *, round_lines: list[str] | None = None
+) -> tuple[dict, Counter]:
     """{run_id: merge (`repo#pr`)} for every closer `evidence` / `repair` decision the lane CLOSED
     the issue on, and the merge that close relied on.
 
@@ -1072,7 +1179,9 @@ def closed_on_claim(c, state: Path | None = None) -> tuple[dict, Counter]:
     out: dict = {}
     dispatch: dict = {}  # (target, pr) -> (round_ts, item) of the latest repair-dispatch
     repair_of: dict = {}  # (target, pr, repair pr) -> the dispatch current when it was first named
-    for round_ts, _previous, item in _round_items(state, counts, judged_only=False):
+    for round_ts, _previous, item in _round_items(
+        state, counts, judged_only=False, lines=round_lines
+    ):
         target, pr = str(item.get("target") or ""), item.get("pr")
         match = TARGET_RE.match(target)
         if not match or not str(pr).isdigit():
@@ -1126,7 +1235,9 @@ def _park_seat_dir(target: str, seats: tuple[Path, ...], subdir: str) -> bool:
     return False
 
 
-def park_triage_decisions(c, state: Path | None = None) -> tuple[dict, Counter]:
+def park_triage_decisions(
+    c, state: Path | None = None, *, round_lines: list[str] | None = None
+) -> tuple[dict, Counter]:
     """{run_id: (action, `repo#n`, round_ts)} for every park-triage answer in the closer's rounds
     (`phase` park-triage, `action` `triage:<cause>`, `collect:<verdict>` or `host:<verdict>`).
 
@@ -1144,7 +1255,9 @@ def park_triage_decisions(c, state: Path | None = None) -> tuple[dict, Counter]:
     counts: Counter = Counter()
     seats = seat_states(state)
     groups: dict = {}  # (round_ts, previous, kind, subject) -> [(action, target, run_id or None)]
-    for round_ts, previous, item in _round_items(state, counts, judged_only=False):
+    for round_ts, previous, item in _round_items(
+        state, counts, judged_only=False, lines=round_lines
+    ):
         if item.get("phase") != "park-triage":
             continue
         action = str(item.get("action") or "")
@@ -1357,10 +1470,10 @@ def _no_rule_entry(producer: str, reason: str, subject) -> tuple[str, str]:
     )
 
 
-def _opener_round_runs(opener: Path) -> dict[str, tuple]:
+def _opener_round_runs(opener: Path, *, round_lines: list[str] | None = None) -> dict[str, tuple]:
     """{run_id: (decision, action)} for every opener round item that names its judge run."""
     out: dict[str, tuple] = {}
-    for _ts, _previous, item in _round_items(opener, Counter()):
+    for _ts, _previous, item in _round_items(opener, Counter(), lines=round_lines):
         run_id = item["judge"].get("run_id")
         if run_id:
             out[str(run_id)] = (item["judge"].get("decision"), item.get("action"))
@@ -1385,13 +1498,22 @@ def seat_callers(state: Path, opener: Path) -> dict[str, str]:
     return callers
 
 
-def _unrecorded_runs(c, state: Path, opener: Path, now: int, no_rule: dict, counts: Counter):
+def _unrecorded_runs(
+    c,
+    state: Path,
+    opener: Path,
+    now: int,
+    no_rule: dict,
+    counts: Counter,
+    *,
+    opener_round_runs: dict[str, tuple] | None = None,
+):
     """Add every lane-judge run with no recorded decision, older than the window, to `no_rule`.
 
     Any production seat's run counts (`seat_callers`): a hosted judge's decision is recorded only
     when its closer ledger row reaches this machine, and its opener round never does."""
     callers = seat_callers(state, opener)
-    named = _opener_round_runs(opener)
+    named = opener_round_runs if opener_round_runs is not None else _opener_round_runs(opener)
     for run_id, target, ts, subject in c.execute(
         "SELECT r.run_id, r.target, r.ts, json_extract(r.routing_metadata,'$.subject_id') "
         "FROM runs r LEFT JOIN review_decisions d ON d.run_id=r.run_id "
@@ -1507,14 +1629,22 @@ def _reconcile_no_rule(c, no_rule: dict, counts: Counter, non_production: dict |
             ] += 1
 
 
-def _park_rows(c, state: Path, now: int, no_rule: dict, counts: Counter) -> list:
+def _park_rows(
+    c,
+    state: Path,
+    now: int,
+    no_rule: dict,
+    counts: Counter,
+    *,
+    round_lines: list[str] | None = None,
+) -> list:
     """Park triage's answers: the closing and delivery claims to grade from GitHub, as
     (run_id, action, `repo#n`, round_ts); every other answer goes to `no_rule` with its reason.
 
     Runs `_unrecorded_runs` took as `judge_kind:park-triage` lose that entry when a round item names
     them. A graded row is final. A `converge` no-rule reason only GitHub can give (`PARK_GH_NO_RULE`)
     is final once written, and is carried into `no_rule` unchanged, so the reconcile keeps it."""
-    park, more = park_triage_decisions(c, state)
+    park, more = park_triage_decisions(c, state, round_lines=round_lines)
     counts.update({k: v for k, v in more.items() if k.startswith("park_")})
     rows: list = []
     for run_id, (action, target, round_ts) in sorted(park.items()):
@@ -1647,12 +1777,15 @@ def label(
     now = int(time.time()) if now is None else int(now)
     state = state or closer_state()
     opener = opener or opener_state()
+    closer_lines, _closer_file_counts = _read_round_lines(state)
+    opener_lines, _opener_file_counts = _read_round_lines(opener)
+    opener_round_runs = _opener_round_runs(opener, round_lines=opener_lines)
     no_rule: dict[str, tuple[str, str]] = {}
     with feedback._conn() as c:
         if filed is None:
-            filed, more = acted_followups(c, state)
+            filed, more = acted_followups(c, state, round_lines=closer_lines)
             counts.update({k: v for k, v in more.items() if k.startswith("followup_")})
-        closed_on, more = closed_on_claim(c, state)
+        closed_on, more = closed_on_claim(c, state, round_lines=closer_lines)
         counts.update({k: v for k, v in more.items() if k.startswith("claim_")})
         decisions = c.execute(
             "SELECT run_id, producer, subject_id, review_of, decision, judged_ts FROM review_decisions "
@@ -1742,8 +1875,10 @@ def label(
                 no_rule[run_id] = _no_rule_entry(producer, "followup_backlog_route", subject_id)
             else:
                 followup_rows.append((run_id, subject_id, filed[run_id][0]))
-        _unrecorded_runs(c, state, opener, now, no_rule, counts)
-        park_rows = _park_rows(c, state, now, no_rule, counts)
+        _unrecorded_runs(
+            c, state, opener, now, no_rule, counts, opener_round_runs=opener_round_runs
+        )
+        park_rows = _park_rows(c, state, now, no_rule, counts, round_lines=closer_lines)
         non_production = _non_production_runs(c, seat_callers(state, opener), counts)
         _reconcile_no_rule(c, no_rule, counts, non_production)
         if not done_rows and not followup_rows and not unmerged_starts and not park_rows:

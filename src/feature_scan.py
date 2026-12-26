@@ -24,6 +24,8 @@ never claims maturity the code has not earned. Reporting is the default; `--appl
     python3 feature_scan.py [--root DIR] [--registry FILE]  # what is unlogged
     python3 feature_scan.py --json
     python3 feature_scan.py --apply     # log the unlogged at ad-hoc maturity
+    python3 feature_scan.py --nearest FILE       # the modules a new one is closest to
+    python3 feature_scan.py --new-modules BASE   # CI: each module added since BASE says how it differs
     python3 feature_scan.py --selftest
 """
 
@@ -32,7 +34,11 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import math
+import re
+import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 
 import features
@@ -126,6 +132,178 @@ def scan(*, path=None, root: Path | None = None) -> dict:
         "unlogged_count": len(unlogged),
         "skipped_sample": skipped[:5],
     }
+
+
+# ---- new modules (owner decision 2026-12-23) -----------------------------------------------------
+# A pull request that adds a module says in its docstring how it differs from the closest existing ones:
+#     Nearest: claims.py, capacity.py - this one holds X, which neither does.
+# `.github/workflows/new-module-check.yml` fails the PR otherwise and lists the matches. It replaced the
+# tick's daily list of every unlogged module, which nobody acted on. Matching is by description, not
+# name: on 19 past cases whose true neighbour was recorded, it found 11 in its top five and names found 9.
+NEAREST_SHOWN = 5
+_NEAREST_LINE = re.compile(
+    r"^[ \t]*Nearest(?: modules?)?:[ \t]*(\S.*(?:\n[ \t]*\S.*)*)", re.MULTILINE
+)
+_MODULE_NAME = re.compile(r"\b([a-z_][a-z0-9_]*)\.py\b")
+_DOC_CHARS = 1500  # the opening of a docstring says what the module is for
+
+
+def _docstring(path: Path) -> str:
+    try:
+        return ast.get_docstring(ast.parse(path.read_text(errors="ignore"))) or ""
+    except (OSError, SyntaxError, ValueError):
+        return ""
+
+
+def _is_module(name: str) -> bool:
+    return name.endswith(".py") and not name.startswith(EXCLUDE_PREFIXES) and name != "conftest.py"
+
+
+def nearest_modules(path: Path, root: Path, limit: int = NEAREST_SHOWN) -> list[dict]:
+    """The modules in `root` whose name and description are closest to `path`'s, best first."""
+
+    def bag(file: Path) -> Counter:
+        # Its own "Nearest:" line is left out: naming a module must not make it a match.
+        text = _NEAREST_LINE.sub(" ", _docstring(file))[:_DOC_CHARS]
+        name = file.stem.replace("_", " ")
+        return Counter(re.findall(r"[a-z]{4,}", f"{name} {name} {name} {text}".lower()))
+
+    others = [f for f in sorted(root.glob("*.py")) if _is_module(f.name) and f.name != path.name]
+    bags = {f: bag(f) for f in others}
+    seen_in = Counter(word for words in bags.values() for word in words)
+
+    def weigh(words: Counter) -> dict[str, float]:
+        return {
+            w: (1 + math.log(n)) * math.log(1 + len(bags) / seen_in[w])
+            for w, n in words.items()
+            if seen_in[w]
+        }
+
+    def size(v: dict[str, float]) -> float:
+        return math.sqrt(sum(x * x for x in v.values())) or 1.0
+
+    mine = weigh(bag(path))
+    scored = []
+    for file, words in bags.items():
+        theirs = weigh(words)
+        shared = sum(x * theirs.get(w, 0.0) for w, x in mine.items())
+        scored.append((shared / (size(mine) * size(theirs)), file))
+    scored.sort(key=lambda row: (-row[0], row[1].name))
+    return [
+        {"module": f.name, "score": round(s, 3), "summary": (_docstring(f).splitlines() or [""])[0]}
+        for s, f in scored[:limit]
+        if s > 0
+    ]
+
+
+def imports_of(source: str) -> set[str]:
+    """Top-level names a module imports, as file names (`import claims` -> `claims.py`)."""
+    names: set[str] = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            names |= {a.name.split(".")[0] for a in node.names}
+        elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            names.add(node.module.split(".")[0])
+    return {f"{n}.py" for n in names}
+
+
+def judge_new_module(path: Path, root: Path) -> dict:
+    """Whether the module's `Nearest:` line names a real match and says something about it.
+
+    ONE of the listed matches is enough: the list moves as other modules merge, and a line that was
+    right when it was written must not fail for someone else's change."""
+    matches = nearest_modules(path, root)
+    listed = [m["module"] for m in matches]
+    found = _NEAREST_LINE.search(_docstring(path))
+    text = " ".join(found.group(1).split()) if found else ""
+    named = [f"{n}.py" for n in _MODULE_NAME.findall(text)]
+    difference = re.findall(r"[A-Za-z]{3,}", _MODULE_NAME.sub(" ", text))
+    if not listed:
+        problem = None  # nothing in the tree resembles it, so there is nothing to compare
+    elif not text:
+        problem = "its docstring has no `Nearest:` line"
+    elif not set(named) & set(listed):
+        problem = "its `Nearest:` line names none of the closest modules"
+    elif len(difference) < 3:
+        problem = "its `Nearest:` line does not say how it differs"
+    else:
+        problem = None
+    try:
+        used = sorted(imports_of(path.read_text(errors="ignore")) & set(listed))
+    except (OSError, SyntaxError, ValueError):
+        used = []
+    return {"module": path.name, "ok": problem is None, "problem": problem, "matches": matches} | {
+        "used": used
+    }
+
+
+def added_modules(base: str, root: Path) -> list[Path]:
+    """Modules this checkout has and `base` does not. A rename is not a new module."""
+    done = subprocess.run(
+        [
+            "git",
+            "diff",
+            "--name-only",
+            "--diff-filter=A",
+            "-M",
+            "--relative",
+            base,
+            "HEAD",
+            "--",
+            ".",
+        ],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=120,
+    )
+    rows = [line for line in done.stdout.splitlines() if "/" not in line and _is_module(line)]
+    return [root / line for line in rows]
+
+
+# The failure's annotation is the record `value_chain_monitor` reads back, so it is written and parsed here.
+FLAG_TITLE = "New module"
+_FLAG_RECORD = re.compile(r"\[closest: ([^\]]*); already used: ([^\]]*)\]")
+
+
+def flag_message(verdict: dict) -> str:
+    closest = ", ".join(m["module"] for m in verdict["matches"])
+    return (
+        f"{verdict['module']}: {verdict['problem']}. [closest: {closest}; already used: "
+        f"{', '.join(verdict['used']) or 'none'}] Extend one of them if it already does this. "
+        "Otherwise add one docstring line, `Nearest: <module>.py - <how this one differs>`."
+    )
+
+
+def parse_flag(message: str) -> dict | None:
+    found = _FLAG_RECORD.search(message)
+    if not found:
+        return None
+    return {
+        "closest": {f"{name}.py" for name in _MODULE_NAME.findall(found.group(1))},
+        "used": {f"{name}.py" for name in _MODULE_NAME.findall(found.group(2))},
+    }
+
+
+def check_new_modules(base: str, root: Path) -> int:
+    """Judge every module added since `base`; 1 when one lacks a usable `Nearest:` line."""
+    _capability_heartbeat()
+    verdicts = [judge_new_module(path, root) for path in added_modules(base, root)]
+    for v in verdicts:
+        print(
+            f"{'ok  ' if v['ok'] else 'FAIL'} {v['module']}"
+            + ("" if v["ok"] else f": {v['problem']}")
+        )
+        for m in v["matches"]:
+            print(f"       {m['module']:<36} {m['summary'][:110]}")
+        if not v["ok"]:
+            print(
+                f"::error file={root.name}/{v['module']},line=1,title={FLAG_TITLE}::{flag_message(v)}"
+            )
+    failing = sum(not v["ok"] for v in verdicts)
+    print(f"new modules: {len(verdicts)}; without a usable `Nearest:` line: {failing}")
+    return 1 if failing else 0
 
 
 def apply_scan(rep: dict, *, dry_run: bool = True, path=None) -> dict:
@@ -266,10 +444,18 @@ def main(argv: list[str]) -> int:
     ap.add_argument(
         "--registry", type=Path, metavar="FILE", help="feature registry to read or update"
     )
+    ap.add_argument("--nearest", type=Path, metavar="FILE", help="list the modules closest to FILE")
+    ap.add_argument("--new-modules", metavar="BASE", help="check every module added since BASE")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args(argv)
     if args.selftest:
         _selftest()
+        return 0
+    if args.new_modules:
+        return check_new_modules(args.new_modules, args.root or HERE)
+    if args.nearest:
+        for m in nearest_modules(args.nearest, args.root or HERE):
+            print(f"{m['score']:.3f}  {m['module']:<36} {m['summary'][:110]}")
         return 0
     rep = scan(path=args.registry, root=args.root)
     if args.apply:

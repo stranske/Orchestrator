@@ -32,6 +32,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 import capabilities
+import claims
 import feedback
 import runtime_ac
 import shard_plan
@@ -4454,7 +4455,8 @@ def _selftest() -> None:
 #   3. Window: one record per (PR, head), measured and drained by the same record.
 #   4. Drained output: `premerge_report` prints "confirmed merge-head failures F of H merge heads
 #      checked" with the added delay; H = 0 is printed as such, never as "no demand".
-# Kill switch: ORCH_RUNTIME_AC_PREMERGE=0 answers `off` and the closer merges exactly as before.
+# Kill switches: ORCH_RUN_RUNTIME_AC=0 or ORCH_RUNTIME_AC_PREMERGE=0 both answer `off` and the closer
+# merges exactly as before.
 PREMERGE_FLAG = "ORCH_RUNTIME_AC_PREMERGE"
 PREMERGE_RUN_TIMEOUT_S = 1800
 # How long the detached pre-merge run waits for a held Brain write lock before keeping its verdict
@@ -4539,16 +4541,6 @@ def premerge_applicable(issue: str, issue_body: str | None, target: str, env=Non
     )
 
 
-def _pid_alive(pid: Any) -> bool:
-    try:
-        os.kill(int(pid), 0)
-    except PermissionError:
-        return True
-    except (OSError, ValueError, TypeError):
-        return False
-    return True
-
-
 def _spawn_premerge(target: str, head: str, issue: str, env=None) -> int:
     log = premerge_dir(env) / "premerge-run.log"
     log.parent.mkdir(parents=True, exist_ok=True)
@@ -4579,6 +4571,8 @@ def premerge_status(
     the closer treats like `off` (merge as before)."""
     resolved = os.environ if env is None else env
     now = time.time() if now is None else float(now)
+    if str(resolved.get("ORCH_RUN_RUNTIME_AC", "1")).strip() == "0":
+        return {"state": "off"}
     if str(resolved.get(PREMERGE_FLAG, "1")).strip() == "0":
         return {"state": "off"}
     try:
@@ -4638,7 +4632,7 @@ def premerge_status(
                 started = record.get("started_at")
                 age = now - (float(started) if started is not None else now)
                 if age >= PREMERGE_RUN_TIMEOUT_S or (
-                    record.get("pid") and not _pid_alive(record.get("pid")) and age > 60
+                    record.get("pid") and not claims._pid_alive(record.get("pid")) and age > 60  # type: ignore[arg-type]
                 ):
                     record.update(state="lost", finished_at=now)
                     _write_record(path, record)
@@ -4771,7 +4765,8 @@ def premerge_run(
     disposable checkout, and write the record the closer reads. Records the Brain event as the
     shadow ingest does (run_id premerge:<head12>)."""
     resolved = dict(os.environ if env is None else env)
-    resolved["ORCH_RUN_RUNTIME_AC"] = "1"
+    if "ORCH_RUN_RUNTIME_AC" not in resolved:
+        resolved["ORCH_RUN_RUNTIME_AC"] = "1"
     path = premerge_path(target, head, resolved)
     record = _read_record(path) or {"target": target, "head": head, "issue": issue}
     started = float(record["started_at"]) if record.get("started_at") is not None else time.time()
@@ -4779,6 +4774,20 @@ def premerge_run(
     # The run's OWN spec, authored now from the issue the closer named: never the shared shadow spec,
     # which may predate an edit to the issue's checks, or name the issue the PR body links first.
     specs = premerge_spec_dir(target, head, resolved)
+    if str(resolved.get("ORCH_RUN_RUNTIME_AC", "")).strip() == "0":
+        result = {"state": "no_verdict", "reason": "paused by ORCH_RUN_RUNTIME_AC=0"}
+        finished = time.time()
+        with _record_lock(path):
+            current = _read_record(path)
+            if current is not None and current.get("state") != "running":
+                return current
+            record = current or record
+            record.update(
+                result, finished_at=finished, seconds=round(finished - started), started_at=started
+            )
+            record.pop("pid", None)
+            _write_record(path, record)
+        return record
     try:
         repo, number = target.rsplit("#", 1)
         if not spec_path(target, spec_dir=specs, env=resolved).exists():

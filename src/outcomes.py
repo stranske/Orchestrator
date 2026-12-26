@@ -3713,6 +3713,51 @@ def _backfill_unproductive_outcome_sql(note_col: str = "notes") -> str:
     )
 
 
+def _has_stale_unproductive_role_lineage(c: sqlite3.Connection, target_run_id: str) -> bool:
+    """True when an accepted upstream role outcome is stale relative to its lineage aggregate."""
+    role_ids = [
+        row[0]
+        for row in c.execute(
+            "SELECT DISTINCT e.source_run_id FROM influence_edges e "
+            "JOIN runs r ON r.run_id=e.source_run_id "
+            "WHERE e.target_run_id=? AND e.influence_type='role' AND e.accepted=1 "
+            "AND e.source_run_id IS NOT NULL "
+            "AND r.role_name IS NOT NULL AND TRIM(r.role_name) != ''",
+            (target_run_id,),
+        ).fetchall()
+    ]
+    for role_run_id in role_ids:
+        role_outcome = c.execute(
+            "SELECT verifier_verdict, adjudicated_verdict, merged, ci_status, "
+            "durability, failure_class FROM outcomes WHERE run_id=?",
+            (role_run_id,),
+        ).fetchone()
+        if (
+            role_outcome is None
+            or str(role_outcome[5] or "") in feedback.LEARNING_EXCLUDED_FAILURE_CLASSES
+        ):
+            continue
+        role_vv, role_av, role_merged, role_ci, role_durability = role_outcome[:5]
+        aggregate = feedback._role_outcome_aggregate(c, role_run_id)
+        if not aggregate:
+            continue
+        agg_vv, agg_av, agg_merged, agg_ci, agg_durability, _agg_notes, agg_failure_class, _ = (
+            aggregate
+        )
+        if agg_failure_class in feedback.LEARNING_EXCLUDED_FAILURE_CLASSES:
+            return True
+        expected_durability = agg_durability if agg_durability is not None else "pending"
+        if (role_vv, role_av, role_merged, role_ci, role_durability) != (
+            agg_vv,
+            agg_av,
+            agg_merged,
+            agg_ci,
+            expected_durability,
+        ):
+            return True
+    return False
+
+
 def backfill_unproductive_local_rounds(
     state_dir: Path | str | None = None, *, dry_run: bool = False
 ) -> dict:
@@ -3726,6 +3771,8 @@ def backfill_unproductive_local_rounds(
       non-PASS, or unmerged PASS rows) with `failure_class=UNPRODUCTIVE_LOCAL_ROUND` (and
       `durability='abandoned'` if still `'pending'`, preserving existing terminal durability and
       never overwriting another non-empty `failure_class`),
+    - propagates the updated outcome state through accepted lineage edges (matching `record_outcome`
+      and healing upstream roles left unexcluded by earlier direct-SQL backfills),
     - reports changed, unmatched, and remaining scored durable counts.
     """
     collected = collect_unproductive_local_loop_runs(state_dir)
@@ -3759,6 +3806,7 @@ def backfill_unproductive_local_rounds(
 
         meta_updates: list[tuple[str, str]] = []
         outcome_patches: list[tuple[str, str]] = []
+        already_unproductive_rids: list[str] = []
         for rid in run_ids:
             in_runs = rid in run_meta_by_id
             in_outcomes = rid in outcome_by_id
@@ -3777,6 +3825,8 @@ def backfill_unproductive_local_rounds(
             merged, adjudicated, durability, failure_class, existing_notes = outcome_by_id[rid]
             if str(failure_class or "").strip():
                 already_excluded += 1
+                if str(failure_class).strip() == feedback.UNPRODUCTIVE_LOCAL_ROUND:
+                    already_unproductive_rids.append(rid)
                 continue
             if not _is_unclassified_pass(
                 {
@@ -3811,6 +3861,7 @@ def backfill_unproductive_local_rounds(
                 "UPDATE runs SET routing_metadata=? WHERE run_id=?",
                 meta_updates,
             )
+        patched_rids: list[str] = []
         if outcome_patches and not dry_run:
             patch_sql = _backfill_unproductive_outcome_sql()
             for rid, new_notes in outcome_patches:
@@ -3820,6 +3871,7 @@ def backfill_unproductive_local_rounds(
                 )
                 if cur.rowcount:
                     changed += 1
+                    patched_rids.append(rid)
                     details.append(
                         {
                             "run_id": rid,
@@ -3828,6 +3880,12 @@ def backfill_unproductive_local_rounds(
                             "notes": new_notes,
                         }
                     )
+        if not dry_run:
+            for rid in patched_rids:
+                feedback._propagate_outcome_lineage_in_conn(c, rid)
+            for rid in already_unproductive_rids:
+                if _has_stale_unproductive_role_lineage(c, rid):
+                    feedback._propagate_outcome_lineage_in_conn(c, rid)
 
     still_scored_durable = count_scored_unproductive_durable(run_ids)
     summary_line = (

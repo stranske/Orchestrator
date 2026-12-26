@@ -248,17 +248,26 @@ def test_owner_questions_and_work_item_subject_preserve_scope_and_expiry():
     assert feedback.work_item_subject("owner/repo") is None
     with pytest.raises(ValueError):
         feedback.record_owner_question("", "continue")
+    with pytest.raises(ValueError):
+        feedback.record_owner_question("test_value", "continue")
 
-    first = feedback.record_owner_question("Ship?", "hold", repo="owner/repo", expires_days=0)
+    first = feedback.record_owner_question(
+        "Ship release?", "hold", repo="owner/repo", expires_days=0
+    )
     assert first["deduped"] is False
-    assert feedback.record_owner_question("Ship?", "hold", repo="owner/repo")["deduped"] is True
-    other = feedback.record_owner_question("Ship?", "proceed", repo="other/repo", expires_days=0)
+    assert (
+        feedback.record_owner_question("Ship release?", "hold", repo="owner/repo")["deduped"]
+        is True
+    )
+    other = feedback.record_owner_question(
+        "Ship release?", "proceed", repo="other/repo", expires_days=0
+    )
     assert other["deduped"] is False
-    assert feedback.open_owner_questions()[0]["question"] == "Ship?"
+    assert feedback.open_owner_questions()[0]["question"] == "Ship release?"
     assert feedback.expire_owner_questions(1_700_000_001) == 2
     assert feedback.owner_decisions_for(repo="owner/repo") == [
-        {"question": "Ship?", "decision": "hold", "source": "default_ratified"}
+        {"question": "Ship release?", "decision": "hold", "source": "default_ratified"}
     ]
     assert feedback.owner_decisions_for(repo="other/repo") == [
-        {"question": "Ship?", "decision": "proceed", "source": "default_ratified"}
+        {"question": "Ship release?", "decision": "proceed", "source": "default_ratified"}
     ]

@@ -53,6 +53,10 @@ find "$MIRROR" -maxdepth 1 \( -name '*.py' -o -name '*.sh' \) -delete 2>/dev/nul
 # delete-then-copy one line. env_prereq.exec_mirror_shape() recognises the mirror by this flatness.
 MODSRC="$SRC/src"
 cp "$MODSRC"/*.py "$SRC"/orchestrate.sh "$MIRROR"/
+if [[ -f "$SRC/orchestrate-seat.sh" ]]; then
+  cp "$SRC/orchestrate-seat.sh" "$MIRROR"/
+  chmod +x "$MIRROR"/orchestrate-seat.sh
+fi
 
 # THE WHOLE tests/ TREE SHIPS FROM GIT HEAD, and nothing under it is named here (2026-10-02), so the
 # next fixture travels without anyone adding a block for its directory. tests/conftest.py fails any
@@ -195,8 +199,8 @@ fi
 # IMPROVEMENT_BACKLOG.md, the terminal merge-contract test reads AGENTS.md and ORCHESTRATOR.md,
 # test_orchestrator_loop_svg.js reads orchestrator-loop.svg, test_required_reading_is_current.py
 # reads ARCHITECTURE.md, PLANNING.md and README.md, and test_documented_capability_commands.py
-# reads README.md.
-for root_doc in CLAUDE.md AGENTS.md ORCHESTRATOR.md IMPROVEMENT_BACKLOG.md orchestrator-loop.svg ARCHITECTURE.md PLANNING.md README.md; do
+# reads README.md. The retirement guard also reads ORCHESTRATOR.md, FEEDBACK_LOOP.md and README.md.
+for root_doc in CLAUDE.md AGENTS.md ORCHESTRATOR.md FEEDBACK_LOOP.md IMPROVEMENT_BACKLOG.md orchestrator-loop.svg ARCHITECTURE.md PLANNING.md README.md; do
   if [[ -f "$SRC/$root_doc" ]]; then
     cp "$SRC/$root_doc" "$MIRROR/$root_doc"
     extra=$((extra + 1))

@@ -56,6 +56,31 @@ def test_new_capabilities_carry_all_required_parts():
     )
 
 
+def test_a_new_declaration_carries_every_part_it_can_declare():
+    """The same rule where CI can apply it: the test above skips on a bootstrapped ledger, so an
+    incomplete new capability merged with nothing red (2026-11-08 to 2026-12-25)."""
+    incomplete = admission.incomplete_new_declarations()
+    assert not incomplete, (
+        f"new capability declarations missing required parts: {incomplete}. Declare them in "
+        "capabilities.KNOWN_DECLARATIONS (ADDING_CAPABILITIES.md says how)."
+    )
+
+
+def test_the_new_declaration_check_stops_a_bare_row_and_passes_a_complete_one(monkeypatch):
+    bare = {"status": "generated", "entrypoint": "campaign_trial.py", "name": "demo"}
+    whole = dict(capabilities.KNOWN_DECLARATIONS["review-outcomes"])
+    monkeypatch.setitem(capabilities.KNOWN_DECLARATIONS, "demo-bare", bare)
+    monkeypatch.setattr(
+        admission,
+        "DECLARED_BEFORE_CI_JUDGED",
+        admission.DECLARED_BEFORE_CI_JUDGED - {"review-outcomes"},
+    )
+    assert whole["status"], "review-outcomes is the last capability added before this check"
+    got = admission.incomplete_new_declarations()
+    assert set(got) == {"demo-bare"}
+    assert {"kill_switch", "rollback", "consumer_acts", "findable"} <= set(got["demo-bare"])
+
+
 def test_dated_promises_left_an_artifact():
     """A cited decision record must exist, and a passed deadline must have produced one.
 
@@ -1103,6 +1128,7 @@ def test_feature_scan_declared_consumer_applies_the_scan_output():
     declaration = capabilities.KNOWN_DECLARATIONS["feature-scan"]
     resolution = admission.consumer_resolution(declaration)
     assert resolution["resolved"] == [
+        "value_chain_monitor.py:new_module_chain",
         "capability_admission.py:existing_structures",
         "feature_scan.py:apply_scan",
     ], resolution

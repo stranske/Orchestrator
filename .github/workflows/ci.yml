@@ -52,21 +52,22 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  # Check whether a pull request changes .github/workflows/autofix-versions.env so that
-  # lint-baseline runs ONLY on PRs whose diff changes the pin file.
+  # Check whether a pull request or push to main changes .github/workflows/autofix-versions.env
+  # so that lint-baseline runs ONLY when the pin file changed.
   detect-pins:
     name: detect autofix-versions change
-    if: ${{ github.event_name == 'pull_request' }}
+    if: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
       pull-requests: read
     outputs:
-      pins_changed: ${{ steps.check.outputs.pins_changed }}
+      pins_changed: ${{ steps.check_pr.outputs.pins_changed || steps.check_push.outputs.pins_changed || 'false' }}
     steps:
       - name: Check whether autofix-versions.env changed in the PR diff
-        id: check
+        id: check_pr
+        if: github.event_name == 'pull_request'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         with:
           script: |
@@ -81,14 +82,42 @@ jobs:
             );
             core.setOutput('pins_changed', changed ? 'true' : 'false');
             core.info(`autofix-versions.env changed: ${changed}`);
+      - name: Check out history to detect pin changes on main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          sparse-checkout: .github/workflows/autofix-versions.env
+          sparse-checkout-cone-mode: false
+      - name: Check whether autofix-versions.env changed on main
+        id: check_push
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "$BEFORE_SHA" ] || [ "$BEFORE_SHA" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+            changed="$(git diff-tree -m --first-parent --no-commit-id --name-only -r HEAD -- .github/workflows/autofix-versions.env)"
+          else
+            changed="$(git diff --name-only "$BEFORE_SHA" "$HEAD_SHA" -- .github/workflows/autofix-versions.env)"
+          fi
+          if [ -n "$changed" ]; then
+            echo "pins_changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "pins_changed=false" >> "$GITHUB_OUTPUT"
+          fi
 
-  # Runs ONLY on pull requests whose diff changes .github/workflows/autofix-versions.env.
-  # Installs the exact pinned versions from that file, measures the lint baseline, and uploads
-  # the JSON report so test_ci_gate_config.py accepts the clean measurement without a manual PR.
+  # Runs ONLY on pull requests or pushes to main whose diff changes
+  # .github/workflows/autofix-versions.env. Installs the exact pinned versions from that file,
+  # measures the lint baseline, and uploads the JSON report so test_ci_gate_config.py accepts the
+  # clean measurement without a manual PR and record-lint-baseline reuses the same artifact on main.
   lint-baseline:
     name: measure lint baseline
     needs: detect-pins
-    if: ${{ github.event_name == 'pull_request' && needs.detect-pins.outputs.pins_changed == 'true' }}
+    if: ${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && needs.detect-pins.outputs.pins_changed == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -685,12 +714,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref main
 
-  # After a PR that changes .github/workflows/autofix-versions.env merges to main, measure the
-  # merged pins and open a PR updating docs/CI_LINT_BASELINE.md so the recorded baseline follows
-  # the versions automatically.
+  # After a PR that changes .github/workflows/autofix-versions.env merges to main, reuse the
+  # measured lint-baseline artifact and open a PR updating docs/CI_LINT_BASELINE.md so the
+  # recorded baseline follows the versions automatically.
   record-lint-baseline:
     name: record lint baseline PR (main only)
-    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    needs: [detect-pins, lint-baseline]
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.detect-pins.outputs.pins_changed == 'true' && needs.lint-baseline.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -699,27 +729,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
           persist-credentials: false
-      - name: Check whether autofix-versions.env changed on main
-        id: detect_pins
-        shell: bash
-        run: |
-          set -euo pipefail
-          before="${{ github.event.before }}"
-          if [ -z "$before" ] || [ "$before" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "${before}^{commit}" 2>/dev/null; then
-            changed="$(git diff-tree --no-commit-id --name-only -r HEAD -- .github/workflows/autofix-versions.env)"
-          else
-            changed="$(git diff --name-only "$before" "${{ github.sha }}" -- .github/workflows/autofix-versions.env)"
-          fi
-          if [ -n "$changed" ]; then
-            echo "pins_changed=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "pins_changed=false" >> "$GITHUB_OUTPUT"
-          fi
       - name: Mint GitHub App Token
         id: app_token
-        if: steps.detect_pins.outputs.pins_changed == 'true'
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3
         continue-on-error: true
         with:
@@ -727,41 +739,22 @@ jobs:
           private-key: ${{ secrets.WORKFLOWS_APP_PRIVATE_KEY || 'dummy' }}
           owner: ${{ github.repository_owner }}
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
-        if: steps.detect_pins.outputs.pins_changed == 'true'
         with:
           python-version: '3.14'
-      - name: Install pinned baseline tools
-        if: steps.detect_pins.outputs.pins_changed == 'true'
+      - name: Download lint baseline report
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: ci-lint-baseline
+          path: ${{ runner.temp }}/ci-lint-baseline
+      - name: Update docs/CI_LINT_BASELINE.md from measured lint baseline
         shell: bash
         run: |
           set -euo pipefail
-          set -a
-          # shellcheck source=/dev/null
-          source .github/workflows/autofix-versions.env
-          set +a
-          python -m pip install --quiet \
-            -r requirements.lock \
-            "black==${BLACK_VERSION}" \
-            "ruff==${RUFF_VERSION}" \
-            "isort==${ISORT_VERSION}" \
-            "docformatter==${DOCFORMATTER_VERSION}" \
-            "mypy==${MYPY_VERSION}" \
-            "pytest==${PYTEST_VERSION}" \
-            "pytest-cov==${PYTEST_COV_VERSION}" \
-            "pytest-xdist==${PYTEST_XDIST_VERSION}" \
-            "coverage==${COVERAGE_VERSION}"
-      - name: Measure lint baseline and update docs/CI_LINT_BASELINE.md
-        if: steps.detect_pins.outputs.pins_changed == 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 scripts/ci_lint_baseline.py --json > "${RUNNER_TEMP}/ci-lint-baseline.json"
           python3 scripts/ci_lint_baseline.py \
-            --report "${RUNNER_TEMP}/ci-lint-baseline.json" \
+            --report "${RUNNER_TEMP}/ci-lint-baseline/ci-lint-baseline.json" \
             --update-doc docs/CI_LINT_BASELINE.md \
             --source-sha "${GITHUB_SHA}"
       - name: Open PR to record lint baseline
-        if: steps.detect_pins.outputs.pins_changed == 'true'
         env:
           GH_TOKEN: ${{ steps.app_token.outputs.token || github.token }}
         shell: bash
@@ -794,7 +787,7 @@ jobs:
             --base main \
             --head "$branch" \
             --title "chore(ci): record lint baseline for ${GITHUB_SHA:0:8}" \
-            --body "Automated measurement of \`.github/workflows/autofix-versions.env\` after \`${GITHUB_SHA}\` landed on \`main\`. Generated by \`ci.yml\` (\`record-lint-baseline\`) via \`python3 scripts/ci_lint_baseline.py --json\`."
+            --body "Automated measurement of \`.github/workflows/autofix-versions.env\` after \`${GITHUB_SHA}\` landed on \`main\`. Generated by \`ci.yml\` (\`record-lint-baseline\`) from the \`lint-baseline\` artifact."
 
   # A RED DISPATCHED RUN ON MAIN GETS ITS ONE RE-VERIFY FROM HERE (2026-12-12). ci-reverify.yml
   # fires on workflow_run, and GitHub raises none for a run GITHUB_TOKEN dispatched: measured on

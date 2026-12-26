@@ -513,7 +513,8 @@ def _newest_research_phase(state_dir: pathlib.Path, errors: list[str]) -> int | 
 
 OWN_RUN_READERS: dict[str, tuple[str, Callable[[pathlib.Path, list[str]], int | None]]] = {
     "adversarial-review": ("a recorded review panel", _newest_panel),
-    "research-scheduler": ("a launch, or no eligible issue", _newest_research_phase),
+    # The experiment launches, whoever plans them (under research-scheduler until it was retired).
+    "abcd-experiment": ("a launch, or no eligible issue", _newest_research_phase),
     "repo-playbook": ("a dispatched run whose prompt carried it", _newest_playbook_injection),
 }
 

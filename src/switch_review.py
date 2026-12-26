@@ -657,6 +657,7 @@ FLEET_DELIVERY_NAMES = {
     "opener_cap": "Opener-owned PR count against cap",
     "released_flow": "Released-issue agent PRs per day (48 h)",
 }
+FLEET_RECENT_PR_PAGE_MARGIN_S = 20 * 60
 
 
 def _fleet_json(gh, args: list[str]):
@@ -703,17 +704,20 @@ def _fleet_gate_cancellations(gh, now: int) -> dict:
         runs.extend(page["workflow_runs"])
     # The REST run schema gives `event=pull_request`, not github.event.action. A label
     # timeline near a run is correlation, not its trigger; neither actor nor title proves it.
-    # Keep the read so an API failure is distinguished from this missing join.
-    raise _FleetReadError(
-        "would need run-ID-keyed github.event.action receipts (labeled/synchronize) "
-        f"joined to Gate conclusions over 48 h ({len(runs)} runs read)"
+    cancelled = sum(1 for run in runs if run.get("conclusion") == "cancelled")
+    total = len(runs)
+    share = 0 if total == 0 else cancelled * 100 / total
+    return _fleet_measured(
+        f"{share:g}% cancelled ({total} runs; labeled versus synchronize split not available)",
+        "GitHub Actions workflow runs (conclusion only; no labeled/synchronize join)",
     )
 
 
 def _fleet_recent_prs(gh, repo: str, now: int) -> list[dict]:
     """Complete updated population; no search ceiling or fixed `pr list --limit`."""
+    window_start = now - 48 * 3600
+    stop_before = window_start - FLEET_RECENT_PR_PAGE_MARGIN_S
     rows: list[dict] = []
-    oldest_updated: int | None = None
     seen: set[int] = set()
     for page in range(1, 11):
         batch = _fleet_json(
@@ -726,11 +730,10 @@ def _fleet_recent_prs(gh, repo: str, now: int) -> list[dict]:
         )
         if not isinstance(batch, list):
             raise _FleetReadError("gh PR list is not an array")
+        page_newest: int | None = None
         for pr in batch:
             updated = _fleet_stamp(pr["updated_at"])
-            if oldest_updated is not None and updated > oldest_updated:
-                raise _FleetReadError("would need consistent descending updated PR order")
-            oldest_updated = updated
+            page_newest = updated if page_newest is None else max(page_newest, updated)
             number = pr.get("number")
             if type(number) is not int or number <= 0:
                 raise _FleetReadError("would need complete GitHub PR numbers")
@@ -739,11 +742,11 @@ def _fleet_recent_prs(gh, repo: str, now: int) -> list[dict]:
             if number in seen:
                 raise _FleetReadError("would need consistent non-overlapping PR pages")
             seen.add(number)
-            if updated >= now - 48 * 3600:
+            if updated >= window_start:
                 rows.append(pr)
-        # Validate the whole page before trusting its cutoff. An old row followed
-        # by a recent one must not silently truncate either PR measurement.
-        if oldest_updated is not None and oldest_updated < now - 48 * 3600:
+        # Small inversions can leave recent PRs after old ones. Apply the margin
+        # to the whole page while keeping the reporting window at 48 hours.
+        if page_newest is not None and page_newest < stop_before:
             return rows
         if len(batch) < 100:
             return rows
@@ -3132,7 +3135,7 @@ def adversarial_shape_line(section: dict) -> str:
     return line
 
 
-def capability_admission_section(*, now: int, path=None) -> dict:
+def capability_admission_section(*, now: int, path=None, gh=None) -> dict:
     """`capability_admission.report` on the live ledger, reduced to what a reader needs: which rows
     it judged and which of the enforced ones block. An error is recorded with `judged` None
     (unmeasured), never an empty list (judged nothing). Kill switch: ORCH_SWITCH_REVIEW_ADMISSION=0
@@ -3143,8 +3146,20 @@ def capability_admission_section(*, now: int, path=None) -> dict:
         import capability_admission
 
         rep = capability_admission.report(path=path)
+        import admission_catches
+
+        catch_error = None
+        try:
+            if (
+                gh is not None
+            ):  # the weekly review's own call; every other reader takes the kept answers
+                admission_catches.scan(gh, now=now)
+        except Exception as exc:  # noqa: BLE001 - the kept answers still stand; the gap is named
+            catch_error = f"{type(exc).__name__}: {exc}"[:200]
         return {
             "generated_at": now,
+            "catches": admission_catches.catches(admission_catches.DECIDED_AT, now),
+            "catch_error": catch_error,
             "judged": [row["capability_id"] for row in rep["rows"]],
             "total": rep["total"],
             "enforced_total": rep["enforced_total"],
@@ -3658,57 +3673,18 @@ def not_counted_phrase(row: dict) -> str:
     return "; ".join(parts)
 
 
-def profile_trial_summary_line() -> str | None:
-    """One-line profile-trial status from the capability-program artifact, when present.
+def main_model_lines(*, now: int | None = None) -> list[str]:
+    """What each main-model change did to real pass rates, from the week's stored comparison."""
+    import model_change_review
 
-    Quality and cost use one profile order, so the slash-separated ``a/b`` segments name the
-    same profiles. Identity is Y only for a real boolean verification; any other value is N.
-    """
-    path = (
-        Path(os.environ.get("ORCH_STATE_DIR", str(Path.home() / ".codex" / "orchestrator")))
-        / "capability-program"
-        / "profile-trial.json"
-    )
+    path = model_change_review.state_path()
+    if not path.exists():
+        return ["main-model changes on live work: unmeasured, no comparison has been written yet"]
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(payload, dict):
-            return None
-        import model_profile_trial  # noqa: PLC0415 - the summary's writer owns the fixture rule
-
-        if model_profile_trial.is_fixture_summary(payload):
-            return (
-                "profile trial: no real trial yet (capability-program/profile-trial.json holds "
-                "test-fixture data, updated_at before 2020)"
-            )
-        profiles = int(payload.get("profile_count") or 0)
-        instances = int(payload.get("instance_count") or 0)
-        costs = payload.get("cost_tokens_by_profile", {})
-        quality = payload.get("quality_by_profile", {})
-        if not isinstance(costs, dict) or not isinstance(quality, dict):
-            return None
-        if any(not isinstance(row, dict) for row in costs.values()):
-            return None
-        if any(not isinstance(pid, str) for pid in (*costs, *quality)):
-            return None
-    except (OSError, json.JSONDecodeError, TypeError, ValueError, OverflowError):
-        return None
-    identity = "Y" if payload.get("identity_verified") is True else "N"
-    # One order for both segments. A profile present on only one side stays in that slot as n/a,
-    # so quality a/b and cost a/b cannot describe different profiles.
-    profile_ids = sorted(set(costs) | set(quality))
-    cost_bits = (
-        "/".join(
-            f"{(costs.get(pid) or {}).get('tokens_in', 'n/a')}in+"
-            f"{(costs.get(pid) or {}).get('tokens_out', 'n/a')}out"
-            for pid in profile_ids
-        )
-        or "n/a"
-    )
-    qual_bits = "/".join(str(quality.get(pid, "n/a")) for pid in profile_ids) or "n/a"
-    return (
-        f"profile trial: profiles {profiles}, instances {instances}, "
-        f"identity verified {identity}, quality {qual_bits}, cost {cost_bits}"
-    )
+        state = model_change_review.load_state(path)
+        return model_change_review.format_lines(state, now=now or int(time.time()))
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return [f"main-model changes on live work: unmeasured ({type(exc).__name__}: {exc})"]
 
 
 def strategy_completed_line(result: dict, costs: dict) -> str:
@@ -4087,9 +4063,7 @@ def format_report(rep: dict) -> str:
     if adjudicator:
         lines += ["; ".join(adjudicator), ""]
     lines += [adversarial_shape_line(rep.get("adversarial_shape", {})), ""]
-    trial_line = profile_trial_summary_line()
-    if trial_line:
-        lines += [trial_line, ""]
+    lines += [*main_model_lines(now=rep.get("generated_at")), ""]
     import triage_shadow
 
     lines += [triage_shadow.summary_line(), ""]
@@ -4774,10 +4748,49 @@ def _selftest_fleet_gates() -> None:
     ], "SUSPECT must require a canary older than the horizon, not merely an open canary"
 
 
+def _selftest_fleet_delivery_readers() -> None:
+    """Gate cancellation share and out-of-order PR updates."""
+    import re
+
+    now = 1_793_836_800
+    gate_payload = json.dumps(
+        [
+            {
+                "total_count": 2,
+                "workflow_runs": [
+                    {"conclusion": "cancelled"},
+                    {"conclusion": "success"},
+                ],
+            }
+        ]
+    )
+
+    def gate_gh(args, *, timeout_s=GH_TIMEOUT_S):
+        if args and args[0] == "api" and "pr-00-gate.yml/runs" in args[1]:
+            return True, gate_payload, ""
+        raise AssertionError(f"unexpected gh call {args!r}")
+
+    cancel = _fleet_gate_cancellations(gate_gh, now)
+    assert re.search(r"\d+% cancelled \(\d+ runs;", cancel["value"]), cancel
+    assert "split not available" in cancel["value"], cancel
+
+    prs = [
+        {"number": 1, "updated_at": "2026-11-04T11:59:00Z"},
+        {"number": 2, "updated_at": "2026-11-04T12:00:00Z"},
+    ]
+
+    def prs_gh(args, *, timeout_s=GH_TIMEOUT_S):
+        assert args[0] == "api" and args[1].endswith("&page=1"), args
+        return True, json.dumps(prs), ""
+
+    assert _fleet_recent_prs(prs_gh, "stranske/Orchestrator", now) == prs
+
+
 def _selftest() -> None:
     global _GH_CALL_RUNNER
     _selftest_stale_runners()
     _selftest_fleet_gates()
+    _selftest_fleet_delivery_readers()
     # NO NETWORK. `review()` runs `fleet_gates` with the real `gh` unless a runner is injected, and
     # nothing in `_selftest_review` asserts on the fleet gates (`_selftest_fleet_gates` owns those,
     # with its own fakes), so every `review()` there was a live sweep of the consumer fleet.
@@ -4837,7 +4850,7 @@ def _selftest() -> None:
         "switch_review.py selftest: OK (held-off raised, ON-but-idle re-raised after the window, "
         "recently-triggering stays silent, a consult trial is named and not counted, "
         "'0' is off and prints apart from unset, dry-run inert, "
-        "fleet_gates SUSPECT rule, "
+        "fleet_gates SUSPECT rule, fleet delivery cancel share, "
         "switch_states is the review's rows without the sweep, review writes no ledger, an idle "
         "bootstrap row carries its drain read from a sandbox, the expiry notice names soon/lapsed "
         "rows and states its drained and unmeasured states, the shed sweep names each marker's "
@@ -5405,7 +5418,7 @@ def main(argv: list[str]) -> int:
         # also takes as its generated_at within the same second.
         fleet_future = pool.submit(fleet_delivery_measures, now=started)
         unowned_future = pool.submit(_unowned_section, started)
-        admission = capability_admission_section(now=int(time.time()))
+        admission = capability_admission_section(now=int(time.time()), gh=_gh_call)
         value_chain_inputs = None
         if value_chain_future is not None:
             try:
@@ -5424,6 +5437,7 @@ def main(argv: list[str]) -> int:
                     "judged": admission.get("judged"),
                     "enforced": admission.get("enforced"),
                     "enforced_failing": admission.get("enforced_failing"),
+                    "catches": admission.get("catches"),
                 }
         import feature_goals
 

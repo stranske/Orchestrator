@@ -12,6 +12,22 @@
 #   (2) `vibe` is installed + logged in (the Mistral lane).
 # Until then, run shadow to validate planning against live state with zero disruption.
 set -euo pipefail
+for _arg; do
+  case "$_arg" in
+    --) break ;;
+    -h|--help)
+      printf '%s\n' \
+        "usage: orchestrate.sh [--active] [-h|--help]" \
+        "" \
+        "Run one orchestrator tick: capacity -> discover -> plan -> dispatch." \
+        "  (default)   Shadow mode: dry-run planning only; no claims, heartbeat, or dispatch." \
+        "  --active    Live tick: reap claims, ingest outcomes, and run cadence steps." \
+        "  -h, --help  Show this usage message and exit."
+      exit 0
+      ;;
+  esac
+done
+unset _arg
 # Self-locating: code lives in Code/Orchestrator (Dropbox); git checkouts + feedback DB stay LOCAL
 # (defaults baked into provision.py/feedback.py). Override with ORCH_DIR.
 # The `:-$0` fallback below: bash 5.3 (Homebrew, 2026-09-12) makes BASH_SOURCE[0] an unbound variable under
@@ -203,7 +219,7 @@ STAMP_DIR="${ORCH_STATE_DIR:-$HOME/.codex/orchestrator}"; mkdir -p "$STAMP_DIR" 
 # code change", and six new single-use flags would be six new untested branches on hot paths -- an
 # untested kill switch is theatre, because it reports a control nobody has proved works.
 #
-#   ORCH_DISABLE_STEPS="feature-scan,redirect-sweep"   # comma or space separated
+#   ORCH_DISABLE_STEPS="capability-propensity,redirect-sweep"   # comma or space separated
 #
 # THREE PROPERTIES, each of them the fix for a failure this repo has already paid for:
 #  1. IT ANNOUNCES ITSELF EVERY TICK. A silent disable is the latched-gate pattern exactly -- a thing
@@ -211,7 +227,7 @@ STAMP_DIR="${ORCH_STATE_DIR:-$HOME/.codex/orchestrator}"; mkdir -p "$STAMP_DIR" 
 #     left in place is visible in the very next log instead of five weeks later.
 #  2. IT TOUCHES NO STAMP. Re-enabling makes the step immediately due; the switch defers work, it
 #     does not fake completion. (A disable that marked success would silently skip a whole cadence.)
-#  3. IT REJECTS UNKNOWN KEYS LOUDLY. `ORCH_DISABLE_STEPS=feature-scanned` would otherwise disable
+#  3. IT REJECTS UNKNOWN KEYS LOUDLY. `ORCH_DISABLE_STEPS=redirect-sweeped` would otherwise disable
 #     nothing while the operator believes the step is off -- a control that lies is worse than none.
 #     Unknown names WARN and are ignored, so a typo can never silently leave a step running.
 # Fails toward MOTION: unset, empty or unparseable means nothing is disabled.
@@ -892,6 +908,14 @@ if _cadence_due switch-review && _attempt_ok switch-review; then
   # switch_review reads the flag at import, so the child gets it exported.
   export ORCH_SWITCH_REVIEW="${ORCH_SWITCH_REVIEW:-1}"
   [ "$ORCH_SWITCH_REVIEW" = "1" ] && switch_args+=(--raise)
+  # Main-model changes on live work (owner decision 2026-12-23): refreshed first, so the review reads
+  # this week's verdicts. A clear drop becomes one issue; nothing switches by itself.
+  if python3 "$ORCH/model_change_review.py" --write >> "$STAMP_DIR/instrument-findings.log" 2>&1; then
+    python3 "$ORCH/instrument_findings.py" reconcile --instrument model-change-review \
+      >> "$STAMP_DIR/instrument-findings.log" 2>&1 || echo "  [warn] instrument findings (model change) failed; see instrument-findings.log"
+  else
+    echo "  [warn] main-model comparison failed; see instrument-findings.log"
+  fi
   if python3 "$ORCH/switch_review.py" "${switch_args[@]}" \
        > "$STAMP_DIR/switch-review.json" 2>> "$STAMP_DIR/switch-review.log"; then
     _mark_success switch-review
@@ -998,8 +1022,8 @@ if _cadence_due capability-propensity && _attempt_ok capability-propensity; then
     fi
     # DETECTION half of the same loop: which surfaces did a capability's work by hand while never
     # selecting it. REPORT-ONLY here on purpose -- `--apply` exists and is deliberately not passed,
-    # the same way feature_scan is wired, because a promotion widens a bound set and widening the
-    # narrowing mechanism without a diff anyone saw is how it quietly stops narrowing.
+    # because a promotion widens a bound set and widening the narrowing mechanism without a diff
+    # anyone saw is how it quietly stops narrowing.
     python3 "$ORCH/capability_propensity.py" detect --json \
       > "$STAMP_DIR/capability-selection-detect.json" \
       2>> "$STAMP_DIR/capability-propensity.log" || true
@@ -1012,27 +1036,6 @@ if _cadence_due capability-propensity && _attempt_ok capability-propensity; then
     _mark_success capability-propensity
   else
     _mark_fail capability-propensity "see $STAMP_DIR/capability-propensity.log"
-  fi
-fi
-if _cadence_due feature-scan && _attempt_ok feature-scan; then
-  # The missing caller for features.py (RULE OF THREE). Its registry held 20 entries, all already
-  # `hardened`, so the capability looked idle when it was actually BLIND — nothing ever called it.
-  # Measured 2026-08-20: 60 of 74 reusable modules in this tree had never been logged, including
-  # four created the previous day. REPORT-ONLY: writing entries needs --apply, deliberately not
-  # passed here, because bulk-logging production modules at `ad-hoc` would understate their maturity.
-  # Owner decision 2026-12-10 (brief: Audits/Orchestrator/2026-12-10-not-acted-on.md section 5):
-  # keep it report-only. The value chain stops at acted_on because nothing but the weekly report's
-  # features.summary READS the registry; --apply alone would add writes no consumer acts on. Revisit
-  # only with a consumer that consults the registry before building (e.g. the dedup preflight).
-  # Owner decision 2026-12-10, "feed the dup check": that consumer now reads the SCAN, not --apply's
-  # writes: `capability_admission.py --preflight` names matching unlogged structures to the builder
-  # (`--scan-hits` counts the runs that found one). --apply stays held.
-  echo "  [cadence] feature scan (reusable structures the registry has never seen)"
-  if python3 "$ORCH/feature_scan.py" --json > "$STAMP_DIR/feature-scan.json" \
-       2>> "$STAMP_DIR/feature-scan.log"; then
-    _mark_success feature-scan
-  else
-    _mark_fail feature-scan "see $STAMP_DIR/feature-scan.log"
   fi
 fi
 if _cadence_due capability-activation-audit && _attempt_ok capability-activation-audit; then

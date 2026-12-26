@@ -28,6 +28,7 @@ plan it WOULD dispatch without claiming or writing.
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import math
@@ -44,6 +45,7 @@ import claims
 import execution_profiles
 import feedback
 import muse_ladder
+import pacing
 
 HANDOFF = Path(os.environ.get("HANDOFF_DIR", Path.home() / ".codex" / "handoff"))
 CAPACITY_JSON = HANDOFF / "capacity.json"
@@ -722,6 +724,9 @@ def _pacing_choice(scored, cap, learned, rng, tilt=None):
         pace = cap.get("agents", {}).get(entry["agent"], {}).get("pacing") or {}
         # Unmetered seats compete neutrally; this does not invent a usage reading.
         weight = float(pace["routing_weight"]) if measured(row) else 1.0
+        if measured(row) and pace.get("state") == "warn" and weight > pacing.WARN_WEIGHT_CAP:
+            # Enforce WARN_WEIGHT_CAP on every measured warn row (historical or live #1045).
+            weight = pacing.WARN_WEIGHT_CAP
         posterior, _, _ = _learned_posterior_score(
             learned, entry["agent"], _prior_posterior_from_rank(idx, len(scored))
         )
@@ -1522,6 +1527,7 @@ def select_remote_agent(
 # Dropbox I/O wait in load, so load alone is noisy and live claims are the direct measure).
 LOCAL_AGENT_CAP = 3
 LOCAL_LOAD_PER_CORE = 2
+LOCAL_RUN_LIMIT_S = 2 * 3600
 # A host with no local agents says so (owner decision 2026-11-24: the hosted GitHub seat runs the SAME lane
 # code). lane-seat.yml sets ORCH_LOCAL_AGENT_CAP=0, so the opener offloads every start to hosted keepalive and
 # the closer defers local repairs to a local seat, instead of failing toward a local start that cannot run there
@@ -1551,9 +1557,9 @@ def local_capacity(
     """Can one more local coding agent start without slowing the ones already running?
 
     `running` = live local delegate claims (claims.active_claims: an agent's claim is released by its
-    wrapper when it exits and a dead holder's claim is reaped), the SAME quantity that drains the gate,
-    so the line always says how much is drainable. Unknown inputs never close the gate (fail toward
-    motion). Returns {ok, running, cap, drainable, load1, load_limit, reason}.
+    wrapper when it exits and a dead holder's claim is reaped). Only runs within the wall-clock
+    limit count as drainable. Unknown inputs never close the gate (fail toward motion).
+    Returns {ok, running, cap, drainable, load1, load_limit, reason}.
 
     A host configured with no local agents (ORCH_LOCAL_AGENT_CAP=0, the hosted seat) is closed by
     configuration, not by load: nothing here drains it, so the line says drainable 0 and names the setting
@@ -1573,9 +1579,31 @@ def local_capacity(
                 "a seat with local agents runs local-only work"
             ),
         }
+    overdue = []
     if running is None:
         try:
-            running = len(claims.active_claims())
+            active = claims.active_claims(include_meta=True)
+            now = time.time()
+            for target, meta in active.items():
+                started = meta.get("started_ts")
+                if (
+                    isinstance(started, (int, float))
+                    and not isinstance(started, bool)
+                    and math.isfinite(started)
+                ):
+                    age: float = now - started
+                else:
+                    raw_age = meta.get("age_s", 0)
+                    age = (
+                        raw_age
+                        if isinstance(raw_age, (int, float))
+                        and not isinstance(raw_age, bool)
+                        and math.isfinite(raw_age)
+                        else 0
+                    )
+                if age >= LOCAL_RUN_LIMIT_S:
+                    overdue.append((target, int(age)))
+            running = len(active)
         except Exception as exc:  # unreadable claims: unknown, not full -- but say the cap is off
             print(
                 f"router.local_capacity: claims unreadable ({type(exc).__name__}); "
@@ -1583,6 +1611,7 @@ def local_capacity(
                 file=sys.stderr,
             )
             running = None
+            overdue.clear()
     if load1 is None:
         try:
             load1 = os.getloadavg()[0]
@@ -1594,16 +1623,25 @@ def local_capacity(
     hot = load1 is not None and load1 >= limit
     agents = f"local agents {'?' if running is None else running}/{cap}"
     load_txt = f"load {'?' if load1 is None else f'{load1:.1f}'}/{limit}"
+    drainable = (running or 0) - len(overdue)
     parts = []
-    if full:
-        parts.append(f"{agents} (drainable {running}: each releases its slot on exit)")
+    if full or overdue:
+        parts.append(f"{agents} (drainable {drainable}: each releases its slot on exit)")
+    if overdue:
+        parts.append(
+            "at or past the local run limit: "
+            + ", ".join(
+                f"{target} ({age // 3600}h {age % 3600 // 60}m {age % 60}s)"
+                for target, age in sorted(overdue)
+            )
+        )
     if hot:
         parts.append(f"{load_txt} (2 x {cores} cores)")
     return {
         "ok": not (full or hot),
         "running": running,
         "cap": cap,
-        "drainable": running or 0,
+        "drainable": drainable,
         "load1": load1,
         "load_limit": limit,
         "reason": "; ".join(parts) or f"{agents}, {load_txt}",
@@ -1966,11 +2004,40 @@ def plan(
     }
 
 
+def _overlay_live_holds(cap: dict) -> dict:
+    """Agents held by a live shed marker are unavailable regardless of capacity.json age."""
+    try:
+        import capacity as capacity_mod  # noqa: PLC0415
+    except Exception:
+        return cap
+    agents = cap.get("agents")
+    if not isinstance(agents, dict) or not agents:
+        return cap
+    overlaid = False
+    new_agents: dict = {}
+    for name, row in agents.items():
+        if not isinstance(row, dict):
+            new_agents[name] = row
+            continue
+        if capacity_mod._shed(name):
+            if row.get("state") != "shed":
+                new_agents[name] = {**row, "state": "shed"}
+                overlaid = True
+            else:
+                new_agents[name] = row
+        else:
+            new_agents[name] = row
+    if not overlaid:
+        return cap
+    return {**cap, "agents": new_agents}
+
+
 def load_capacity() -> dict:
     try:
-        return json.loads(CAPACITY_JSON.read_text())
+        cap = json.loads(CAPACITY_JSON.read_text())
     except Exception:
-        return {"agents": {}}
+        cap = {"agents": {}}
+    return _overlay_live_holds(cap)
 
 
 def load_backlog() -> list[dict]:
@@ -2015,8 +2082,13 @@ def _selftest_gemini_policy() -> None:
     from unittest.mock import patch
 
     entry: RouteEntry = {"agent": "gemini", "mode": "full", "late": False}
-    with patch.dict(os.environ, {"ORCH_GEMINI_MAX_TIER": "mid"}), patch.object(
-        adapters, "advertised_models", return_value=list(adapters.MODEL_TIERS["gemini"].values())
+    with (
+        patch.dict(os.environ, {"ORCH_GEMINI_MAX_TIER": "mid"}),
+        patch.object(
+            adapters,
+            "advertised_models",
+            return_value=list(adapters.MODEL_TIERS["gemini"].values()),
+        ),
     ):
         assert {p["requested_model"] for p in _automatic_profiles(entry, transport="local")} == {
             "gemini-4-hydrogen-high"
@@ -2623,20 +2695,49 @@ def _selftest() -> None:
             os.environ["ORCH_EXPLORATION_MODE"] = old_exploration_mode
 
 
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="router.py",
+        description=(
+            "Plan agent dispatch from capacity, backlog, claims, and learned route weights."
+        ),
+    )
+    parser.add_argument(
+        "--selftest",
+        action="store_true",
+        help="Run the offline self-test suite and exit.",
+    )
+    parser.add_argument(
+        "--recommend-receiver",
+        metavar="TASK_TYPE",
+        help="Print JSON receiver recommendation for TASK_TYPE and exit.",
+    )
+    parser.add_argument(
+        "--allowed",
+        metavar="AGENTS",
+        help="Comma-separated agent allowlist for --recommend-receiver.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print the dispatch plan without claiming targets or writing routing-decision.json.",
+    )
+    return parser
+
+
 def main(argv: list[str]) -> int:
-    if "--selftest" in argv:
+    args = _build_parser().parse_args(argv)
+    if args.selftest:
         _selftest()
         return 0
-    if "--recommend-receiver" in argv:
-        task_type = argv[argv.index("--recommend-receiver") + 1]
+    if args.recommend_receiver is not None:
+        task_type = args.recommend_receiver
         allowed: tuple[str, ...] = RECEIVER_DEFAULT_ORDER
-        if "--allowed" in argv:
-            allowed = tuple(
-                a.strip() for a in argv[argv.index("--allowed") + 1].split(",") if a.strip()
-            )
+        if args.allowed is not None:
+            allowed = tuple(a.strip() for a in args.allowed.split(",") if a.strip())
         print(json.dumps(recommend_receiver(task_type, allowed=allowed), indent=2))
         return 0
-    dry = "--dry-run" in argv
+    dry = args.dry_run
     cap = load_capacity()
     backlog = load_backlog()
     try:
