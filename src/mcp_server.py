@@ -708,18 +708,42 @@ def _selftest_decline_schema_matches_record_decline() -> None:
 
 
 def _selftest() -> None:
+    import sqlite3
     import subprocess
     import tempfile
+    from contextlib import closing
 
     import exp_abcd
 
     tmp = Path(tempfile.mkdtemp(prefix="mcp-selftest-"))
+    db = tmp / "t.db"
+    with closing(sqlite3.connect(db)) as conn:
+        conn.executescript("""
+            CREATE TABLE owner_questions (
+              question_id TEXT PRIMARY KEY, ts INTEGER, run_id TEXT, target TEXT, repo TEXT,
+              question TEXT, default_action TEXT, options TEXT,
+              expires_ts INTEGER, status TEXT, answer TEXT, answered_ts INTEGER
+            );
+            CREATE TABLE route_weights (
+              version INTEGER, ts INTEGER, task_type TEXT, agent TEXT,
+              prior REAL, posterior REAL, n_obs INTEGER, success_rate REAL,
+              cost_per_success REAL, score REAL, rationale TEXT, win_start INTEGER, win_end INTEGER,
+              PRIMARY KEY (version, task_type, agent)
+            );
+            CREATE TABLE runs (
+              run_id TEXT PRIMARY KEY, ts INTEGER, target TEXT, task_type TEXT,
+              agent TEXT, mode TEXT
+            );
+            CREATE TABLE outcomes (run_id TEXT PRIMARY KEY, failure_class TEXT);
+            """)
+        conn.commit()
     env = dict(
         os.environ,
-        ORCH_FEEDBACK_DB=str(tmp / "t.db"),
+        ORCH_FEEDBACK_DB=str(db),
         HANDOFF_DIR=str(tmp),
         ORCH_STATE_DIR=str(tmp),
         ORCH_EXP_DIR=str(tmp / "experiments"),
+        ORCH_LOCAL_LOOP_STATE=str(tmp / "local-loop"),
     )
     # The server resolves the ship-gate stamp through exp_abcd in ITS OWN process, the way the
     # registered server runs; only the file name is taken from this one.
@@ -763,6 +787,12 @@ def _selftest() -> None:
             "method": "tools/call",
             "params": {"name": "fleet_summary", "arguments": {}},
         },
+        {
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {"name": "fleet_diagnose", "arguments": {}},
+        },
     ]
     payload = "".join(json.dumps(r) + "\n" for r in requests)
     proc = subprocess.run(
@@ -773,6 +803,7 @@ def _selftest() -> None:
         env=env,
         timeout=60,
     )
+    assert proc.returncode == 0, proc.stderr
     lines = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
     by_id = {m.get("id"): m for m in lines}
     assert by_id[1]["result"]["serverInfo"]["name"] == "orchestrator", by_id[1]
@@ -792,13 +823,17 @@ def _selftest() -> None:
     assert not by_id[6]["result"].get("isError"), by_id[6]
     stamps = json.loads(by_id[6]["result"]["content"][0]["text"])["cadence_stamps"]
     assert stamps[gate.name.removeprefix(".")] == 1_700_000_000, stamps
+    assert not by_id[7]["result"].get("isError"), by_id[7]
+    diagnose = json.loads(by_id[7]["result"]["content"][0]["text"])
+    assert {"local_slots", "owner_questions", "learning_state"} <= set(diagnose), diagnose
+
     import shutil
 
     shutil.rmtree(tmp, ignore_errors=True)
     print(
         "mcp_server.py selftest: OK (initialize, tools/list, tools/call round-trip, "
         "question record/list through the MCP door, unknown-tool isError, fleet_summary reads "
-        "the ship-gate stamp from the experiments dir)"
+        "the ship-gate stamp from the experiments dir, fleet_diagnose read-only JSON)"
     )
 
 
