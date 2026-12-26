@@ -2372,6 +2372,37 @@ def test_acted_on_index_is_unmeasured_when_lane_records_are_unread(tmp_path, mon
     assert index["other-cap"] == 0
 
 
+def test_acted_on_window_index_is_unmeasured_when_lane_records_are_unread(tmp_path, monkeypatch):
+    """Orchestrator#2099: fixed-window index is None when stall or lane populations are unread."""
+    import feedback
+
+    window = (IN - 100, NOW)
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    db = tmp_path / "brain.db"
+    monkeypatch.setattr(feedback, "DB_PATH", db)
+    monkeypatch.setattr(
+        monitor,
+        "_brain",
+        lambda *_args: {
+            "edges": [{"capability_id": "stall-watcher", "accepted": 1, "created_ts": IN}],
+            "errors": [],
+        },
+    )
+    stall_cap = monitor.STALL_HOOK_CAPABILITIES[0]
+    lane_cap = "epic-decomposition"
+
+    def unread_lane_arms(*_args, **_kwargs):
+        raise OSError("lane arms unread")
+
+    monkeypatch.setattr(monitor, "_closer_hook_populations", lambda *_a, **_k: None)
+    monkeypatch.setattr(monitor, "_lane_arm_populations", unread_lane_arms)
+    windows = {stall_cap: window, lane_cap: window, "other-cap": window}
+    index, _ = monitor.acted_on_window_index(db, windows)
+    assert index[stall_cap] is None
+    assert index[lane_cap] is None
+    assert index["other-cap"] == 0
+
+
 def test_acted_on_window_index_matches_the_row_for_lane_and_stall_capabilities(
     tmp_path, monkeypatch
 ):
@@ -2466,6 +2497,36 @@ def test_acted_on_index_cross_repo_unmeasured_without_pr_bodies(tmp_path, monkey
         },
     )
     index, _ = monitor.acted_on_index(db, NOW, [cid])
+    assert index[cid] is None
+
+
+def test_acted_on_window_index_cross_repo_unmeasured_without_pr_bodies(tmp_path, monkeypatch):
+    """Orchestrator#2099: window cross-repo acted_on is None without PR bodies, not an edge count."""
+    import capabilities
+    import feedback
+
+    cid = "cross-repo-coordination"
+    window = (IN - 100, NOW)
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    ledger_path = tmp_path / "caps.json"
+    capabilities.register(cid, {"status": "generated"}, path=ledger_path)
+    monkeypatch.setattr(capabilities, "REG", ledger_path)
+    ledger = capabilities.load(ledger_path, create=False)
+    ledger[cid]["event_history"] = [_arm("stranske/Orchestrator#1", "invoke", "opener:start", IN)]
+    capabilities.save(ledger, ledger_path)
+
+    db = tmp_path / "brain.db"
+    monkeypatch.setattr(feedback, "DB_PATH", db)
+    monkeypatch.setattr(
+        monitor,
+        "_brain",
+        lambda *_args: {
+            "edges": [{"capability_id": cid, "accepted": 1, "created_ts": IN} for _ in range(7)],
+            "errors": [],
+            "populations": {},
+        },
+    )
+    index, _ = monitor.acted_on_window_index(db, {cid: window})
     assert index[cid] is None
 
 
