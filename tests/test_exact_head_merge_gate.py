@@ -783,3 +783,42 @@ def test_expected_head_drift_fails_closed() -> None:
     )
 
     assert result == {"blocked": True, "reason": "observed head changed"}
+
+
+def test_graphql_null_stdout_fails_closed() -> None:
+    result = gate.snapshot(
+        "o/r#5",
+        expected_head=HEAD,
+        run_fn=lambda cmd, capture_output=True, text=True: subprocess.CompletedProcess(
+            cmd, 1, stdout="null", stderr="rate limit"
+        ),
+        sleep_fn=lambda seconds: None,
+        now_fn=lambda: NOW,
+    )
+
+    assert result["blocked"] is True
+    assert result["reason"].startswith("review-thread GraphQL query failed")
+
+
+def test_graphql_persistent_transient_failure_stops_after_retry_limit() -> None:
+    attempts = {"n": 0}
+    slept: list[float] = []
+
+    def run(cmd, capture_output=True, text=True):
+        attempts["n"] += 1
+        return subprocess.CompletedProcess(
+            cmd, 1, stdout="", stderr=f"gh: API rate limit exceeded (attempt {attempts['n']})"
+        )
+
+    result = gate.snapshot(
+        "o/r#5",
+        expected_head=HEAD,
+        run_fn=run,
+        sleep_fn=lambda seconds: slept.append(seconds),
+        now_fn=lambda: NOW,
+    )
+
+    assert result["blocked"] is True
+    assert attempts["n"] == 4
+    assert slept == [1.0, 2.0, 4.0]
+    assert "attempt 4" in result["reason"]

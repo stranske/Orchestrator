@@ -427,6 +427,8 @@ def snapshot(
             doc = json.loads(res.stdout or "{}")
         except json.JSONDecodeError:
             return {"blocked": True, "reason": _graphql_failure_reason(res, None)}
+        if not isinstance(doc, dict):
+            return {"blocked": True, "reason": _graphql_failure_reason(res, None)}
         if _graphql_errors(doc):
             return {"blocked": True, "reason": _graphql_failure_reason(res, doc)}
         if res.returncode != 0:
