@@ -986,14 +986,28 @@ def test_feature_goals_pacing_share_against_usage_store_and_rate_limit_ledger(
         assert measured == fg.measure(goal, as_of)
         assert measured.evidence_class == pacing_usage.PASS_EVIDENCE
         assert measured.value == expected, measured.reason
-        assert pass3_pool_shares_from_reason(measured.reason)["codex"] == {
+        direct = pacing_usage.pass_numbers(tmp_path, as_of)[pacing_usage.PASS3_SHARE_REPORT_KEY]
+        assert measured.value == direct["value"]
+        shares = pass3_pool_shares_from_reason(measured.reason)
+        assert shares["codex"] == {
             "ok": 40 / 60,
             "warn": warn / 60,
             "shed": shed / 60,
         }
-        assert pacing_usage.period_results(
+        graded = pacing_usage.period_results(
             tmp_path, pacing_usage.pacing_snapshots(tmp_path, as_of), as_of
-        )["share"]["pools"] == {"codex/warn": warn <= 20, "codex/shed": shed <= 20}
+        )["share"]
+        assert graded["pools"] == {"codex/warn": warn <= 20, "codex/shed": shed <= 20}
+        assert graded["passed"] is (expected == 1.0)
+        if expected == 1.0:
+            assert_pass3_warn_and_shed_halved_against_own_ok(tmp_path, as_of)
+        else:
+            ok_share = shares["codex"]["ok"]
+            max_constrained = ok_share / pacing.PASS_SHARE_MULTIPLIER
+            assert (
+                shares["codex"]["warn"] > max_constrained + 1e-9
+                or shares["codex"]["shed"] > max_constrained + 1e-9
+            )
 
 
 @pytest.mark.parametrize("early_reset", [False, True])
