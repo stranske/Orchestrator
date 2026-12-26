@@ -459,6 +459,25 @@ protects sibling checkouts, live home state and Git metadata. Dirty or untracked
 refused, restoration is verified before retry, and failed source closure is retried independently
 of the already-filed follow-up. Selection stays a rail; only the reviewer's judgment is a role.
 
+**Second-reader trial on codex-reviewed merges (owner decision 2026-12-25).** After
+`adversarial.review_at_head` records a conclusive verdict whose `reviewed_by` is `codex`, it runs
+`gemini` once on the same evaluated head and worktree (skipped when `gemini` authored the change).
+The second reader's result is written separately under `$ORCH_STATE_DIR/adversarial-second-reader/`
+(one JSON file per panel key holding the target, evaluated head, both verdicts and both finding
+lists, with each finding's optional `stands` boolean and one-line reason) and never changes the
+panel verdict, panel artifact, or learned review record. High-severity gemini findings that codex
+did not file for that head are filed through `adversarial.file_followup` marked as the second
+reader's (`adversarial-second-reader` marker and separate follow-up receipt under the same folder,
+leaving source-issue closure to the primary panel). The trial stops itself in `adversarial.py`
+once `adversarial.SECOND_READER_LIMIT` (20) merges have conclusive verdicts from both readers; a
+gemini failure does not consume one of the 20, and an unreadable store fails closed on new reads.
+`python3 src/adversarial.py second-reader-status` reports progress using that same constant (and
+distinguishes measured zero from unreadable), and `python3 src/adversarial.py second-reader-judge`
+records each finding's `stands` verdict and one-line reason. Pass bar at 20 of 20 with every
+finding judged: at least 5 standing gemini findings codex missed; below 5, remove the second
+reader in a follow-up change. No stage, role, or feedback surface moved, so `orchestrator-loop.svg`
+is unchanged.
+
 **The merge goes to the main its CI tested (owner, 2026-11-27).** On `pull_request`, ci.yml checks out
 GitHub's test merge, the PR head merged into main as main stood when the run started, so a green PR run
 already tested the change with main, but only with that main. `ci_tested_merge.tested_merge` reads which
