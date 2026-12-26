@@ -208,6 +208,7 @@ def resolve(
     _offload_fn: Callable[..., dict | None] | None = None,
     judgments: dict[str, dict[str, Any]] | None = None,
     now: int | None = None,
+    ask_readers: bool = True,
 ) -> dict[str, Any]:
     """Judge one (earlier PR, later fix PR) pair; reuse a stored answer when both exist."""
     offload = _offload_fn or _default_offload
@@ -229,6 +230,15 @@ def resolve(
     for agent in READER_AGENTS:
         if agent in answers:
             continue
+        if not ask_readers:
+            pending_no_ask: dict[str, Any] = {
+                "status": "pending",
+                "answers": answers,
+                "pair_key": key,
+            }
+            if answers:
+                pending_no_ask["note"] = readers_note(answers)
+            return pending_no_ask
         relation = _ask_reader(agent, prompt, offload)
         if relation is None:
             if answers:

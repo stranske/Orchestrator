@@ -26,6 +26,9 @@ ORCH = "stranske/Orchestrator"
 TEXT_1297 = (
     "This documentation-only repair finishes the missing acceptance evidence for merged #1297."
 )
+TEXT_1298 = (
+    "This documentation-only repair finishes the missing acceptance evidence for merged #1298."
+)
 REGRESSION_3251 = "A regression I introduced in #3251"
 
 
@@ -575,3 +578,79 @@ def test_unit_repair_resolves_a_stated_repair_through_the_readers(brain, monkeyp
         _reader_fn=readers(stated_repair_reader.RELATION_LEFT_OUT),
     )
     assert repair is None
+
+
+def _offload_answer(relation: str):
+    def reader(_agent: str, _prompt: str) -> dict:
+        return {"exit": 0, "output": json.dumps({"relation": relation})}
+
+    return reader
+
+
+def test_dry_run_skips_stated_repair_reader_offloads(brain):
+    """Regression: `--dry-run` must not invoke reader offloads (issue #2130)."""
+    calls: list[str] = []
+
+    def reader(agent: str, _prompt: str) -> dict:
+        calls.append(agent)
+        return {"exit": 0, "output": '{"relation": "fault_repaired"}'}
+
+    merged_at = NOW - 40 * DAY
+    _merged("run-dry-run", ORCH, 1297, merged_at)
+    view = PrView({(ORCH, 1297): _merged_pr(1297, merged_at)})
+    fix = _fix(1301, merged_at + DAY, TEXT_1297)
+    _sweep(view, FixSearch({ORCH: [fix]}), dry_run=True, _reader_fn=reader)
+    assert calls == []
+
+
+def test_sweep_saves_reader_judgments_after_each_resolve(brain, monkeypatch):
+    saves: list[int] = []
+    real_save = stated_repair_reader.save_judgments
+
+    def track_save(data: dict) -> None:
+        saves.append(len(data))
+        real_save(data)
+
+    monkeypatch.setattr(stated_repair_reader, "save_judgments", track_save)
+    merged_at = NOW - 40 * DAY
+    _backfill_row("run-save-a", 1297, merged_at)
+    _backfill_row("run-save-b", 1298, merged_at + 60)
+    view = PrView(
+        {
+            (ORCH, 1297): _merged_pr(1297, merged_at),
+            (ORCH, 1298): _merged_pr(1298, merged_at + 60),
+        }
+    )
+    fix_a = _fix(1301, merged_at + DAY, TEXT_1297)
+    fix_b = _fix(1302, merged_at + 2 * DAY, TEXT_1298)
+    _sweep(
+        view,
+        FixSearch({ORCH: [fix_a, fix_b]}),
+        _reader_fn=_offload_answer(stated_repair_reader.RELATION_LEFT_OUT),
+    )
+    assert len(saves) >= 2, saves
+    assert (brain / stated_repair_reader.JUDGMENTS_FILE).is_file()
+
+
+def test_reader_offload_budget_defers_remaining_backfill(brain, monkeypatch):
+    monkeypatch.setattr(durability_sweep, "READER_OFFLOADS_PER_RUN", 2)
+    merged_at = NOW - 40 * DAY
+    _backfill_row("run-budget-a", 1297, merged_at)
+    _backfill_row("run-budget-b", 1298, merged_at + 60)
+    view = PrView(
+        {
+            (ORCH, 1297): _merged_pr(1297, merged_at),
+            (ORCH, 1298): _merged_pr(1298, merged_at + 60),
+        }
+    )
+    fix_a = _fix(1301, merged_at + DAY, TEXT_1297)
+    fix_b = _fix(1302, merged_at + 2 * DAY, TEXT_1298)
+    res = _sweep(
+        view,
+        FixSearch({ORCH: [fix_a, fix_b]}),
+        _reader_fn=_offload_answer(stated_repair_reader.RELATION_LEFT_OUT),
+    )
+    backfill = res["reader_backfill"]
+    assert backfill["offloads_used"] == 2, backfill
+    assert backfill["deferred"] == 1, backfill
+    assert backfill["rejected"] == 1, backfill
