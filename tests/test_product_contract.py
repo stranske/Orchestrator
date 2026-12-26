@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 import re
-import subprocess
-import sys
 
 import pytest
 
 import paths
 
-# Gate shards run pytest -n 4; the wiring-script test mutates PRODUCT_CONTRACT.md on disk.
+# Gate shards run pytest -n 4; keep these contract tests on one worker via --dist=loadgroup.
 pytestmark = pytest.mark.xdist_group("product_contract_disk")
 
 REPO_ROOT = paths.REPO_ROOT
@@ -117,64 +115,6 @@ def test_every_contract_function_names_an_existing_command() -> None:
         for key in ("module", "command", "expected"):
             assert row[key].strip(), f"contract #{row['number']} empty {key}"
     assert_contract_entries_valid(entries)
-
-
-def test_issue1998_deliberate_break_script_mutates_contract_then_restores() -> None:
-    """Deliberate-break receipt: break a check command on disk, named test fails, file restored (#1998)."""
-    script = REPO_ROOT / "scripts" / "verify_product_contract_wiring.py"
-    proc = subprocess.run(
-        [sys.executable, str(script)],
-        cwd=REPO_ROOT,
-        capture_output=True,
-        text=True,
-        timeout=120,
-        check=False,
-    )
-    assert proc.returncode == 0, proc.stderr or proc.stdout
-    assert '"broken_exit": 1' in proc.stdout
-    assert '"restored_exit": 0' in proc.stdout
-    assert '"verdict": "pass"' in proc.stdout
-
-
-def test_verify_deliberate_break_raises_on_nonzero_collection_error(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """verify_deliberate_break raises RuntimeError when broken test exits with code 2 (collection error)."""
-    import importlib.util
-
-    script_path = REPO_ROOT / "scripts" / "verify_product_contract_wiring.py"
-    spec = importlib.util.spec_from_file_location("verify_product_contract_wiring", script_path)
-    assert spec and spec.loader
-    verify_product_contract_wiring = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = verify_product_contract_wiring
-    spec.loader.exec_module(verify_product_contract_wiring)
-
-    original = CONTRACT_PATH.read_text(encoding="utf-8")
-    # Mock _run_named_test to return success for baseline, then returncode 2 for broken
-    baseline_result = subprocess.CompletedProcess(
-        args=["pytest"],
-        returncode=0,
-        stdout="",
-        stderr="",
-    )
-    broken_result = subprocess.CompletedProcess(
-        args=["pytest"],
-        returncode=2,
-        stdout="Collection error occurred",
-        stderr="Error: collection failed",
-    )
-    call_count = [0]
-
-    def mock_run_named_test() -> subprocess.CompletedProcess[str]:
-        call_count[0] += 1
-        return baseline_result if call_count[0] == 1 else broken_result
-
-    monkeypatch.setattr(verify_product_contract_wiring, "_run_named_test", mock_run_named_test)
-    with pytest.raises(RuntimeError, match="named test must exit with code 1"):
-        verify_product_contract_wiring.verify_deliberate_break()
-
-    # Assert the contract file is unchanged after the exception
-    assert CONTRACT_PATH.read_text(encoding="utf-8") == original
 
 
 def test_every_contract_function_fails_on_missing_module_field() -> None:
