@@ -167,7 +167,9 @@ def _extract_fallback_test_name(named_line: str) -> str | None:
         value = nodeid.group(1).strip()
         if "::" in value:
             return value.rsplit("::", 1)[-1]
-        return value
+        # If there's no '::', fall through to other extraction methods
+        # (e.g., 'with' clause) instead of returning a filename as a test name
+        nodeid = None
 
     quoted_with = re.search(r"\bwith\s+`([^`]+)`", named_line)
     if quoted_with:

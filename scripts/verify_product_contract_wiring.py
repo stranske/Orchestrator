@@ -53,8 +53,8 @@ def verify_deliberate_break() -> dict[str, object]:
         )
 
     broken_text = original.replace(_BREAK_FROM, _BREAK_TO, 1)
-    CONTRACT.write_text(broken_text, encoding="utf-8")
     try:
+        CONTRACT.write_text(broken_text, encoding="utf-8")
         broken = _run_named_test()
     finally:
         CONTRACT.write_text(original, encoding="utf-8")
@@ -64,6 +64,11 @@ def verify_deliberate_break() -> dict[str, object]:
     if broken.returncode == 0:
         raise RuntimeError(
             "named test must fail when check command cites a missing src module\n"
+            f"{broken.stdout}\n{broken.stderr}"
+        )
+    if broken.returncode != 1:
+        raise RuntimeError(
+            f"named test must exit with code 1 (test failure), got {broken.returncode}\n"
             f"{broken.stdout}\n{broken.stderr}"
         )
 
