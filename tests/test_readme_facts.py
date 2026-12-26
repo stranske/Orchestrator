@@ -40,16 +40,17 @@ _COUNT_WORDS = (
     "twenty-one",
 )
 _COUNT_TOKEN = r"(\d+|" + "|".join(_COUNT_WORDS) + r")"
+_COUNT_WRAPPED = r"(?:`)?" + _COUNT_TOKEN + r"(?:`)?"
 # One claim shape covers every ordering the fleet-scope sentences have used:
 # an optional tilde, a numeric or spelled-out count, then any combination of
 # "supported" / "GitHub" before "repos"/"repositories" (including neither, so
 # a bare "19 repos" or "19 supported GitHub repos" cannot slip past).
 _CLAIMED_REPO_COUNT_RE = re.compile(
-    r"~?\s*\b" + _COUNT_TOKEN + r"\s+(?:supported\s+)?(?:GitHub\s+)?(?:repos|repositories)\b",
+    r"~?\s*\b" + _COUNT_WRAPPED + r"\s+(?:supported\s+)?(?:GitHub\s+)?(?:repos|repositories)\b",
     re.I,
 )
 _HYPHEN_REPO_COUNT_RE = re.compile(
-    r"\b(\d+|" + "|".join(_COUNT_WORDS) + r")-repos?\b",
+    r"\b" + _COUNT_WRAPPED + r"-repos?\s+fleet\b",
     re.I,
 )
 _WORD_TO_COUNT = {
@@ -282,3 +283,25 @@ def test_readme_limits_deliberate_break_wrong_shadow_default():
     )
     with pytest.raises(AssertionError, match="orchestrate.sh default"):
         _assert_readme_limits_match(broken, orchestrate)
+
+
+def test_readme_limits_ignores_workflow_hyphen_phrases():
+    """Workflow wording like one-repo-at-a-time must not be treated as a fleet count."""
+    readme = (paths.REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    orchestrate = (paths.REPO_ROOT / "orchestrate.sh").read_text(encoding="utf-8")
+    augmented = f"{readme}\n\nRun one-repo-at-a-time to limit blast radius.\n"
+    _assert_readme_limits_match(augmented, orchestrate)
+
+
+def test_readme_limits_deliberate_break_code_span_repo_counts():
+    """Backtick-wrapped counts must still be checked against SUPPORTED_REPOS."""
+    readme = (paths.REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    orchestrate = (paths.REPO_ROOT / "orchestrate.sh").read_text(encoding="utf-8")
+    wrong = len(backlog.SUPPORTED_REPOS) + 1
+    for variant in (
+        f"`{wrong}` supported repos",
+        f"`{wrong}`-repo fleet",
+    ):
+        broken = f"{readme}\n\n{variant}\n"
+        with pytest.raises(AssertionError, match="SUPPORTED_REPOS has"):
+            _assert_readme_limits_match(broken, orchestrate)
