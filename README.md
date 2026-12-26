@@ -336,14 +336,14 @@ capabilities, and default retirements are defined once in
   2026-09-23). `ci` is declared `NO_BINDING` in `capability_advisor.SURFACE_BINDINGS`, whose
   entry records why and is the one to restore if a CI-side consult is ever added.
 - **`gate_blocks_execution`** — an opt-in capability declaration for the case where a switch blocks
-  the code path that would produce an outcome (for example `thompson-hybrid-routing` and
-  `range-lane-rollout`, both retired in `capabilities.DECLARED_RETIREMENTS` on 2026-12-22/23, while
-  switches stay off). Those read
-  `deliberately_gated` instead of accruing a permanent "fix outcome linkage" instruction they
-  cannot act on. Deliberately opt-in: 16 of 39 capabilities carry a `gate_reason`, so reordering the
-  checks for everyone would have hidden real gaps. issue-readiness does not declare it, by design:
-  its gate covered only label writes, and now that the whole step is retired by default the
-  `classify_liveness` comment says why it still stays out.
+  the code path that would produce an outcome. Before their retirements, `thompson-hybrid-routing`
+  (2026-12-22) and `range-lane-rollout` (2026-12-23) used it to report `deliberately_gated` while
+  their switches were off. The retirement decisions are in `capabilities.DECLARED_RETIREMENTS`.
+  The declaration lets a switched-off capability report `deliberately_gated` without an outcome-linkage
+  instruction it cannot act on. It is opt-in because only 16 of 39 capabilities carry a `gate_reason`,
+  and reordering the checks for everyone would hide real gaps. The `issue-readiness` step (retirement
+  confirmed 2026-12-20) left the declaration unset because its gate covered only label writes. The
+  `classify_liveness` comment records why that exception still applies.
 - **runs / execution_attempts / outcomes / costs / route_weights / evaluations_v2** — decisions,
   causally scoped worker/evaluator/verifier attempts, exact experiment identities, and results.
   Generic trace models and legacy `runs.model` tags never resolve worker identity; unresolved rows
@@ -434,6 +434,14 @@ capabilities, and default retirements are defined once in
   downstream learning; it never fabricates historical observations. Gemini Flash3.8 high/low
   profiles track the adapter rungs, and catalog renames preserve effort when available. The
   retained Pro3.1 pin is still independently checked against the installed catalog.
+- **Main-model changes on live work** (`model_change_review.py`, owner decision 2026-12-23; weekly,
+  before the switch review): when an agent's main model changes, its first 160 rated implement runs are
+  compared with up to 320 from the model it replaced, minus the change other agents saw in the same weeks
+  on a model they kept. A clear drop (one-sided p < 0.05) is one `needs-human` issue
+  (`instrument_findings`), which closes when the model changes again or a decision is recorded with
+  `model_change_review.py cite`. Nothing switches by itself. It replaces the lab task of
+  `local-model-profile-trial`, and retires unless each of the next 3 changes gets a verdict and one is
+  cited in a model decision by 2027-06-30.
 - **Sol/Terra/Luna trial bridge**: `model_profile_trial_bridge.py preflight|prepare|collect-remote|ingest|qualify`
   binds the frozen trial packet to replayable per-profile request IDs, one live shared-capacity
   snapshot, external quarantine artifacts, and strict requested/selected/reported identity while

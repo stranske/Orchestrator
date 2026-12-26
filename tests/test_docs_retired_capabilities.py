@@ -26,10 +26,9 @@ OPERATOR_DOCS = (
     REPO_ROOT / "README.md",
 )
 
-HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$", re.MULTILINE)
+HEADING_RE = re.compile(r"^#{1,6}\s+(.+?)\s*$", re.MULTILINE)
 BOLD_SECTION_RE = re.compile(r"(?:^|\n)\*\*([^*]+?)\*\*", re.MULTILINE)
-TOOLBOX_ITEM_RE = re.compile(r"(?:^|\n)(- \*\*([^*]+?)\*\* —)", re.MULTILINE)
-README_STEP_RE = re.compile(r"(?:^|\n)(\d+\. \*\*([^*]+?)\*\* —)", re.MULTILINE)
+LIST_ITEM_RE = re.compile(r"^(?:[-*+]|\d+[.)])[ \t]+(?:\*\*([^*\n]+)\*\*|([^\n]+))", re.MULTILINE)
 RETIREMENT_NOTE_RE = re.compile(
     r"retir",
     re.IGNORECASE,
@@ -84,15 +83,10 @@ def _section_has_retirement_note(body: str) -> bool:
     )
 
 
-def _subdivide_list_items(
-    section: _Section,
-    item_re: re.Pattern[str],
-    *,
-    title_group: int = 2,
-) -> list[_Section]:
-    """Split a heading section into one subsection per markdown list item."""
-    matches = list(item_re.finditer(section.body))
-    if len(matches) < 2:
+def _subdivide_list_items(section: _Section) -> list[_Section]:
+    """Require retirement notes within each top-level list item."""
+    matches = list(LIST_ITEM_RE.finditer(section.body))
+    if not matches:
         return [section]
     sections: list[_Section] = []
     prefix = section.body[: matches[0].start()]
@@ -102,7 +96,7 @@ def _subdivide_list_items(
         end = matches[index + 1].start() if index + 1 < len(matches) else len(section.body)
         sections.append(
             _Section(
-                title=match.group(title_group).strip(),
+                title=(match.group(1) or match.group(2)).strip(),
                 body=section.body[match.start() : end],
             ),
         )
@@ -110,34 +104,18 @@ def _subdivide_list_items(
 
 
 def _parse_operator_sections(path: Path, text: str) -> list[_Section]:
-    if path.name == "ORCHESTRATOR.md":
-        matches = list(BOLD_SECTION_RE.finditer(text))
-        if not matches:
-            return [_Section(title="", body=text)]
-        sections: list[_Section] = []
-        preamble = text[: matches[0].start()]
-        if preamble.strip():
-            sections.append(_Section(title="", body=preamble))
-        for index, match in enumerate(matches):
-            end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
-            section = _Section(title=match.group(1).strip(), body=text[match.start() : end])
-            sections.extend(_subdivide_list_items(section, TOOLBOX_ITEM_RE))
-        return sections
-
-    matches = list(HEADING_RE.finditer(text))
+    heading_re = BOLD_SECTION_RE if path.name == "ORCHESTRATOR.md" else HEADING_RE
+    matches = list(heading_re.finditer(text))
     if not matches:
-        return [_Section(title="", body=text)]
+        return _subdivide_list_items(_Section(title="", body=text))
     sections = []
     preamble = text[: matches[0].start()]
     if preamble.strip():
-        sections.append(_Section(title="", body=preamble))
+        sections.extend(_subdivide_list_items(_Section(title="", body=preamble)))
     for index, match in enumerate(matches):
         end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
-        section = _Section(title=match.group(2).strip(), body=text[match.start() : end])
-        if path.name == "README.md":
-            sections.extend(_subdivide_list_items(section, README_STEP_RE))
-        else:
-            sections.append(section)
+        section = _Section(title=match.group(1).strip(), body=text[match.start() : end])
+        sections.extend(_subdivide_list_items(section))
     return sections
 
 
@@ -206,6 +184,27 @@ def test_retired_capabilities_are_marked_where_documented() -> None:
     assert capabilities.DECLARED_RETIREMENTS is DECLARED_RETIREMENTS
     assert DECLARED_RETIREMENTS, "expected reviewed retirements in src/capabilities.py"
     _assert_operator_docs_mark_retirements(text_overrides=_DOC_TEXT_OVERRIDES)
+
+
+@pytest.mark.parametrize("name", ["README.md", "FEEDBACK_LOOP.md"])
+@pytest.mark.parametrize(
+    "preceding_text",
+    [
+        "`thompson-hybrid-routing` retired on 2026-12-22.",
+        "- **Exploration** — `thompson-hybrid-routing` retired on 2026-12-22.",
+    ],
+)
+def test_retirement_note_does_not_cover_a_separate_list_item(
+    name: str, preceding_text: str
+) -> None:
+    path = REPO_ROOT / name
+    text = (
+        f"## Operations\n\n{preceding_text}\n\n"
+        "- **Readiness** — `issue-readiness` runs on every tick.\n"
+    )
+    assert _violations_for_doc(path, text=text) == [
+        f"{name}: section 'Readiness' names retired 'issue-readiness' without note"
+    ]
 
 
 _ORCHESTRATOR_667_RETIREMENT = (
