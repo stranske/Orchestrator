@@ -2009,11 +2009,20 @@ function validateScopeCompliance(filesChanged, scopePatterns) {
  */
 function buildTaskAppendix(sections, checkboxCounts, state = {}, options = {}) {
   const lines = [];
+  const prBody = options.prBody || '';
+  const snapshot = prBody ? buildTaskProgressSnapshot(prBody) : null;
+  const progressChecked = snapshot ? snapshot.completed : checkboxCounts.checked;
+  const progressTotal = snapshot ? snapshot.total : checkboxCounts.total;
+  const progressUnchecked = snapshot
+    ? Math.max(0, progressTotal - progressChecked)
+    : checkboxCounts.unchecked;
 
   lines.push('---');
   lines.push('## PR Tasks and Acceptance Criteria');
   lines.push('');
-  lines.push(`**Progress:** ${checkboxCounts.checked}/${checkboxCounts.total} tasks complete, ${checkboxCounts.unchecked} remaining`);
+  lines.push(
+    `**Progress:** ${progressChecked}/${progressTotal} tasks complete, ${progressUnchecked} remaining`,
+  );
   lines.push('');
 
   // Add reconciliation reminder if the previous iteration made changes but didn't check off tasks
@@ -2042,7 +2051,7 @@ function buildTaskAppendix(sections, checkboxCounts, state = {}, options = {}) {
     lines.push('### Tasks');
     lines.push('Complete these in order. Mark checkbox done ONLY after implementation is verified:');
     lines.push('');
-    lines.push(sections.tasks);
+    lines.push(dedupeChecklistMarkdownByTaskKey(sections.tasks));
     lines.push('');
   }
 
