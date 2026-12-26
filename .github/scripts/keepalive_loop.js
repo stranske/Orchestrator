@@ -6117,11 +6117,13 @@ async function autoReconcileTasks({ github: rawGithub, context, prNumber, baseSh
     return { updated: false, tasksChecked: 0, details: `Failed to get PR: ${error.message}` };
   }
 
-  const sections = parseScopeTasksAcceptanceSections(pr.body || '');
+  const sections = parseKeepaliveChecklistSections(pr.body || '');
   // Only auto-reconcile TASK checkboxes, never acceptance criteria.
   // Acceptance criteria must be independently verified — auto-checking them
   // was a key failure mode in PR #228 where criteria were marked met without
-  // actual verification.
+  // actual verification. parseKeepaliveChecklistSections also surfaces duplicate
+  // unchecked copies of the same task text outside the canonical Tasks heading
+  // (issue-body echo); parseScopeTasksAcceptanceSections alone left those at 8/12.
   const taskText = sections.tasks || '';
 
   if (!taskText) {
@@ -6183,7 +6185,7 @@ async function autoReconcileTasks({ github: rawGithub, context, prNumber, baseSh
   for (const match of highConfidence) {
     // Escape special regex characters in task text
     const escaped = match.task.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const pattern = new RegExp(`(^|\\n)(\\s*(?:[-*+]|\\d+[.)])\\s*)\\[\\s*\\](\\s*${escaped})`, 'i');
+    const pattern = new RegExp(`(^|\\n)(\\s*(?:[-*+]|\\d+[.)])\\s*)\\[\\s*\\](\\s*${escaped})`, 'gi');
 
     if (pattern.test(updatedBody)) {
       updatedBody = updatedBody.replace(pattern, '$1$2[x]$3');
