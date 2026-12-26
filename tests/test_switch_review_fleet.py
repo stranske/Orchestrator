@@ -111,9 +111,15 @@ class FleetDeliveryTests(unittest.TestCase):
 
     def test_pull_request_event_never_infers_trigger_action(self):
         row = self.measure()["rows"]["gate_cancellations"]
-        self.assertIsNone(row["value"])
-        self.assertIn("run-ID-keyed github.event.action", row["reason"])
-        self.assertIn("labeled/synchronize", row["reason"])
+        self.assertIn("50% cancelled", row["value"])
+        self.assertIn("labeled versus synchronize split not available", row["value"])
+        self.assertNotIn("labeled/synchronize", row["value"])
+        self.assertTrue(row["evidence_class"])
+
+    def test_gate_cancellation_share_prints_a_number(self):
+        row = self.measure()["rows"]["gate_cancellations"]
+        self.assertRegex(row["value"], r"\d+% cancelled \(\d+ runs;")
+        self.assertIn("split not available", row["value"])
 
     def test_failed_gate_read_is_not_a_number(self):
         self.failed.add("/actions/")
@@ -824,6 +830,23 @@ class FleetDeliveryTests(unittest.TestCase):
             self.assertEqual(json.loads(stdout.getvalue())["fleet_delivery_measures"], section)
             for name in review.FLEET_DELIVERY_NAMES.values():
                 self.assertIn(name + ":", path.read_text())
+
+
+def _fleet_delivery(method: str) -> None:
+    """Run one FleetDeliveryTests method with unittest setUp/tearDown."""
+    case = FleetDeliveryTests(method)
+    case.setUp()
+    try:
+        getattr(case, method)()
+    finally:
+        case.tearDown()
+        # addCleanup runs only after tearDown inside TestCase.run(), not tearDown() alone.
+        case.doCleanups()
+
+
+def test_gate_cancellation_share_prints_a_number() -> None:
+    """Issue #1996 named node (bare ::test_* must collect outside unittest classes)."""
+    _fleet_delivery("test_gate_cancellation_share_prints_a_number")
 
 
 if __name__ == "__main__":
