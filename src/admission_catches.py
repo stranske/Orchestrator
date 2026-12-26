@@ -27,6 +27,7 @@ import re
 import sys
 import time
 from collections.abc import Callable, Mapping
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -264,23 +265,65 @@ def preflight_catches(since: int, now: int, *, path: Path | None = None) -> list
     return sorted(caught)
 
 
+def _parse_ts(value: Any) -> int | None:
+    """UTC epoch seconds for a GitHub ISO-8601 timestamp (or numeric epoch), else None."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return int(value)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(value.strip())
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return int(dt.timestamp())
+
+
 def catches(since: int, now: int, *, state: Mapping[str, Any] | None = None) -> dict | None:
     """{caught, completed, gate_edited, names}; None when no scan has been kept (unmeasured)."""
     state = load() if state is None else state
     if state is None or not state.get("scanned_at"):
         return None
+    lo = max(since, DECIDED_AT)
+    gate_edited_prs = {
+        int(run["pr"])
+        for run in state["runs"].values()
+        if run.get("failed_on_gate") and run.get("gate_edited")
+    }
     hits: dict[int, dict] = {}
     for run in state["runs"].values():
-        if run.get("failed_on_gate"):
-            hits[int(run["pr"])] = run
-    real = {pr: run for pr, run in hits.items() if not run.get("gate_edited")}
-    early = preflight_catches(max(since, DECIDED_AT), now)
+        if not run.get("failed_on_gate"):
+            continue
+        ts = _parse_ts(run.get("created_at"))
+        if ts is None or not (lo <= ts <= now):
+            continue
+        pr = int(run["pr"])
+        prev = hits.get(pr)
+        prev_ts = _parse_ts(prev.get("created_at")) if prev is not None else None
+        if prev is None or prev_ts is None or ts >= prev_ts:
+            hits[pr] = run
+    real = {
+        pr: run
+        for pr, run in hits.items()
+        if not run.get("gate_edited") and pr not in gate_edited_prs
+    }
+    early = preflight_catches(lo, now)
+    unread = sum(
+        1
+        for run in (state.get("pending") or {}).values()
+        if (ts := _parse_ts(run.get("created_at"))) is None or lo <= ts <= now
+    )
     return {
         "caught": len(real) + len(early),
-        # Stopped for good, or completed and landed: only an open PR has not settled yet.
-        "completed": sum(run.get("state") != "OPEN" for run in real.values()) + len(early),
+        # Stopped for good (CLOSED), or completed and landed (MERGED): only an open PR has not
+        # settled yet.
+        "completed": sum(run.get("state") in ("MERGED", "CLOSED") for run in real.values())
+        + len(early),
         "gate_edited": len(hits) - len(real),
-        "unread": len(state.get("pending") or {}),
+        "unread": unread,
         "scanned_at": int(state["scanned_at"]),
         "names": [f"#{pr}" for pr in sorted(real)] + early,
     }
@@ -300,27 +343,39 @@ def registered_since(ledger: Mapping[str, Any], since: int, now: int) -> dict[st
 
 def reading(*, now: int, stop: int | None = None) -> dict[str, str]:
     """The owner's test: a real catch before five new capabilities or the stop, else the gate retires."""
-    got = catches(DECIDED_AT, now)
-    if got is None:
+    state = load()
+    if state is None or not state.get("scanned_at"):
         return {"state": "unmeasured", "line": "no scan of the gate's catches has been kept yet"}
     new = registered_since(capabilities.load_declared(capabilities.REG), DECIDED_AT, now)
+    ends = sorted(new.values())[NEEDED - 1 : NEEDED]
+    stopped = stop is not None and now >= stop
+    if stop is not None and now >= stop:
+        ends.append(stop)
+    cutoff = min(ends) if ends else None
+    until = cutoff - 1 if cutoff is not None else now
+    got = catches(DECIDED_AT, until, state=state)
+    if got is None:
+        return {"state": "unmeasured", "line": "no scan of the gate's catches has been kept yet"}
     line = (
-        f"real catches {got['caught']} ({', '.join(got['names']) or 'none'}); new capabilities "
+        f"real catches {got['caught']} ({', '.join(got['names']) or 'none'}; "
+        f"completed {got['completed']}); new capabilities "
         f"{len(new)} of {NEEDED}; blocks where the gate was at fault {got['gate_edited']}"
     )
-    if got["caught"]:
+    if got["completed"]:
         return {"state": "pass", "line": line}
     if got["unread"]:
         return {"state": "unmeasured", "line": f"{line}; {got['unread']} red runs unread"}
-    ends = sorted(new.values())[NEEDED - 1 : NEEDED]
-    if stop is not None and now >= stop:
-        ends.append(stop)
-    if not ends:
+    if cutoff is None:
         return {"state": "waiting", "line": line}
     # The scan runs weekly and keeps its old answers when it fails: "none" needs one after the end.
     # A scan in the end's own second may have run before it.
-    if got["scanned_at"] <= min(ends):
+    if got["scanned_at"] <= cutoff:
         return {"state": "unmeasured", "line": f"{line}; not scanned since the test ended"}
+    if got["caught"]:
+        if not stopped:
+            return {"state": "waiting", "line": line}
+        if stop is not None and got["scanned_at"] <= stop:
+            return {"state": "unmeasured", "line": f"{line}; not scanned since the test ended"}
     return {"state": "fail", "line": line}
 
 
