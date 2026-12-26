@@ -26,13 +26,23 @@ import dispatcher
 
 # Reviewer auth/PATH handled by dispatcher.offload (read-only). Severity that counts as a veto.
 VETO_SEVERITIES = {"high", "critical", "fatal"}
-# One reviewer, chosen per run by the router (ability on the `review` route first, then capacity and
-# load, with its exploration re-testing the alternatives), never the agent that wrote the change, and
-# vibe only when no other agent is selectable. The panel key carries this token instead of a name,
-# so a head is judged once whichever agent took the seat.
+# One reviewer per run, never the agent that wrote the change. The seat is offered in REVIEW_SEAT_TIERS
+# order, a fixed list (owner decision 2026-12-25), and the router chooses only within a tier (ability
+# on the `review` route first, then capacity and load). The panel key carries this token instead of a
+# name, so a head is judged once whichever agent took the seat.
 AUTO_REVIEWER = "auto"
 REVIEW_TASK_TYPE = "review"
-LAST_RESORT_REVIEWERS = frozenset({"vibe"})
+# claude late: 8 of the 17 merges it had passed held a real fault (Orchestrator audit 2026-12-23,
+# section 8). codex first: it blocks nearly everything (39 of 39 in the same trials) and about half
+# of its findings stand, so its cost is follow-ups to check, not faults passed in silence. vibe last:
+# it vetoed 30 of 33, so its verdict says nothing. An agent on the route and in no tier sits in the
+# open tier (None), so a new agent is offered the seat without an edit here.
+REVIEW_SEAT_TIERS: tuple[tuple[str, frozenset[str] | None], ...] = (
+    ("first seat", frozenset({"codex"})),
+    ("open seat", None),
+    ("late seat", frozenset({"claude"})),
+    ("last resort", frozenset({"vibe"})),
+)
 MAX_REVIEWER_ATTEMPTS = 3
 HIGH_STAKES_LABELS = {
     # Fleet risk vocabulary. `risk:major` was ABSENT until 2026-08-20 while being the label the
@@ -575,8 +585,50 @@ def review(
 PANEL_RULE = "panel@head:v1"
 CONCLUSIVE_VERDICTS = frozenset({"PASS", "BLOCKED"})
 PANEL_ARTIFACT_DIR = "adversarial-panels"
+# Owner decision 2026-12-25: trial gemini as a second reader on the next 20 merges that codex
+# reviews conclusively. One constant governs both the reported target and the self-stop.
+SECOND_READER_PRIMARY = "codex"
+SECOND_READER_AGENT = "gemini"
+SECOND_READER_DIR = "adversarial-second-reader"
+SECOND_READER_LIMIT = 20
 _HEAD_RE = re.compile(r"[0-9a-f]{40}")
 _TARGET_RE = re.compile(r"[\w.-]+/[\w.-]+#[1-9]\d*")
+_FINDING_FILE_RE = re.compile(
+    r"(?<![A-Za-z0-9_./-])"
+    r"(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\."
+    r"(?:py|js|ts|tsx|jsx|sh|yml|yaml|json|toml|md|sql|html|css|go|rs|rb|java|c|cc|cpp|h|hpp)"
+    r"(?::\d+(?::\d+)?)?"
+    r"(?![A-Za-z0-9_./-])"
+)
+_DEFECT_STOPWORDS = frozenset(
+    {
+        "a",
+        "an",
+        "and",
+        "are",
+        "as",
+        "at",
+        "be",
+        "by",
+        "for",
+        "from",
+        "has",
+        "have",
+        "in",
+        "is",
+        "it",
+        "its",
+        "line",
+        "of",
+        "on",
+        "or",
+        "that",
+        "the",
+        "this",
+        "to",
+        "with",
+    }
+)
 
 
 def panel_key(target: str, head: str, reviewers: list[str]) -> str:
@@ -591,6 +643,421 @@ def panel_key(target: str, head: str, reviewers: list[str]) -> str:
 def _panel_artifact_path(key: str) -> Path:
     state = Path(os.environ.get("ORCH_STATE_DIR", Path.home() / ".codex" / "orchestrator"))
     return state / PANEL_ARTIFACT_DIR / f"{key.split(':')[-1]}.json"
+
+
+def _second_reader_dir(state_dir: Path | None = None) -> Path:
+    base = (
+        Path(state_dir)
+        if state_dir is not None
+        else Path(os.environ.get("ORCH_STATE_DIR", Path.home() / ".codex" / "orchestrator"))
+    )
+    return base / SECOND_READER_DIR
+
+
+def _second_reader_record_path(key: str, *, state_dir: Path | None = None) -> Path:
+    return _second_reader_dir(state_dir) / f"{key.split(':')[-1]}.json"
+
+
+def _second_reader_followup_record_path(key: str, *, state_dir: Path | None = None) -> Path:
+    return _second_reader_record_path(key, state_dir=state_dir).with_suffix(".followup.json")
+
+
+def _write_json_atomic(path: Path, doc: dict) -> None:
+    text = json.dumps(doc, indent=1, sort_keys=True, default=str)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        temporary.write_text(text, encoding="utf-8")
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _extract_findings(outcome: Mapping | None, agent: str) -> list[dict]:
+    """Normalize findings from a panel outcome without treating PASS prose as a finding."""
+    if not isinstance(outcome, Mapping):
+        return []
+    extracted: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _add(item: Mapping) -> None:
+        text = str(item.get("finding") or "").strip()
+        severity = str(item.get("severity") or "").strip().lower()
+        if not text:
+            return
+        if severity == "none" and not item.get("blocker"):
+            return
+        sig = (severity, text)
+        if sig in seen:
+            return
+        seen.add(sig)
+        entry: dict = {"severity": severity or "unknown", "finding": text}
+        if item.get("confidence") is not None:
+            entry["confidence"] = item.get("confidence")
+        if "file" in item and isinstance(item["file"], str) and item["file"].strip():
+            entry["file"] = item["file"].strip()
+        extracted.append(entry)
+
+    for blocker in outcome.get("blockers") or []:
+        if isinstance(blocker, Mapping):
+            _add(blocker)
+    for finding in outcome.get("findings") or []:
+        if isinstance(finding, Mapping):
+            _add(finding)
+    by_reviewer = outcome.get("by_reviewer")
+    if isinstance(by_reviewer, Mapping):
+        raw = by_reviewer.get(agent)
+        if isinstance(raw, Mapping) and (
+            raw.get("blocker") or str(raw.get("severity") or "").strip().lower() in VETO_SEVERITIES
+        ):
+            _add(raw)
+    return extracted
+
+
+def _finding_files(finding: Mapping) -> set[str]:
+    files: set[str] = set()
+    explicit = finding.get("file") or finding.get("path")
+    if isinstance(explicit, str) and explicit.strip():
+        files.add(explicit.strip().lstrip("./").lower())
+    text = str(finding.get("finding") or "")
+    for match in _FINDING_FILE_RE.findall(text):
+        cleaned = re.sub(r":\d+(?::\d+)?$", "", match).lstrip("./").lower()
+        if cleaned:
+            files.add(cleaned)
+    return files
+
+
+def _files_overlap(left: set[str], right: set[str]) -> bool:
+    if left & right:
+        return True
+    for a in left:
+        for b in right:
+            if ("/" not in a and Path(b).name == a) or ("/" not in b and Path(a).name == b):
+                return True
+    return False
+
+
+def _finding_defect_signature(finding: Mapping) -> tuple[str, set[str]]:
+    text = str(finding.get("finding") or "")
+    stripped = _FINDING_FILE_RE.sub(" ", text).lower()
+    normalized = " ".join(re.findall(r"[a-z0-9]+", stripped))
+    tokens = {
+        tok
+        for tok in normalized.split()
+        if tok and tok not in _DEFECT_STOPWORDS and not tok.isdigit()
+    }
+    return normalized, tokens
+
+
+def _findings_same_file_and_defect(first: Mapping, second: Mapping) -> bool:
+    """True when two findings name the same file and describe the same defect."""
+    files_a, files_b = _finding_files(first), _finding_files(second)
+    text_a, tokens_a = _finding_defect_signature(first)
+    text_b, tokens_b = _finding_defect_signature(second)
+    if not text_a or not text_b:
+        return False
+    if files_a and files_b:
+        if not _files_overlap(files_a, files_b):
+            return False
+        if text_a == text_b:
+            return True
+        if not tokens_a or not tokens_b:
+            return False
+        shared = len(tokens_a & tokens_b)
+        union = len(tokens_a | tokens_b)
+        smaller = min(len(tokens_a), len(tokens_b))
+        if shared == 0:
+            return False
+        if smaller == 1:
+            return shared == 1 and union <= 2
+        return (shared >= 2 and shared / union >= 0.5) or (shared >= 2 and shared / smaller >= 0.6)
+    if not files_a and not files_b:
+        if text_a == text_b:
+            return True
+        if not tokens_a or not tokens_b:
+            return False
+        shared = len(tokens_a & tokens_b)
+        union = len(tokens_a | tokens_b)
+        return shared >= 2 and shared / union >= 0.75
+    return text_a == text_b
+
+
+def _finding_matches_any(finding: Mapping, others: list[dict]) -> bool:
+    return any(_findings_same_file_and_defect(finding, other) for other in others)
+
+
+def _is_both_conclusive(doc: Mapping) -> bool:
+    primary = str(doc.get("primary_verdict") or "").upper()
+    second = str(doc.get("second_verdict") or "").upper()
+    return primary in CONCLUSIVE_VERDICTS and second in CONCLUSIVE_VERDICTS
+
+
+def _validate_second_reader_doc(path: Path, doc: object) -> str | None:
+    if not isinstance(doc, dict):
+        return f"{path.name}: expected JSON object"
+    for key in ("primary_verdict", "second_verdict"):
+        if not isinstance(doc.get(key), str):
+            return f"{path.name}: missing or non-string {key}"
+    for key in ("primary_findings", "second_findings"):
+        items = doc.get(key)
+        if not isinstance(items, list):
+            return f"{path.name}: missing or non-list {key}"
+        for idx, item in enumerate(items):
+            if not isinstance(item, dict):
+                return f"{path.name}: {key}[{idx}] must be an object"
+            if "stands" in item and item["stands"] is not None and type(item["stands"]) is not bool:
+                return f"{path.name}: {key}[{idx}].stands must be boolean or absent"
+    return None
+
+
+def _read_second_reader_records(state_dir: Path | None = None) -> dict:
+    """Read all second-reader records; distinguish measured zero from unreadable."""
+    folder = _second_reader_dir(state_dir)
+    try:
+        exists = folder.exists()
+    except OSError as exc:
+        return {"readable": False, "error": f"{type(exc).__name__}: {exc}"}
+    if not exists:
+        return {"readable": True, "records": []}
+    try:
+        is_dir = folder.is_dir()
+    except OSError as exc:
+        return {"readable": False, "error": f"{type(exc).__name__}: {exc}"}
+    if not is_dir:
+        return {"readable": False, "error": f"{folder} is not a directory"}
+    try:
+        paths = sorted(
+            p
+            for p in folder.iterdir()
+            if p.name.endswith(".json")
+            and not p.name.startswith(".")
+            and not p.name.endswith(".followup.json")
+        )
+    except OSError as exc:
+        return {"readable": False, "error": f"{type(exc).__name__}: {exc}"}
+    records: list[tuple[Path, dict]] = []
+    for path in paths:
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            return {"readable": False, "error": f"{path.name}: {type(exc).__name__}: {exc}"}
+        problem = _validate_second_reader_doc(path, doc)
+        if problem is not None:
+            return {"readable": False, "error": problem}
+        records.append((path, doc))
+    return {"readable": True, "records": records}
+
+
+def second_reader_status(*, state_dir: Path | None = None) -> dict:
+    """Trial counts across `$ORCH_STATE_DIR/adversarial-second-reader/`.
+
+    One reader backs both the CLI status line and the self-stop at `SECOND_READER_LIMIT`.
+    """
+    loaded = _read_second_reader_records(state_dir=state_dir)
+    if not loaded["readable"]:
+        return {"readable": False, "limit": SECOND_READER_LIMIT, "error": loaded["error"]}
+    both_conclusive = 0
+    unique_findings = 0
+    judged = 0
+    stand = 0
+    for _path, doc in loaded["records"]:
+        if not _is_both_conclusive(doc):
+            continue
+        both_conclusive += 1
+        primary_findings = doc.get("primary_findings") or []
+        for finding in doc.get("second_findings") or []:
+            if _finding_matches_any(finding, primary_findings):
+                continue
+            unique_findings += 1
+            stands = finding.get("stands")
+            if stands is not None:
+                judged += 1
+                if stands is True:
+                    stand += 1
+    return {
+        "readable": True,
+        "limit": SECOND_READER_LIMIT,
+        "both_conclusive": both_conclusive,
+        "unique_findings": unique_findings,
+        "judged": judged,
+        "stand": stand,
+    }
+
+
+def format_second_reader_status(status: Mapping) -> str:
+    if not status.get("readable"):
+        detail = str(status.get("error") or "unknown error").splitlines()[0]
+        return f"second reader: unreadable ({detail})"
+    return (
+        f"second reader: {status['both_conclusive']} of {SECOND_READER_LIMIT} merges read by both; "
+        f"gemini findings codex did not name: {status['unique_findings']}; "
+        f"judged: {status['judged']}; "
+        f"stand: {status['stand']}"
+    )
+
+
+def _second_reader_stop_reached(*, state_dir: Path | None = None) -> bool:
+    """Stop the trial once `SECOND_READER_LIMIT` merges have conclusive verdicts from both readers.
+
+    Fails closed when the record store is unreadable so corruption never spends past the cap.
+    """
+    status = second_reader_status(state_dir=state_dir)
+    if not status.get("readable"):
+        return True
+    return int(status["both_conclusive"]) >= SECOND_READER_LIMIT
+
+
+def _run_second_reader(
+    *,
+    target: str,
+    head: str,
+    evaluated_head: str,
+    key: str,
+    worktree: str,
+    context: str,
+    primary_verdict: str,
+    primary_result: Mapping,
+    state_of,
+    restore,
+    review_fn=None,
+) -> dict | None:
+    """Run gemini once on the same evaluated head and worktree after a conclusive codex verdict.
+
+    Advisory and isolated: stores its own JSON record under `$ORCH_STATE_DIR/adversarial-second-reader/`
+    and never raises or alters the primary panel verdict, artifact, or Brain record.
+    """
+    record_path = _second_reader_record_path(key)
+    try:
+        if record_path.exists():
+            existing = json.loads(record_path.read_text(encoding="utf-8"))
+            if isinstance(existing, dict) and _is_both_conclusive(existing):
+                return existing
+    except (OSError, ValueError):
+        return None
+    if _second_reader_stop_reached():
+        return None
+    try:
+        before = state_of(worktree)
+    except Exception:
+        return None
+    if _tree_changed(before, evaluated_head):
+        return None
+    second_outcome: Mapping | None = None
+    second_error: str | None = None
+    try:
+        if review_fn is None:
+            second_outcome = review(worktree, [SECOND_READER_AGENT], context, veto_threshold=1)
+        else:
+            second_outcome = review_fn(worktree, [SECOND_READER_AGENT], context)
+    except Exception as exc:
+        second_error = f"second reader failed: {str(exc)[:300]}"
+    try:
+        after = state_of(worktree)
+    except Exception as exc:
+        second_outcome = None
+        second_error = f"post-read worktree check failed: {str(exc)[:300]}"
+    else:
+        if _tree_changed(after, evaluated_head):
+            try:
+                restore(worktree, evaluated_head)
+            except Exception:
+                pass
+            second_outcome = None
+            second_error = "second reader changed the worktree"
+    raw_verdict = (
+        str(second_outcome.get("verdict") or "").upper()
+        if isinstance(second_outcome, Mapping)
+        else ""
+    )
+    second_verdict = raw_verdict if raw_verdict in CONCLUSIVE_VERDICTS else INCONCLUSIVE
+    primary_findings = _extract_findings(primary_result, SECOND_READER_PRIMARY)
+    second_findings = (
+        _extract_findings(second_outcome, SECOND_READER_AGENT)
+        if second_verdict in CONCLUSIVE_VERDICTS
+        else []
+    )
+    doc: dict = {
+        "key": key,
+        "target": target,
+        "head": head,
+        "evaluated_head": evaluated_head,
+        "recorded_at": int(time.time()),
+        "primary_reviewer": SECOND_READER_PRIMARY,
+        "primary_verdict": primary_verdict,
+        "primary_findings": primary_findings,
+        "second_reviewer": SECOND_READER_AGENT,
+        "second_verdict": second_verdict,
+        "second_findings": second_findings,
+    }
+    if second_error:
+        doc["second_error"] = second_error
+    try:
+        _write_json_atomic(record_path, doc)
+    except OSError:
+        return None
+    return doc
+
+
+def judge_second_reader_finding(
+    *,
+    stands: bool,
+    reason: str,
+    key: str | None = None,
+    target: str | None = None,
+    head: str | None = None,
+    reader: str = "second",
+    index: int = 0,
+    state_dir: Path | None = None,
+) -> dict:
+    """Set `stands` (true/false) and a one-line `reason` on a stored second-reader finding."""
+    if type(stands) is not bool:
+        raise ValueError("stands must be true or false")
+    cleaned_reason = str(reason or "").strip()
+    if not cleaned_reason or "\n" in cleaned_reason or "\r" in cleaned_reason:
+        raise ValueError("reason must be a non-empty single line")
+    if reader not in {"second", "primary"}:
+        raise ValueError("reader must be 'second' or 'primary'")
+    if type(index) is not int or index < 0:
+        raise ValueError("index must be a non-negative integer")
+    loaded = _read_second_reader_records(state_dir=state_dir)
+    if not loaded["readable"]:
+        raise RuntimeError(f"second-reader store unreadable: {loaded['error']}")
+    matches: list[tuple[Path, dict]] = []
+    for path, doc in loaded["records"]:
+        if key:
+            wanted = key.split(":")[-1]
+            doc_key = str(doc.get("key") or "")
+            if doc_key != key and doc_key.split(":")[-1] != wanted and path.stem != wanted:
+                continue
+        if target and doc.get("target") != target:
+            continue
+        if head and doc.get("evaluated_head") != head and doc.get("head") != head:
+            continue
+        matches.append((path, doc))
+    if not matches:
+        raise LookupError("no matching second-reader record found")
+    if len(matches) > 1:
+        raise ValueError(
+            f"ambiguous selector matched {len(matches)} records; specify --key or --head"
+        )
+    path, doc = matches[0]
+    field = "second_findings" if reader == "second" else "primary_findings"
+    findings = doc.get(field) or []
+    if index >= len(findings):
+        raise IndexError(f"{field} has {len(findings)} finding(s); index {index} out of range")
+    finding = findings[index]
+    finding["stands"] = stands
+    finding["reason"] = cleaned_reason
+    finding["judged_at"] = int(time.time())
+    _write_json_atomic(path, doc)
+    return {
+        "key": doc.get("key"),
+        "target": doc.get("target"),
+        "evaluated_head": doc.get("evaluated_head"),
+        "reader": reader,
+        "index": index,
+        "finding": finding,
+    }
 
 
 def recorded_verdict(target: str, head: str, reviewers: list[str]) -> dict:
@@ -843,10 +1310,10 @@ def choose_reviewer(
     learned: dict | None = None,
     select_fn=None,
 ) -> dict:
-    """ONE reviewer for the panel, by the router's own rule: ability on the `review` route (its
-    learned ranks), then capacity and load, with its exploration re-testing the others. Never an
-    agent in `exclude` (the change's authors, and any that already failed this run); vibe only when
-    nothing else is selectable. Returns {agent, reason}; agent None when no seat is available."""
+    """ONE reviewer for the panel: the first tier of REVIEW_SEAT_TIERS with a selectable agent, and
+    within a tier the router's own rule (learned ability on the `review` route, then capacity and
+    load). Never an agent in `exclude` (the change's authors, and any that already failed this run).
+    Returns {agent, reason}; agent None when no seat is available."""
     import router
 
     route = [e["agent"] for e in router.ROUTE_TABLE[REVIEW_TASK_TYPE]["agents"]]
@@ -855,10 +1322,17 @@ def choose_reviewer(
     if learned is None:
         learned = (router.learned_ranks() or {}).get(REVIEW_TASK_TYPE)
     select = select_fn or router.select_agent
-    for tier, only in (
-        ("primary", {a for a in pool if a not in LAST_RESORT_REVIEWERS}),
-        ("last resort", {a for a in pool if a in LAST_RESORT_REVIEWERS}),
-    ):
+    named = frozenset().union(*(members for _, members in REVIEW_SEAT_TIERS if members))
+    tier_of = {
+        a: next(
+            i
+            for i, (_, members) in enumerate(REVIEW_SEAT_TIERS)
+            if (a in members if members is not None else a not in named)
+        )
+        for a in pool
+    }
+    for index, (tier, _) in enumerate(REVIEW_SEAT_TIERS):
+        only = {a for a in pool if tier_of[a] == index}
         if not only:
             continue
         picked = select(REVIEW_TASK_TYPE, cap, only=only, learned=learned)
@@ -871,14 +1345,14 @@ def choose_reviewer(
             }
     # The router skips agents whose capacity is UNKNOWN as well as shed. A missing or stale snapshot
     # makes every agent unknown, and that must not leave every high-stakes merge unjudged: take the
-    # best-ranked agent not known to be shed, vibe still last. If it cannot run, the caller's
+    # best-ranked agent not known to be shed, the tiers still in order. If it cannot run, the caller's
     # attempts loop moves on to the next choice. (Found 2026-10-12 running the panel end to end.)
     ranks = learned or {}
     unshed = [a for a in pool if router._state(cap, a) != "shed"]
     ordered = sorted(
         unshed,
         key=lambda a: (
-            a in LAST_RESORT_REVIEWERS,
+            tier_of[a],
             (ranks.get(a) or {}).get("rank", len(route)),
             route.index(a),
         ),
@@ -886,8 +1360,8 @@ def choose_reviewer(
     if ordered:
         return {
             "agent": ordered[0],
-            "reason": f"router selected none (capacity unknown); learned {REVIEW_TASK_TYPE} order, "
-            f"excluded {', '.join(sorted(exclude)) or 'none'}",
+            "reason": "router selected none (capacity unknown); seat tiers, then learned "
+            f"{REVIEW_TASK_TYPE} order, excluded {', '.join(sorted(exclude)) or 'none'}",
         }
     return {
         "agent": None,
@@ -949,6 +1423,7 @@ def review_at_head(
     restore_fn=None,
     choose_fn=None,
     review_fn=None,
+    second_review_fn=None,
     record_fn=None,
 ) -> dict:
     """The panel on `target` at exactly `head`, judged once: a conclusive verdict recorded for this
@@ -1117,7 +1592,8 @@ def review_at_head(
     result["reviewed_by"] = used
     key = base.get("key") or panel_key(target, head, reviewers)
     verdict = str(result.get("verdict") or "").upper()
-    return {
+    lineage = (record_fn or _record_panel)(target, head, used, key, result)
+    out = {
         **base,
         "status": "executed",
         "verdict": verdict,
@@ -1125,8 +1601,27 @@ def review_at_head(
         "reviewed_by": used,
         "worktree": worktree,
         "result": result,
-        "lineage": (record_fn or _record_panel)(target, head, used, key, result),
+        "lineage": lineage,
     }
+    if (
+        verdict in CONCLUSIVE_VERDICTS
+        and used == [SECOND_READER_PRIMARY]
+        and SECOND_READER_AGENT not in {a.strip().lower() for a in exclude}
+    ):
+        _run_second_reader(
+            target=target,
+            head=head,
+            evaluated_head=evaluated_head,
+            key=key,
+            worktree=worktree,
+            context=context,
+            primary_verdict=verdict,
+            primary_result=result,
+            state_of=state_of,
+            restore=restore,
+            review_fn=second_review_fn if second_review_fn is not None else review_fn,
+        )
+    return out
 
 
 # THE CONSUMER (owner decision 2026-10-12). Until this date nothing read a BLOCKED verdict: the
@@ -1136,6 +1631,7 @@ def review_at_head(
 # a locked local record first, then a search. A pending create is reconciled, never repeated:
 # GitHub may have accepted the request even when its response was lost or search still lags.
 FOLLOWUP_TITLE = "Adversarial review follow-up: {target} @ {short}"
+SECOND_READER_FOLLOWUP_TITLE = "Adversarial second-reader follow-up: {target} @ {short}"
 FOLLOWUP_PRIORITY = {
     "critical": "priority:high",
     "fatal": "priority:high",
@@ -1211,7 +1707,7 @@ def _find_followup(
     return None
 
 
-def followup_body(target: str, head: str, outcome: dict) -> str:
+def followup_body(target: str, head: str, outcome: dict, *, second_reader: bool = False) -> str:
     result = outcome.get("result") or {}
     blockers = result.get("blockers") or []
     reviewer = ", ".join(outcome.get("reviewed_by") or []) or "unrecorded"
@@ -1223,12 +1719,26 @@ def followup_body(target: str, head: str, outcome: dict) -> str:
         or "- (the verdict carried no finding text)"
     )
     repo, num = target.split("#")
+    if second_reader:
+        marker = f"<!-- adversarial-second-reader:{outcome.get('key')} -->"
+        evaluated = result.get("evaluated_head") or head
+        why = (
+            f"The adversarial review second reader ({reviewer}) judged merged PR {repo}#{num} at "
+            f"head `{evaluated}` and named a high-severity finding not filed by codex. The merge "
+            "was not held and the primary panel verdict was not changed: the second reader is "
+            "advisory (20-merge trial). Its finding is a claim to verify, not a confirmed defect."
+        )
+    else:
+        marker = f"<!-- adversarial-panel:{outcome.get('key')} -->"
+        why = (
+            f"The adversarial review panel judged merged PR {repo}#{num} at head `{head}` and "
+            f"returned BLOCKED (reviewer: {reviewer}). The merge was not held: the panel is "
+            "advisory. Its finding is a claim to verify, not a confirmed defect."
+        )
     return (
-        f"<!-- adversarial-panel:{outcome.get('key')} -->\n"
+        f"{marker}\n"
         "## Why\n\n"
-        f"The adversarial review panel judged merged PR {repo}#{num} at head `{head}` and returned "
-        f"BLOCKED (reviewer: {reviewer}). The merge was not held: the panel is advisory. Its finding "
-        "is a claim to verify, not a confirmed defect.\n\n"
+        f"{why}\n\n"
         f"{findings}\n\n"
         "## Scope\n\n"
         f"Only the finding above, in the code {repo}#{num} merged.\n\n"
@@ -1246,10 +1756,17 @@ def followup_body(target: str, head: str, outcome: dict) -> str:
 
 
 def file_followup(
-    target: str, head: str, outcome: dict, *, gh=None, close_sources: bool = True
+    target: str,
+    head: str,
+    outcome: dict,
+    *,
+    gh=None,
+    close_sources: bool = True,
+    second_reader: bool = False,
 ) -> dict:
-    """File the follow-up for a BLOCKED panel and close the PR's still-open source issues, unless
-    the merging lane still owns them (`close_sources=False`, `adversarial_sweep`).
+    """File the follow-up for a BLOCKED panel (or second-reader high-severity finding) and close
+    the PR's still-open source issues, unless the merging lane still owns them
+    (`close_sources=False`, `adversarial_sweep`, or second-reader follow-ups).
     Never raises: the merge it follows has already happened."""
     import subprocess
 
@@ -1262,7 +1779,11 @@ def file_followup(
     try:
         import fcntl
 
-        record = _followup_record_path(key)
+        record = (
+            _second_reader_followup_record_path(key)
+            if second_reader
+            else _followup_record_path(key)
+        )
         record.parent.mkdir(parents=True, exist_ok=True)
         # Never unlink this inode: another process may already have opened it. A nonblocking
         # loser reports a retry instead of holding a detached worker behind a stalled gh call.
@@ -1272,10 +1793,82 @@ def file_followup(
             except BlockingIOError:
                 return {"filed": False, "reason": "follow-up locked; retry", "key": key}
             return _file_followup_locked(
-                target, head, outcome, key, record, run, close_sources=close_sources
+                target,
+                head,
+                outcome,
+                key,
+                record,
+                run,
+                close_sources=close_sources,
+                second_reader=second_reader,
             )
     except Exception as exc:
         return {"filed": False, "error": str(exc)[:300], "key": key}
+
+
+def file_second_reader_followup(
+    target: str,
+    head: str,
+    outcome: Mapping,
+    *,
+    gh=None,
+) -> dict | None:
+    """File gemini's high-severity second-reader findings through `file_followup`.
+
+    Skips any finding that names the same file and defect as one codex filed for that head.
+    Returns None when no second-reader record exists for the panel key.
+    """
+    key = str(outcome.get("key") or panel_key(target, head, outcome.get("reviewers") or []))
+    record_path = _second_reader_record_path(key)
+    if not record_path.exists():
+        return None
+    try:
+        doc = json.loads(record_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return {"filed": False, "error": f"unreadable second-reader record: {exc}", "key": key}
+    if not isinstance(doc, dict):
+        return {"filed": False, "error": "invalid second-reader record", "key": key}
+    second_findings = doc.get("second_findings") or []
+    high_findings = [
+        f
+        for f in second_findings
+        if isinstance(f, dict)
+        and str(f.get("severity") or "").strip().lower() in VETO_SEVERITIES
+        and str(f.get("finding") or "").strip()
+    ]
+    if not high_findings:
+        return {"filed": False, "reason": "no high-severity second-reader finding", "key": key}
+    codex_filed = (
+        doc.get("primary_findings") or []
+        if str(doc.get("primary_verdict") or "").upper() == "BLOCKED"
+        else []
+    )
+    novel = [f for f in high_findings if not _finding_matches_any(f, codex_filed)]
+    if not novel:
+        return {
+            "filed": False,
+            "reason": "duplicate of codex finding for this head",
+            "key": key,
+        }
+    second_outcome = {
+        "key": key,
+        "verdict": "BLOCKED",
+        "reviewers": [SECOND_READER_AGENT],
+        "reviewed_by": [SECOND_READER_AGENT],
+        "result": {
+            "verdict": "BLOCKED",
+            "blockers": novel,
+            "evaluated_head": doc.get("evaluated_head") or head,
+        },
+    }
+    return file_followup(
+        target,
+        head,
+        second_outcome,
+        gh=gh,
+        close_sources=False,
+        second_reader=True,
+    )
 
 
 def _file_followup_locked(
@@ -1287,6 +1880,7 @@ def _file_followup_locked(
     run,
     *,
     close_sources: bool = True,
+    second_reader: bool = False,
 ) -> dict:
     try:
         prior = json.loads(record.read_text(encoding="utf-8"))
@@ -1306,8 +1900,13 @@ def _file_followup_locked(
         if prior.get("state") != "create_pending":
             raise RuntimeError("invalid follow-up state; no create permitted")
     repo, num = target.split("#")
-    title = FOLLOWUP_TITLE.format(target=target, short=head[:7])
-    existing = _find_followup(run, repo, title, key)
+    title_template = SECOND_READER_FOLLOWUP_TITLE if second_reader else FOLLOWUP_TITLE
+    title = title_template.format(target=target, short=head[:7])
+    existing = (
+        _find_followup(run, repo, title, key, marker_prefix="adversarial-second-reader")
+        if second_reader
+        else _find_followup(run, repo, title, key)
+    )
     if existing is None and prior is not None:
         return {
             "filed": False,
@@ -1345,7 +1944,7 @@ def _file_followup_locked(
             "--title",
             title,
             "--body",
-            followup_body(target, head, {**outcome, "key": key}),
+            followup_body(target, head, {**outcome, "key": key}, second_reader=second_reader),
         ]
         if label:
             cmd += ["--label", label]
@@ -1596,7 +2195,7 @@ def _selftest_one_reviewer() -> None:
     import feedback
 
     target, head = "o/r#7", "a" * 40
-    # --- choose_reviewer: the author is never offered, vibe only when nothing else is selectable
+    # --- choose_reviewer: the author is never offered, claude and vibe only after the others
     offered: list[set] = []
 
     def select(task, cap, *, only, learned):
@@ -1609,7 +2208,7 @@ def _selftest_one_reviewer() -> None:
     dead_primary = False
     pick = choose_reviewer({"codex"}, cap={}, learned={}, select_fn=select)
     assert pick["agent"] and pick["agent"] != "codex" and pick["agent"] != "vibe", pick
-    assert "codex" not in offered[0] and "vibe" not in offered[0], offered
+    assert not offered[0] & {"codex", "claude", "vibe"}, offered
     dead_primary = True
     last = choose_reviewer({"codex"}, cap={}, learned={}, select_fn=select)
     assert last["agent"] == "vibe" and "last resort" in last["reason"], last
@@ -1620,7 +2219,8 @@ def _selftest_one_reviewer() -> None:
         learned={"claude": {"rank": 0}, "gemini": {"rank": 1}},
         select_fn=lambda *a, **k: None,
     )
-    assert blind["agent"] == "claude" and "capacity unknown" in blind["reason"], blind
+    # claude is ranked first by the learner and still waits: the tiers outrank the learned order
+    assert blind["agent"] == "gemini" and "capacity unknown" in blind["reason"], blind
     everything_shed = {
         "agents": {a: {"state": "shed"} for a in ("cursor", "gemini", "claude", "muse")}
     }
@@ -1854,10 +2454,104 @@ def _selftest_followup() -> None:
     )
 
 
+def _selftest_second_reader() -> None:
+    """Offline checks for the 20-merge gemini second-reader trial, including stop break->revert."""
+    import tempfile
+
+    import feedback
+
+    saved_db, saved_state = feedback.DB_PATH, os.environ.get("ORCH_STATE_DIR")
+    with tempfile.TemporaryDirectory(prefix="adversarial-second-reader-") as tmp:
+        feedback.DB_PATH = Path(tmp) / "brain.db"
+        os.environ["ORCH_STATE_DIR"] = tmp
+        try:
+            assert format_second_reader_status(second_reader_status()) == (
+                f"second reader: 0 of {SECOND_READER_LIMIT} merges read by both; "
+                "gemini findings codex did not name: 0; judged: 0; stand: 0"
+            )
+            seen_gemini: list[str] = []
+
+            def run_pair(index: int, *, gemini_verdict: str = "PASS") -> dict:
+                sha = f"{index:040x}"
+                merged = f"{(index + 1000):040x}"
+
+                def fake_review(wt, seat, ctx):
+                    if seat == [SECOND_READER_AGENT]:
+                        seen_gemini.append(merged)
+                        return {
+                            "verdict": gemini_verdict,
+                            "blockers": (
+                                [
+                                    {
+                                        "severity": "high",
+                                        "finding": f"src/f{index}.py:10 unique defect {index}",
+                                        "confidence": 0.9,
+                                    }
+                                ]
+                                if gemini_verdict == "BLOCKED"
+                                else []
+                            ),
+                        }
+                    return {"verdict": "PASS", "blockers": []}
+
+                return review_at_head(
+                    f"o/r#{index}",
+                    sha,
+                    checkout_head=merged,
+                    reviewers=[AUTO_REVIEWER],
+                    worktree=f"/wt/{index}",
+                    head_fn=lambda _wt: merged,
+                    choose_fn=lambda _ex: {"agent": SECOND_READER_PRIMARY},
+                    review_fn=fake_review,
+                )
+
+            # One gemini failure does not consume one of the 20 slots.
+            assert run_pair(1, gemini_verdict=INCONCLUSIVE)["verdict"] == "PASS"
+            assert second_reader_status()["both_conclusive"] == 0
+            for idx in range(2, SECOND_READER_LIMIT + 2):
+                out = run_pair(idx, gemini_verdict="BLOCKED" if idx == 2 else "PASS")
+                assert out["verdict"] == "PASS"
+            assert second_reader_status()["both_conclusive"] == SECOND_READER_LIMIT
+            before_21st = len(seen_gemini)
+            assert run_pair(99)["verdict"] == "PASS"
+            assert len(seen_gemini) == before_21st
+
+            # Judge the unique finding on merge 2 and confirm status reflects it.
+            judged = judge_second_reader_finding(
+                target="o/r#2", stands=True, reason="confirmed bug on main"
+            )
+            assert judged["finding"]["stands"] is True
+            st = second_reader_status()
+            assert (st["unique_findings"], st["judged"], st["stand"]) == (1, 1, 1), st
+
+            # DELIBERATE BREAK -> REVERT on the stop-at-20 guard.
+            saved_stop = _second_reader_stop_reached
+            try:
+                globals()["_second_reader_stop_reached"] = lambda **kw: False
+                run_pair(100)
+                assert len(seen_gemini) == before_21st + 1, "break did not run past 20 — vacuous"
+            finally:
+                globals()["_second_reader_stop_reached"] = saved_stop
+            after_revert = len(seen_gemini)
+            run_pair(101)
+            assert len(seen_gemini) == after_revert, "revert did not restore stop at 20"
+        finally:
+            feedback.DB_PATH = saved_db
+            if saved_state is None:
+                os.environ.pop("ORCH_STATE_DIR", None)
+            else:
+                os.environ["ORCH_STATE_DIR"] = saved_state
+    print(
+        "adversarial.py second-reader selftest: OK (same evaluated head, verdict unchanged, "
+        "gemini failure uncounted, judge stands, stop-at-20 break->revert)"
+    )
+
+
 def _selftest():
     _selftest_review_at_head()
     _selftest_one_reviewer()
     _selftest_followup()
+    _selftest_second_reader()
     p = refute_prompt("merge a payments change")
     assert "REFUTE" in p and "broken until proven sound" in p.lower() and '"blocker"' in p, p
     # minority-veto: 2 substantiated high vetoes meet threshold 2 -> BLOCKED
@@ -2096,8 +2790,57 @@ def _review_cli(argv: list[str]) -> int:
         out["followup"] = file_followup(
             args.target, args.head, out, close_sources=not args.keep_source_issues
         )
+        second_followup = file_second_reader_followup(args.target, args.head, out)
+        if second_followup is not None:
+            out["second_reader_followup"] = second_followup
     print(json.dumps(out, indent=2, default=str))
     return 0 if out.get("status") in {"reused", "executed"} else 2
+
+
+def _second_reader_status_cli(argv: list[str]) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="adversarial.py second-reader-status")
+    parser.parse_args(argv)
+    status = second_reader_status()
+    print(format_second_reader_status(status))
+    return 0 if status.get("readable") else 2
+
+
+def _second_reader_judge_cli(argv: list[str]) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="adversarial.py second-reader-judge")
+    parser.add_argument("--key", help="panel key or record filename stem")
+    parser.add_argument("--target", help="PR target (owner/repo#N)")
+    parser.add_argument("--head", help="PR head or evaluated head SHA")
+    parser.add_argument("--reader", choices=("second", "primary"), default="second")
+    parser.add_argument("--index", type=int, default=0, help="0-based finding index")
+    parser.add_argument(
+        "--stands",
+        required=True,
+        choices=("true", "false"),
+        help="whether the finding stands",
+    )
+    parser.add_argument("--reason", required=True, help="one-line reason for the judgment")
+    args = parser.parse_args(argv)
+    if not args.key and not args.target:
+        parser.error("provide --key or --target")
+    try:
+        updated = judge_second_reader_finding(
+            stands=args.stands == "true",
+            reason=args.reason,
+            key=args.key,
+            target=args.target,
+            head=args.head,
+            reader=args.reader,
+            index=args.index,
+        )
+    except Exception as exc:
+        print(json.dumps({"error": str(exc)}, indent=2))
+        return 2
+    print(json.dumps(updated, indent=2, default=str))
+    return 0
 
 
 def main(argv):
@@ -2107,9 +2850,15 @@ def main(argv):
         return 0
     if argv and argv[0] == "review":
         return _review_cli(argv[1:])
+    if argv and argv[0] == "second-reader-status":
+        return _second_reader_status_cli(argv[1:])
+    if argv and argv[0] == "second-reader-judge":
+        return _second_reader_judge_cli(argv[1:])
     print(
         "usage: adversarial.py --selftest | adversarial.py review --target owner/repo#N "
-        "--head <sha> [--reviewers a,b] [--context TEXT] [--worktree PATH] [--lookup-only]"
+        "--head <sha> [--reviewers a,b] [--context TEXT] [--worktree PATH] [--lookup-only] | "
+        "adversarial.py second-reader-status | adversarial.py second-reader-judge "
+        "[--key KEY | --target owner/repo#N] --stands true|false --reason TEXT"
     )
     return 0
 

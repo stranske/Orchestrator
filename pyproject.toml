@@ -39,6 +39,7 @@ markers = [
     "feature_goals_real: exercise real goal reports inside per-test temporary state",
     "quarantine: excluded from the PR gate by the fleet's marker expression",
     "slow: excluded from the PR gate by the fleet's marker expression",
+    "xdist_group(name): serialize tests that mutate shared files under pytest-xdist",
 ]
 
 # --------------------------------------------------------------------------------- coverage

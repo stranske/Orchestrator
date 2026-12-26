@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import subprocess
 import time
 from datetime import datetime, timezone
@@ -13,6 +14,12 @@ import provision
 
 REVIEW_FLOOR_SECONDS = 420
 MAX_THREAD_PAGES = 100
+_GRAPHQL_RETRY_ATTEMPTS = 4
+_GRAPHQL_RETRY_BASE_S = 1.0
+_TRANSIENT_GH_FAILURE = re.compile(
+    r"(?i)(rate limit|error connecting to api\.github\.com|i/o timeout|connection (?:reset|refused)|"
+    r"temporarily unavailable|\bHTTP 5\d\d\b|TLS handshake|curl: \(6\)|curl: \(7\)|curl: \(28\))"
+)
 
 # The review floor holds a merge until REVIEW_FLOOR_SECONDS have passed since THIS PR's latest event,
 # so the review bots have had a whole floor to read the exact head. Its anchor is the latest of the
@@ -78,6 +85,64 @@ query($owner:String!,$name:String!,$number:Int!,$cursor:String){
 }
 """
 QUERY = _QUERY_TEMPLATE.strip() % (ACTIVITY_PAGE, ACTIVITY_PAGE, ACTIVITY_PAGE)
+
+
+def _snippet(text: str, *, limit: int = 200) -> str:
+    collapsed = " ".join((text or "").split())
+    return collapsed[:limit]
+
+
+def _graphql_errors(doc: dict[str, Any]) -> str | None:
+    errors = doc.get("errors")
+    if not errors:
+        return None
+    if not isinstance(errors, list):
+        return "unknown GraphQL error"
+    parts: list[str] = []
+    for item in errors:
+        if isinstance(item, dict) and item.get("message"):
+            parts.append(str(item["message"]))
+        elif item is not None:
+            parts.append(str(item))
+    return "; ".join(parts) or "unknown GraphQL error"
+
+
+def _graphql_failure_reason(
+    res: subprocess.CompletedProcess[str], doc: dict[str, Any] | None
+) -> str:
+    if doc:
+        messages = _graphql_errors(doc)
+        if messages:
+            return f"review-thread GraphQL errors: {_snippet(messages)}"
+    if res.returncode != 0:
+        detail = _snippet(res.stderr or res.stdout)
+        return f"review-thread GraphQL query failed: {detail or 'non-zero exit'}"
+    return "review-thread GraphQL query failed"
+
+
+def _is_transient_gh_failure(res: subprocess.CompletedProcess[str]) -> bool:
+    if res.returncode == 0:
+        return False
+    return bool(_TRANSIENT_GH_FAILURE.search(f"{res.stderr}\n{res.stdout}"))
+
+
+def _run_graphql(
+    cmd: list[str],
+    run_fn,
+    *,
+    sleep_fn=time.sleep,
+) -> subprocess.CompletedProcess[str]:
+    last: subprocess.CompletedProcess[str] | None = None
+    for attempt in range(_GRAPHQL_RETRY_ATTEMPTS):
+        res = run_fn(cmd, capture_output=True, text=True)
+        if res.returncode == 0:
+            return res
+        last = res
+        if attempt + 1 >= _GRAPHQL_RETRY_ATTEMPTS or not _is_transient_gh_failure(res):
+            return res
+        sleep_fn(_GRAPHQL_RETRY_BASE_S * (2**attempt))
+    assert last is not None
+    return last
 
 
 def _timestamp(value: Any) -> float | None:
@@ -318,6 +383,7 @@ def snapshot(
     expected_head: str,
     run_fn=subprocess.run,
     now_fn=time.time,
+    sleep_fn=time.sleep,
     review_floor_seconds: int = REVIEW_FLOOR_SECONDS,
 ) -> dict[str, Any]:
     """Read every review-thread page and exact-head check/floor facts.
@@ -356,13 +422,18 @@ def snapshot(
         ]
         if cursor is not None:
             cmd.extend(["-f", f"cursor={cursor}"])
-        res = run_fn(cmd, capture_output=True, text=True)
-        if res.returncode != 0:
-            return {"blocked": True, "reason": "review-thread GraphQL query failed"}
+        res = _run_graphql(cmd, run_fn, sleep_fn=sleep_fn)
         try:
             doc = json.loads(res.stdout or "{}")
-            if doc.get("errors"):
-                raise ValueError("partial response")
+        except json.JSONDecodeError:
+            return {"blocked": True, "reason": _graphql_failure_reason(res, None)}
+        if not isinstance(doc, dict):
+            return {"blocked": True, "reason": _graphql_failure_reason(res, None)}
+        if _graphql_errors(doc):
+            return {"blocked": True, "reason": _graphql_failure_reason(res, doc)}
+        if res.returncode != 0:
+            return {"blocked": True, "reason": _graphql_failure_reason(res, doc)}
+        try:
             pr = doc["data"]["repository"]["pullRequest"]
             threads = pr["reviewThreads"]
             nodes = threads["nodes"]

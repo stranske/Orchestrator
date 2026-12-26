@@ -12,7 +12,7 @@ production duels.
 > **Before changing anything, read [`CLAUDE.md`](CLAUDE.md).** This project's dominant failure mode
 > is not bugs — it is **built-and-forgotten features**. Between 2026-07-03 and 2026-07-08, *six*
 > fully-built subsystems were found dormant and activated (followup evaluation, adversarial gate,
-> range-lane slot, ship-gate, redirect-corpus intake, and more). The dedup-before-develop check in
+> range-lane slot (retired 2026-12-23), ship-gate, redirect-corpus intake, and more). The dedup-before-develop check in
 > CLAUDE.md exists to stop that recurring. The historical dormancy scan is
 > `Code/Audits/Orchestrator/2026-07-08-dormancy-rescan.md`; current activation truth is generated
 > from the local capability ledger with `python3 src/capabilities.py inventory`.
@@ -50,10 +50,11 @@ LIVENESS:  the LAST block of a completed --active tick runs ~/.codex/bin/hc-ping
   never completed; 7 labelled issues closed with no PR from the labelled agent, 4 of them delivered
   by codex keepalive or by hand; re-measured 2026-10-04 from keepalive's runner records) while
   keepalive ran 1,239 rounds without it, so claims and the
-  heartbeat now run only when that flag is set. Since 2026-09-15 the same
-  flag also gates backlog discovery and the issue-readiness cadence (119 shadow ticks had planned 0
-  dispatches; the lanes read `capacity.json` and never `backlog.json`), the tick-phase consult is
-  opt-in (`ORCH_TICK_PHASE_CONSULT=1`; 3,371 offers in eleven days that no agent answers), and the
+  heartbeat now run only when that flag is set. Since 2026-09-15 the same flag also gates backlog
+  discovery (119 shadow ticks had planned 0 dispatches). The lanes read `capacity.json` and never
+  `backlog.json`. The owner confirmed retirement of the `issue-readiness` cadence step on 2026-12-20
+  (`capabilities.DECLARED_RETIREMENTS`). The tick-phase consult is opt-in
+  (`ORCH_TICK_PHASE_CONSULT=1`; 3,371 offers in eleven days that no agent answers), and the
   redirect sweep records no shadow corpus unless `ORCH_REDIRECT_SWEEP_RECORD_CORPUS=1` (202 gemini
   runs in eleven days, 0 applied). `capacity.py` still runs every tick: the lane relay reads it.
   Since 2026-09-15 the relay also asks `router.py --recommend-receiver implement`: the learned order
@@ -237,8 +238,9 @@ capabilities, and default retirements are defined once in
 ### The Brain (feedback.py, SQLite at ~/.codex/orchestrator/feedback/orchestrator.db)
 - **Capability attribution at dispatch** — a run is tagged with the infrastructure capabilities it
   actually exercises (`dispatcher._exercised_capability_ids`: the gemini adapter path for
-  `agy-runtime-isolation`, an actual Thompson challenger choice for `thompson-hybrid-routing`;
-  range-lane assignments tag themselves before dispatch; a role run tags `offload` when a
+  `agy-runtime-isolation`; historical runs may still carry `thompson-hybrid-routing` (retired
+  2026-12-22, `capabilities.DECLARED_RETIREMENTS`) or `range-lane-rollout` dispatch tags (daily slot
+  retired 2026-12-23); a role run tags `offload` when a
   `backend_run_id` shows one produced its proposal). Each condition is the same one the capability's
   own heartbeat fires on — never an entrypoint-string guess, which
   `capability_outcome_bridge` refuses by design. `capability_outcome_bridge` then turns those edges
@@ -334,13 +336,14 @@ capabilities, and default retirements are defined once in
   2026-09-23). `ci` is declared `NO_BINDING` in `capability_advisor.SURFACE_BINDINGS`, whose
   entry records why and is the one to restore if a CI-side consult is ever added.
 - **`gate_blocks_execution`** — an opt-in capability declaration for the case where a switch blocks
-  the code path that would produce an outcome (Thompson never chooses while the mode is
-  epsilon-greedy; range-lane's heartbeats sit on the live-apply branch). Those read
-  `deliberately_gated` instead of accruing a permanent "fix outcome linkage" instruction they
-  cannot act on. Deliberately opt-in: 16 of 39 capabilities carry a `gate_reason`, so reordering the
-  checks for everyone would have hidden real gaps. issue-readiness does not declare it, by design:
-  its gate covered only label writes, and now that the whole step is retired by default the
-  `classify_liveness` comment says why it still stays out.
+  the code path that would produce an outcome. Before their retirements, `thompson-hybrid-routing`
+  (2026-12-22) and `range-lane-rollout` (2026-12-23) used it to report `deliberately_gated` while
+  their switches were off. The retirement decisions are in `capabilities.DECLARED_RETIREMENTS`.
+  The declaration lets a switched-off capability report `deliberately_gated` without an outcome-linkage
+  instruction it cannot act on. It is opt-in because only 16 of 39 capabilities carry a `gate_reason`,
+  and reordering the checks for everyone would hide real gaps. The `issue-readiness` step (retirement
+  confirmed 2026-12-20) left the declaration unset because its gate covered only label writes. The
+  `classify_liveness` comment records why that exception still applies.
 - **runs / execution_attempts / outcomes / costs / route_weights / evaluations_v2** — decisions,
   causally scoped worker/evaluator/verifier attempts, exact experiment identities, and results.
   Generic trace models and legacy `runs.model` tags never resolve worker identity; unresolved rows
@@ -431,6 +434,14 @@ capabilities, and default retirements are defined once in
   downstream learning; it never fabricates historical observations. Gemini Flash3.8 high/low
   profiles track the adapter rungs, and catalog renames preserve effort when available. The
   retained Pro3.1 pin is still independently checked against the installed catalog.
+- **Main-model changes on live work** (`model_change_review.py`, owner decision 2026-12-23; weekly,
+  before the switch review): when an agent's main model changes, its first 160 rated implement runs are
+  compared with up to 320 from the model it replaced, minus the change other agents saw in the same weeks
+  on a model they kept. A clear drop (one-sided p < 0.05) is one `needs-human` issue
+  (`instrument_findings`), which closes when the model changes again or a decision is recorded with
+  `model_change_review.py cite`. Nothing switches by itself. It replaces the lab task of
+  `local-model-profile-trial`, and retires unless each of the next 3 changes gets a verdict and one is
+  cited in a model decision by 2027-06-30.
 - **Sol/Terra/Luna trial bridge**: `model_profile_trial_bridge.py preflight|prepare|collect-remote|ingest|qualify`
   binds the frozen trial packet to replayable per-profile request IDs, one live shared-capacity
   snapshot, external quarantine artifacts, and strict requested/selected/reported identity while

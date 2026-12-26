@@ -202,6 +202,7 @@ for path in modules:
     add(f"mirror/{path.name}", path.read_bytes())
 for label, path in (
     ("mirror/orchestrate.sh", src / "orchestrate.sh"),
+    ("mirror/orchestrate-seat.sh", src / "orchestrate-seat.sh"),
     ("mirror/experiments/hypotheses.json", src / "experiments/hypotheses.json"),
     ("mirror/experiments/features.json", src / "experiments/features.json"),
     ("mirror/experiments/repo_knowledge.json", src / "experiments/repo_knowledge.json"),
@@ -214,6 +215,7 @@ for label, path in (
     ("mirror/CLAUDE.md", src / "CLAUDE.md"),
     ("mirror/AGENTS.md", src / "AGENTS.md"),
     ("mirror/ORCHESTRATOR.md", src / "ORCHESTRATOR.md"),
+    ("mirror/FEEDBACK_LOOP.md", src / "FEEDBACK_LOOP.md"),
     ("mirror/IMPROVEMENT_BACKLOG.md", src / "IMPROVEMENT_BACKLOG.md"),
     ("mirror/orchestrator-loop.svg", src / "orchestrator-loop.svg"),
     ("mirror/ARCHITECTURE.md", src / "ARCHITECTURE.md"),

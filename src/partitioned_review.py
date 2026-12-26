@@ -3520,12 +3520,20 @@ def _unit_facts(unit: str) -> dict[str, Any] | None:
 
 
 def _unit_repair(
-    facts: dict[str, Any], *, now: int, fix_cache: dict[str, Any], since: dict[str, int]
+    facts: dict[str, Any],
+    *,
+    now: int,
+    fix_cache: dict[str, Any],
+    since: dict[str, int],
+    _reader_fn: Callable[..., dict | None] | None = None,
 ) -> tuple[bool | str | None, str]:
-    """T1: the Brain's broke_later rule over fix PRs merged within the repair window."""
+    """T1: the Brain's broke_later rule over fix PRs merged within the repair window.
+
+    A stated repair counts only when both stated-repair readers confirm it repaired a fault, as in
+    durability_sweep; any other reader answer (or none yet) leaves T1 unanswered."""
     import durability_sweep  # noqa: PLC0415
 
-    return durability_sweep._fix_followup_status(
+    status, note, ctx = durability_sweep._fix_followup_status(
         facts["repo"],
         facts["number"],
         facts["merged_ts"],
@@ -3536,6 +3544,21 @@ def _unit_repair(
         closing_issues=set(facts["closing_issues"]),
         merge_sha=facts["merge_sha"],
     )
+    if status == durability_sweep.STATED_REPAIR and ctx:
+        import stated_repair_reader  # noqa: PLC0415
+
+        reader = stated_repair_reader.resolve(
+            facts["repo"],
+            int(facts["number"]),
+            str(facts.get("title") or f"PR #{facts['number']}"),
+            ctx,
+            _offload_fn=_reader_fn,
+            now=now,
+        )
+        verdict = reader.get("status")
+        note = f"{note}; {reader.get('note') or stated_repair_reader.READERS_NOTE} ({verdict})"
+        return (True if verdict == "confirmed" else None), note
+    return status, note
 
 
 def _unit_break(unit: str, head: str | None) -> dict[str, Any] | None:
@@ -3551,7 +3574,7 @@ def _unit_break(unit: str, head: str | None) -> dict[str, Any] | None:
     if rows and (rows[-1].get("verdict") != "ERROR" or len(rows) >= 2):
         return rows[-1]
     store.parent.mkdir(parents=True, exist_ok=True)
-    return break_premerge.record(unit, head, trigger="manual", path=store)
+    return break_premerge.record(unit, head, trigger="manual", path=store, issue_tests=True)
 
 
 def _unit_issue_body(key: str) -> str | None:

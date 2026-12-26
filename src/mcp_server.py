@@ -48,7 +48,7 @@ def _decline_kinds() -> list[str]:
         return []
 
 
-TOOLS = [
+TOOLS: list[dict] = [
     {
         "name": "capacity_status",
         "description": "Current per-agent capacity/policy snapshot (this tick's capacity.json).",
@@ -296,15 +296,47 @@ def _fleet_summary() -> dict:
     }
 
 
+def _get_valid_task_types() -> list[str]:
+    """Return the distinct task types present in the route_weights table."""
+    with feedback._conn() as c:
+        rows = c.execute(
+            "SELECT DISTINCT task_type FROM route_weights WHERE task_type IS NOT NULL"
+        ).fetchall()
+        return sorted({row[0] for row in rows if row[0]})
+
+
 def _call_tool(name: str, args: dict):
+    # Find the tool definition to check required arguments
+    tool_def = next((t for t in TOOLS if t["name"] == name), None)
+    if tool_def is not None:
+        required = tool_def.get("inputSchema", {}).get("required", [])
+        if isinstance(required, list):
+            for req_arg in required:
+                if req_arg not in args:
+                    # For route_weights, provide valid task types in the error message
+                    if name == "route_weights" and req_arg == "task_type":
+                        valid_types = _get_valid_task_types()
+                        return {
+                            "error": "route_weights: missing required argument 'task_type'",
+                            "valid_task_types": valid_types,
+                        }
+                    raise ValueError(f"{name}: missing required argument '{req_arg}'")
+
     if name == "capacity_status":
         return _read_json_file(HANDOFF / "capacity.json") or {"error": "no capacity snapshot"}
     if name == "fleet_summary":
         return _fleet_summary()
     if name == "route_weights":
+        task_type_str = str(args["task_type"])
+        valid_types = _get_valid_task_types()
+        if task_type_str not in valid_types:
+            return {
+                "error": f"route_weights: unknown task_type '{task_type_str}'",
+                "valid_task_types": valid_types,
+            }
         return {
-            "task_type": args["task_type"],
-            "weights": feedback.current_weights(str(args["task_type"])),
+            "task_type": task_type_str,
+            "weights": feedback.current_weights(task_type_str),
         }
     if name == "capability_advice":
         # Imported lazily so a capability-registry problem can never take down capacity/fleet reads.

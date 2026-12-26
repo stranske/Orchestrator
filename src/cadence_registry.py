@@ -217,8 +217,8 @@ CADENCE_STEPS: tuple[dict[str, Any], ...] = (
         "cadence_days": 6,
         "artifact": "capability-propensity.json",
         "log": "capability-propensity.log",
-        "gate": "none; pure read of the capability ledger. "
-        "ORCH_CAPABILITY_PROPENSITY_DISABLED=1 stops the advisor ranking",
+        "gate": "none; pure read of the capability ledger. The scores and reports stay; only the "
+        "ordering of offers was retired (2026-12-23, capability_propensity.ordering_retired)",
         "next_transition": "while capabilities_with_evidence is 0 every propensity is the PRIOR, "
         "not a measurement, and the step says so on every run. It becomes a "
         "measurement when callers record trigger/usefulness against the "
@@ -327,15 +327,6 @@ CADENCE_STEPS: tuple[dict[str, Any], ...] = (
         "log": "feature-goals.log",
         "gate": "report and reconcile goal-drift issues; ORCH_DISABLE_STEPS=feature-goals skips the step",
         "next_transition": "repair missing measures or restore goal activity; reconcile recovery daily without blocking capabilities",
-    },
-    {
-        "key": "feature-scan",
-        "success_stamp": ".last-feature-scan",
-        "cadence_days": 0,
-        "artifact": "feature-scan.json",
-        "log": "feature-scan.log",
-        "gate": None,
-        "next_transition": "retry the feature scan after backoff; report-only, writes require --apply",
     },
     {
         "key": "capability-activation-audit",
@@ -495,14 +486,14 @@ CADENCE_STEPS: tuple[dict[str, Any], ...] = (
     },
     {
         # Agent runtime session/chat history past retention. Removes session and chat entries older
-        # than ORCH_AGENT_RUNTIME_RETENTION_DAYS (30) from agent-runtime/<agent>, using the explicit
+        # than ORCH_AGENT_RUNTIME_RETENTION_DAYS (7) from agent-runtime/<agent>, using the explicit
         # list of history folders per agent.
         "key": "agent-runtime-retention",
         "success_stamp": ".last-agent-runtime-retention",
         "cadence_days": CADENCE_DAYS_FOR["hourly"],
         "artifact": "agent-runtime-retention.json",
         "log": "agent-runtime-retention.log",
-        "gate": "session/chat entry older than ORCH_AGENT_RUNTIME_RETENTION_DAYS (30)",
+        "gate": "session/chat entry older than ORCH_AGENT_RUNTIME_RETENTION_DAYS (7)",
         "next_transition": "retry next tick; only removes from the configured history folders",
     },
     {

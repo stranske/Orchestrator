@@ -40,6 +40,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
+import claims
+
 ORCH = Path(__file__).resolve().parent
 # Git checkouts MUST live on LOCAL disk: Dropbox rejects `git worktree add` ("Operation not permitted")
 # and `git push` deadlocks ("mmap: Resource deadlock avoided"). The CODE now lives in the Dropbox
@@ -737,25 +739,15 @@ def _end_stale_orphans(orphans: dict[str, dict]) -> list[dict]:
         except ProcessLookupError:
             pass
     deadline = time.time() + 5
-    while time.time() < deadline and any(_pid_alive(pid) for pid in orphans):
+    while time.time() < deadline and any(claims._pid_alive(pid) for pid in orphans):
         time.sleep(0.2)
     for pid in orphans:
-        if _pid_alive(pid):
+        if claims._pid_alive(pid):
             try:
                 os.kill(int(pid), signal.SIGKILL)
             except ProcessLookupError:
                 pass
     return list(orphans.values())
-
-
-def _pid_alive(pid: str) -> bool:
-    try:
-        os.kill(int(pid), 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
 
 
 def _reclaim_branch_holder(canon: Path, branch: str, wt: Path, event: dict) -> None:

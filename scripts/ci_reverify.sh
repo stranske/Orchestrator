@@ -16,10 +16,11 @@
 # SELF_RUN_ID optional: that run is left out of the listed runs and counted by RUN_CONCLUSION.
 #
 # Rules, in order: a green run does nothing; a commit that is no longer main's head is left to its
-# successor; a green run on the head, or one in flight, does nothing (each completion decides
-# again); two red runs mean the red repeats and is reported, never re-run; otherwise dispatch
-# ci.yml with reverify=true once. An unreadable head or run list fails loudly, never dispatches
-# blind; a refused dispatch fails. Every outcome prints its blocking and drainable counts.
+# successor; a green run on the head, or one in flight (only runs on main count), does nothing (each
+# completion decides again); two red runs mean the red repeats and is reported, never re-run;
+# otherwise dispatch ci.yml with reverify=true once. An unreadable head or run list fails loudly,
+# never dispatches blind; a refused dispatch fails. Every outcome prints its blocking and drainable
+# counts.
 set -uo pipefail
 
 short="${RUN_SHA:0:8}"
@@ -32,10 +33,30 @@ if ! head="$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" || [ -z 
   exit 1
 fi
 if [ "$head" != "$RUN_SHA" ]; then
-  echo "$short is no longer main's head (${head:0:8}); that commit's own run judges it. blocking 0 for $short."
+  head_short="${head:0:8}"
+  if ! meta="$(gh api "repos/$GITHUB_REPOSITORY/commits/$head" --jq '{msg: .commit.message, parent: .parents[0].sha}')" \
+      || [ -z "$meta" ]; then
+    echo "::error::cannot read commit $head_short; not dispatching blind."
+    exit 1
+  fi
+  msg="$(jq -r '.msg' <<<"$meta")"
+  parent="$(jq -r '.parent' <<<"$meta")"
+  if [ "${msg#chore(floor)}" != "$msg" ] && [ "$parent" = "$RUN_SHA" ]; then
+    if ! head_runs="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$head&per_page=100" \
+          --jq '[.workflow_runs[] | {id, status, conclusion}]')"; then
+      echo "::error::cannot read ci.yml runs for $head_short; not dispatching blind."
+      exit 1
+    fi
+    if [ "$(jq 'length' <<<"$head_runs")" -eq 0 ]; then
+      echo "$head_short is a floor commit on $short with no ci.yml run; blocking 1, drainable 1 — dispatching ci.yml on main."
+      gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref main
+      exit 0
+    fi
+  fi
+  echo "$short is no longer main's head ($head_short); that commit's own run judges it. blocking 0 for $short."
   exit 0
 fi
-if ! runs="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$RUN_SHA&per_page=100" \
+if ! runs="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$RUN_SHA&branch=main&per_page=100" \
       --jq '[.workflow_runs[] | {id, status, conclusion}]')"; then
   echo "::error::cannot read ci.yml runs for $short; not re-verifying blind."
   exit 1

@@ -8,6 +8,24 @@
 #   orchestrate-seat.sh --agent codex ["instruction"]     # rotate the seat
 #   ORCH_SEAT_DRYRUN=1 orchestrate-seat.sh                 # print the assembled prompt + exit (no seat)
 set -euo pipefail
+for _arg; do
+  case "$_arg" in
+    --) break ;;
+    -h|--help)
+      printf '%s\n' \
+        "usage: orchestrate-seat.sh [--agent claude|codex] [\"this-cycle instruction\"]" \
+        "" \
+        "Launch the assessing orchestrator seat driven by ORCHESTRATOR.md." \
+        "  --agent AGENT  Select the seat agent (claude or codex; default: claude)." \
+        "  -h, --help     Show this usage message and exit." \
+        "" \
+        "Environment:" \
+        "  ORCH_SEAT_DRYRUN=1  Print the assembled prompt and exit without launching."
+      exit 0
+      ;;
+  esac
+done
+unset _arg
 ORCH="${ORCH_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
 # This script reads a repo-root DOC, not a module, so it keeps the checkout root. The distinction
 # matters since the modules moved under src/: `$ORCH/ORCHESTRATOR.md` would resolve to nothing.   # self-locating (code on Dropbox; runtime LOCAL)

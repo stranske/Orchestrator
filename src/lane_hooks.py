@@ -83,12 +83,33 @@ RAC_PRE_MERGE = (CLOSER_PRE_MERGE_HOOK, "runtime-ac-checks")
 # cross-repo-coordination and role-triage at opener:start (owner decision 2026-12-20): split 50/50 so
 # their verdict bars (CLEAN_BAR_EVEN) can be reached at their measured arrival rate (10 and 9 a week);
 # at 80/20 they projected to 2027-04-29 and 2027-05-12, past the 2027-03-21 stop.
-# live-keepalive-supervisor at closer:stall joined them on 2026-12-21 (owner decision, with its stop
+# live-keepalive-supervisor at closer:stall joined them on 2026-12-21 (since 2026-12-23 with
+# stall-watcher, STOP_NOTES) (owner decision, with its stop
 # moved: PAIR_STOP): at 80/20 it projected 2027-03-22 against a 2027-03-21 stop, and its arrivals fell
 # from 29 to 3 a week after the 12-13/14 stall burst.
 KEEPALIVE_STALL = ("closer:stall", "live-keepalive-supervisor")
 ROLE_TRIAGE_START = ("opener:start", "role-triage")
-EVEN_SPLIT = (("opener:start", "cross-repo-coordination"), ROLE_TRIAGE_START, KEEPALIVE_STALL)
+# The two notes that say WHY a stalled PR's last run stopped: stall-watcher reads a local run's log,
+# live-keepalive-supervisor a GitHub run's record. ONE test (owner decision 2026-12-23): alone,
+# stall-watcher gets about 4 stalls a week against a bar that needs 175. A target draws once for both
+# (SHARED_DRAW), so it carries every note it has or none, and both rows read one pooled bar
+# (`_pooled_records`). Counted from STOP_NOTES_EPOCH, after the change is live; earlier draws were separate.
+STOP_NOTES = (("closer:stall", "stall-watcher"), KEEPALIVE_STALL)
+STOP_NOTES_EPOCH = 1798243200  # 2026-12-26T00:00Z
+# redirect-policy decides how a stalled PR should be recovered and redirect-plan writes that decision up
+# as the next agent's note: ONE note, ONE test (owner decision 2026-12-25). Drawn apart, 60 of the 70
+# PRs denied one of them got the same decision through the other, so neither hold arm was a control.
+RECOVERY_NOTES = (("closer:stall", "redirect-policy"), ("closer:stall", "redirect-plan"))
+RECOVERY_NOTES_EPOCH = 1798329600  # 2026-12-27T00:00Z
+# Every shared draw: its name -> (the pairs that draw together, the time its test counts from).
+ONE_TEST: dict[str, tuple[tuple[tuple[str, str], ...], int]] = {
+    "stop-notes": (STOP_NOTES, STOP_NOTES_EPOCH),
+    "recovery-note": (RECOVERY_NOTES, RECOVERY_NOTES_EPOCH),
+}
+SHARED_DRAW: dict[tuple[str, str], str] = {
+    pair: name for name, (group, _) in ONE_TEST.items() for pair in group
+}
+EVEN_SPLIT = (("opener:start", "cross-repo-coordination"), ROLE_TRIAGE_START, *SHARED_DRAW)
 # Pairs read PER CASE on every eligible target, with no hold arm (owner decision 2026-12-21): their
 # situations arrive at 0.25-1 a week, so a randomised bar projected to 2030-2033. The bar is
 # PER_CASE_BAR below; the hold share is 0, so `arm` always draws invoke.
@@ -105,7 +126,10 @@ HOLDBACK: dict[tuple[str, str], float] = {
     **{pair: 0.5 for pair in EVEN_SPLIT},
     **{pair: 0.0 for pair in PER_CASE_PAIRS},
 }
-ARM_EPOCHS: dict[tuple[str, str], int] = {DBV_RESTART: 1797120000}  # 2026-12-13T00:00Z
+ARM_EPOCHS: dict[tuple[str, str], int] = {
+    DBV_RESTART: 1797120000,  # 2026-12-13T00:00Z
+    **{pair: epoch for group, epoch in ONE_TEST.values() for pair in group},
+}
 MIN_PER_ARM = 30
 MIN_UPLIFT = 0.10
 # An arm is judged only once its outcome window has closed. The closer records `met` sooner than it
@@ -170,10 +194,12 @@ def status_of(state: dict, hook: str, capability: str) -> str:
 
 
 def arm(hook: str, capability: str, target: str, status: str = "active") -> str:
-    """Deterministic: the same (hook, capability, target) always lands in the same arm."""
+    """Deterministic: the same (hook, capability, target) always lands in the same arm, and the
+    capabilities of one SHARED_DRAW land in it together."""
     if status == "vetoed":
         return "hold"
-    digest = hashlib.sha256(f"{hook}|{capability}|{target}".encode()).hexdigest()
+    drawn = SHARED_DRAW.get((hook, capability), capability)
+    digest = hashlib.sha256(f"{hook}|{drawn}|{target}".encode()).hexdigest()
     fraction = int(digest[:8], 16) / 0xFFFFFFFF
     holdback = HOLDBACK.get((hook, capability), ACTIVE_HOLDBACK)
     share = holdback if status == "retired" else 1 - holdback
@@ -743,30 +769,11 @@ STALL_DIRECTIVES = {
 }
 
 
-def stall_policy_block(context: dict) -> str | None:
-    """redirect-policy: the history-aware recovery decision for this stall and what it asks of the
-    next worker. None for `wait` (a live worker is not taken over) or without a stall context."""
-    got = stall_report(context)
-    if not got:
-        return None
-    import redirect_policy
-
-    report, history = got
-    decision = redirect_policy.decide(report, history)
-    directive = STALL_DIRECTIVES.get(str(decision.get("action")))
-    if not directive:
-        return None
-    return (
-        "## Recovery decision for this stalled PR (redirect-policy)\n"
-        f"Decision: {decision['action']} ({decision.get('confidence')}): {decision.get('reason')}.\n"
-        + directive.format(n=len(history))
-    )
-
-
-def stall_plan_block(context: dict) -> str | None:
-    """redirect-plan: the takeover brief for the decision, built for the agent the closer chose (so
-    a redirect or decompose plan names a real worker and is applyable). The root-cause hints and
-    log lines are stall-watcher's block, so they are left out here. None for `wait`."""
+def stall_recovery_note(context: dict) -> str | None:
+    """redirect-policy and redirect-plan: the history-aware recovery decision for this stall, written
+    up as the one note the next agent gets (redirect_plan.recovery_note). The root-cause hints and log
+    lines are stall-watcher's note, so they are left out. None for `wait` (a live worker is not taken
+    over) or without a stall context."""
     got = stall_report(context)
     if not got:
         return None
@@ -774,15 +781,9 @@ def stall_plan_block(context: dict) -> str | None:
     import redirect_policy
 
     report, history = got
-    decided = {**report, "policy_decision": redirect_policy.decide(report, history)}
-    decided.update(log_tail="", hints=[])
-    text = redirect_plan.takeover_brief(
-        decided,
-        next_agent=str(_stall(context).get("next_agent") or "") or None,
-        lane="closer-repair",
-        task_type="implement",
-    )
-    return "## Takeover plan (redirect-plan)\n" + text.strip() if text.strip() else None
+    decision = redirect_policy.decide(report, history)
+    step = STALL_DIRECTIVES.get(str(decision.get("action")), "").format(n=len(history))
+    return redirect_plan.recovery_note({**report, "policy_decision": decision}, step=step) or None
 
 
 KEEPALIVE_TAKEOVER = "closer-core stalled-PR continuation"
@@ -1102,8 +1103,8 @@ PREPARERS: dict[str, Callable[[dict], str | None]] = {
     "frontend-verifier": frontend_block,
     # closer:stall (2026-12-07): each reads the closer's `stall` context; see stall_report.
     "stall-watcher": stall_watch_block,
-    "redirect-policy": stall_policy_block,
-    "redirect-plan": stall_plan_block,
+    "redirect-policy": stall_recovery_note,  # one note for the pair: RECOVERY_NOTES
+    "redirect-plan": stall_recovery_note,
     "live-keepalive-supervisor": keepalive_supervisor_block,
     "role-triage": triage_scope_block,
     # partitioned-review left closer:judge on 2026-12-12; its comparison is OWN_SITUATION's PRC-1.
@@ -1394,7 +1395,8 @@ def at_decision(
     parts = [text for cid, text in payload.items() if cid not in DISPATCHER_APPLIED]
     if any(cid in DISPATCHER_APPLIED for cid in got.get("hold", [])):
         parts.append(PLAYBOOK_HOLD_MARKER)
-    got["append"] = "\n\n".join(parts)
+    # Two capabilities that write one note together (RECOVERY_NOTES) add it once.
+    got["append"] = "\n\n".join(dict.fromkeys(parts))
     # The verdict class role-triage's preparer saw (none / work_now / defer / flagged), so a start
     # with no verdict is not read as "triage said fine". A lane that keeps it in its record gives
     # the gate the observed class; without it, triage_offers reconstructs it from the corpus.
@@ -1429,7 +1431,12 @@ def _record_arm(capability: str, experiment: str, *, hook: str, target: str, sid
 
 
 def arm_records(
-    hook: str, capability: str, *, ledger: dict | None = None, since: int = 0
+    hook: str,
+    capability: str,
+    *,
+    ledger: dict | None = None,
+    since: int = 0,
+    epoch: int | None = None,
 ) -> list[dict]:
     """Every arm assignment of this capability at this hook, first per target (intention to treat).
 
@@ -1437,11 +1444,12 @@ def arm_records(
     attempt lands in the same arm; its first assignment is when the comparison starts counting.
     `since` drops assignments before it BEFORE the first-per-target choice, so a reader whose
     evidence starts later (frontend-verifier's run record) sees a target's first assignment after
-    it; the comparisons pass nothing and keep intention to treat."""
+    it; the comparisons pass nothing and keep intention to treat. `epoch` replaces the pair's
+    ARM_EPOCHS (0 reads every assignment, for an arrival rate, which no arm changes)."""
     caps = ledger if ledger is not None else capabilities.load_declared(capabilities.REG)
     row = caps.get(capability) or {}
     latest: dict[str, dict] = {}
-    epoch = ARM_EPOCHS.get((hook, capability), 0)
+    epoch = ARM_EPOCHS.get((hook, capability), 0) if epoch is None else epoch
     for event in row.get("event_history") or []:
         meta = event.get("metadata") or {}
         if meta.get("lane_hook") != hook or meta.get("arm") not in ("invoke", "hold"):
@@ -2398,7 +2406,6 @@ LANE_FIT = (
     "repo-playbook",
     "testgen-lane",
     "codemod-campaign",
-    "epic-decomposition",
     "cross-repo-coordination",
     "docs-drift-fix-agent",
     "adversarial-review",
@@ -2422,8 +2429,8 @@ LANE_FIT = (
 # demand.
 #   thompson-hybrid-routing  router exploration draws per arm (exploration_review's reader and its
 #                            window); hooked when BOTH arms have >= 1 draw.
-#   docs-drift-fix-agent     Maint 87's repair-issue chain in stranske/Workflows
-#                            (value_chain_monitor.docs_drift_chain, the monitor's window); hooked
+#   docs-drift-fix-agent     Maint 87's repair-issue chain across the fleet
+#                            (value_chain_monitor.docs_drift_fleet, the monitor's window); hooked
 #                            at >= 1 filed issue.
 #   adversarial-review       its post-merge verdicts against later ground truth (its value-chain
 #                            row, value_chain_monitor.chain_row); hooked at >= 1 verdict whose
@@ -2481,8 +2488,9 @@ def _docs_drift_situation(gh_fn: Callable | None = None, now: int | None = None)
 
         gh_fn = switch_review._gh_call
     now = int(time.time()) if now is None else now
-    source = f"{vcm.DOCS_DRIFT_REPO} Maint 87 repair chain, {vcm.WINDOW_DAYS}d"
-    chain = vcm.docs_drift_chain(gh_fn, now - vcm.WINDOW_DAYS * 86400, now)
+    repos = [f"stranske/{name}" for name in FLEET_REPOS]
+    source = f"fleet Maint 87 repair chain, {vcm.WINDOW_DAYS}d"
+    chain = vcm.docs_drift_fleet(gh_fn, now - vcm.WINDOW_DAYS * 86400, now, repos)
     if chain is None:
         return {
             "source": source,
@@ -3060,7 +3068,7 @@ CLEAN_BAR_EVEN: dict[str, Any] = {**CLEAN_BAR, "invoke_n": 56, "hold_n": 56}
 # that is: a later stop only ends a longer wait.
 PAIR_STOP: dict[tuple[str, str], str] = {
     ROLE_TRIAGE_START: "2027-06-30",
-    KEEPALIVE_STALL: "2027-06-30",
+    **{pair: "2027-06-30" for pair in STOP_NOTES},
 }
 # ---- Per-case bars (owner decision 2026-12-21) -----------------------------------------------------
 # WHY. Six pairs could not reach a randomised bar before their stop at their measured arrivals.
@@ -3079,7 +3087,8 @@ PAIR_STOP: dict[tuple[str, str], str] = {
 #     run, only passing runs, or a failure never fixed is judged not caught. PASS: >= 2 caught among
 #     the first 6 judged cases. A judgment call, stated as one: it asks whether the verify finds
 #     defects often enough to pay for itself, not for an uplift.
-#   epic-decomposition (opener:start). A CASE is an invoked epic-sized start, read on clean delivery
+#   epic-decomposition (opener:start; retired and unbound 2026-12-23, so nothing reads this entry until
+#     it is bound again). A CASE is an invoked epic-sized start, read on clean delivery
 #     (clean_outcome, the same measure as every clean bar). PASS: >= 2 clean of the first 3 judged.
 #     Three cases can show whether the plan block lets an epic land; they cannot show an uplift.
 #
@@ -3299,6 +3308,10 @@ def bar_for(hook: str, cid: str) -> dict[str, Any]:
     if case:
         return {"kind": "per_case", **case, "from": CLEAN_FROM, "stop": PER_CASE_STOP}
     stop = PAIR_STOP.get((hook, cid), CLEAN_STOP)
+    if (hook, cid) in SHARED_DRAW:
+        group, epoch = ONE_TEST[SHARED_DRAW[(hook, cid)]]
+        shared = {"group": group, "from": epoch, "stop": stop}
+        return {"kind": "clean", **CLEAN_BAR_EVEN, **shared}
     if (hook, cid) in EVEN_SPLIT:
         return {"kind": "clean", **CLEAN_BAR_EVEN, "stop": stop}
     return {"kind": "clean", **CLEAN_BAR, "stop": stop}
@@ -3447,6 +3460,23 @@ def _per_case_reading(
     return out
 
 
+def _pooled_records(
+    group: tuple[tuple[str, str], ...], *, ledger: dict | None, epoch: int | None = None
+) -> list[dict]:
+    """The arm assignments of capabilities that draw together, each target once, at its first.
+
+    A record whose arm is not the shared draw's comes from an earlier, separate draw: it is another
+    test's assignment (the split is a hash of the target, so dropping it favours neither arm)."""
+    first: dict[str, dict] = {}
+    for hook, cid in group:
+        for rec in arm_records(hook, cid, ledger=ledger, epoch=epoch):
+            if epoch is None and rec["arm"] != arm(hook, cid, rec["target"]):
+                continue
+            if rec["target"] not in first or rec["ts"] < first[rec["target"]]["ts"]:
+                first[rec["target"]] = rec
+    return sorted(first.values(), key=lambda r: r["ts"])
+
+
 def _stop_ts(stop: str) -> float:
     return datetime.strptime(stop, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp()
 
@@ -3534,7 +3564,9 @@ def bar_reading(
         return _per_case_reading(
             out, bar, now=now, entry=entry, ledger=ledger, reader=reader, records=records
         )
-    key = "preregistered" if bar["kind"] == "owner" else "verdict_bar"
+    # A pooled bar keeps its own evidence: a target's result under its earlier, separate draw is not it.
+    group = bar.get("group")
+    key = "preregistered" if bar["kind"] == "owner" else "pooled_bar" if group else "verdict_bar"
     frozen = (entry or {}).get(key)
     if isinstance(frozen, dict) and frozen.get("verdict"):
         out["frozen"] = frozen
@@ -3542,9 +3574,13 @@ def bar_reading(
         return out
     stop = _stop_ts(bar["stop"])
     try:
-        if records is None:
-            records = arm_records(hook, cid, ledger=ledger)
-        rate = arrival_rate(records, now=now, since=ARM_EPOCHS.get((hook, cid), 0))
+        if group and records is None:
+            records = _pooled_records(group, ledger=ledger)
+            rate = arrival_rate(_pooled_records(group, ledger=ledger, epoch=0), now=now)
+        else:
+            if records is None:
+                records = arm_records(hook, cid, ledger=ledger)
+            rate = arrival_rate(records, now=now, since=ARM_EPOCHS.get((hook, cid), 0))
         counts = {s: {"judged": 0, "success": 0, "pending": 0} for s in ("invoke", "hold")}
         results: dict[str, list[bool]] = {"invoke": [], "hold": []}
         if bar["kind"] == "owner":
@@ -3560,7 +3596,7 @@ def bar_reading(
                 }
                 results[side] = list((cmp.get("results") or {}).get(side) or [])
         else:
-            kept = entry.setdefault("verdict_bar_results", {}) if entry is not None else {}
+            kept = entry.setdefault(f"{key}_results", {}) if entry is not None else {}
             for rec in records:
                 if rec["ts"] < bar["from"] or rec["ts"] > min(now, stop):
                     continue
@@ -3637,12 +3673,15 @@ def format_bar(reading: dict) -> str:
         head = "; reach of the pre-registered bar: "
     else:
         lo, hi = bar["base_range"]
+        others = ", ".join(c for _, c in bar.get("group", ()) if c != reading["capability"])
         head = (
             f"; verdict bar (clean delivery within {round(CLEAN_WINDOW_S / 86400)} d: success, no further "
             f"closer repair, not redone, not broken later): one-sided exact p < {bar['alpha']} at "
             f"{bar['invoke_n']} invoke and {bar['hold_n']} hold judged (power 0.8 for "
             f"+{round(bar['effect'] * 100)} pts at any hold rate {lo:.2f}-{hi:.2f}), from "
-            f"{_day(bar['from'])}, stop {bar['stop']}: "
+            f"{_day(bar['from'])}, stop {bar['stop']}"
+            + (f", one test with {others}" if others else "")
+            + ": "
         )
     frozen = reading.get("frozen")
     if frozen is not None and bar["kind"] == "owner":
@@ -3729,13 +3768,18 @@ def format_reach_summary(readings: list[dict]) -> str:
 
 
 def veto(hook: str, capability: str, *, path: Path | None = None, clear: bool = False) -> dict:
+    """Hold the pair back (or release it), with every note of its shared draw: vetoing one alone would
+    leave the other in the text, and one test would hold two different interventions."""
+    pair = (hook, capability)
+    group = ONE_TEST[SHARED_DRAW[pair]][0] if pair in SHARED_DRAW else (pair,)
     with _state_lock(path):
         state = load_state(path)
-        entry = state.setdefault(hook, {}).setdefault(capability, {"status": "active"})
-        entry["status"] = "active" if clear else "vetoed"
-        entry.pop("retire_proposed_at", None)
+        for h, cid in group:
+            entry = state.setdefault(h, {}).setdefault(cid, {"status": "active"})
+            entry["status"] = "active" if clear else "vetoed"
+            entry.pop("retire_proposed_at", None)
         save_state(state, path)
-    return entry
+        return state[hook][capability]
 
 
 def _selftest() -> None:

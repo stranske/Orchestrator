@@ -93,6 +93,9 @@ LEDGER_ENV = "ORCH_CAPABILITIES_PATH"
 # switch_review's weekly admission section runs capability_admission.report over the whole ledger
 # (~20 s); the many tests that drive switch_review.main() skip it. Its own tests set it back to 1.
 os.environ.setdefault("ORCH_SWITCH_REVIEW_ADMISSION", "0")
+# ledger_reconcile's owner-question settlement check runs two read-only models; unrelated tests
+# that call reconcile() skip live model calls. Its own tests set it back to 1.
+os.environ.setdefault("ORCH_OWNER_QUESTION_CHECK", "0")
 # Set by the first session on this machine and inherited by every process it starts (xdist workers,
 # a child pytest, a CLI under test), so none of them mistakes the private copy for the real ledger.
 REAL_LEDGER_ENV = "ORCH_TEST_REAL_CAPABILITIES_PATH"
@@ -249,6 +252,32 @@ def isolate_agy_quota_poll(tmp_path, monkeypatch):
         return
 
     monkeypatch.setattr(agy_fallback, "POLL", tmp_path / "agy-usage.json")
+
+
+@pytest.fixture(autouse=True)
+def isolate_agy_stores(tmp_path, monkeypatch):
+    """The host's live Antigravity conversation stores never reach a test.
+
+    `value_chain_monitor.agy_confinement` and `adapters` read `ORCH_GEMINI_DIR` (falling back
+    to `adapters.AGENT_RUNTIME / 'gemini' / '.gemini'`) and `adapters.AGY_HOME`. On a developer
+    machine those stores hold thousands of transcripts (~0.80 GB) that CI does not have.
+    Pointing `_AGY_ISOLATED_ROOT` and `adapters.AGY_HOME` at empty temporary directories keeps
+    tests isolated without exporting `ORCH_GEMINI_DIR` into subprocess dispatch tests; tests
+    that exercise the stores override `ORCH_GEMINI_DIR` and `adapters.AGY_HOME` explicitly.
+    """
+    monkeypatch.delenv("ORCH_GEMINI_DIR", raising=False)
+    monkeypatch.delenv("ORCH_AGY_HOME", raising=False)
+    try:
+        import adapters
+        import value_chain_monitor
+    except ModuleNotFoundError:
+        return  # standalone guard-test repos copy this conftest without src/
+    monkeypatch.setattr(adapters, "AGY_HOME", tmp_path / "agy-home" / "antigravity-cli")
+    monkeypatch.setattr(
+        value_chain_monitor,
+        "_AGY_ISOLATED_ROOT",
+        tmp_path / "agy-isolated" / ".gemini",
+    )
 
 
 TESTS_DIR = Path(__file__).parent

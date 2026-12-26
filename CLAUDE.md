@@ -17,8 +17,9 @@
 > bind. Evidence that agents must READ belongs outside the tree behind an accessor, not gitignored
 > inside it. When you add such a thing, leave a tracked pointer naming the accessor.
 
-Read `README.md` first for what this project is and its important functionality. This file is the
-rules for anyone (human or agent) *changing* it.
+Read `README.md` first for what this project is and its important functionality. The eleven core
+product functions and their check commands are in [`docs/PRODUCT_CONTRACT.md`](docs/PRODUCT_CONTRACT.md).
+This file is the rules for anyone (human or agent) *changing* it.
 
 ## Terminal merge invariant
 
@@ -92,7 +93,8 @@ Three layers, ordered by when each starts working — see `ARCHITECTURE.md` for 
    fixes differ. A binding is only half of it; `capability_advisor.CONSULT_SITES` declares which
    surfaces a caller actually NAMES, and a binding to a surface nobody consults is indistinguishable
    from no binding at all.
-2. **`capability_propensity.rank`** — orders *within* the bound set by measured usefulness.
+2. **`capability_propensity.rank`** — attaches measured usefulness to each offer and never reorders
+   them (owner decision, 2026-12-23): what the task names comes first, then the declared order.
 3. **`capability_advisor.learned_associations`** — corrects the table from observed use.
 
 Two rules that keep layer 1 honest, and both are enforced by selftest:
@@ -181,6 +183,8 @@ back. Adding a "new" feature that already exists is the easy mistake here.
    each hit under the item that owns it, and — when the log is not on this machine — names what is
    missing and exits 2 instead of looking like "no matches". `IMPROVEMENT_BACKLOG.md` in the tree is
    a pointer, not the log.
+   Adding a file under `src/`? Its docstring needs a `Nearest: <module>.py - <how it differs>` line, or
+   the pull request's "New module check" fails (`python3 src/feature_scan.py --nearest <file>` lists them).
 4. If the capability EXISTS: the task is to **wire/activate/extend or un-gate it** (and say so),
    not rebuild it. If it exists but is deliberately gated, treat flipping the gate as the change and
    justify it. Only build new if the concept genuinely isn't present.
@@ -444,9 +448,12 @@ Do not create a second event log, model registry, or capability inventory.
   `ORCH_LOCAL_RUNTIME` pointed at empty directories, which is what CI does.
   The reverse case is not history either: a row THIS tree declares (`capabilities.declared_row_ids`:
   every `KNOWN_GATES` entry, and every `KNOWN_DECLARATIONS` entry that declares a status) is
-  registered by the first writing load, at its declared status and never `active`. Its absence only
-  means that load has not run here yet, and `env_prereq.ledger_rows_absent` says so in the skip
-  reason. Registering it by hand or raising a ceiling for it is never the fix.
+  registered by the deployed copy's first writing load, at its declared status and never `active`.
+  A checkout sees its own declarations in memory and never stores them in the live ledger
+  (`capabilities.declaration_write_refusal`), so an unmerged branch's declarations cannot add, change
+  or retire a live row. A load still retires a stored row that has reached its own expiry. A
+  declared row's absence only means the deployed copy has not run it yet, and
+  `env_prereq.ledger_rows_absent` says so in the skip reason. Registering it by hand or raising a ceiling for it is never the fix.
 - **The split is TOOL vs EVIDENCE.** Generic capabilities, gates and tests are committed. This
   instance's evidence is not (available only on the owner's machine, not in a fresh clone):
   `CAPABILITY_USEFULNESS.md`, `LOCAL_POLICY.md`, `*.local.md`,
@@ -560,9 +567,9 @@ global `~/.claude/human-involvement-check` skill, available only on the owner's 
 
 ## 4. Safety switches
 
-Default-OFF `ORCH_*` flags are deliberate (live keepalive apply, Thompson routing, runtime-AC
-execution, strategy campaigns, range-lane live dispatch, and since 2026-09-03 the tick's own
-remote dispatch lane and heartbeat, `ORCH_DISPATCH_LANE`).
+Default-OFF `ORCH_*` flags are deliberate (`ORCH_RESEARCH_ARM` for opt-in research launches, and
+since 2026-09-03 `ORCH_DISPATCH_LANE` for the tick's own remote dispatch lane and heartbeat). See
+`orchestrate.sh` as the source of truth for all other switch defaults and retired flags.
 
 **Moratorium on new instruments — LIFTED 2026-09-21 by the owner.** The 2026-09-03 assessment's
 item 8 held every new capability, ledger, measurement surface and instrument until one of its items

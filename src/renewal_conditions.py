@@ -307,6 +307,33 @@ def lane_hook_uplift(params: Mapping, *, held_since: int, now: int) -> dict:
     return _reading("fail" if verdict == "retire" else "pass", line)
 
 
+def lane_verdict_bar(params: Mapping, *, held_since: int, now: int) -> dict:
+    """A lane-hook capability on its pre-registered verdict bar (`lane_hooks.bar_reading`), the reading
+    the weekly review prints and freezes. PASS completes the hold; NOT MET fails it, and so does a bar
+    still short at its stop: the owner decided on 2026-12-23 that without a clear gain by then the two
+    stall notes stop. An unread source is unmeasured, never a verdict."""
+    import copy
+
+    import lane_hooks
+
+    hook, capability = str(params.get("hook") or ""), str(params.get("capability") or "")
+    if not hook or not capability:
+        return _reading("unmeasured", "lane_verdict_bar needs params hook and capability")
+    if lane_hooks.bar_for(hook, capability)["kind"] != "clean":
+        return _reading("unmeasured", f"{hook} {capability}: its bar is not a clean-delivery bar")
+    # A copy: the weekly review alone writes the frozen verdict and the kept results.
+    entry = copy.deepcopy((lane_hooks.load_state().get(hook) or {}).get(capability) or {})
+    got = lane_hooks.bar_reading(hook, capability, {}, status="active", now=now, entry=entry)
+    line = f"{hook} {capability}{lane_hooks.format_bar(got)}"
+    if "unmeasured" in got:
+        return _reading("unmeasured", line)
+    if got["state"] == "never_arrived":
+        return _reading("fail", line)
+    if got["state"] == "decided":
+        return _reading("pass" if got["frozen"]["verdict"] == "PASS" else "fail", line)
+    return _reading("waiting", line)
+
+
 def exploration_arms(params: Mapping, *, held_since: int, now: int) -> dict:
     """thompson-hybrid-routing: >= N graded runs per arm, then durability per arm against the control."""
     import exploration_review
@@ -427,6 +454,18 @@ def codemod_campaign_durable(params: Mapping, *, held_since: int, now: int) -> d
 
 
 ACCEPTED_TRIAL_IDENTITY = frozenset({"provider_verified", "cli_reported"})
+
+
+def model_changes_read(params: Mapping, *, held_since: int, now: int) -> dict:
+    """local-model-profile-trial (owner, 2026-12-23): each of the next three main-model changes gets a
+    verdict from live work, and at least one is cited in a model decision, by the stop."""
+    import model_change_review
+
+    path = model_change_review.state_path()
+    if not path.exists():
+        return _reading("unmeasured", "no main-model comparison has been written yet")
+    got = model_change_review.test_reading(model_change_review.load_state(path), now=now)
+    return _reading(got["state"], got["line"])
 
 
 def profile_trial_complete(params: Mapping, *, held_since: int, now: int) -> dict:
@@ -569,7 +608,77 @@ def value_chain_measured(params: Mapping, *, held_since: int, now: int) -> dict:
     return _reading("pass" if measured else "waiting", line)
 
 
+def admission_catches(params: Mapping, *, held_since: int, now: int) -> dict:
+    """capability-admission-gate (owner, 2026-12-25): one real catch before five new capabilities or the
+    stop, else it retires."""
+    import admission_catches as catches
+
+    got = catches.reading(now=now, stop=_stop_ts(params))
+    return _reading(got["state"], got["line"])
+
+
+def campaign_batches(params: Mapping, *, held_since: int, now: int) -> dict:
+    """codemod-campaign (owner, 2026-12-25): the recipe side faster, with no more repairs, in each of the
+    next three batches, else it retires."""
+    import campaign_trial
+
+    got = campaign_trial.bar_reading(
+        campaign_trial.batch_verdicts(now=now, since=campaign_trial.BAR_FROM), now=now
+    )
+    return _reading(got["state"], got["line"])
+
+
+def monitor_improvements(params: Mapping, *, held_since: int, now: int) -> dict:
+    """value-chain-monitor (owner, 2026-12-25): three capabilities changed and then better by the stop,
+    else it is cut back to a short list of what is broken. Reads the weekly review's own row."""
+    need, since = int(params.get("need", 3)), int(params["since"])
+    path = _state_dir() / SWITCH_REVIEW_ARTIFACT
+    chain = _load_json(path).get("value_chain") or {}
+    written = _evidence_timestamp(chain.get("generated_at"), now)
+    row: Mapping = next(
+        (r for r in chain.get("rows") or [] if r.get("capability") == "value-chain-monitor"), {}
+    )
+    improved = row.get("improved")
+    if written is None or not isinstance(improved, Mapping):
+        return _reading("unmeasured", f"{path.name}: no improvement list for the monitor's own row")
+    names = sorted(cid for cid, ts in improved.items() if int(ts) >= since)
+    line = (
+        f"capabilities improved {len(names)} of {need} ({', '.join(names) or 'none'}) in the "
+        f"{capabilities.utc_date(written)} weekly review"
+    )
+    if len(names) >= need:
+        return _reading("pass", line)
+    stop = _stop_ts(params)
+    return _reading("fail" if stop is not None and now >= stop else "waiting", line)
+
+
+def guard_no_false_alarm(params: Mapping, *, held_since: int, now: int) -> dict:
+    """research-usage-guard (owner, 2026-12-25): no false alarm for 30 days, from the Brain."""
+    import research_usage_guard
+
+    days = int(params.get("days", 30))
+    since = int(params["since"])
+    got = research_usage_guard.false_alarms(since=since, now=now)
+    seen = (now - since) // DAY
+    line = (
+        f"false alarms {len(got['false'])}, real alarms {len(got['real'])} in {seen} of {days} days"
+    )
+    if got["false"]:
+        return _reading("fail", f"{line}: {', '.join(got['false'][:5])}")
+    return _reading("pass" if seen >= days else "waiting", line)
+
+
+def _stop_ts(params: Mapping) -> int | None:
+    """The date after which a test still short has failed, from the condition's own params."""
+    stop = params.get("stop_at")
+    return None if stop is None else int(stop)
+
+
 PROBES: dict[str, Callable[..., dict]] = {
+    "admission_catches": admission_catches,
+    "campaign_batches": campaign_batches,
+    "monitor_improvements": monitor_improvements,
+    "guard_no_false_alarm": guard_no_false_alarm,
     "value_chain_measured": value_chain_measured,
     "completion_lineage_health": completion_lineage_health,
     "triage_shadow_pool": triage_shadow_pool,
@@ -577,10 +686,12 @@ PROBES: dict[str, Callable[..., dict]] = {
     "runtime_ac_real_defect": runtime_ac_real_defect,
     "stage2_deficits_moved": stage2_deficits_moved,
     "lane_hook_uplift": lane_hook_uplift,
+    "lane_verdict_bar": lane_verdict_bar,
     "exploration_arms": exploration_arms,
     "strategy_comparison": strategy_comparison,
     "codemod_campaign_durable": codemod_campaign_durable,
     "profile_trial_complete": profile_trial_complete,
+    "model_changes_read": model_changes_read,
     "synthesis_next_launch": synthesis_next_launch,
 }
 
