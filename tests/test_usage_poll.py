@@ -27,6 +27,7 @@ CODEX_RESPONSE = dict(
     rateLimits=dict(
         primary=dict(usedPercent=14, windowDurationMins=10080, resetsAt=NOW + 600000),
         secondary=dict(usedPercent=20, windowDurationMins=300, resetsAt=NOW + 3600),
+        rateLimitReachedType=None,
     ),
     ordinaryUsageAllowed=True,
     rateLimitResetCredits=dict(
@@ -462,6 +463,24 @@ def test_fresh_poll_blocks_false_hand_reset_marker_release(evidence, monkeypatch
     write_poll("codex", poll)
     assert capacity._shed("codex") is True
     assert marker.exists()
+
+
+@pytest.mark.parametrize(
+    "omitted,open_", [((), True), (("secondary",), False), (("rateLimitReachedType",), False)]
+)
+def test_codex_omitted_field_is_not_an_explicit_null(pollers, omitted, open_):
+    """Provider answer -> poll writer -> reader: a field the provider left out stays unknown."""
+    limits = dict(
+        primary=dict(usedPercent=1, windowDurationMins=10080, resetsAt=NOW + 600000),
+        secondary=None,
+        rateLimitReachedType=None,
+    )
+    for field in omitted:
+        del limits[field]
+    row = pollers["codex"].parse_response(dict(rateLimits=limits, ordinaryUsageAllowed=True), NOW)
+    poll = pacing_usage.polled_usage("codex", NOW + 60, data=json.loads(json.dumps(row)))["poll"]
+    assert poll["open_without_short_window"] is open_
+    assert row["warnings"] == [f"{field} not reported" for field in omitted]
 
 
 def test_stale_poll_prevents_redebiting_before_inventory_observation(evidence):
