@@ -1731,13 +1731,21 @@ def pool_state_at(pool: str, ts: float, snapshots: list[dict], polls: list[dict]
 PASS3_SHARE_REPORT_KEY = "constrained_pool_share_halved"
 SHARE_CONSTRAINED_STATES = ("warn", "shed")
 _PASS3_GRADED_STATES = ("ok",) + SHARE_CONSTRAINED_STATES
+# The pool's pacing row read ok or warn while its merged capacity state was shed: an infrastructure hold (a
+# capacity-shed marker, an auth or quota incident) the router honours whatever pacing says (router._pacing_choice
+# keeps merged-shed seats out of `non_shed`; dispatcher.shed_hold refuses a by-name offload). Those hours say
+# nothing about pacing, so pass 3 grades them in no state and counts them apart from "unclassified" (the state
+# is known). Measured 2026-12-26 (#1045): 1,312 of codex's 3,143 pacing-ok dispatches over 16 days fell in
+# such hours with 2 to codex; in the graded window its own-ok share read 0.016 with them and 0.188 without.
+PASS3_HELD = "held"
 
 
 def pass3_pool_state(agents: dict, pool: str, dispatch_ts: float) -> str | None:
-    """The pool's pacing state in force at the dispatch time.
+    """The pool's pacing state in force at the dispatch time, or PASS3_HELD when infrastructure held it.
 
-    capacity.build merges infrastructure shed into agents[pool].state while routing and pass 3 grade the
-    pacing row recorded on each pacing_snapshot (#1045).
+    capacity.build merges infrastructure shed into agents[pool].state; pass 3 grades the pacing row recorded
+    on each pacing_snapshot (#1045), except that a pacing ok/warn hour the merged state shows shed was not
+    pacing's to steer and reads PASS3_HELD.
     """
     block = agents.get(pool) or {}
     pace = block.get("pacing", {})
@@ -1748,7 +1756,11 @@ def pass3_pool_state(agents: dict, pool: str, dispatch_ts: float) -> str | None:
         return None  # The old pacing state expires at reset, even while the snapshot is fresh.
     # Older snapshots omitted the nested state. An explicit null or unknown is unclassified.
     state = pace.get("state", block.get("state"))
-    return state if state in _PASS3_GRADED_STATES else None
+    if state not in _PASS3_GRADED_STATES:
+        return None
+    if state != "shed" and block.get("state") == "shed":
+        return PASS3_HELD
+    return state
 
 
 def share_drain(n: int, m: int, floor: int, periods_used: int = 1) -> str:
@@ -1917,12 +1929,18 @@ def period_results(handoff: Path, snapshots: list[dict], now: float) -> dict:
         for pool, pool_starts in starts_by_pool.items():
             pool_starts.append((ts, event["agent"], pass3_pool_state(agents, pool, ts)))
 
-    def count(pool: str, windows: list[tuple[float, float]]) -> tuple[dict, int, int]:
-        """{state: [dispatches to POOL, all dispatches]} in POOL's own state, plus (unclassified, total)."""
+    def count(pool: str, windows: list[tuple[float, float]]) -> tuple[dict, int, int, int]:
+        """{state: [dispatches to POOL, all dispatches]} in POOL's own state, plus (unclassified, total, held).
+
+        Held dispatches are outside `total`: their state is known, so they never count toward the unclassified
+        allowance."""
         sides = {state: [0, 0] for state in graded_states}
-        omitted = total = 0
+        omitted = total = held = 0
         for ts, agent, state in starts_by_pool[pool]:
             if not any(begin <= ts < finish for begin, finish in windows):
+                continue
+            if state == PASS3_HELD:
+                held += 1
                 continue
             total += 1
             if state is None or state not in sides:
@@ -1930,7 +1948,7 @@ def period_results(handoff: Path, snapshots: list[dict], now: float) -> dict:
                 continue
             sides[state][0] += int(agent == pool)
             sides[state][1] += 1
-        return sides, omitted, total
+        return sides, omitted, total, held
 
     parts: list[str] = []
     cells: dict[str, bool | None] = {}
@@ -1943,7 +1961,7 @@ def period_results(handoff: Path, snapshots: list[dict], now: float) -> dict:
         whole = counted[-1][0]
         present = [s for s in SHARE_CONSTRAINED_STATES if whole[s][1]]
         k_used = len(counted)
-        for k, (sides, omitted, total) in enumerate(counted, 1):
+        for k, (sides, omitted, total, _held) in enumerate(counted, 1):
             # the smallest window where every cell with dispatches reaches the floor and the unclassified share
             # is within its allowance (a wider window dilutes a short unclassified burst)
             if all(sides["ok"][1] >= floor and sides[s][1] >= floor for s in present) and not (
@@ -1951,11 +1969,13 @@ def period_results(handoff: Path, snapshots: list[dict], now: float) -> dict:
             ):
                 k_used = k
                 break
-        sides, omitted, total = counted[k_used - 1]
+        sides, omitted, total, held = counted[k_used - 1]
         a, n = sides["ok"]
         text = [f"{pool} ok {a}/{n}" + (f"={a / n:.3f}" if n else "")]
         scope = f" [over {k_used} period{'s' if k_used != 1 else ''}"
-        scope += f", {omitted}/{total} unclassified excluded]" if omitted else "]"
+        scope += f", {omitted}/{total} unclassified excluded" if omitted else ""
+        scope += f", {held} held by infrastructure shed excluded" if held else ""
+        scope += "]"
         if total and omitted / total > pacing.SHARE_UNCLASSIFIED_MAX:
             cells[f"{pool}"] = None
             parts.append(
