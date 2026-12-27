@@ -431,6 +431,7 @@ def _collect_paginated_gate_runs(
     Returns `(runs, status)` where status is `ok`, `not_found`, or a blocking error fragment.
     """
     collected: list[Any] = []
+    expected_total: int | None = None
     page = 1
     while page <= _MAX_GATE_RUN_PAGES:
         parsed, err = _read_gh_json(
@@ -457,11 +458,23 @@ def _collect_paginated_gate_runs(
             return collected, err
         if not isinstance(parsed, dict):
             return collected, "malformed runs response"
+        if "total_count" in parsed:
+            observed_total = parsed["total_count"]
+            if type(observed_total) is not int or observed_total < 0:
+                return collected, "malformed runs response"
+            if expected_total is None:
+                expected_total = observed_total
+            elif observed_total != expected_total:
+                return collected, "runs count changed during pagination"
         runs = parsed.get("workflow_runs")
         if not isinstance(runs, list):
             return collected, "malformed runs response"
+        if any(not isinstance(run, dict) for run in runs):
+            return collected, "malformed runs response"
         collected.extend(runs)
         if len(runs) < _GATE_RUNS_PER_PAGE:
+            if expected_total is not None and len(collected) != expected_total:
+                return collected, "incomplete runs pagination"
             return collected, "ok"
         page += 1
     return collected, "runs pagination exceeded its page limit"
@@ -472,6 +485,8 @@ def _workflow_inventory_lists_gate(
     run_fn,
 ) -> tuple[bool | None, str | None]:
     """Return whether the Gate workflow is listed, or None when absence cannot be established."""
+    expected_total: int | None = None
+    collected_count = 0
     page = 1
     while page <= _MAX_WORKFLOW_LIST_PAGES:
         parsed, err = _read_gh_json(
@@ -492,13 +507,31 @@ def _workflow_inventory_lists_gate(
             return None, err
         if not isinstance(parsed, dict):
             return None, "malformed workflow inventory"
+        if "total_count" in parsed:
+            observed_total = parsed["total_count"]
+            if type(observed_total) is not int or observed_total < 0:
+                return None, "malformed workflow inventory"
+            if expected_total is None:
+                expected_total = observed_total
+            elif observed_total != expected_total:
+                return None, "workflow inventory count changed during pagination"
         workflows = parsed.get("workflows")
         if not isinstance(workflows, list):
             return None, "malformed workflow inventory"
         for workflow in workflows:
-            if isinstance(workflow, dict) and _is_gate_workflow_entry(workflow):
+            if (
+                not isinstance(workflow, dict)
+                or not isinstance(workflow.get("path"), str)
+                or not bool(workflow["path"].strip())
+            ):
+                return None, "malformed workflow inventory"
+        for workflow in workflows:
+            if _is_gate_workflow_entry(workflow):
                 return True, None
+        collected_count += len(workflows)
         if len(workflows) < _WORKFLOWS_PER_PAGE:
+            if expected_total is not None and collected_count != expected_total:
+                return None, "incomplete workflow inventory"
             return False, None
         page += 1
     return None, "workflow inventory pagination exceeded its page limit"
@@ -527,7 +560,7 @@ def _eligible_gate_runs(
     eligible: list[dict[str, Any]] = []
     for run in runs:
         if not isinstance(run, dict):
-            continue
+            return [], "malformed runs response"
         if run.get("head_sha") != expected_head:
             continue
         if run.get("event") != "pull_request":

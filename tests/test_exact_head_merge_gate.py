@@ -1097,6 +1097,252 @@ def test_invalid_gate_run_id_blocks() -> None:
     assert "malformed run id" in result["reason"]
 
 
+def test_runs_short_page_with_higher_total_count_blocks() -> None:
+    run_payload = {"total_count": 2, "workflow_runs": [_gate_run(run_id=1)]}
+    runs, status = gate._collect_paginated_gate_runs(
+        "o/r",
+        expected_head=HEAD,
+        run_fn=_runner(_page(gate_state=None), gate_runs=run_payload),
+    )
+    assert len(runs) == 1
+    assert status == "incomplete runs pagination"
+
+    result = gate.snapshot(
+        "o/r#5",
+        expected_head=HEAD,
+        run_fn=_runner(_page(gate_state=None), gate_runs=run_payload),
+        now_fn=lambda: NOW,
+    )
+
+    assert result["blocked"] is True
+    assert "incomplete runs pagination" in result["reason"]
+
+
+@pytest.mark.parametrize(
+    "bad_total",
+    [True, False, -1, "1", None],
+    ids=["true", "false", "negative", "string", "none"],
+)
+def test_runs_malformed_total_count_blocks(bad_total: Any) -> None:
+    result = gate.snapshot(
+        "o/r#5",
+        expected_head=HEAD,
+        run_fn=_runner(
+            _page(gate_state=None),
+            gate_runs={"total_count": bad_total, "workflow_runs": [_gate_run(run_id=1)]},
+        ),
+        now_fn=lambda: NOW,
+    )
+
+    assert result["blocked"] is True
+    assert "malformed runs response" in result["reason"]
+
+
+def test_runs_total_count_changing_across_pages_blocks() -> None:
+    filler = [_gate_run(run_id=index, conclusion="failure") for index in range(30)]
+    result = gate.snapshot(
+        "o/r#5",
+        expected_head=HEAD,
+        run_fn=_runner(
+            _page(gate_state=None),
+            gate_run_pages=[
+                {"total_count": 31, "workflow_runs": filler},
+                {"total_count": 32, "workflow_runs": [_gate_run(run_id=9003)]},
+            ],
+        ),
+        now_fn=lambda: NOW,
+    )
+
+    assert result["blocked"] is True
+    assert "runs count changed during pagination" in result["reason"]
+
+
+def test_non_dict_gate_run_entry_blocks() -> None:
+    eligible, err = gate._eligible_gate_runs(["not-a-dict"], expected_head=HEAD)
+    assert eligible == []
+    assert err == "malformed runs response"
+
+    result = gate.snapshot(
+        "o/r#5",
+        expected_head=HEAD,
+        run_fn=_runner(
+            _page(gate_state=None),
+            gate_runs={"workflow_runs": ["not-a-dict"]},
+        ),
+        now_fn=lambda: NOW,
+    )
+
+    assert result["blocked"] is True
+    assert "malformed runs response" in result["reason"]
+
+
+@pytest.mark.parametrize(
+    "bad_entry",
+    [
+        "not-a-dict",
+        {"id": 9},
+        {"id": 9, "path": 123},
+        {"id": 9, "path": ""},
+        {"id": 9, "path": "   "},
+    ],
+    ids=["non-dict", "missing-path", "non-string-path", "empty-path", "whitespace-path"],
+)
+def test_malformed_workflow_inventory_entry_blocks(bad_entry: Any) -> None:
+    inventory_pages = [{"workflows": [bad_entry]}]
+    present, err = gate._workflow_inventory_lists_gate(
+        "o/r",
+        _runner(
+            _page(gate_state=None),
+            gate_runs={"workflow_runs": []},
+            gate_workflow_rc=1,
+            workflows_pages=inventory_pages,
+        ),
+    )
+    assert (present, err) == (None, "malformed workflow inventory")
+
+    result = gate.snapshot(
+        "o/r#5",
+        expected_head=HEAD,
+        run_fn=_runner(
+            _page(gate_state=None),
+            gate_runs={"workflow_runs": []},
+            gate_workflow_rc=1,
+            workflows_pages=inventory_pages,
+        ),
+        now_fn=lambda: NOW,
+    )
+
+    assert result["blocked"] is True
+    assert "malformed workflow inventory" in result["reason"]
+
+
+@pytest.mark.parametrize(
+    "bad_total",
+    [True, False, -1, "1", None],
+    ids=["true", "false", "negative", "string", "none"],
+)
+def test_workflow_inventory_malformed_total_count_blocks(bad_total: Any) -> None:
+    result = gate.snapshot(
+        "o/r#5",
+        expected_head=HEAD,
+        run_fn=_runner(
+            _page(gate_state=None),
+            gate_runs={"workflow_runs": []},
+            gate_workflow_rc=1,
+            workflows_pages=[
+                {
+                    "total_count": bad_total,
+                    "workflows": [{"id": 9, "path": ".github/workflows/ci.yml"}],
+                }
+            ],
+        ),
+        now_fn=lambda: NOW,
+    )
+
+    assert result["blocked"] is True
+    assert "malformed workflow inventory" in result["reason"]
+
+
+def test_workflow_inventory_short_page_with_higher_total_count_blocks() -> None:
+    result = gate.snapshot(
+        "o/r#5",
+        expected_head=HEAD,
+        run_fn=_runner(
+            _page(gate_state=None),
+            gate_runs={"workflow_runs": []},
+            gate_workflow_rc=1,
+            workflows_pages=[
+                {
+                    "total_count": 2,
+                    "workflows": [{"id": 9, "path": ".github/workflows/ci.yml"}],
+                }
+            ],
+        ),
+        now_fn=lambda: NOW,
+    )
+
+    assert result["blocked"] is True
+    assert "incomplete workflow inventory" in result["reason"]
+
+
+def test_workflow_inventory_total_count_changing_across_pages_blocks() -> None:
+    page1_workflows = [
+        {"id": index, "path": f".github/workflows/wf-{index}.yml"} for index in range(100)
+    ]
+    result = gate.snapshot(
+        "o/r#5",
+        expected_head=HEAD,
+        run_fn=_runner(
+            _page(gate_state=None),
+            gate_runs={"workflow_runs": []},
+            gate_workflow_rc=1,
+            workflows_pages=[
+                {"total_count": 101, "workflows": page1_workflows},
+                {
+                    "total_count": 102,
+                    "workflows": [{"id": 101, "path": ".github/workflows/ci.yml"}],
+                },
+            ],
+        ),
+        now_fn=lambda: NOW,
+    )
+
+    assert result["blocked"] is True
+    assert "workflow inventory count changed during pagination" in result["reason"]
+
+
+def test_multipage_workflow_inventory_finds_gate_on_page_2_and_blocks() -> None:
+    page1_workflows = [
+        {"id": index, "path": f".github/workflows/wf-{index}.yml"} for index in range(100)
+    ]
+    result = gate.snapshot(
+        "o/r#5",
+        expected_head=HEAD,
+        run_fn=_runner(
+            _page(gate_state=None),
+            gate_runs={"workflow_runs": []},
+            gate_workflow_rc=1,
+            workflows_pages=[
+                {"total_count": 101, "workflows": page1_workflows},
+                {
+                    "total_count": 101,
+                    "workflows": [{"id": 101, "path": ".github/workflows/pr-00-gate.yml"}],
+                },
+            ],
+        ),
+        now_fn=lambda: NOW,
+    )
+
+    assert result["blocked"] is True
+    assert "no qualifying workflow run" in result["reason"]
+
+
+def test_multipage_workflow_inventory_confirms_absence_across_2_pages() -> None:
+    page1_workflows = [
+        {"id": index, "path": f".github/workflows/wf-{index}.yml"} for index in range(100)
+    ]
+    result = gate.snapshot(
+        "o/r#5",
+        expected_head=HEAD,
+        run_fn=_runner(
+            _page(gate_state=None),
+            gate_runs={"workflow_runs": []},
+            gate_workflow_rc=1,
+            workflows_pages=[
+                {"total_count": 101, "workflows": page1_workflows},
+                {
+                    "total_count": 101,
+                    "workflows": [{"id": 101, "path": ".github/workflows/ci.yml"}],
+                },
+            ],
+        ),
+        now_fn=lambda: NOW,
+    )
+
+    assert result["blocked"] is False, result
+    assert result["gate"] == "no-gate-workflow"
+
+
 @pytest.mark.parametrize(
     ("runs", "expect_blocked", "expect_fragment"),
     [
