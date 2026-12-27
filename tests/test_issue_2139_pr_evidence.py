@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 from pathlib import Path
 
@@ -124,3 +125,24 @@ def test_check_subcommand_on_bootstrap() -> None:
         check=False,
     )
     assert out.returncode == 0, out.stderr
+
+
+def test_publish_target_from_workflow_dispatch_inputs(tmp_path: Path, monkeypatch) -> None:
+    mod = _load_mod()
+    event = tmp_path / "event.json"
+    event.write_text(
+        json.dumps({"inputs": {"pr_number": "2142"}, "repository": {"full_name": "a/b"}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+    monkeypatch.delenv("GITHUB_REF", raising=False)
+    repo, pr = mod.publish_target_from_env(repo_default="stranske/Orchestrator", pr_number=None)
+    assert pr == 2142
+    assert repo == "stranske/Orchestrator"
+
+
+def test_publish_target_explicit_pr_wins(monkeypatch) -> None:
+    mod = _load_mod()
+    monkeypatch.setenv("GITHUB_EVENT_PATH", "/nonexistent")
+    repo, pr = mod.publish_target_from_env(repo_default="stranske/Orchestrator", pr_number=99)
+    assert (repo, pr) == ("stranske/Orchestrator", 99)

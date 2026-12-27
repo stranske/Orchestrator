@@ -75,7 +75,12 @@ python3 scripts/check_deliberate_break.py --base "$BASE" --head HEAD \
 # CI Gate passes PR_BODY from GitHub; keep this file in sync and copy sections above into PR #2142.
 ```
 
-**This runner (2026-12-27 10:30Z):**
+**This runner (2026-12-27 11:09Z):**
+`issue_2139_pr_evidence.py --publish` resolves the PR from `inputs.pr_number` on keepalive
+workflow_dispatch (or `--pr` / Gate’s explicit `--pr`); re-run after push triggers
+`pr-evidence-publish` to merge this bootstrap into PR #2142.
+
+**Earlier runner (2026-12-27 10:30Z):**
 `merge_pr_body` closes an open `auto-status-summary` at `---` / Repository Guidance when the end
 marker is absent, copies reconciled `#### Tasks` / `#### Acceptance criteria` from this file, and
 rewrites `**Progress:**` to match checkbox state (keepalive 6/7 until post-deploy). Verified:

@@ -207,6 +207,42 @@ def github_token() -> str | None:
     return None
 
 
+def publish_target_from_env(*, repo_default: str, pr_number: int | None) -> tuple[str, int]:
+    """Resolve owner/repo and PR number for --publish from flags and GitHub Actions context."""
+    repo = (os.environ.get("GITHUB_REPOSITORY") or repo_default).strip() or repo_default
+    if pr_number is not None and pr_number > 0:
+        return repo, pr_number
+
+    event_path = (os.environ.get("GITHUB_EVENT_PATH") or "").strip()
+    if event_path:
+        try:
+            payload = json.loads(Path(event_path).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            payload = {}
+        pull = payload.get("pull_request") or {}
+        if pull.get("number"):
+            return repo, int(pull["number"])
+        inputs = payload.get("inputs") or {}
+        for key in ("pr_number", "PR_NUMBER"):
+            raw = str(inputs.get(key) or "").strip()
+            if raw.isdigit() and int(raw) > 0:
+                return repo, int(raw)
+
+    ref = os.environ.get("GITHUB_REF") or ""
+    pull_ref = re.match(r"^refs/pull/(\d+)/", ref)
+    if pull_ref:
+        return repo, int(pull_ref.group(1))
+
+    for key in ("PR_NUMBER", "ORCH_KEEPALIVE_PR", "GH_PR_NUMBER"):
+        raw = (os.environ.get(key) or "").strip()
+        if raw.isdigit() and int(raw) > 0:
+            return repo, int(raw)
+
+    raise SystemExit(
+        "cannot resolve PR number for --publish; pass --pr or set PR_NUMBER / workflow inputs.pr_number"
+    )
+
+
 def fetch_pr_body(repo: str, pr_number: int, token: str) -> str:
     url = f"https://api.github.com/repos/{repo}/pulls/{pr_number}"
     req = urllib.request.Request(
@@ -289,7 +325,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Fetch PR body from GitHub, merge bootstrap evidence, PATCH when changed",
     )
     parser.add_argument("--repo", default="stranske/Orchestrator", help="owner/repo for --publish")
-    parser.add_argument("--pr", type=int, default=2142, help="PR number for --publish")
+    parser.add_argument(
+        "--pr",
+        type=int,
+        default=0,
+        help="PR number for --publish (0 = auto from GitHub event / env)",
+    )
     args = parser.parse_args(argv)
 
     if not args.bootstrap.is_file():
@@ -309,7 +350,15 @@ def main(argv: list[str] | None = None) -> int:
             print("publish requires GITHUB_TOKEN or GH_TOKEN", file=sys.stderr)
             return 2
         try:
-            live_body = fetch_pr_body(args.repo, args.pr, token)
+            repo, pr_number = publish_target_from_env(
+                repo_default=args.repo,
+                pr_number=args.pr if args.pr > 0 else None,
+            )
+        except SystemExit as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        try:
+            live_body = fetch_pr_body(repo, pr_number, token)
         except urllib.error.HTTPError as exc:
             print(f"fetch PR failed: {exc}", file=sys.stderr)
             return 1
@@ -320,14 +369,14 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"missing after merge: {item[:80]}", file=sys.stderr)
             return 1
         if merged.strip() == live_body.strip():
-            print(json.dumps({"changed": False, "pr": args.pr}))
+            print(json.dumps({"changed": False, "pr": pr_number, "repo": repo}))
             return 0
         try:
-            update_pr_body(args.repo, args.pr, merged, token)
+            update_pr_body(repo, pr_number, merged, token)
         except urllib.error.HTTPError as exc:
             print(f"update PR failed: {exc}", file=sys.stderr)
             return 1
-        print(json.dumps({"changed": True, "pr": args.pr}))
+        print(json.dumps({"changed": True, "pr": pr_number, "repo": repo}))
         return 0
 
     if args.merge:
