@@ -280,6 +280,38 @@ def test_mcp_fleet_diagnose_round_trip(tmp_path):
     assert body["learning_state"]["stale_vs_excluded_outcomes"] is True
 
 
+def test_mcp_fleet_diagnose_call_tool_delegates(monkeypatch, tmp_path):
+    """TOOLS lists fleet_diagnose; _call_tool forwards optional target to fleet_doctor.diagnose."""
+    import mcp_server
+
+    tool = next(t for t in mcp_server.TOOLS if t["name"] == "fleet_diagnose")
+    props = tool["inputSchema"]["properties"]
+    assert "target" in props
+    assert "target" not in tool["inputSchema"].get("required", [])
+
+    captured: dict = {}
+
+    def fake_diagnose(**kwargs):
+        captured.update(kwargs)
+        return {"local_slots": [], "owner_questions": [], "learning_state": {}}
+
+    db = tmp_path / "brain.db"
+    handoff = tmp_path / "handoff"
+    handoff.mkdir()
+    monkeypatch.setattr("fleet_doctor.diagnose", fake_diagnose)
+    monkeypatch.setattr(mcp_server.feedback, "resolve_db_path", lambda: db)
+    monkeypatch.setattr(mcp_server, "HANDOFF", handoff)
+
+    mcp_server._call_tool("fleet_diagnose", {})
+    assert captured["db_path"] == db
+    assert captured["handoff_dir"] == handoff
+    assert captured["target"] is None
+
+    captured.clear()
+    mcp_server._call_tool("fleet_diagnose", {"target": f"  {TARGET}  "})
+    assert captured["target"] == TARGET
+
+
 def test_mcp_fleet_diagnose_forwards_target(tmp_path):
     fixture_now = int(time.time())
     db, handoff = _bootstrap_fixture(tmp_path, now=fixture_now)
