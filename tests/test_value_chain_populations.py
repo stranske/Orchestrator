@@ -2950,3 +2950,205 @@ def test_acted_on_index_matches_the_row_for_synthesis_promotion(tmp_path, monkey
     assert monitor.acted_on_window_index(db, {monitor.SYNTHESIS_CAPABILITY: (t2 - 60, NOW)})[0] == {
         monitor.SYNTHESIS_CAPABILITY: None
     }
+
+
+def test_synthesis_outcomes_reads_outcomes_row_without_runs_row(tmp_path):
+    """Orchestrator#2141: legacy synthesis outcomes mirrored without a `runs` row must still score."""
+    exp_dir = tmp_path / "experiments"
+    exp_dir.mkdir()
+    db = tmp_path / "brain.db"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE runs (run_id TEXT PRIMARY KEY, mode TEXT, pr_number INTEGER)")
+    con.execute(
+        "CREATE TABLE outcomes ("
+        "run_id TEXT PRIMARY KEY, adjudicated_verdict TEXT, verifier_verdict TEXT, "
+        "durability TEXT, merged INTEGER, failure_class TEXT)"
+    )
+
+    def write_exp(name, state):
+        d = exp_dir / name
+        d.mkdir()
+        (d / "meta.json").write_text(json.dumps({"launched_ts": IN}))
+        (d / "eval-maps.json").write_text("{}")
+        (d / "synthesis-promotion.json").write_text(json.dumps(state))
+
+    # 1. Producer delivery present in both `runs` and `outcomes`.
+    write_exp(
+        "producer-win",
+        {"delivery_phase": "durable", "delivery": {"run_id": "keepalive:o/r#10:codex"}},
+    )
+    con.execute("INSERT INTO runs VALUES ('keepalive:o/r#10:codex', 'remote', 10)")
+    con.execute(
+        "INSERT INTO outcomes VALUES ('keepalive:o/r#10:codex', 'PASS', 'PASS', 'durable', 1, NULL)"
+    )
+    # 2. Legacy synthesis outcome mirrored directly to `outcomes` (no `runs` row).
+    write_exp(
+        "legacy-synth",
+        {"delivery_phase": "durable", "synthesis": {"root_run_id": "exp-legacy:synth"}},
+    )
+    con.execute(
+        "INSERT INTO outcomes VALUES ('exp-legacy:synth', 'PASS', 'PASS', 'durable', 1, NULL)"
+    )
+    # 3. Acted-on delivery with no outcome recorded yet -> outcome_open.
+    write_exp(
+        "pending-delivery",
+        {"delivery_phase": "delegated_or_pr", "delivery": {"run_id": "keepalive:o/r#11:codex"}},
+    )
+    con.execute("INSERT INTO runs VALUES ('keepalive:o/r#11:codex', 'remote', 11)")
+    con.commit()
+    con.close()
+
+    pop = monitor._synthesis_population(NOW, exp_dir, db=db)
+    chain = pop["situation_chain"]
+    assert (pop["demand"], chain["invocation_count"], pop["usable"], chain["acted_on"]) == (
+        3,
+        3,
+        3,
+        3,
+    )
+    assert (chain["outcome"], chain["outcome_success"], chain["outcome_open"]) == (2, 2, 1)
+
+
+def test_synthesis_promotion_consistent_report_clears_inconsistent_chain_finding(tmp_path):
+    """Orchestrator#2141: consistent synthesis-promotion report clears the finding; unread holds it."""
+    import capabilities
+    import instrument_findings as findings_mod
+
+    exp_dir = tmp_path / "experiments"
+    exp_dir.mkdir()
+    d = exp_dir / "exp-1"
+    d.mkdir()
+    (d / "meta.json").write_text(json.dumps({"launched_ts": IN}))
+    (d / "eval-maps.json").write_text("{}")
+    (d / "synthesis-promotion.json").write_text(
+        json.dumps({"delivery_phase": "durable", "delivery": {"run_id": "keepalive:o/r#9:codex"}})
+    )
+    db = tmp_path / "brain.db"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE runs (run_id TEXT PRIMARY KEY, mode TEXT, pr_number INTEGER)")
+    con.execute(
+        "CREATE TABLE outcomes ("
+        "run_id TEXT PRIMARY KEY, adjudicated_verdict TEXT, verifier_verdict TEXT, "
+        "durability TEXT, merged INTEGER, failure_class TEXT)"
+    )
+    con.execute("INSERT INTO runs VALUES ('keepalive:o/r#9:codex', 'remote', 9)")
+    con.execute(
+        "INSERT INTO outcomes VALUES ('keepalive:o/r#9:codex', 'PASS', 'PASS', 'durable', 1, NULL)"
+    )
+    con.commit()
+    con.close()
+
+    ledger = tmp_path / "caps.json"
+    capabilities.register(monitor.SYNTHESIS_CAPABILITY, {"status": "wired"}, path=ledger)
+
+    # Seed an open inconsistent_chain finding (as opened by the 2026-12-27 03:44Z artifact).
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    mark = findings_mod.marker(
+        findings_mod.VALUE_CHAIN, monitor.SYNTHESIS_CAPABILITY, "inconsistent_chain"
+    )
+    issues = {
+        2141: {
+            "number": 2141,
+            "state": "open",
+            "state_reason": None,
+            "body": f"{mark}\n",
+            "title": "inconsistent_chain",
+            "labels": [{"name": findings_mod.LABEL}],
+            "created_at": _iso(NOW - 3600),
+        }
+    }
+
+    def fake_gh(args):
+        endpoint = next(a for a in args[1:] if a.startswith("repos/"))
+        method = args[args.index("-X") + 1] if "-X" in args else "GET"
+        if endpoint.startswith(f"repos/{findings_mod.REPO}/issues?"):
+            return True, json.dumps([list(issues.values())]), ""
+        if "/timeline" in endpoint:
+            return True, json.dumps([[]]), ""
+        if method == "PATCH":
+            n = int(endpoint.rsplit("/", 1)[1])
+            fields = dict(
+                a.split("=", 1) for i, a in enumerate(args) if i > 0 and args[i - 1] == "-f"
+            )
+            issues[n]["state"] = fields["state"]
+            issues[n]["state_reason"] = fields.get("state_reason")
+        return True, "{}", ""
+
+    fkey = findings_mod.key(
+        findings_mod.VALUE_CHAIN, monitor.SYNTHESIS_CAPABILITY, "inconsistent_chain"
+    )
+    (state_dir / findings_mod.RECORD_NAME).write_text(
+        json.dumps(
+            {
+                "findings": {
+                    fkey: {
+                        "instrument": findings_mod.VALUE_CHAIN,
+                        "capability_id": monitor.SYNTHESIS_CAPABILITY,
+                        "kind": "inconsistent_chain",
+                        "columns": ["invocation_count", "usable"],
+                        "first_seen": NOW - 3600,
+                        "last_seen": NOW - 3600,
+                        "issue": 2141,
+                        "opened_ts": NOW - 3600,
+                        "cleared_ts": None,
+                        "recurrences": 0,
+                        "merged_prs": [],
+                    }
+                },
+                "runs": {},
+            }
+        )
+    )
+
+    # Unread experiment dir holds the finding open rather than clearing it on missing data.
+    unread_section = monitor.report(
+        now=NOW,
+        path=ledger,
+        env={},
+        inputs={
+            "edges": [],
+            "populations": {
+                monitor.SYNTHESIS_CAPABILITY: monitor._synthesis_population(
+                    NOW, tmp_path / "absent", db=db
+                )
+            },
+        },
+    )
+    (state_dir / findings_mod.ARTIFACTS[findings_mod.VALUE_CHAIN]).write_text(
+        json.dumps({"generated_at": NOW, "value_chain": unread_section})
+    )
+    held = findings_mod.reconcile(
+        findings_mod.VALUE_CHAIN,
+        gh=fake_gh,
+        now=NOW,
+        state_dir=state_dir,
+        env={findings_mod.KILL_SWITCH: "1"},
+    )
+    assert held["held_unread"] == 1 and held["closed"] == 0 and issues[2141]["state"] == "open"
+
+    # Fixed reader with readable records emits no finding and closes the issue automatically.
+    consistent_section = monitor.report(
+        now=NOW,
+        path=ledger,
+        env={},
+        inputs={
+            "edges": [],
+            "populations": {
+                monitor.SYNTHESIS_CAPABILITY: monitor._synthesis_population(NOW, exp_dir, db=db)
+            },
+        },
+    )
+    assert findings_mod.value_chain_findings({"value_chain": consistent_section}) == []
+    (state_dir / findings_mod.ARTIFACTS[findings_mod.VALUE_CHAIN]).write_text(
+        json.dumps({"generated_at": NOW + 60, "value_chain": consistent_section})
+    )
+    cleared = findings_mod.reconcile(
+        findings_mod.VALUE_CHAIN,
+        gh=fake_gh,
+        now=NOW + 60,
+        state_dir=state_dir,
+        env={findings_mod.KILL_SWITCH: "1"},
+    )
+    assert cleared["findings"] == 0 and cleared["closed"] == 1
+    assert (issues[2141]["state"], issues[2141]["state_reason"]) == ("closed", "completed")

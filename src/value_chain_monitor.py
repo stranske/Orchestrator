@@ -1951,10 +1951,10 @@ def _synthesis_outcomes(db: Path | None, run_ids: Sequence[str | None]) -> dict[
                     missing += 1
                     continue
                 row = con.execute(
-                    "SELECT r.run_id, r.mode, r.pr_number, o.adjudicated_verdict, "
+                    "SELECT o.run_id, r.mode, r.pr_number, o.adjudicated_verdict, "
                     "o.verifier_verdict, o.durability, o.merged, o.failure_class "
-                    "FROM runs r LEFT JOIN outcomes o ON o.run_id = r.run_id "
-                    "WHERE r.run_id = ?",
+                    "FROM outcomes o LEFT JOIN runs r ON r.run_id = o.run_id "
+                    "WHERE o.run_id = ?",
                     (run_id,),
                 ).fetchone()
                 if row is None:
