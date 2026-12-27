@@ -439,7 +439,12 @@ The panel moved from the Delegate stage to the Monitor + verify gate, so the dia
 **The panel is on by default for eligible high-stakes merges, after the merge, with one reviewer
 and a consumer (2026-10-12).** `ORCH_RUN_ADVERSARIAL_REVIEW=0` prevents new panel runs.
 Scheduling requires determinable high-stakes status, an exact head, passing merge gates, and a
-successful merge. A retrospective concept test replayed the panel on the 33 high-stakes agent PRs merged
+successful merge. `merge_guard`'s exact-head preflight (`exact_head_merge_gate.snapshot`) requires
+`Gate / gate` evidence on the commit it will merge—commit status `SUCCESS`, or a successful
+`pr-00-gate.yml` `pull_request` run on that SHA when the status was lost—except in repositories
+where Actions is off or the Gate workflow does not exist; there it reports `gate: actions-off` or
+`gate: no-gate-workflow` and leaves the merge to the closer lane's own local tests. A rollup
+`SUCCESS` with no Gate behind it still blocks. A retrospective concept test replayed the panel on the 33 high-stakes agent PRs merged
 2026-07-07..10-05, each at its final head in a checkout holding only that head's ancestors. Both PRs
 that later broke were BLOCKED with the defect named; BLOCKED PRs were later broken or repaired 6 of 16
 times against 1 of 14 PASS. Three mechanism defects came with it. Vibe vetoed 30 of 33, so the
