@@ -206,7 +206,7 @@ def _closer_core_rounds(now: int, path: Path | None = None) -> dict[str, Any] | 
                     item["target"]
                     for _, row in rounds
                     for item in row["items"]
-                    if item.get("action") in usable_actions
+                    if isinstance(item.get("target"), str) and item.get("action") in usable_actions
                 }
             ),
         }
@@ -289,7 +289,7 @@ def _closer_core_outcomes_for_targets(
     db: Path, since: int, now: int, targets: list[str]
 ) -> dict[str, int] | None:
     """closer-core outcomes for specific targets from the journal (with usable actions).
-    
+
     This ensures acted_on counts the same unit as usable: targets with usable actions
     in the journal that have Brain runs. If a journal target has no Brain run yet,
     it's counted in acted_on and marked as outcome_open.

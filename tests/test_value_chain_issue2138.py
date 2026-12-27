@@ -13,6 +13,7 @@ After the fix:
 - acted_on <= usable in the same unit (targets/issues)
 """
 
+import json
 import sqlite3
 import tempfile
 from pathlib import Path
@@ -406,3 +407,76 @@ def test_closer_core_null_target_filtered():
             f"Expected acted_on=1 (one valid target), got {result['acted_on']} "
             "(NULL targets should be filtered)"
         )
+
+
+@pytest.fixture
+def journal_with_non_string_targets():
+    """Create a rounds.jsonl with valid targets and non-string targets."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        journal_path = Path(tmpdir) / "rounds.jsonl"
+        entries = [
+            {
+                "ts": "2026-12-01T00:00:00Z",
+                "summary": "fleet demand 1 targets 5 read errors 0",
+                "items": [
+                    {"target": "stranske/Orchestrator#1", "action": "close-pass"},
+                    {"target": "stranske/Orchestrator#2", "action": "close-pass"},
+                    {"target": "stranske/Orchestrator#3", "action": "close-pass"},
+                ],
+            },
+            {
+                "ts": "2026-12-02T00:00:00Z",
+                "summary": "fleet demand 1 targets 5 read errors 0",
+                "items": [
+                    {"target": "stranske/Orchestrator#4", "action": "close-pass"},
+                    {"target": None, "action": "close-pass"},  # Non-string target (None)
+                    {"target": 123, "action": "close-pass"},  # Non-string target (int)
+                    {"target": "stranske/Orchestrator#5", "action": "close-pass"},
+                ],
+            },
+        ]
+        with open(journal_path, "w") as f:
+            for entry in entries:
+                f.write(json.dumps(entry) + "\n")
+        yield journal_path
+
+
+def test_closer_core_journal_string_target_filtering(journal_with_non_string_targets):
+    """Verify _closer_core_rounds and _closer_core_usable_targets count only string targets.
+
+    This test ensures that both functions filter out non-string targets (None, int, etc.)
+    from the journal, so that acted_on and usable count the same unit.
+
+    The journal has:
+    - 5 valid string targets: stranske/Orchestrator#1-5
+    - 2 non-string targets: None and 123
+
+    Both functions should count only the 5 string targets.
+    """
+    result_rounds = monitor._closer_core_rounds(NOW, journal_with_non_string_targets)
+    targets = monitor._closer_core_usable_targets(NOW, journal_with_non_string_targets)
+
+    assert result_rounds is not None, "Failed to read rounds from journal"
+    assert targets is not None, "Failed to extract targets from journal"
+
+    # Both should count only the 5 string targets
+    assert result_rounds["usable"] == 5, (
+        f"Expected usable=5 (string targets only), got {result_rounds['usable']} "
+        "(non-string targets were counted)"
+    )
+    assert len(targets) == 5, (
+        f"Expected 5 targets (string targets only), got {len(targets)} "
+        "(non-string targets were counted)"
+    )
+
+    # Verify the targets are the expected ones
+    expected_targets = [
+        "stranske/Orchestrator#1",
+        "stranske/Orchestrator#2",
+        "stranske/Orchestrator#3",
+        "stranske/Orchestrator#4",
+        "stranske/Orchestrator#5",
+    ]
+    assert set(targets) == set(expected_targets), (
+        f"Expected targets {expected_targets}, got {targets}"
+    )
