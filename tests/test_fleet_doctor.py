@@ -160,6 +160,8 @@ def test_diagnose_is_readonly_and_detects_hung_claims_and_dupes(tmp_path):
     assert hung[0]["silent_log"] is True
 
     assert report["owner_questions_meta"]["filtered_test_value"] >= 1
+    returned_ids = {q["question_id"] for q in report["owner_questions"]}
+    assert "q-test" not in returned_ids
     assert len(report["owner_questions"]) == 1 + len(EXTRA_QUESTIONS)
     by_text = {q["question"]: q for q in report["owner_questions"]}
     for qid, text in EXTRA_QUESTIONS.items():
