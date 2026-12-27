@@ -48,14 +48,21 @@ No `inconsistent: review-outcomes` line; `integrity: consistent`.
 
 ## Regression test — deliberate break
 
+`tests/test_review_outcomes_value_chain.py` builds the `review-outcomes` row through
+`value_chain_monitor.report` (same path as `switch_review.py`).
+
 ```bash
 # Restore defect: in review_outcomes.value_chain use n["usable"] += graded instead of += drawn
-PYTHONPATH=src python3 -m pytest tests/test_review_outcomes_value_chain.py::test_grading_pass_fail_as_usable_made_the_chain_inconsistent -m "not slow" -q
-# FAILED: assert (1, 2, 1) == (2, 2, 1)  — usable 1 vs acted_on 2
+PYTHONPATH=src python3 -m pytest \
+  tests/test_review_outcomes_value_chain.py::test_grading_pass_fail_as_usable_made_the_chain_inconsistent \
+  -m "not slow" -q
+# FAILED test_grading_pass_fail_as_usable_made_the_chain_inconsistent
+# assert (row["usable"], row["acted_on"], old_usable) == (2, 2, 1)
+# assert (1, 2, 1) == (2, 2, 1)  # usable 1 (graded only) vs acted_on 2 (weight-drawn)
 
-# With fix reverted
+# With fix reverted (and full module)
 PYTHONPATH=src python3 -m pytest tests/test_review_outcomes_value_chain.py -m "not slow" -q
-# 5 passed
+# 6 passed (includes test_monitor_row_inconsistent_with_pre_2139_usable_reader: integrity + inconsistent line)
 ```
 
 ## Post-deploy (acceptance)

@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
+from collections import Counter
 
 import pytest
 
@@ -19,6 +20,35 @@ import value_chain_monitor as monitor
 
 RELEARN = ro.PASS_SINCE + 3600
 NOW = RELEARN + 7200
+
+VALUE_CHAIN_SQL = (
+    "SELECT r.ts, d.producer, d.decision, o.notes, o.adjudicated_verdict, r.routing_metadata, "
+    "o.failure_class "
+    "FROM runs r LEFT JOIN review_decisions d ON d.run_id=r.run_id "
+    "LEFT JOIN outcomes o ON o.run_id=r.run_id "
+    "WHERE r.task_type='review' AND r.target IN (?,?) AND r.ts BETWEEN ? AND ?"
+)
+
+
+def _value_chain_usable_counts_graded_only(con, since: int, now: int) -> dict:
+    """Pre-#2139 reader: usable counted graded PASS/FAIL, acted_on counted weight-drawn picks."""
+    callers = (ro._caller(ro.closer_state()), ro._caller(ro.opener_state()))
+    prefixes = tuple(ro.NOTE_PREFIXES.values())
+    weights_since = ro.graded_weights_since(con)
+    n: Counter[str] = Counter()
+    for ts, producer, decision, notes, verdict, meta, fclass in con.execute(
+        VALUE_CHAIN_SQL, (*callers, since, now)
+    ):
+        n["demand"] += 1
+        n["invocation_count"] += decision is not None
+        ours = str(notes or "").startswith(prefixes) and fclass != feedback.NO_OUTCOME_RULE
+        graded = ours and bool(verdict)
+        n["usable"] += graded
+        if not ro._drawn_from_grades(meta, int(ts), weights_since):
+            continue
+        n["acted_on"] += 1
+    fields = ("demand", "invocation_count", "usable", "acted_on")
+    return {f: n[f] for f in fields}
 
 
 @pytest.fixture
@@ -192,3 +222,30 @@ def test_grading_pass_fail_as_usable_made_the_chain_inconsistent(brain):
     with sqlite3.connect(db_path) as con:
         chain = ro.value_chain(con, NOW - monitor.WINDOW_DAYS * 86400, NOW)
     assert chain["usable"] == chain["acted_on"]
+
+
+def test_monitor_row_inconsistent_with_pre_2139_usable_reader(brain, monkeypatch):
+    """Deliberate-break shape: restoring the graded-only usable unit reopens chain_violations."""
+    ledger, db_path = brain
+    _relearn(db_path)
+    _judge_run(db_path, "graded", RELEARN + 10, verdict="PASS", bucket="review", n_obs=433)
+    _judge_run(db_path, "waiting", RELEARN + 20, bucket="review", n_obs=433)
+    row_fixed, _ = _row(ledger, db_path)
+    assert row_fixed["integrity"] == "consistent"
+
+    real_value_chain = ro.value_chain
+
+    def _broken_chain(con, since, now):
+        base = _value_chain_usable_counts_graded_only(con, since, now)
+        tail = real_value_chain(con, since, now)
+        return {**tail, **base}
+
+    monkeypatch.setattr(ro, "value_chain", _broken_chain)
+    row_broken, section = _row(ledger, db_path)
+    assert row_broken["integrity"] == "inconsistent"
+    assert monitor.chain_violations(row_broken) == ["acted_on 2 > usable 1"]
+    rendered = "\n".join(monitor.format_lines(section))
+    assert "inconsistent: review-outcomes" in "\n".join(
+        monitor.format_integrity(section["integrity"])
+    )
+    assert "review-outcomes:" in rendered and "acted_on 2" in rendered and "usable 1" in rendered
