@@ -33,6 +33,8 @@ VERDICT_HOLLOW = "FAIL_HOLLOW"
 VERDICT_BROKEN = "FAIL_BROKEN"
 VERDICT_SKIPPED = "SKIPPED"
 
+MARKER_SIDECAR = Path(".github/deliberate-break-marker.md")
+
 MARKER_RE = re.compile(
     r"(?:<!--\s*)?deliberate-break:\s*(?P<body>.*?)(?:\s*-->)?$",
     re.IGNORECASE,
@@ -277,6 +279,19 @@ def _infer_break_file(break_line: str, named_line: str, markdown: str) -> str | 
         return yaml_paths[0]
 
     return ordered_paths[0] if ordered_paths else None
+
+
+def _augment_body_with_marker_sidecar(body: str, repo: Path | None = None) -> str:
+    """Append opt-in marker prose when a PR carries a temporary sidecar file.
+
+    Consumer repos use this when Gate cannot append the sidecar to ``PR_BODY``
+    (workflow edits that touch ``pr-00-gate.yml`` need owner approval). The file
+    must be deleted before merge so later PRs are not affected.
+    """
+    sidecar = (repo or Path.cwd()) / MARKER_SIDECAR
+    if not sidecar.is_file():
+        return body
+    return f"{body.rstrip()}\n{sidecar.read_text(encoding='utf-8')}"
 
 
 def parse_deliberate_break_spec(markdown: str) -> DeliberateBreakSpec | None:
@@ -1264,6 +1279,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         body = os.environ.get(args.pr_body_env, "")
 
+    body = _augment_body_with_marker_sidecar(body)
     spec = parse_deliberate_break_spec(body)
     if spec is None:
         _write_github_output(has_marker="false", verdict=VERDICT_SKIPPED)

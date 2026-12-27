@@ -90,9 +90,10 @@ def test_closer_dispatcher_policy_doc_is_archived(tmp_path):
     installer_source = repo_root / "scripts" / "install_closer_dispatcher.py"
     text = installer_source.read_text(encoding="utf-8")
     needle = _ARCHIVED_CLOSER_POLICY.as_posix()
-    assert needle in text, (
+    policy_msg = (
         f"install_closer_dispatcher.py must load policy from {needle} after closer-doc archival"
     )
+    assert needle in text, policy_msg
 
     home, _, _, _ = fake_home(tmp_path)
     receipt = installer.install(home)
