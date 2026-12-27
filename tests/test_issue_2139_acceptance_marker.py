@@ -40,14 +40,72 @@ def test_issue_2139_deliberate_break_marker_parses(markdown_path: Path) -> None:
     assert spec.break_file == "src/review_outcomes.py"
 
 
+def _deliberate_break_base_ref() -> str:
+    """Revision before the fix on this branch (merge-base with main), not PR-head FETCH_HEAD."""
+    proc = subprocess.run(
+        ["git", "rev-parse", "--verify", "origin/main"],
+        cwd=_REPO,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    if proc.returncode != 0:
+        subprocess.run(
+            ["git", "fetch", "origin", "main:refs/remotes/origin/main", "--depth=1"],
+            cwd=_REPO,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=120,
+        )
+    merge_base = subprocess.run(
+        ["git", "merge-base", "HEAD", "origin/main"],
+        cwd=_REPO,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    if merge_base.returncode == 0 and merge_base.stdout.strip():
+        return merge_base.stdout.strip()
+    head = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=_REPO,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    fetch_head = subprocess.run(
+        ["git", "rev-parse", "FETCH_HEAD"],
+        cwd=_REPO,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    if (
+        head.returncode == 0
+        and fetch_head.returncode == 0
+        and head.stdout.strip() != fetch_head.stdout.strip()
+    ):
+        return "FETCH_HEAD"
+    pytest.fail(
+        "cannot resolve a pre-fix base for deliberate-break gate "
+        "(merge-base with origin/main failed and FETCH_HEAD equals HEAD)"
+    )
+
+
 def test_issue_2139_deliberate_break_gate_passes() -> None:
     """Exercise check_deliberate_break on the #2139 marker (break file patch, not assertion edits)."""
+    base_ref = _deliberate_break_base_ref()
     proc = subprocess.run(
         [
             sys.executable,
             str(_SCRIPT),
             "--base",
-            "FETCH_HEAD",
+            base_ref,
             "--head",
             "HEAD",
             "--pr-body-file",

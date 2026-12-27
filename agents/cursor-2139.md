@@ -71,6 +71,7 @@ PYTHONPATH=src python3 -m pytest tests/test_review_outcomes_value_chain.py -m "n
 python3 scripts/check_deliberate_break.py --base FETCH_HEAD --head HEAD \
   --pr-body-file agents/cursor-2139.md --no-tamper-check
 # {"verdict":"PASS","reason":"head-passed-base-failed","break_file":"src/review_outcomes.py",...}
+# Gate python-ci shard: use merge-base with origin/main, not FETCH_HEAD (often equals HEAD there).
 ```
 
 `--no-tamper-check` is required on this branch because the regression suite updated several row
