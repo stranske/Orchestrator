@@ -27,6 +27,7 @@ def _page(
     repository_pushed_at: str | None = None,
     cross_referenced_at: str | None = None,
     check_state: str = "SUCCESS",
+    gate_state: str | None = "SUCCESS",
     mergeable: str = "MERGEABLE",
     merge_state_status: str = "CLEAN",
     total_count: int | None = None,
@@ -90,6 +91,11 @@ def _page(
                                 "commit": {
                                     "oid": head,
                                     "statusCheckRollup": {"state": check_state},
+                                    "status": {
+                                        "context": (
+                                            None if gate_state is None else {"state": gate_state}
+                                        )
+                                    },
                                 }
                             }
                         ]
@@ -149,9 +155,17 @@ def _runner(
     activity_rc: int = 0,
     activity_stdout: str | None = None,
     calls: list[list[str]] | None = None,
+    gate_runs: Any | None = None,
+    gate_runs_rc: int = 0,
+    actions_permissions: dict[str, Any] | None = None,
+    gate_workflow: dict[str, Any] | None = None,
+    gate_workflow_rc: int = 0,
 ):
     remaining = list(pages)
     entries = _activity() if activity is None else activity
+    default_runs = {"workflow_runs": []}
+    permissions = actions_permissions if actions_permissions is not None else {"enabled": True}
+    workflow = gate_workflow if gate_workflow is not None else {"id": 1, "path": gate.GATE_WORKFLOW}
 
     def run(cmd, capture_output=True, text=True):
         if calls is not None:
@@ -160,9 +174,23 @@ def _runner(
             return subprocess.CompletedProcess(
                 cmd, 0, stdout=json.dumps(remaining.pop(0)), stderr=""
             )
-        assert cmd[:4] == ["gh", "api", "-X", "GET"] and cmd[4].endswith("/activity"), cmd
-        stdout = json.dumps(entries) if activity_stdout is None else activity_stdout
-        return subprocess.CompletedProcess(cmd, activity_rc, stdout=stdout, stderr="")
+        if cmd[:4] == ["gh", "api", "-X", "GET"] and cmd[4].endswith("/activity"):
+            stdout = json.dumps(entries) if activity_stdout is None else activity_stdout
+            return subprocess.CompletedProcess(cmd, activity_rc, stdout=stdout, stderr="")
+        if len(cmd) >= 5 and cmd[4].endswith(f"/actions/workflows/{gate.GATE_WORKFLOW}/runs"):
+            payload = default_runs if gate_runs is None else gate_runs
+            return subprocess.CompletedProcess(
+                cmd, gate_runs_rc, stdout=json.dumps(payload), stderr=""
+            )
+        if len(cmd) >= 5 and cmd[4].endswith("/actions/permissions"):
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(permissions), stderr="")
+        if len(cmd) >= 5 and cmd[4].endswith(f"/actions/workflows/{gate.GATE_WORKFLOW}"):
+            if gate_workflow_rc != 0:
+                return subprocess.CompletedProcess(
+                    cmd, gate_workflow_rc, stdout='{"message":"Not Found"}', stderr=""
+                )
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(workflow), stderr="")
+        raise AssertionError(f"unexpected gh command: {cmd}")
 
     return run
 
@@ -798,6 +826,94 @@ def test_graphql_null_stdout_fails_closed() -> None:
 
     assert result["blocked"] is True
     assert result["reason"].startswith("review-thread GraphQL query failed")
+
+
+def _gate_run(
+    *,
+    run_id: int,
+    head_sha: str = HEAD,
+    conclusion: str | None = "success",
+    status: str = "completed",
+    event: str = "pull_request",
+) -> dict[str, Any]:
+    return {
+        "id": run_id,
+        "head_sha": head_sha,
+        "status": status,
+        "conclusion": conclusion,
+        "event": event,
+        "created_at": "2026-12-27T12:00:00Z",
+    }
+
+
+def test_success_rollup_without_a_gate_blocks() -> None:
+    result = gate.snapshot(
+        "o/r#5",
+        expected_head=HEAD,
+        run_fn=_runner(
+            _page(gate_state=None),
+            gate_runs={"workflow_runs": []},
+            actions_permissions={"enabled": True},
+        ),
+        now_fn=lambda: NOW,
+    )
+
+    assert result["blocked"] is True
+    assert "Gate" in result["reason"]
+
+
+def test_green_gate_run_counts_when_its_status_was_lost() -> None:
+    allowed = gate.snapshot(
+        "o/r#5",
+        expected_head=HEAD,
+        run_fn=_runner(
+            _page(gate_state=None),
+            gate_runs={"workflow_runs": [_gate_run(run_id=9001)]},
+        ),
+        now_fn=lambda: NOW,
+    )
+    blocked = gate.snapshot(
+        "o/r#5",
+        expected_head=HEAD,
+        run_fn=_runner(
+            _page(gate_state=None),
+            gate_runs={"workflow_runs": [_gate_run(run_id=9002, head_sha="b" * 40)]},
+        ),
+        now_fn=lambda: NOW,
+    )
+
+    assert allowed["blocked"] is False, allowed
+    assert allowed["gate"] == "run 9001"
+    assert blocked["blocked"] is True
+    assert "Gate" in blocked["reason"]
+
+
+def test_repository_with_actions_off_is_not_blocked_by_the_gate_rule() -> None:
+    result = gate.snapshot(
+        "o/r#5",
+        expected_head=HEAD,
+        run_fn=_runner(
+            _page(gate_state=None),
+            gate_runs={"workflow_runs": []},
+            actions_permissions={"enabled": False},
+        ),
+        now_fn=lambda: NOW,
+    )
+
+    assert result["blocked"] is False, result
+    assert result["gate"] == "actions-off"
+
+
+def test_unreadable_gate_blocks() -> None:
+    result = gate.snapshot(
+        "o/r#5",
+        expected_head=HEAD,
+        run_fn=_runner(_page(gate_state=None), gate_runs_rc=1, gate_runs={"workflow_runs": []}),
+        now_fn=lambda: NOW,
+    )
+
+    assert result["blocked"] is True
+    assert "could not be read" in result["reason"]
 
 
 def test_graphql_persistent_transient_failure_stops_after_retry_limit() -> None:
