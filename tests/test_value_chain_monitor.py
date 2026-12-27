@@ -1589,3 +1589,224 @@ def test_coverage_autopilot_episode_kind_demand(tmp_path):
     # Only BelowKind, WithBelowSince, and Both should contribute demand
     # NoIssue, EmptyEpisode, OtherKind, StringEpisode should NOT contribute
     assert got["demand"] == 3
+
+
+def test_route_weights_export_value_chain_units():
+    """Regression test for route-weights-export inconsistent_chain (issue #2140).
+
+    The old reader used policy_switches (PRs) for acted_on, outcome, success, but the ledger's
+    invocation and usable are run-based (days). This caused acted_on > usable, a unit mismatch.
+    The fix removes the custom reader, leaving demand, acted_on, outcome, outcome_success as None
+    for route-weights-export, so only invocation and usable (both from ledger runs) are measured,
+    which are consistent: invocation >= usable.
+    """
+    # Build a minimal ledger with route-weights-export having invocation and success events.
+    # The old reader would have read demand and acted_on from policy_switches (PRs), while
+    # invocation and usable are from ledger runs, causing acted_on > usable.
+    # The new reader leaves demand, acted_on, outcome, outcome_success as None.
+
+    # Create a ledger with route-weights-export
+    import datetime as dt
+
+    now = int(dt.datetime.now(dt.timezone.utc).timestamp())
+
+    # Mock capabilities.load_declared to return route-weights-export with some events
+    original_load = capabilities.load_declared
+
+    def mock_load(path=None):
+        return {
+            "route-weights-export": {
+                "status": "shadow",
+                "event_history": [
+                    # 10 invocation events
+                    *[
+                        {
+                            "type": "invocation",
+                            "timestamp": now - i * 86400,
+                            "ref": "route_weights_export.main",
+                        }
+                        for i in range(10)
+                    ],
+                    # 8 success events (subset of invocations)
+                    *[
+                        {
+                            "type": "success",
+                            "timestamp": now - i * 86400,
+                            "ref": "exports/route-weights",
+                        }
+                        for i in range(8)
+                    ],
+                ],
+            }
+        }
+
+    # Mock _brain to return data with policy_switches (which the old reader would have used)
+    original_brain = monitor._brain
+
+    def mock_brain(db, s, n):
+        return {
+            "edges": [],
+            "policy_switches": [
+                # These would cause the old reader to set acted_on=2
+                {"pr_ref": "pr1", "delegation_source": "route_weights", "durability": "durable"},
+                {"pr_ref": "pr2", "delegation_source": "route_weights", "durability": "durable"},
+            ],
+            "populations": {},
+            "errors": [],
+        }
+
+    try:
+        # Patch the functions
+        import unittest.mock as mock
+
+        with (
+            mock.patch.object(capabilities, "load_declared", mock_load),
+            mock.patch.object(monitor, "_brain", mock_brain),
+        ):
+            report_data = monitor.report(now=now)
+
+            # Find the route-weights-export row
+            rwe_row = next(
+                (r for r in report_data["rows"] if r["capability"] == "route-weights-export"), None
+            )
+
+            assert rwe_row is not None, "route-weights-export row not found"
+
+            # With the fix: demand, acted_on, outcome, outcome_success should be None
+            # invocation should be 10, usable should be 8
+            assert rwe_row["demand"] is None, f"Expected demand=None, got {rwe_row['demand']}"
+            assert (
+                rwe_row["invocation_count"] == 10
+            ), f"Expected invocation_count=10, got {rwe_row['invocation_count']}"
+            assert rwe_row["usable"] == 8, f"Expected usable=8, got {rwe_row['usable']}"
+            assert rwe_row["acted_on"] is None, f"Expected acted_on=None, got {rwe_row['acted_on']}"
+            assert rwe_row["outcome"] is None, f"Expected outcome=None, got {rwe_row['outcome']}"
+            assert (
+                rwe_row["outcome_success"] is None
+            ), f"Expected outcome_success=None, got {rwe_row['outcome_success']}"
+
+            # Check that the row has no chain violations
+            violations = monitor.chain_violations(rwe_row)
+            assert violations == [], f"Expected no chain violations, got {violations}"
+
+            # Check integrity - should be "unverifiable" (ledger's generic invocation, not own_record)
+            # or "consistent" (if invocation_source is own_record). The key is it's NOT "inconsistent".
+            integrity = monitor.integrity_of(rwe_row)
+            assert (
+                integrity != "inconsistent"
+            ), f"Expected integrity to not be inconsistent, got {integrity}"
+
+    finally:
+        # Restore originals
+        capabilities.load_declared = original_load
+        monitor._brain = original_brain
+
+
+def test_route_weights_export_old_reader_inconsistent():
+    """Deliberate break: restore old reader to show it produces inconsistent_chain.
+
+    This is the regression that test_route_weights_export_value_chain_units guards against.
+    The old reader used policy_switches (PRs) for acted_on, while invocation and usable are
+    run-based, causing acted_on > usable.
+    """
+    import datetime as dt
+
+    now = int(dt.datetime.now(dt.timezone.utc).timestamp())
+
+    # Mock capabilities.load_declared
+    original_load = capabilities.load_declared
+
+    def mock_load(path=None):
+        return {
+            "route-weights-export": {
+                "status": "shadow",
+                "event_history": [
+                    # 8 invocation events (runs)
+                    *[
+                        {
+                            "type": "invocation",
+                            "timestamp": now - i * 86400,
+                            "ref": "route_weights_export.main",
+                        }
+                        for i in range(8)
+                    ],
+                    # 8 success events (all invocations succeeded)
+                    *[
+                        {
+                            "type": "success",
+                            "timestamp": now - i * 86400,
+                            "ref": "exports/route-weights",
+                        }
+                        for i in range(8)
+                    ],
+                ],
+            }
+        }
+
+    # Mock _brain to return policy_switches
+    original_brain = monitor._brain
+
+    def mock_brain(db, s, n):
+        return {
+            "edges": [],
+            "policy_switches": [
+                # 10 policy switches from route_weights - more than the 8 runs!
+                *[
+                    {
+                        "pr_ref": f"pr{i}",
+                        "delegation_source": "route_weights",
+                        "durability": "durable",
+                    }
+                    for i in range(10)
+                ],
+            ],
+            "populations": {},
+            "errors": [],
+        }
+
+    # Temporarily restore the old reader behavior
+    original_situation_queries = monitor.SITUATION_QUERIES.copy()
+
+    try:
+        # Add route-weights-export back to SITUATION_QUERIES with the old reader
+        monitor.SITUATION_QUERIES["route-weights-export"] = monitor._route_weights_export_situations
+
+        # Instead of patching the code, let's just build the row manually with the old logic
+        # This is simpler and more reliable
+        inputs = mock_brain(None, 0, 0)
+
+        # Old situation: from policy_switches
+        old_demand = monitor._route_weights_export_situations(inputs)
+
+        # Old acted_on: from policy_switches
+        old_outcomes = monitor._route_weights_export_outcomes(inputs.get("policy_switches"))
+
+        # Build a row with the old logic
+        old_row = {
+            "capability": "route-weights-export",
+            "situation_count": old_demand,
+            "invocation_count": 8,
+            "usable": 8,
+            "acted_on": old_outcomes["acted_on"],
+            "outcome": old_outcomes["outcome"],
+            "outcome_success": old_outcomes["outcome_success"],
+        }
+
+        # Verify the old reader produces inconsistency
+        violations = monitor.chain_violations(old_row)
+        assert violations != [], f"Expected chain violations with old reader, got {violations}"
+
+        # Verify integrity is inconsistent
+        integrity = monitor.integrity_of(old_row)
+        assert (
+            integrity == "inconsistent"
+        ), f"Expected integrity=inconsistent with old reader, got {integrity}"
+
+        # Verify the specific violation: acted_on > usable
+        assert "acted_on" in violations[0], f"Expected acted_on violation, got {violations}"
+
+    finally:
+        # Restore
+        capabilities.load_declared = original_load
+        monitor._brain = original_brain
+        monitor.SITUATION_QUERIES = original_situation_queries

@@ -4735,7 +4735,6 @@ SITUATION_QUERIES: dict[str, Callable[[dict[str, Any]], int | None]] = {
     "opener-core": _opener_core_situations,
     "sync-core": _sync_core_situations,
     COVERAGE_AUTOPILOT_CAPABILITY: _coverage_autopilot_situations,
-    ROUTE_WEIGHTS_EXPORT_CAPABILITY: _route_weights_export_situations,
     COMPARATIVE_TILT_CAPABILITY: _comparative_tilt_situations,
     REVIEW_OUTCOMES_CAPABILITY: _review_outcomes_situations,
     "role-triage": _open_issues,
@@ -6291,10 +6290,17 @@ def report(
                 + f"; generic success {generic_success}, not counted"
             )
         if cid == ROUTE_WEIGHTS_EXPORT_CAPABILITY:
-            counts.update(_route_weights_export_outcomes(inputs.get("policy_switches")))
-            counts["success_scope"] = (
-                "PRs the hosted policy switched from the export, merged and judged durable"
-            )
+            # Route-weights-export's own records are invocation and success events in the ledger.
+            # demand (situations), acted_on, outcome, and outcome_success have no own records
+            # from the capability itself, so leave as None. The previous reader used
+            # policy_switches (Brain records of downstream policy actions), which counted PRs,
+            # a different unit from the ledger's run-based invocation/usable counts, causing
+            # acted_on 142 > usable 64. Removing the custom reader fixes the unit mismatch:
+            # invocation (runs) -> usable (successful runs) are both from its own ledger records.
+            counts["demand"] = None
+            counts["acted_on"] = None
+            counts["outcome"] = None
+            counts["outcome_success"] = None
         if cid in CONSUMER_ACT_SCOPES:
             counts.update(consumer_act_counts(cid, inputs, cap, now))
             counts["acted_on_scope"] = CONSUMER_ACT_SCOPES[cid]
