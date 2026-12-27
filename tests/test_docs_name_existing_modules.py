@@ -40,13 +40,13 @@ def _missing_modules(text: str, module_dir: Path) -> Iterator[tuple[int, str]]:
     for line_number, line in enumerate(lines, start=1):
         next_line = lines[line_number] if line_number < len(lines) else ""
         marker = _FENCE.match(line)
-        if marker:
-            delimiter, suffix = marker.groups()
-            if not fence:
-                fence = delimiter
-            elif delimiter.startswith(fence) and not suffix.strip():
+        if fence:
+            if marker and marker[1].startswith(fence) and not marker[2].strip():
                 fence = ""
-        elif not fence and (heading := _section_heading(line, next_line)):
+        elif marker and (marker[1].startswith("~") or "`" not in marker[2]):
+            # A backtick fence's info string cannot contain backticks.
+            fence = marker[1]
+        elif heading := _section_heading(line, next_line):
             level, title = heading
             while retired_levels and retired_levels[-1] >= level:
                 retired_levels.pop()
@@ -158,6 +158,18 @@ def test_retired_heading_exempts_only_its_own_section(tmp_path: Path) -> None:
         (8, "src/missing.py"),
         (12, "src/missing_after_retirement.py"),
     ]
+
+
+def test_invalid_backtick_fence_does_not_hide_current_heading(tmp_path: Path) -> None:
+    text = (
+        "## Retired runtime\n"
+        "Run `src/old.py`.\n"
+        "```markdown `example`\n"
+        "## Current runtime\n"
+        "Run `src/missing.py`.\n"
+    )
+
+    assert list(_missing_modules(text, tmp_path)) == [(5, "src/missing.py")]
 
 
 def test_underlined_headings_scope_retirement(tmp_path: Path) -> None:
