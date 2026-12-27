@@ -6,6 +6,8 @@ import re
 from collections.abc import Iterator
 from pathlib import Path
 
+import pytest
+
 import paths
 
 # Accept repo-root and relative links. Git object references such as revision:src/module.py
@@ -65,6 +67,34 @@ def _missing_doc_references(root: Path, module_dir: Path) -> list[str]:
 def test_governing_docs_do_not_present_deleted_modules_as_current() -> None:
     problems = _missing_doc_references(paths.REPO_ROOT, paths.MODULE_DIR)
     assert not problems, "Missing modules in governing docs:\n" + "\n".join(problems)
+
+
+def test_restoring_architecture_closer_opening_fails_governing_docs_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = paths.REPO_ROOT
+    architecture = (root / "ARCHITECTURE.md").read_text(encoding="utf-8")
+    history = (root / "docs/archive/2026-12-24-architecture-history.md").read_text(encoding="utf-8")
+    preamble, _, following_sections = architecture.split("\n## ", 2)
+    _, old_opening, _ = history.split("\n## ", 2)
+    broken_architecture = "\n## ".join((preamble, old_opening, following_sections))
+
+    architecture_copy = tmp_path / "ARCHITECTURE.md"
+    architecture_copy.write_text(architecture, encoding="utf-8")
+    (tmp_path / "ORCHESTRATOR.md").write_text(
+        (root / "ORCHESTRATOR.md").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    monkeypatch.setattr(paths, "REPO_ROOT", tmp_path)
+    test_governing_docs_do_not_present_deleted_modules_as_current()
+
+    architecture_copy.write_text(broken_architecture, encoding="utf-8")
+    with pytest.raises(
+        AssertionError, match=r"ARCHITECTURE\.md:\d+: missing src/closer_dispatcher\.py"
+    ):
+        test_governing_docs_do_not_present_deleted_modules_as_current()
+
+    architecture_copy.write_text(architecture, encoding="utf-8")
+    test_governing_docs_do_not_present_deleted_modules_as_current()
 
 
 def test_governing_docs_check_current_paths_and_skip_archive(tmp_path: Path) -> None:
