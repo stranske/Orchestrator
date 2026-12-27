@@ -226,7 +226,7 @@ def _closer_core_outcomes(db: Path, since: int, now: int) -> dict[str, int] | No
             rows = [
                 dict(row)
                 for row in con.execute(
-                    "SELECT r.run_id, o.adjudicated_verdict, o.verifier_verdict, "
+                    "SELECT r.run_id, r.target, o.adjudicated_verdict, o.verifier_verdict, "
                     "o.durability, o.merged, o.failure_class FROM runs r "
                     "LEFT JOIN outcomes o ON o.run_id=r.run_id "
                     "WHERE r.run_id GLOB 'closer-core:*' AND r.task_type='issue_closure' "
@@ -235,11 +235,20 @@ def _closer_core_outcomes(db: Path, since: int, now: int) -> dict[str, int] | No
                     "WHERE ce.run_id=r.run_id AND ce.capability_id='closer-core' "
                     "AND ce.capability_version_id IS NOT NULL AND ce.capability_version_id!='' "
                     "AND ce.validation_status='accepted' AND ce.event_type='decision' "
-                    "AND ce.phase='decision')",
+                    "AND ce.phase='decision') "
+                    "AND r.target IS NOT NULL "
+                    "ORDER BY r.target, r.ts DESC",
                     (since, now),
                 )
             ]
-        return _classified_outcomes(rows)
+        # Deduplicate by target - keep only the latest run per target
+        # to count issues (targets) not runs, matching the unit of usable
+        latest_per_target: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            target = row["target"]
+            if target not in latest_per_target:
+                latest_per_target[target] = row
+        return _classified_outcomes(list(latest_per_target.values()))
     except (OSError, sqlite3.Error):
         return None
 
@@ -5774,9 +5783,9 @@ def collect_inputs(
         ] = _campaign_chain(batches)
     if gh_fn is not None:
         offload_use = _offload_use(db, now, gh_fn)
-        inputs.setdefault("populations", {}).setdefault("offload", {})[
-            "situation_chain"
-        ] = offload_use
+        inputs.setdefault("populations", {}).setdefault("offload", {})["situation_chain"] = (
+            offload_use
+        )
         if offload_use["acted_on"] is None:
             inputs["errors"].append("offload use unread (lane rounds or Brain)")
         elif offload_use["outcome_open"]:
@@ -6408,7 +6417,9 @@ def report(
         counts["coverage_basis"] = (
             "since_live"
             if counts.get("surface_live")
-            else "window" if _registered_before(cap, now - WINDOW_DAYS * 86400) else None
+            else "window"
+            if _registered_before(cap, now - WINDOW_DAYS * 86400)
+            else None
         )
         counts["first_break"] = first_break(counts)
         if retired_by_expiry:
