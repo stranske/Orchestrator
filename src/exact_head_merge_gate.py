@@ -402,7 +402,9 @@ def _read_gh_json(run_fn, cmd: list[str]) -> tuple[dict[str, Any] | list[Any] | 
     return parsed, None
 
 
-def _eligible_gate_runs(runs: list[Any], *, expected_head: str) -> list[dict[str, Any]]:
+def _eligible_gate_runs(
+    runs: list[Any], *, expected_head: str
+) -> tuple[list[dict[str, Any]], str | None]:
     eligible: list[dict[str, Any]] = []
     for run in runs:
         if not isinstance(run, dict):
@@ -413,15 +415,18 @@ def _eligible_gate_runs(runs: list[Any], *, expected_head: str) -> list[dict[str
             continue
         if run.get("conclusion") in {"cancelled", "skipped"}:
             continue
+        run_id = run.get("id")
+        if type(run_id) is not int:
+            return [], "malformed run id"
         eligible.append(run)
     eligible.sort(
         key=lambda item: (
             _timestamp(str(item.get("created_at") or "")) or 0.0,
-            int(item.get("id") or 0),
+            item["id"],
         ),
         reverse=True,
     )
-    return eligible
+    return eligible, None
 
 
 def _gate_run_evidence(
@@ -446,13 +451,17 @@ def _gate_run_evidence(
         ],
     )
     if err is not None:
-        return {"blocked": True, "reason": f"the Gate could not be read ({err})"}
+        if "404" not in err and "Not Found" not in err:
+            return {"blocked": True, "reason": f"the Gate could not be read ({err})"}
+        parsed = {"workflow_runs": []}
     if not isinstance(parsed, dict):
         return {"blocked": True, "reason": "the Gate could not be read (malformed runs response)"}
     runs = parsed.get("workflow_runs")
     if not isinstance(runs, list):
         return {"blocked": True, "reason": "the Gate could not be read (malformed runs response)"}
-    eligible = _eligible_gate_runs(runs, expected_head=expected_head)
+    eligible, id_err = _eligible_gate_runs(runs, expected_head=expected_head)
+    if id_err is not None:
+        return {"blocked": True, "reason": f"the Gate could not be read ({id_err})"}
     if eligible:
         newest = eligible[0]
         status = str(newest.get("status") or "")
@@ -467,12 +476,10 @@ def _gate_run_evidence(
             }
         if status == "completed" and conclusion == "success":
             run_id = newest.get("id")
-            if not isinstance(run_id, int):
+            if type(run_id) is not int:
                 return {"blocked": True, "reason": "the Gate could not be read (missing run id)"}
             return {"blocked": False, "gate": f"run {run_id}"}
-        if conclusion in {"failure", "error", "timed_out", "action_required"} or (
-            status == "completed" and conclusion not in {None, "success", "neutral"}
-        ):
+        if status == "completed":
             return {
                 "blocked": True,
                 "reason": (
@@ -494,7 +501,18 @@ def _gate_run_evidence(
     )
     if err is not None:
         return {"blocked": True, "reason": f"the Gate could not be read ({err})"}
-    actions_off = isinstance(parsed, dict) and parsed.get("enabled") is False
+    if not isinstance(parsed, dict):
+        return {
+            "blocked": True,
+            "reason": "the Gate could not be read (malformed permissions response)",
+        }
+    enabled = parsed.get("enabled")
+    if enabled is not None and not isinstance(enabled, bool):
+        return {
+            "blocked": True,
+            "reason": "the Gate could not be read (malformed permissions response)",
+        }
+    actions_off = enabled is False
     wf, wo_err = _read_gh_json(
         run_fn,
         ["gh", "api", "-X", "GET", f"repos/{repo}/actions/workflows/{GATE_WORKFLOW}"],
@@ -505,7 +523,10 @@ def _gate_run_evidence(
         else:
             return {"blocked": True, "reason": f"the Gate could not be read ({wo_err})"}
     elif not isinstance(wf, dict) or not wf.get("id"):
-        workflow_present = False
+        return {
+            "blocked": True,
+            "reason": "the Gate could not be read (malformed workflow response)",
+        }
     else:
         workflow_present = True
     if actions_off:

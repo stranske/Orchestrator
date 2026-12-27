@@ -157,6 +157,7 @@ def _runner(
     calls: list[list[str]] | None = None,
     gate_runs: Any | None = None,
     gate_runs_rc: int = 0,
+    gate_runs_stderr: str = "",
     actions_permissions: dict[str, Any] | None = None,
     gate_workflow: dict[str, Any] | None = None,
     gate_workflow_rc: int = 0,
@@ -180,7 +181,7 @@ def _runner(
         if len(cmd) >= 5 and cmd[4].endswith(f"/actions/workflows/{gate.GATE_WORKFLOW}/runs"):
             payload = default_runs if gate_runs is None else gate_runs
             return subprocess.CompletedProcess(
-                cmd, gate_runs_rc, stdout=json.dumps(payload), stderr=""
+                cmd, gate_runs_rc, stdout=json.dumps(payload), stderr=gate_runs_stderr
             )
         if len(cmd) >= 5 and cmd[4].endswith("/actions/permissions"):
             return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(permissions), stderr="")
@@ -835,6 +836,7 @@ def _gate_run(
     conclusion: str | None = "success",
     status: str = "completed",
     event: str = "pull_request",
+    created_at: str = "2026-12-27T12:00:00Z",
 ) -> dict[str, Any]:
     return {
         "id": run_id,
@@ -842,7 +844,7 @@ def _gate_run(
         "status": status,
         "conclusion": conclusion,
         "event": event,
-        "created_at": "2026-12-27T12:00:00Z",
+        "created_at": created_at,
     }
 
 
@@ -914,6 +916,153 @@ def test_unreadable_gate_blocks() -> None:
 
     assert result["blocked"] is True
     assert "could not be read" in result["reason"]
+
+
+def test_missing_gate_workflow_when_runs_endpoint_404_is_exempt() -> None:
+    result = gate.snapshot(
+        "o/r#5",
+        expected_head=HEAD,
+        run_fn=_runner(
+            _page(gate_state=None),
+            gate_runs_rc=1,
+            gate_runs_stderr='{"message":"Not Found"}',
+            gate_workflow_rc=1,
+        ),
+        now_fn=lambda: NOW,
+    )
+
+    assert result["blocked"] is False, result
+    assert result["gate"] == "no-gate-workflow"
+
+
+def test_malformed_gate_workflow_response_blocks() -> None:
+    result = gate.snapshot(
+        "o/r#5",
+        expected_head=HEAD,
+        run_fn=_runner(
+            _page(gate_state=None),
+            gate_runs={"workflow_runs": []},
+            gate_workflow={},
+        ),
+        now_fn=lambda: NOW,
+    )
+
+    assert result["blocked"] is True
+    assert "malformed workflow response" in result["reason"]
+
+
+def test_invalid_gate_run_id_blocks() -> None:
+    result = gate.snapshot(
+        "o/r#5",
+        expected_head=HEAD,
+        run_fn=_runner(
+            _page(gate_state=None),
+            gate_runs={
+                "workflow_runs": [{**_gate_run(run_id=1), "id": "invalid"}],
+            },
+        ),
+        now_fn=lambda: NOW,
+    )
+
+    assert result["blocked"] is True
+    assert "malformed run id" in result["reason"]
+
+
+@pytest.mark.parametrize(
+    ("runs", "expect_blocked", "expect_fragment"),
+    [
+        (
+            [_gate_run(run_id=1, status="in_progress", conclusion=None)],
+            True,
+            "pending",
+        ),
+        (
+            [_gate_run(run_id=2, conclusion="failure")],
+            True,
+            "failure",
+        ),
+        (
+            [_gate_run(run_id=3, event="workflow_dispatch")],
+            True,
+            "no qualifying workflow run",
+        ),
+        (
+            [_gate_run(run_id=4, conclusion="skipped")],
+            True,
+            "no qualifying workflow run",
+        ),
+        (
+            [
+                _gate_run(
+                    run_id=5,
+                    conclusion="success",
+                    created_at="2026-12-27T11:00:00Z",
+                ),
+                _gate_run(
+                    run_id=6,
+                    conclusion="failure",
+                    created_at="2026-12-27T12:00:00Z",
+                ),
+            ],
+            True,
+            "concluded 'failure'",
+        ),
+        (
+            [
+                _gate_run(
+                    run_id=7,
+                    conclusion="success",
+                    created_at="2026-12-27T12:00:00Z",
+                ),
+                _gate_run(
+                    run_id=8,
+                    conclusion="failure",
+                    created_at="2026-12-27T11:00:00Z",
+                ),
+            ],
+            False,
+            "run 7",
+        ),
+        (
+            [_gate_run(run_id=9, conclusion="neutral")],
+            True,
+            "concluded 'neutral'",
+        ),
+    ],
+    ids=[
+        "pending-run",
+        "failed-run",
+        "non-pull-request-event",
+        "skipped-run-excluded",
+        "newest-failed-run-wins",
+        "newest-success-run-wins",
+        "neutral-completed-run",
+    ],
+)
+def test_gate_run_decision_branches(
+    runs: list[dict[str, Any]],
+    expect_blocked: bool,
+    expect_fragment: str,
+) -> None:
+    normalized = [
+        {**run, "created_at": run.get("created_at", "2026-12-27T12:00:00Z")} for run in runs
+    ]
+    result = gate.snapshot(
+        "o/r#5",
+        expected_head=HEAD,
+        run_fn=_runner(
+            _page(gate_state=None),
+            gate_runs={"workflow_runs": normalized},
+            actions_permissions={"enabled": True},
+        ),
+        now_fn=lambda: NOW,
+    )
+
+    assert result["blocked"] is expect_blocked, result
+    if expect_blocked:
+        assert expect_fragment in result["reason"]
+    else:
+        assert result.get("gate") == expect_fragment
 
 
 def test_graphql_persistent_transient_failure_stops_after_retry_limit() -> None:
