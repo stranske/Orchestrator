@@ -163,7 +163,7 @@ Running those `_selftest` functions from pytest would re-enter non-hermetic setu
 (real ledger lookups, nested subprocess fakes, and assertion failures of the selftest
 itself). They are not a separate production behavior to score.
 
-## Coverage at `ecb0707` (includes retired closer code)
+## Retired coverage snapshot at `ecb0707`
 
 [CI run 41979128986](https://github.com/stranske/Orchestrator/actions/runs/41979128986)
 published [coverage artifact 13393447683](https://github.com/stranske/Orchestrator/actions/runs/41979128986/artifacts/13393447683)

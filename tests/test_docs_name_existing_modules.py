@@ -14,7 +14,8 @@ _SRC_PATH = re.compile(r"(?<![\w./:-])(?:/|(?:\.\.?/)*)src/([\w.-]+\.py)\b(?![./
 # The pre-retirement architecture opening also uses unqualified closer module names.
 _CLOSER_MODULE = re.compile(r"`(closer_\w+\.py)`")
 _HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.+?)\s*$")
-_RETIRED = re.compile(r"\bretired\b", re.IGNORECASE)
+# A retirement label can lead the heading or end it in parentheses.
+_RETIRED = re.compile(r"^retired\b|\(retired\b[^()]*\)(?:[ \t]+#+)?$", re.IGNORECASE)
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 
 
@@ -99,10 +100,12 @@ def test_retired_heading_exempts_only_its_own_section(tmp_path: Path) -> None:
         "## Retired runtime (`src/old.py`)\n"
         "### Child section\n"
         "Run `src/old.py`.\n"
-        "## Current runtime\n"
+        "## Current runtime replacing the retired closer\n"
         "   ~~~~markdown\n"
         "## Retired heading in an example\n"
         "   ~~~~\n"
         "Run `src/live.py` and `src/missing.py`.\n"
+        "## Legacy migration (retired 2026-11-08)\n"
+        "Run `src/old_migration.py`.\n"
     )
     assert list(_missing_modules(text, tmp_path)) == [(8, "src/missing.py")]
