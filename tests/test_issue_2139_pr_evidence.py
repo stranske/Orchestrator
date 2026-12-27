@@ -83,6 +83,36 @@ def test_strip_issue_2139_evidence_removes_marker() -> None:
     assert "auto-status-summary:start" in stripped
 
 
+_OPEN_SUMMARY_PR_BODY = """\
+**Progress:** 3/7 tasks complete, 4 remaining
+
+<!-- auto-status-summary:start -->
+## Automated Status Summary
+#### Tasks
+- [x] one
+- [x] two
+- [x] three
+#### Acceptance criteria
+- [ ] The PR body identifies the first broken step and includes the query and counts that demonstrate it.
+- [ ] Run `python3 src/switch_review.py --text-out /tmp/sr.md` before and after the reader fix.
+- [ ] The PR body shows the regression test for `src/value_chain_monitor.py` failing with the defect deliberately restored and passing after the defect is reverted.
+- [ ] Post-deploy only.
+---
+
+## Repository Guidance
+stub
+"""
+
+
+def test_merge_syncs_summary_without_end_marker_and_updates_progress() -> None:
+    mod = _load_mod()
+    bootstrap = _BOOTSTRAP.read_text(encoding="utf-8")
+    merged = mod.merge_pr_body(_OPEN_SUMMARY_PR_BODY, bootstrap)
+    assert "<!-- auto-status-summary:end -->" in merged
+    assert "**Progress:** 6/7 tasks complete, 1 remaining" in merged
+    assert mod.missing_evidence(merged) == []
+
+
 def test_check_subcommand_on_bootstrap() -> None:
     import subprocess
 

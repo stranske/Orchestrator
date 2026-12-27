@@ -75,13 +75,18 @@ python3 scripts/check_deliberate_break.py --base "$BASE" --head HEAD \
 # CI Gate passes PR_BODY from GitHub; keep this file in sync and copy sections above into PR #2142.
 ```
 
-**This runner (2026-12-27 09:30Z):**
-`merge_pr_body` now copies reconciled `#### Tasks` / `#### Acceptance criteria` from this file
-into `auto-status-summary` (keepalive progress 6/7 until post-deploy). Verified:
-`pytest tests/test_issue_2139_pr_evidence.py tests/test_review_outcomes_value_chain.py tests/test_issue_2139_acceptance_marker.py -m "not slow"` — 12 passed;
+**This runner (2026-12-27 10:30Z):**
+`merge_pr_body` closes an open `auto-status-summary` at `---` / Repository Guidance when the end
+marker is absent, copies reconciled `#### Tasks` / `#### Acceptance criteria` from this file, and
+rewrites `**Progress:**` to match checkbox state (keepalive 6/7 until post-deploy). Verified:
+`pytest tests/test_issue_2139_pr_evidence.py tests/test_review_outcomes_value_chain.py tests/test_issue_2139_acceptance_marker.py -m "not slow"` — 17 passed;
 `check_deliberate_break.py` — `verdict: PASS` (`head-passed-base-failed`);
-`switch_review.py --text-out /tmp/sr.md` — no Brain on Actions (0 rows; no
+`switch_review.py --text-out /tmp/sr.md` — no Brain on Actions (`integrity: 0 inconsistent`, no
 `inconsistent: review-outcomes` line).
+
+**Earlier runner (2026-12-27 09:30Z):**
+`merge_pr_body` copies reconciled `#### Tasks` / `#### Acceptance criteria` from this file into
+`auto-status-summary` (keepalive progress 6/7 until post-deploy).
 
 **Earlier runner (2026-12-27 09:25Z):**
 Gate `test-quality` merges `agents/cursor-2139.md` into `/tmp/gate-pr-body.md` before

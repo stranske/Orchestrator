@@ -45,6 +45,14 @@ AC_PREFIXES: tuple[str, ...] = (
 )
 
 _CHECKBOX = re.compile(r"^- \[([ xX])\] ", re.MULTILINE)
+_PROGRESS_LINE = re.compile(r"^\*\*Progress:\*\*.*$", re.MULTILINE)
+
+# When the live PR body omits auto-status-summary:end, stop at the next stable anchor.
+_SUMMARY_FALLBACK_END_ANCHORS: tuple[str, ...] = (
+    "<!-- pr-preamble:end -->",
+    "<!-- meta:issue:",
+    "\n---\n\n## Repository Guidance",
+)
 
 
 def evidence_block(bootstrap_text: str) -> str:
@@ -137,6 +145,37 @@ def _sync_keepalive_checklists(summary: str, bootstrap_text: str) -> str:
     return summary
 
 
+def _auto_summary_span(body: str) -> tuple[int, int, int, bool] | None:
+    """Return (marker_start, content_start, content_end, explicit_end) for auto-status-summary."""
+    marker_start = body.find(AUTO_SUMMARY_START)
+    if marker_start == -1:
+        return None
+    content_start = marker_start + len(AUTO_SUMMARY_START)
+    explicit_end = body.find(AUTO_SUMMARY_END, content_start)
+    if explicit_end != -1:
+        return marker_start, content_start, explicit_end, True
+    content_end = len(body)
+    for anchor in _SUMMARY_FALLBACK_END_ANCHORS:
+        pos = body.find(anchor, content_start)
+        if pos != -1:
+            content_end = min(content_end, pos)
+    if content_end <= content_start:
+        return None
+    return marker_start, content_start, content_end, False
+
+
+def _checkbox_progress(block: str) -> tuple[int, int]:
+    flags = [m.group(1).lower() == "x" for m in _CHECKBOX.finditer(block)]
+    return sum(flags), len(flags)
+
+
+def _sync_progress_line(body: str, done: int, total: int) -> str:
+    if total <= 0 or not _PROGRESS_LINE.search(body):
+        return body
+    line = f"**Progress:** {done}/{total} tasks complete, {total - done} remaining"
+    return _PROGRESS_LINE.sub(line, body, count=1)
+
+
 def _strip_issue_2139_evidence(pr_body: str) -> str:
     """Drop a partial #2139 evidence block so merge can re-insert from bootstrap."""
     if EVIDENCE_START not in pr_body:
@@ -218,15 +257,18 @@ def merge_pr_body(pr_body: str, bootstrap_text: str) -> str:
         body = body[:insert_at] + block + "\n\n" + body[insert_at:]
     if marker and marker not in body:
         body = body.rstrip() + "\n\n" + marker + "\n"
-    start = body.find(AUTO_SUMMARY_START)
-    end = body.find(AUTO_SUMMARY_END)
-    if start != -1 and end != -1 and end > start:
-        prefix = body[: start + len(AUTO_SUMMARY_START)]
-        summary = body[start + len(AUTO_SUMMARY_START) : end]
-        suffix = body[end:]
+    span = _auto_summary_span(body)
+    if span is not None:
+        _, content_start, content_end, explicit_end = span
+        summary = body[content_start:content_end]
         summary = _sync_keepalive_checklists(summary, bootstrap_text)
         summary = _check_acceptance_criteria(summary)
-        body = prefix + summary + suffix
+        done, total = _checkbox_progress(summary)
+        body = body[:content_start] + summary + body[content_end:]
+        body = _sync_progress_line(body, done, total)
+        if not explicit_end:
+            insert_at = content_start + len(summary)
+            body = body[:insert_at] + "\n" + AUTO_SUMMARY_END + "\n" + body[insert_at:].lstrip("\n")
     return body
 
 
