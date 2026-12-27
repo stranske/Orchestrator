@@ -2765,6 +2765,8 @@ TICK_SKIP_REASONS = {
     "unprojectable": "its artifact carried none of the declared finding keys -- a SHAPE CHANGE, "
     "reported rather than scored, because a broken parse must not read as 'nothing "
     "new'",
+    "retired": "its ledger row is retired, so crediting a regenerated report to it would read as "
+    "`retired_but_invoked`",
     "not_in_ledger": "it has no row in this machine's capability ledger, so there is nothing to "
     "record against",
     "budget_exhausted": "the run hit its wall-clock budget before reaching it; nothing is recorded "
@@ -3002,6 +3004,16 @@ def tick_evidence(
     plans: list[dict] = []
     skipped: list[dict] = []
     for cap_id in bound:
+        # The step still writes its report for other readers after a retirement (#1922).
+        if (caps.get(cap_id) or {}).get("status") == "retired":
+            skipped.append(
+                {
+                    "capability_id": cap_id,
+                    "reason": "retired",
+                    "detail": TICK_SKIP_REASONS["retired"],
+                }
+            )
+            continue
         artifact = tick_artifact(cap_id, state_dir=state_dir, steps=steps)
         if artifact is None:
             skipped.append(

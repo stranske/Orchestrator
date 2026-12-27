@@ -1446,13 +1446,17 @@ def test_usage_report_prints_verdict_na_for_exempt_rows(tmp_path, monkeypatch):
             os.utime(artifact, (now, now))
         tick = cp.tick_evidence(now=now, state_dir=state, path=ledger)
         assert tick["verdicts_recorded"] == 0, tick
-        assert tick["triggers_recorded"] == len(observers), tick
+        # `capability-propensity` is a declared retirement (2026-12-23), so its fresh report is
+        # skipped and credited nothing (#1922).
+        retired = {r["capability_id"] for r in tick["skipped"] if r["reason"] == "retired"}
+        assert retired == {"capability-propensity"}, tick
+        live = set(observers) - retired
+        assert tick["triggers_recorded"] == len(live), tick
         if production == 0:
-            assert {r["capability_id"] for r in tick["baselined"]} == set(observers)
+            assert {r["capability_id"] for r in tick["baselined"]} == live
         else:
             evaluated = {r["capability_id"]: r for r in tick["evaluated"]}
-            assert set(evaluated) == set(observers)
-            assert evaluated["capability-propensity"]["reason"] == "no_finding_projection"
+            assert set(evaluated) == live
             for cid in observers[:2]:
                 row = evaluated[cid]
                 assert row["reason"] == "verdict_exempt", row

@@ -139,3 +139,17 @@ def test_tick_refuses_delivery_rows_but_direct_delivery_scoring_still_records(
         path=ledger,
     )
     assert cp.usefulness(path=ledger)["rows"]["obs"]["resolved"] == 1
+
+
+def test_a_retired_row_is_skipped_and_credited_nothing(tmp_path, monkeypatch):
+    """#1922: `capability-propensity` was retired, but the tick kept recording an invocation for it."""
+    ledger, state, steps, write = _fixture(tmp_path, monkeypatch, {"a": ("id",)})
+    row = capabilities.load(ledger, create=False)["obs"]
+    row["status"] = "retired"
+    capabilities.save({"obs": row}, ledger)
+    write({"a": []}, 1_700_000_000)
+    result = cp.tick_evidence(now=1_700_000_000, state_dir=state, path=ledger, steps=steps)
+    assert [(s["capability_id"], s["reason"]) for s in result["skipped"]] == [("obs", "retired")]
+    assert result["triggers_recorded"] == 0
+    events = capabilities.load(ledger, create=False)["obs"].get("event_history") or []
+    assert [e for e in events if e.get("type") == "invocation"] == []
