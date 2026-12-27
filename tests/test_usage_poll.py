@@ -102,6 +102,24 @@ def test_claude_usage_fixture(pollers):
     assert row["buckets"][2]["label"] == "Fable"
 
 
+def test_claude_usage_text_with_window_progress_and_year(pollers):
+    """The text `claude -p /usage` printed on 2026-12-27; every poll of it failed."""
+    text = """You are currently using your subscription to power your Claude Code usage
+
+Current session: 20% used · 2h 7m of 5h · resets Dec 27 at 12:10pm (America/Chicago)
+Current week (all models): 13% used · day 1 of 7 · resets Jan 2, 2027 at 11pm (America/Chicago)
+Current week (Fable): 0% used · resets Jan 2, 2027 at 11pm (America/Chicago)
+"""
+    now = dt.datetime.fromisoformat("2026-12-27T15:16+00:00")
+    row = pollers["claude"].parse_usage(text, now)
+    assert row["weekly"]["used_percent"] == 13
+    assert row["weekly"]["resets_at"] == pacing.timestamp("2027-01-03T05:00Z")
+    assert row["session"]["used_percent"] == 20
+    assert row["session"]["resets_at"] == pacing.timestamp("2026-12-27T18:10Z")
+    assert [b["label"] for b in row["buckets"]] == ["", "all models", "Fable"]
+    assert row["warnings"] == []
+
+
 @pytest.mark.parametrize(
     "text,clock,expected",
     [
@@ -112,6 +130,7 @@ def test_claude_usage_fixture(pollers):
         ("12pm", "2026-10-17T16:00Z", "2026-10-17T17:00Z"),
         ("Jan 1 at 12am", "2026-12-31T19:00Z", "2027-01-01T06:00Z"),
         ("Dec 31 at 11:59pm", "2027-01-01T06:00Z", "2027-01-01T05:59Z"),
+        ("Jan 2, 2027 at 11pm", "2026-12-27T15:16Z", "2027-01-03T05:00Z"),
     ],
 )
 def test_claude_reset_edges(pollers, text, clock, expected):
@@ -121,7 +140,10 @@ def test_claude_reset_edges(pollers, text, clock, expected):
     ) == pacing.timestamp(expected)
 
 
-@pytest.mark.parametrize("text", ["", "0am", "13pm", "12:60am", "Oct 32 at 12am"])
+@pytest.mark.parametrize(
+    "text",
+    ["", "0am", "13pm", "12:60am", "Oct 32 at 12am", "Jan 2, 2020 at 11pm", "Jan 2, 27 at 11pm"],
+)
 def test_bad_reset_rejected(pollers, text):
     with pytest.raises(ValueError):
         pollers["claude"].parse_reset(
