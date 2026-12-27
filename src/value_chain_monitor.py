@@ -1870,6 +1870,7 @@ def _producer_implement_launches(now: int, exp_dir: Path | None = None) -> int |
 
 SYNTHESIS_CAPABILITY = "synthesis-promotion"
 SYNTHESIS_USABLE_PHASES = frozenset({"candidate_ready", "delegated_or_pr", "merged", "durable"})
+SYNTHESIS_ACTED_PHASES = frozenset({"delegated_or_pr", "merged", "durable"})
 
 
 # abcd-experiment's OWN RECORD (F1, 2026-12-21): an experiment exp_abcd launched in the window
@@ -1905,54 +1906,184 @@ def _abcd_launches(now: int, exp_dir: Path | None = None) -> tuple[int, int] | N
     return launched, evaluated
 
 
-def _synthesis_population(now: int, exp_dir: Path | None = None) -> dict[str, Any]:
-    """synthesis-promotion's situation is an EVALUATED experiment (exp_abcd wrote `eval-maps.json`),
-    launched in the window, whoever produced it; usable is an experiment whose promotion state reached
-    a delivery candidate or beyond (`synthesis-promotion.json` `delivery_phase`). Read from the
-    experiment directories exp_abcd writes, not from the capability's heartbeat (which began only on
-    2026-12-06). An absent or unreadable directory is unmeasured (EXPERIMENTS_ABSENT)."""
+def _synthesis_reached(state: Mapping[str, Any], phases: frozenset[str]) -> bool:
+    if state.get("delivery_phase") in phases:
+        return True
+    history = state.get("phase_history")
+    if not isinstance(history, list):
+        return False
+    return any(isinstance(entry, Mapping) and entry.get("to") in phases for entry in history)
+
+
+def _synthesis_delivery_run_id(state: Mapping[str, Any]) -> str | None:
+    delivery = state.get("delivery")
+    if (
+        isinstance(delivery, Mapping)
+        and isinstance(delivery.get("run_id"), str)
+        and delivery["run_id"]
+    ):
+        return delivery["run_id"]
+    synthesis = state.get("synthesis")
+    if isinstance(synthesis, Mapping):
+        for key in ("root_run_id", "run_id"):
+            value = synthesis.get(key)
+            if isinstance(value, str) and value:
+                return value
+    return None
+
+
+def _synthesis_outcomes(db: Path | None, run_ids: Sequence[str | None]) -> dict[str, int | None]:
+    """What became of acted-on promotions, read live from Brain `outcomes` by the one classifier.
+
+    Every acted-on experiment lands in exactly one `OUTCOME_SPLIT` bucket, so `outcome_success <=
+    outcome <= acted_on` holds by construction. None when `db` is absent or unreadable.
+    """
+    fields = (*CLASS_FIELDS.values(), "outcome_success")
+    if db is None:
+        return dict.fromkeys(fields)
+    try:
+        rows: list[dict[str, Any]] = []
+        missing = 0
+        with sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True) as con:
+            con.row_factory = sqlite3.Row
+            for run_id in run_ids:
+                if not run_id:
+                    missing += 1
+                    continue
+                row = con.execute(
+                    "SELECT r.run_id, r.mode, r.pr_number, o.adjudicated_verdict, "
+                    "o.verifier_verdict, o.durability, o.merged, o.failure_class "
+                    "FROM runs r LEFT JOIN outcomes o ON o.run_id = r.run_id "
+                    "WHERE r.run_id = ?",
+                    (run_id,),
+                ).fetchone()
+                if row is None:
+                    missing += 1
+                    continue
+                entry = dict(row)
+                entry["delivery_eligibility"] = capability_effectiveness._delivery_eligibility(
+                    entry.get("mode"), entry.get("pr_number"), entry.get("merged")
+                )
+                rows.append(entry)
+    except (OSError, sqlite3.Error):
+        return dict.fromkeys(fields)
+    classified = [(capability_effectiveness._classify(row), row) for row in rows]
+    classes = Counter(kind for kind, _ in classified)
+    out: dict[str, int | None] = {field: classes[kind] for kind, field in CLASS_FIELDS.items()}
+    out["outcome_open"] = int(out["outcome_open"] or 0) + missing
+    out["outcome_success"] = sum(
+        kind == "terminal"
+        and feedback.outcome_is_durable_success(**capability_effectiveness._outcome_fields(row))
+        for kind, row in classified
+    )
+    return out
+
+
+def _synthesis_population(
+    now: int,
+    exp_dir: Path | None = None,
+    *,
+    since: int | None = None,
+    db: Path | None = None,
+) -> dict[str, Any]:
+    """synthesis-promotion's chain in ONE unit: evaluated experiments launched in the window.
+
+    Demand: evaluated experiments (`meta.json` `launched_ts` in window and `eval-maps.json` exists).
+    Invocation: those that `synthesis-promotion` ran on (`synthesis-promotion.json`, or a
+    `producer-delivery.json` receipt written by `deliver_producer_winner` carrying `candidate_id` or
+    `local_verify`). Until 2026-12-27 invocation fell through to the ledger's generic heartbeat
+    count (which began only on 2026-12-06, skipped `compile_producer_candidate`, and counted phase
+    transitions rather than experiments), producing `usable 17 > invocation 14`.
+    Usable: invoked experiments whose `synthesis-promotion.json` reached `candidate_ready` or beyond
+    (current `delivery_phase` or `phase_history`).
+    Acted on: usable experiments that reached external delivery (`delegated_or_pr`, `merged`, or
+    `durable`).
+    Outcome and success: those acted-on promotions' linked delivery runs, read live from Brain
+    `outcomes` by the one classifier. Every step is a subset of the one before it. An absent or
+    unreadable experiments directory is unmeasured (EXPERIMENTS_ABSENT)."""
     if exp_dir is None:
         import exp_abcd
 
         exp_dir = exp_abcd.EXP_DIR
+    if since is None:
+        since = now - WINDOW_DAYS * 86400
+    unread: dict[str, Any] = {
+        "demand": None,
+        "usable": None,
+        "situation_chain": _chain_fields(None),
+    }
     try:
         dirs = [d for d in Path(exp_dir).iterdir() if d.is_dir()]
     except OSError:
-        return {"demand": None, "usable": None}  # absent included: EXPERIMENTS_ABSENT
+        return unread  # absent included: EXPERIMENTS_ABSENT
     demand = 0
+    invoked: int | None = 0
     usable: int | None = 0
+    acted_runs: list[str | None] | None = []
     for edir in dirs:
         try:
             meta = json.loads((edir / "meta.json").read_text())
         except FileNotFoundError:
             continue  # not an experiment
         except (OSError, ValueError):
-            return {"demand": None, "usable": None}  # an unread experiment may be a situation
-        launched = meta.get("launched_ts") if isinstance(meta, dict) else None
+            return unread  # an unread experiment may be a situation
+        if not isinstance(meta, dict):
+            return unread
         if not (
-            isinstance(launched, (int, float))
-            and now - WINDOW_DAYS * 86400 <= launched <= now
+            _in_window(meta.get("launched_ts"), now, since=since)
             and (edir / "eval-maps.json").exists()
         ):
             continue
         demand += 1
-        try:
-            state = json.loads((edir / "synthesis-promotion.json").read_text())
-        except FileNotFoundError:
-            continue  # never promoted: measured not usable
-        except (OSError, ValueError):
-            usable = None  # an unread promotion state is unknown, never "not promoted"
+        state_path = edir / "synthesis-promotion.json"
+        if state_path.exists():
+            try:
+                state = json.loads(state_path.read_text())
+                if not isinstance(state, dict):
+                    raise ValueError("non-object promotion state")
+            except (OSError, ValueError):
+                # An unread promotion state is unknown, never "not invoked" or "not promoted".
+                invoked = None
+                usable = None
+                acted_runs = None
+                continue
+            if invoked is not None:
+                invoked += 1
+            acted = _synthesis_reached(state, SYNTHESIS_ACTED_PHASES)
+            if acted or _synthesis_reached(state, SYNTHESIS_USABLE_PHASES):
+                if usable is not None:
+                    usable += 1
+            if acted and acted_runs is not None:
+                acted_runs.append(_synthesis_delivery_run_id(state))
             continue
-        if (
-            usable is not None
-            and isinstance(state, dict)
-            and state.get("delivery_phase") in SYNTHESIS_USABLE_PHASES
-        ):
-            usable += 1
+        delivery_path = edir / "producer-delivery.json"
+        if delivery_path.exists():
+            try:
+                delivery = json.loads(delivery_path.read_text())
+                if not isinstance(delivery, dict):
+                    raise ValueError("non-object producer delivery")
+            except (OSError, ValueError):
+                invoked = None
+                continue
+            if delivery.get("candidate_id") or isinstance(delivery.get("local_verify"), Mapping):
+                if invoked is not None:
+                    invoked += 1
+    chain: dict[str, Any] = _chain_fields(None)
+    chain["invocation_count"] = invoked
+    chain["invocation_scope"] = (
+        "evaluated experiments with synthesis-promotion.json or a deliver_producer_winner receipt"
+    )
+    chain["success_scope"] = (
+        "delivered promotions whose linked Brain run merged and was judged durable (PASS)"
+    )
+    if acted_runs is not None:
+        chain["acted_on"] = len(acted_runs)
+        chain.update(_synthesis_outcomes(db, acted_runs))
     return {
         "demand": demand,
         "usable": usable,
         "usable_scope": "evaluated experiments promoted to a delivery candidate or beyond",
+        "situation_chain": chain,
     }
 
 
@@ -5075,6 +5206,7 @@ ACTED_ON_SITUATION_CHAIN_CAPABILITIES = frozenset(
         AGY_CAPABILITY,
         DELIBERATE_BREAK_CAPABILITY,
         RUNTIME_AC_CAPABILITY,
+        SYNTHESIS_CAPABILITY,
         *ROW_ACTS,
         *CONSUMER_ACT_SCOPES,
     }
@@ -5156,6 +5288,8 @@ def acted_on_index(db: Path, now: int, capability_ids) -> tuple[dict[str, int | 
             else:
                 chain = pops.get("situation_chain")
                 index[cid] = None if not isinstance(chain, Mapping) else chain.get("acted_on")
+        elif cid == SYNTHESIS_CAPABILITY:
+            index[cid] = _situation_chain_acted_on(_synthesis_population(now))
         elif cid in STALL_HOOK_CAPABILITIES:
             if not stall_loaded:
                 stall_hooks = _closer_hook_populations(now)
@@ -5259,6 +5393,9 @@ def acted_on_window_index(
             else:
                 chain = pops.get("situation_chain")
                 index[cid] = None if not isinstance(chain, Mapping) else chain.get("acted_on")
+            continue
+        if cid == SYNTHESIS_CAPABILITY:
+            index[cid] = _situation_chain_acted_on(_synthesis_population(end, since=start))
             continue
         if cid in STALL_HOOK_CAPABILITIES:
             hooks = _closer_hook_populations(end, since=start)
@@ -5689,7 +5826,7 @@ def collect_inputs(
         }
     for cid, row in arms.items():
         inputs["populations"][cid] = {**inputs["populations"].get(cid, {}), **row}
-    inputs["populations"][SYNTHESIS_CAPABILITY] = _synthesis_population(now)
+    inputs["populations"][SYNTHESIS_CAPABILITY] = _synthesis_population(now, db=db)
     if inputs["populations"][SYNTHESIS_CAPABILITY]["demand"] is None:
         inputs["errors"].append(
             f"synthesis-promotion experiment population unread ({EXPERIMENTS_ABSENT})"
