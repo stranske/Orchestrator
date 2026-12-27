@@ -511,8 +511,8 @@ def test_orchestrate_sh_writes_the_readable_switch_review():
 
 
 def test_route_weights_export_counts_policy_switches_as_acted_on(brain, tmp_path):
-    """Hosted delegation switches recorded in `agent_switches` are `route-weights-export`'s demand,
-    acted_on, outcome and outcome_success — read through the monitor's read-only Brain connection.
+    """Hosted `agent_switches` still count for `acted_on_index` (admission renewal); the weekly row
+    leaves demand and acted_on unmeasured so ledger run counts are not mixed with PR counts (#2140).
     """
     rows = capabilities.load(brain, create=False)
     export_row = capabilities._blank_capability("route-weights-export")
@@ -549,14 +549,13 @@ def test_route_weights_export_counts_policy_switches_as_acted_on(brain, tmp_path
         )
 
     row = _row(brain, "route-weights-export")
-    assert row["acted_on"] == 2, row
-    assert row["outcome"] == 1, row
-    assert row["outcome_success"] == 1, row
-    assert row["situation_count"] == 3, row
-    assert row["success_scope"] == (
-        "PRs the hosted policy switched from the export, merged and judged durable"
-    )
-    assert row["first_break"] == "works", row
+    assert row["invocation_count"] == 1, row
+    assert row["usable"] == 1, row
+    assert row["acted_on"] is None, row
+    assert row["outcome"] is None, row
+    assert row["outcome_success"] is None, row
+    assert row["situation_count"] is None, row
+    assert row["first_break"] is None, row
 
     # The gate-expiry renewal check shares the monitor's acted_on count via acted_on_index.
     index, _ = monitor.acted_on_index(feedback.DB_PATH, NOW, ["route-weights-export"])
@@ -587,10 +586,12 @@ def test_route_weights_export_counts_policy_switches_as_acted_on(brain, tmp_path
             ),
         )
     row_with_exploration = _row(brain, "route-weights-export")
-    assert row_with_exploration["acted_on"] == 3, row_with_exploration
-    assert row_with_exploration["outcome"] == 2, row_with_exploration
-    assert row_with_exploration["outcome_success"] == 1, row_with_exploration
-    assert row_with_exploration["situation_count"] == 4, row_with_exploration
+    assert row_with_exploration["acted_on"] is None, row_with_exploration
+    assert row_with_exploration["outcome"] is None, row_with_exploration
+    assert row_with_exploration["outcome_success"] is None, row_with_exploration
+    assert row_with_exploration["situation_count"] is None, row_with_exploration
+    index_after, _ = monitor.acted_on_index(feedback.DB_PATH, NOW, ["route-weights-export"])
+    assert index_after == {"route-weights-export": 3}
 
     # Absent agent_switches table -> unmeasured (None), never 0.
     missing = tmp_path / "no-agent-switches.db"
