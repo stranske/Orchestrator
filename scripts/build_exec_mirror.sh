@@ -199,8 +199,8 @@ fi
 # IMPROVEMENT_BACKLOG.md, the terminal merge-contract test reads AGENTS.md and ORCHESTRATOR.md,
 # test_orchestrator_loop_svg.js reads orchestrator-loop.svg, test_required_reading_is_current.py
 # reads ARCHITECTURE.md, PLANNING.md and README.md, and test_documented_capability_commands.py
-# reads README.md.
-for root_doc in CLAUDE.md AGENTS.md ORCHESTRATOR.md IMPROVEMENT_BACKLOG.md orchestrator-loop.svg ARCHITECTURE.md PLANNING.md README.md; do
+# reads README.md. The retirement guard also reads ORCHESTRATOR.md, FEEDBACK_LOOP.md and README.md.
+for root_doc in CLAUDE.md AGENTS.md ORCHESTRATOR.md FEEDBACK_LOOP.md IMPROVEMENT_BACKLOG.md orchestrator-loop.svg ARCHITECTURE.md PLANNING.md README.md; do
   if [[ -f "$SRC/$root_doc" ]]; then
     cp "$SRC/$root_doc" "$MIRROR/$root_doc"
     extra=$((extra + 1))

@@ -18,6 +18,7 @@ import time
 import uuid
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -140,6 +141,52 @@ def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
     )
 
 
+EVALUATOR_RUNS = (
+    "SELECT experiment_id,agent,ts FROM runs "
+    "WHERE ts BETWEEN ? AND ? AND task_type='review' "
+    "AND experiment_id LIKE 'tick-%' "
+    # A pair arm's own reviewing member is a worker of the experiment, not an evaluator this guard
+    # admits: counting it read every such experiment as one evaluator too wide (2026-12-25: 7 of 48
+    # admitted experiments, 8 failed daily reports, all of them false).
+    "AND instr(COALESCE(run_id,''), ':member:')=0"
+)
+
+
+def false_alarms(*, since: int, now: int, conn: sqlite3.Connection | None = None) -> dict:
+    """Each day's alarms since `since`, replayed, split into real and false (owner test 2026-12-25).
+
+    An alarm says an experiment used more evaluators than allowed. It is FALSE when every evaluator that
+    ran was one the guard itself had admitted, which is read from the admission record, not from the
+    count the alarm rests on. Any other alarm is real. Reads only."""
+    if conn is None:
+        uri = Path(feedback.DB_PATH).resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as own:
+            return false_alarms(since=since, now=now, conn=own)
+    # Both totals are taken as they stood at each alarm: a later admission or run changes neither.
+    requests = conn.execute(
+        "SELECT exp_id, ts, evaluator_count FROM research_usage_opportunities "
+        "WHERE decision='admitted'"
+    ).fetchall()
+    runs = conn.execute(EVALUATOR_RUNS, (0, now)).fetchall()
+    out: dict[str, list[str]] = {"real": [], "false": []}
+    for at in range(since + 86_400, now + 1, 86_400):
+        got = observe_recent_research_usage(conn=conn, window_days=1, now=at)
+        for alert in got["alerts"]:
+            if not alert.get("active_panel_count"):
+                continue
+            day = time.strftime("%Y-%m-%d", time.gmtime(at))
+            admitted: dict[str, int] = defaultdict(int)
+            for exp_id, ts, count in requests:
+                admitted[str(exp_id)] += int(count or 0) if int(ts) <= at else 0
+            ran: dict[str, int] = defaultdict(int)
+            for exp_id, _agent, ts in runs:
+                ran[str(exp_id)] += int(ts) <= at
+            over = [e for e in alert.get("experiments") or [] if ran[e] > admitted[e]]
+            kind = "false" if alert.get("experiments") and not over else "real"
+            out[kind].append(f"{day} {alert['type']}")
+    return out
+
+
 def observe_recent_research_usage(
     *,
     conn: sqlite3.Connection,
@@ -204,10 +251,8 @@ def observe_recent_research_usage(
     )
     since = now - max(1, int(window_days)) * 86_400
     rows = conn.execute(
-        "SELECT experiment_id,agent,ts FROM runs "
-        "WHERE ts>=? AND task_type='review' "
-        "AND experiment_id LIKE 'tick-%'",
-        (since,),
+        EVALUATOR_RUNS,
+        (since, now),
     ).fetchall()
     if not rows:
         return {
@@ -275,6 +320,9 @@ def observe_recent_research_usage(
                 "class": "anomaly",
                 "panel_count": len(wide_panels),
                 "max_width": max(len(panel["agents"]) for panel in wide_panels),
+                "experiments": sorted(
+                    exp_id for exp_id, panel in panels.items() if panel in wide_panels
+                ),
                 "limit": max_panel_width,
                 "active_panel_count": sum(
                     int(panel["last_ts"] >= active_since) for panel in wide_panels

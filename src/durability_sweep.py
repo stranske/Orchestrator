@@ -43,6 +43,7 @@ import adversarial
 import feedback
 import outcomes
 import provision
+import stated_repair_reader
 import verifier_evidence
 
 GRACE_DAYS = 7
@@ -243,8 +244,9 @@ DRAIN_GRACE = "grace"  # the merge is younger than GRACE_DAYS: judged on a known
 DRAIN_RETRY = "retry"
 # The fix-PR read did not reach the merge: re-read next run, closed unchecked on a known date.
 DRAIN_FIX_SEARCH = "fix_search"
+DRAIN_REPAIR_READER = "repair_reader"
 DRAIN_ACTING_RUN = "acting_run"  # a role run: its verdict propagates when its acting run's lands
-DRAINS = (DRAIN_GRACE, DRAIN_RETRY, DRAIN_FIX_SEARCH, DRAIN_ACTING_RUN)
+DRAINS = (DRAIN_GRACE, DRAIN_RETRY, DRAIN_FIX_SEARCH, DRAIN_REPAIR_READER, DRAIN_ACTING_RUN)
 # The drains that wait on GitHub to answer, and how a row in one closes RETRY_HORIZON_DAYS after
 # the first run that left it unanswered: (failure class, what its note says it waited since).
 # Until 2026-10-05 DRAIN_RETRY had no horizon, so a row GitHub never answers about (a renamed or
@@ -256,12 +258,14 @@ DRAINS = (DRAIN_GRACE, DRAIN_RETRY, DRAIN_FIX_SEARCH, DRAIN_ACTING_RUN)
 RETRY_HORIZON_CLOSE = {
     DRAIN_RETRY: (feedback.UNJUDGEABLE_MERGE, "unanswered since"),
     DRAIN_FIX_SEARCH: (feedback.BROKE_LATER_UNCHECKED, "unread since"),
+    DRAIN_REPAIR_READER: (feedback.BROKE_LATER_UNCHECKED, "unread since"),
 }
 # The summary key holding a dated drain's earliest date, and the words the line prints it with.
 DRAIN_DATES = {
     DRAIN_GRACE: ("next_grace_drain", "next grace drain"),
     DRAIN_RETRY: ("next_retry_close", "next retry close"),
     DRAIN_FIX_SEARCH: ("next_fix_search_close", "next unread close"),
+    DRAIN_REPAIR_READER: ("next_reader_close", "next reader close"),
 }
 VERDICTS = ("durable", "reverted", "reopened", "abandoned", "broke_later")
 
@@ -862,6 +866,57 @@ REF_UNSTATED = "unstated"  # N is named and the sentence says neither
 # this merge", which a later run can answer. Nothing can answer this one, so the sweep closes it as
 # unjudgeable (BROKE_LATER_UNSTATED). Unknown is never durable.
 UNSTATED_REFERENCE = "unstated_reference"
+# A fix PR's text matches the stated-repair vocabulary; two readers must confirm a fault repair
+# before the sweep writes `broke_later` (2026-12-24, issue #2011).
+STATED_REPAIR = "stated_repair"
+STATED_REPAIR_NOTE = "states it repairs"
+STATED_REPAIR_REREAD = "stated-repair reader re-read"
+READER_RECHECK_SWITCH = "ORCH_DURABILITY_STATED_REPAIR_READER_RECHECK"
+READER_BACKFILL_PER_RUN = 300
+READER_OFFLOADS_PER_RUN_ENV = "ORCH_DURABILITY_STATED_REPAIR_READER_OFFLOADS_PER_RUN"
+READER_WALL_SECONDS_ENV = "ORCH_DURABILITY_STATED_REPAIR_READER_WALL_S"
+# Paid reader offloads per sweep tick (two per pair). Rows left unread stay in DRAIN_REPAIR_READER.
+READER_OFFLOADS_PER_RUN = int(os.environ.get(READER_OFFLOADS_PER_RUN_ENV, "40"))
+READER_WALL_SECONDS_PER_RUN = int(os.environ.get(READER_WALL_SECONDS_ENV, "600"))
+
+
+class _ReaderOffloadBudget:
+    """Caps stated-repair reader offloads and optional wall time for one sweep run."""
+
+    def __init__(self, *, max_offloads: int, wall_seconds: int) -> None:
+        self._remaining = max(0, int(max_offloads))
+        self._deadline = (
+            time.monotonic() + wall_seconds if wall_seconds and wall_seconds > 0 else None
+        )
+        self.exhausted = False
+        self.offloads_used = 0
+
+    def take(self) -> bool:
+        if self.exhausted:
+            return False
+        if self._remaining <= 0:
+            self.exhausted = True
+            return False
+        if self._deadline is not None and time.monotonic() >= self._deadline:
+            self.exhausted = True
+            return False
+        self._remaining -= 1
+        self.offloads_used += 1
+        if self._remaining <= 0:
+            self.exhausted = True
+        return True
+
+
+def _gated_reader_fn(reader_fn, budget: _ReaderOffloadBudget):
+    def gated(agent: str, prompt: str):
+        if not budget.take():
+            return None
+        fn = reader_fn or stated_repair_reader._default_offload
+        return fn(agent, prompt)
+
+    return gated
+
+
 # A sentence that says what N is to this PR, and that it is not a repair: built on, rebased onto,
 # independent of, or named as background. Read before the repair vocabulary, so "#3728
 # independently repairs the verifier findings" stays a sibling.
@@ -1163,8 +1218,11 @@ def _fix_followup_status(
     _closing_prs_fn=None,
     review_cache: dict | None = None,
     _repair_pr_fn=None,
-) -> tuple[bool | str | None, str]:
+) -> tuple[bool | str | None, str, dict[str, Any] | None]:
     """Did a LATER merged fix PR STATE that it repairs this one? That is `broke_later`.
+
+    A vocabulary match alone returns `STATED_REPAIR` with fix metadata; two offload readers must
+    confirm a fault repair before the sweep records `broke_later` (issue #2011).
 
     A HIGH BAR, deliberately, and higher than the one escaped_defect_priority uses. That module
     ranks work on the loose signal — a fix commit touching the same file — which is decent
@@ -1210,13 +1268,21 @@ def _fix_followup_status(
             continue  # landed after the verdict this answer is about
         title = item.get("title") or ""
         relation, sentence = reference_relation(
-            f"{title}\n\n{item.get('body') or ''}", pr_number, repo  # the title is a sentence
+            f"{title}\n\n{item.get('body') or ''}",
+            pr_number,
+            repo,  # the title is a sentence
         )
         if relation == REF_REPAIR:
             return (
-                True,
+                STATED_REPAIR,
                 f'later fix PR #{number} states it repairs this change: "{_excerpt(sentence)}"'
                 f"{_fix_gap(merged_ts, later)}",
+                {
+                    "number": int(number),
+                    "title": title,
+                    "body": item.get("body") or "",
+                    "sentence": sentence,
+                },
             )
         if not closing_issues or not merge_sha or later - merged_ts > SAME_ISSUE_REPAIR_WINDOW_S:
             pass
@@ -1270,6 +1336,7 @@ def _fix_followup_status(
                                 True,
                                 f"later fix PR #{number} closes the same issue #{shared[0]} and "
                                 f"changes lines this change wrote{_fix_gap(merged_ts, later)}",
+                                None,
                             )
                         if touched is None and same_issue_unknown is None:
                             same_issue_unknown = (
@@ -1291,22 +1358,30 @@ def _fix_followup_status(
         _pr_fn=_repair_pr_fn,
     )
     if review_broke is True:
-        return True, review_note
+        return True, review_note, None
     if review_broke is None and review_note:
-        return None, review_note
+        return None, review_note, None
     if not _fix_covers(entry, merged_ts):
         reached = entry["covered_from"]
-        return None, (
-            f"fix-PR search did not reach this merge ({entry['error'] or 'window starts later'}; "
-            f"read whole back to {_search_ts(reached) if reached is not None else 'nothing'})"
+        return (
+            None,
+            (
+                f"fix-PR search did not reach this merge ({entry['error'] or 'window starts later'}; "
+                f"read whole back to {_search_ts(reached) if reached is not None else 'nothing'})"
+            ),
+            None,
         )
     if same_issue_unknown is not None:
-        return None, same_issue_unknown  # unknown is never durable; the sweep retries it
+        return None, same_issue_unknown, None  # unknown is never durable; the sweep retries it
     if unstated is not None:
-        return UNSTATED_REFERENCE, unstated
-    return False, (
-        "no later fix PR states it repairs this change "
-        f"(read every fix PR merged since {_search_ts(entry['covered_from'])})"
+        return UNSTATED_REFERENCE, unstated, None
+    return (
+        False,
+        (
+            "no later fix PR states it repairs this change "
+            f"(read every fix PR merged since {_search_ts(entry['covered_from'])})"
+        ),
+        None,
     )
 
 
@@ -1494,6 +1569,89 @@ def delivered(pr: dict | None) -> bool | None:
     if not paths:
         return None
     return not all(BOOKKEEPING_PATH_RE.search(p) for p in paths)
+
+
+def _note_reader_status(summary: dict, verdict: dict, *, bucket: str = "stated_repair") -> None:
+    status = verdict.get("reader_status")
+    if not status:
+        return
+    table = summary.setdefault(
+        bucket,
+        {"confirmed": 0, "rejected": 0, "split": 0, "waiting": 0},
+    )
+    if status in table:
+        table[status] += 1
+
+
+def _verdict_close_text(verdict: dict, *, suffix: str = "") -> str:
+    """Prefer the verdict's full notes (includes stored reader answers) over a short reason."""
+    text = str(verdict.get("notes") or verdict.get("reason") or "")
+    if suffix:
+        text = f"{text}; {suffix}" if text else suffix
+    return text
+
+
+def _stated_repair_reader_verdict(
+    repo: str,
+    pr: dict,
+    fix_note: str,
+    fix_ctx: dict[str, Any],
+    revert_note: str,
+    *,
+    fix_search: str,
+    _reader_fn=None,
+    reader_judgments: dict | None = None,
+    now: int,
+    dry_run: bool = False,
+) -> dict:
+    """Turn a vocabulary stated repair into broke_later, a reader wait, or a non-training close."""
+    earlier_number = int(pr.get("number") or 0)
+    earlier_title = str(pr.get("title") or f"PR #{earlier_number}")
+    reader = stated_repair_reader.resolve(
+        repo,
+        earlier_number,
+        earlier_title,
+        fix_ctx,
+        _offload_fn=_reader_fn,
+        judgments=reader_judgments,
+        now=now,
+        ask_readers=not dry_run,
+    )
+    if reader_judgments is not None and not dry_run:
+        stated_repair_reader.save_judgments(reader_judgments)
+    status = reader.get("status")
+    reader_note = reader.get("note") or ""
+    base = f"durability_sweep: {fix_note}; revert status: {revert_note}"
+    if reader_note:
+        base = f"{base}; {reader_note}"
+    if status == "pending":
+        pending = {
+            "durability": None,
+            "reason": f"awaiting stated-repair readers for fix PR #{fix_ctx['number']}",
+            "drain": DRAIN_REPAIR_READER,
+            "fix_search": fix_search,
+            "reader_status": "waiting",
+        }
+        if reader_note:
+            pending["notes"] = base
+        return pending
+    if status == "confirmed":
+        return {
+            "durability": "broke_later",
+            "notes": base,
+            "fix_search": fix_search,
+            "reader_status": "confirmed",
+        }
+    failure_class = feedback.BROKE_LATER_NOT_REPAIRED
+    return {
+        "durability": None,
+        "reason": f"stated-repair readers did not confirm a fault repair ({status})",
+        "drain": None,
+        "failure_class": failure_class,
+        "fix_search": fix_search,
+        "reader_status": status,
+        "notes": base,
+    }
 
 
 def _repair_changes_product(pr: dict | None) -> bool | None:
@@ -1707,8 +1865,11 @@ def classify_durability(
     fix_cache: dict | None = None,
     fix_since: dict | None = None,
     fix_until: int | None = None,
+    _reader_fn=None,
+    reader_judgments: dict | None = None,
     review_cache: dict | None = None,
     _repair_pr_fn=None,
+    dry_run: bool = False,
 ) -> dict:
     """Pure-ish classifier. An undecided result (`durability` None) names its `drain`: what will
     decide it later (DRAINS), or None when nothing can, which the sweep closes as unjudgeable.
@@ -1773,7 +1934,7 @@ def classify_durability(
     # Checked here rather than earlier because a reverted or abandoned change is already
     # classified by a stronger signal, and re-labelling it would lose that.
     fix_repo = pr.get("repo") or repo
-    broke, fix_note = _fix_followup_status(
+    broke, fix_note, fix_ctx = _fix_followup_status(
         fix_repo,
         int(pr.get("number") or target_num or 0),
         merged_ts,
@@ -1788,6 +1949,19 @@ def classify_durability(
         _repair_pr_fn=_repair_pr_fn,
     )
     fix_search = "uncovered" if broke is None else "covered"
+    if broke == STATED_REPAIR and fix_ctx:
+        return _stated_repair_reader_verdict(
+            fix_repo,
+            pr,
+            fix_note,
+            fix_ctx,
+            revert_note,
+            fix_search=fix_search,
+            _reader_fn=_reader_fn,
+            reader_judgments=reader_judgments,
+            now=now,
+            dry_run=dry_run,
+        )
     if broke == UNSTATED_REFERENCE:
         # Named, never said how. No later read changes what a merged PR's text says, so nothing
         # will drain it: the sweep closes it as unjudgeable. Never durable, never broke_later.
@@ -2537,6 +2711,7 @@ def sweep_durability(
     _review_fn=None,
     _repair_pr_fn=None,
     _spec_dir=None,
+    _reader_fn=None,
 ) -> dict:
     """Judge every merged+pending outcome, close the ones that can never be judged, and say what
     will judge each one left pending.
@@ -2626,6 +2801,23 @@ def sweep_durability(
             "role_runs": 0,
             "stuck": 0,
         },
+        # Stated-repair reader labels this run confirmed, rejected, split, or left waiting.
+        "stated_repair": {"confirmed": 0, "rejected": 0, "split": 0, "waiting": 0},
+        # `broke_later` rows recorded before readers shipped, re-judged under them (2026-12-24).
+        "reader_backfill": {
+            "selected": 0,
+            "remaining": 0,
+            "confirmed": 0,
+            "rejected": 0,
+            "split": 0,
+            "waiting": 0,
+            "durable": 0,
+            "closed": 0,
+            "role_runs": 0,
+            "stuck": 0,
+            "deferred": 0,
+            "offloads_used": 0,
+        },
         "review_followup": {
             "selected": 0,
             "remaining": 0,
@@ -2654,6 +2846,12 @@ def sweep_durability(
     )
     revert_cache: dict = {}  # repo -> cached revert search, so a bulk sweep does 1 search/repo
     fix_cache: dict = {}  # repo -> its one fix-PR read this run (read_fix_window)
+    reader_judgments = stated_repair_reader.load_judgments()
+    reader_budget = _ReaderOffloadBudget(
+        max_offloads=READER_OFFLOADS_PER_RUN,
+        wall_seconds=READER_WALL_SECONDS_PER_RUN,
+    )
+    gated_reader = _gated_reader_fn(_reader_fn, reader_budget)
     review_cache: dict = {}  # repo -> its one adversarial follow-up issue read this run
     clocks = _load_retry_clocks()  # run_id -> the first run that left the row unanswered
     clocks_before = dict(clocks)
@@ -2682,8 +2880,10 @@ def sweep_durability(
     # again under the stated-repair rule, over the window its own verdict covered, in the same reads.
     restated: list[tuple[dict, dict]] = []
     same_issue: list[tuple[dict, dict]] = []
+    reader_backfill: list[tuple[dict, dict]] = []
     review_followup: list[tuple[dict, dict]] = []
     same_issue_rows, summary["same_issue"]["remaining"] = _same_issue_backfill_runs()
+    reader_rows, summary["reader_backfill"]["remaining"] = _reader_backfill_runs()
     review_rows, summary["review_followup"]["remaining"] = _review_followup_backfill_runs()
     for bucket, rows, found_rows, stuck_reason in (
         (
@@ -2703,6 +2903,12 @@ def sweep_durability(
             same_issue_rows,
             same_issue,
             "its acting runs were not re-read under the same-issue rule; the note never propagated",
+        ),
+        (
+            "reader_backfill",
+            reader_rows,
+            reader_backfill,
+            "its acting runs were not re-read by stated-repair readers; the note never propagated",
         ),
         (
             "review_followup",
@@ -2751,7 +2957,12 @@ def sweep_durability(
                 found["pr"].get("repo") or provision.parse_target(run["target"])[0],
                 _parse_gh_ts(found["pr"].get("mergedAt")),
             )
-            for run, found in resolved + rechecks + restated + same_issue + review_followup
+            for run, found in resolved
+            + rechecks
+            + restated
+            + same_issue
+            + reader_backfill
+            + review_followup
         ),
         now=now,
         grace_days=grace_days,
@@ -2773,17 +2984,21 @@ def sweep_durability(
             _fix_fn=_fix_fn,
             fix_cache=fix_cache,
             fix_since=fix_since,
+            _reader_fn=gated_reader,
+            reader_judgments=reader_judgments,
             review_cache=review_cache,
             _repair_pr_fn=_repair_pr_fn,
+            dry_run=dry_run,
         )
         if verdict.get("fix_search") in ("covered", "uncovered"):
             summary["fix_search"][verdict["fix_search"]] += 1
         durability = verdict.get("durability")
+        _note_reader_status(summary, verdict)
         if durability is None:
             if verdict.get("drain") in RETRY_HORIZON_CLOSE:
                 # GitHub did not answer: the fix-PR read did not reach this merge, or the revert
                 # check went unanswered. Pending, so the next run asks again, until the horizon.
-                _wait_or_close(
+                closed = _wait_or_close(
                     summary,
                     run,
                     verdict["reason"],
@@ -2794,6 +3009,23 @@ def sweep_durability(
                     pr_number=found["pr"].get("number"),
                     how=found["how"],
                 )
+                if (
+                    not closed
+                    and not dry_run
+                    and verdict.get("drain") == DRAIN_REPAIR_READER
+                    and verdict.get("notes")
+                ):
+                    # Only a row still pending takes the partial answers: a horizon close keeps
+                    # its "unread since" text, and the note keeps the PR the row is about.
+                    feedback.record_outcome(
+                        run["run_id"],
+                        notes=_keep_named_pr(
+                            run,
+                            verdict["notes"],
+                            pr_number=found["pr"].get("number"),
+                            how=found["how"],
+                        ),
+                    )
             elif verdict.get("drain") in DRAINS:
                 _leave_pending(
                     summary, run, verdict["reason"], verdict["drain"], verdict.get("drains_at")
@@ -2804,7 +3036,7 @@ def sweep_durability(
                 _close_unjudgeable(
                     summary,
                     run,
-                    verdict["reason"],
+                    _verdict_close_text(verdict),
                     dry_run=dry_run,
                     failure_class=verdict.get("failure_class") or feedback.UNJUDGEABLE_MERGE,
                     pr_number=found["pr"].get("number"),
@@ -2870,6 +3102,8 @@ def sweep_durability(
             clocks=clocks,
             now=now,
             _fix_fn=_fix_fn,
+            _reader_fn=gated_reader,
+            reader_judgments=reader_judgments,
             review_cache=review_cache,
             _repair_pr_fn=_repair_pr_fn,
             dry_run=dry_run,
@@ -2888,11 +3122,37 @@ def sweep_durability(
             now=now,
             _revert_fn=_revert_fn,
             _fix_fn=_fix_fn,
+            _reader_fn=gated_reader,
+            reader_judgments=reader_judgments,
             review_cache=review_cache,
             _repair_pr_fn=_repair_pr_fn,
             dry_run=dry_run,
             how=found.get("how"),
         )
+    for run, found in reader_backfill:
+        if reader_budget.exhausted:
+            summary["reader_backfill"]["deferred"] += 1
+            continue
+        _recheck_reader_backfill(
+            summary,
+            run,
+            found["pr"],
+            grace_days=grace_days,
+            revert_cache=revert_cache,
+            fix_cache=fix_cache,
+            fix_since=fix_since,
+            clocks=clocks,
+            now=now,
+            _revert_fn=_revert_fn,
+            _fix_fn=_fix_fn,
+            _reader_fn=gated_reader,
+            reader_judgments=reader_judgments,
+            review_cache=review_cache,
+            _repair_pr_fn=_repair_pr_fn,
+            dry_run=dry_run,
+            how=found.get("how"),
+        )
+    summary["reader_backfill"]["offloads_used"] = reader_budget.offloads_used
     for run in role_runs:
         acting = _acting_runs(run["run_id"])
         if _current_durability(run["run_id"]) != "pending":
@@ -2914,6 +3174,7 @@ def sweep_durability(
         repo: _fix_read_summary(entry) for repo, entry in sorted(fix_cache.items())
     }
     if not dry_run:
+        stated_repair_reader.save_judgments(reader_judgments)
         # A clock lives exactly as long as its row stays unanswered. A row judged, closed or left
         # pending on a known date (grace, its acting run) drops it, so its next miss starts a new
         # clock: one kept through grace would close the row on its first unanswered run after it.
@@ -2934,6 +3195,10 @@ def sweep_durability(
         same["remaining_before"] = same["remaining"]
         _rows, same["remaining"] = _same_issue_backfill_runs(limit=0)
         same["counted"] = "after"
+        reader_bf = summary["reader_backfill"]
+        reader_bf["remaining_before"] = reader_bf["remaining"]
+        _rows, reader_bf["remaining"] = _reader_backfill_runs(limit=0)
+        reader_bf["counted"] = "after"
         review = summary["review_followup"]
         review["remaining_before"] = review["remaining"]
         _rows, review["remaining"] = _review_followup_backfill_runs(limit=0)
@@ -3042,6 +3307,37 @@ def _bare_reference_runs() -> list[dict]:
         for row in _merged_rows_noting("broke_later", BARE_REFERENCE_NOTE)
         if BARE_REFERENCE_RE.search(row["notes"] or "")
     ]
+
+
+def _reader_backfill_runs(
+    limit: int = READER_BACKFILL_PER_RUN,
+) -> tuple[list[dict], int | None]:
+    """(`broke_later` rows written on a stated repair before readers shipped, newest first; left)."""
+    if os.environ.get(READER_RECHECK_SWITCH, "1") == "0":
+        return [], None
+    readers = stated_repair_reader.READERS_NOTE
+    where = (
+        "FROM runs r JOIN outcomes o ON r.run_id=o.run_id "
+        "WHERE o.merged=1 AND o.durability='broke_later' "
+        "AND instr(COALESCE(o.notes,''), ?) > 0 "
+        "AND instr(COALESCE(o.notes,''), ?) = 0 "
+        "AND instr(COALESCE(o.notes,''), ?) = 0 "
+        "AND instr(COALESCE(o.notes,''), ?) = 0 "
+        # A role row takes its verdict from its acting run (feedback.record_outcome), so it must
+        # not fill the batch ahead of the acting runs that would settle it.
+        "AND NOT EXISTS (SELECT 1 FROM influence_edges e WHERE e.source_run_id=r.run_id "
+        "AND e.influence_type='role' AND e.accepted=1)"
+    )
+    args = (STATED_REPAIR_NOTE, readers, STATED_REPAIR_REREAD, BARE_REFERENCE_NOTE)
+    with feedback._conn() as c:
+        remaining = c.execute(f"SELECT COUNT(*) {where}", args).fetchone()[0]
+        rows = c.execute(
+            "SELECT r.run_id, r.target, r.mode, r.pr_number, o.notes, r.agent, r.ts, "
+            f"o.durability_checked_ts, o.durability, o.failure_class, r.task_type {where} "
+            "ORDER BY o.durability_checked_ts DESC LIMIT ?",
+            (*args, int(limit)),
+        ).fetchall()
+    return [_row_dict(row) for row in rows], int(remaining)
 
 
 def _same_issue_backfill_runs(
@@ -3299,6 +3595,8 @@ def _recheck_truncated(
     clocks: dict[str, int],
     now: int,
     _fix_fn=None,
+    _reader_fn=None,
+    reader_judgments: dict | None = None,
     review_cache: dict | None = None,
     _repair_pr_fn=None,
     dry_run: bool,
@@ -3319,7 +3617,7 @@ def _recheck_truncated(
         )
         return
     judged_ts = int(run["judged_ts"] or now)
-    broke, fix_note = _fix_followup_status(
+    broke, fix_note, fix_ctx = _fix_followup_status(
         repo,
         int(pr["number"]),
         merged_ts,
@@ -3349,9 +3647,55 @@ def _recheck_truncated(
             how=how,
         )
         return
+    if broke == STATED_REPAIR and fix_ctx:
+        verdict = _stated_repair_reader_verdict(
+            repo,
+            pr,
+            fix_note,
+            fix_ctx,
+            "revert status not re-checked on truncated re-read",
+            fix_search="covered",
+            _reader_fn=_reader_fn,
+            reader_judgments=reader_judgments,
+            now=now,
+            dry_run=dry_run,
+        )
+        _note_reader_status(summary, verdict)
+        reread = f"re-read {_search_ts(now)[:10]} up to this verdict; the first read was cut short"
+        if verdict.get("durability") == "broke_later":
+            summary["truncated"]["broke_later"] += 1
+            notes = _keep_named_pr(run, f"{verdict['notes']}; {reread}", pr_number=number, how=how)
+            if not dry_run:
+                feedback.record_outcome(run["run_id"], durability="broke_later", notes=notes)
+        elif verdict.get("drain") in RETRY_HORIZON_CLOSE:
+            _recheck_unread(
+                summary,
+                run,
+                verdict["reason"],
+                clocks,
+                now=now,
+                dry_run=dry_run,
+                bucket="truncated",
+                failure_class=RETRY_HORIZON_CLOSE[verdict["drain"]][0],
+                pr_number=number,
+                how=how,
+            )
+            return
+        else:
+            summary["truncated"]["closed"] += 1
+            _close_unjudgeable(
+                summary,
+                run,
+                _verdict_close_text(verdict, suffix=reread),
+                dry_run=dry_run,
+                failure_class=verdict.get("failure_class") or feedback.UNJUDGEABLE_MERGE,
+                pr_number=number,
+                how=how,
+            )
+        return
     reread = f"re-read {_search_ts(now)[:10]} up to this verdict; the first read was cut short"
     detail: dict[str, Any] = {"run_id": run["run_id"], "target": run["target"], "action": "patch"}
-    if broke:
+    if broke is True:
         summary["truncated"]["broke_later"] += 1
         notes = _keep_named_pr(
             run, f"durability_sweep: {fix_note}; {reread}", pr_number=number, how=how
@@ -3400,7 +3744,7 @@ def _recheck_same_issue(
         )
         return
     judged_ts = int(run["judged_ts"] or now)
-    broke, fix_note = _fix_followup_status(
+    broke, fix_note, _fix_ctx = _fix_followup_status(
         repo,
         int(pr["number"]),
         merged_ts,
@@ -3543,6 +3887,8 @@ def _recheck_bare_reference(
     now: int,
     _revert_fn=None,
     _fix_fn=None,
+    _reader_fn=None,
+    reader_judgments: dict | None = None,
     review_cache: dict | None = None,
     _repair_pr_fn=None,
     dry_run: bool,
@@ -3569,9 +3915,13 @@ def _recheck_bare_reference(
         fix_cache=fix_cache,
         fix_since=fix_since,
         fix_until=int(run["judged_ts"] or now),
+        _reader_fn=_reader_fn,
+        reader_judgments=reader_judgments,
         review_cache=review_cache,
         _repair_pr_fn=_repair_pr_fn,
+        dry_run=dry_run,
     )
+    _note_reader_status(summary, verdict)
     durability = verdict.get("durability")
     reread = f"re-read {_search_ts(now)[:10]} under the stated-repair rule"
     number = pr.get("number")
@@ -3595,7 +3945,7 @@ def _recheck_bare_reference(
         _close_unjudgeable(
             summary,
             run,
-            f"{verdict['reason']}; {reread}",
+            _verdict_close_text(verdict, suffix=reread),
             dry_run=dry_run,
             failure_class=verdict.get("failure_class") or feedback.UNJUDGEABLE_MERGE,
             pr_number=number,
@@ -3626,6 +3976,106 @@ def _recheck_bare_reference(
     summary["details"].append(detail)
 
 
+def _recheck_reader_backfill(
+    summary: dict,
+    run: dict,
+    pr: dict,
+    *,
+    grace_days: int,
+    revert_cache: dict,
+    fix_cache: dict,
+    fix_since: dict,
+    clocks: dict[str, int],
+    now: int,
+    _revert_fn=None,
+    _fix_fn=None,
+    _reader_fn=None,
+    reader_judgments: dict | None = None,
+    review_cache: dict | None = None,
+    _repair_pr_fn=None,
+    dry_run: bool,
+    how: str | None = None,
+) -> None:
+    """Re-judge a stated-repair `broke_later` row recorded before readers shipped."""
+    bucket = summary["reader_backfill"]
+    verdict = classify_durability(
+        run,
+        pr,
+        grace_days=grace_days,
+        now=now,
+        _revert_fn=_revert_fn,
+        revert_cache=revert_cache,
+        _fix_fn=_fix_fn,
+        fix_cache=fix_cache,
+        fix_since=fix_since,
+        fix_until=int(run["judged_ts"] or now),
+        _reader_fn=_reader_fn,
+        reader_judgments=reader_judgments,
+        review_cache=review_cache,
+        _repair_pr_fn=_repair_pr_fn,
+        dry_run=dry_run,
+    )
+    _note_reader_status(summary, verdict)
+    for key in ("confirmed", "rejected", "split"):
+        if verdict.get("reader_status") == key:
+            bucket[key] += 1
+    durability = verdict.get("durability")
+    reread = f"{STATED_REPAIR_REREAD} {_search_ts(now)[:10]} up to this verdict"
+    number = pr.get("number")
+    if durability is None:
+        drain = verdict.get("drain")
+        if drain in RETRY_HORIZON_CLOSE:
+            _recheck_unread(
+                summary,
+                run,
+                verdict["reason"],
+                clocks,
+                now=now,
+                dry_run=dry_run,
+                bucket="reader_backfill",
+                failure_class=RETRY_HORIZON_CLOSE[drain][0],
+                pr_number=number,
+                how=how,
+            )
+            return
+        bucket["closed"] += 1
+        _close_unjudgeable(
+            summary,
+            run,
+            _verdict_close_text(verdict, suffix=reread),
+            dry_run=dry_run,
+            failure_class=verdict.get("failure_class") or feedback.UNJUDGEABLE_MERGE,
+            pr_number=number,
+            how=how,
+        )
+        return
+    if durability == "durable":
+        bucket["durable"] += 1
+    notes = _keep_named_pr(
+        run,
+        f"{verdict.get('notes') or run['notes']}; {reread}",
+        pr_number=number,
+        how=how,
+    )
+    detail: dict[str, Any] = {
+        "run_id": run["run_id"],
+        "target": run["target"],
+        "action": "patch",
+        "durability": durability,
+        "notes": notes,
+    }
+    if dry_run:
+        detail["dry_run"] = True
+    else:
+        feedback.record_outcome(
+            run["run_id"],
+            durability=durability,
+            failure_class=verdict.get("failure_class"),
+            notes=notes,
+        )
+    summary["details"].append(detail)
+
+
 def _retry_close_at(clocks: dict[str, int], run_id: str, now: int) -> tuple[int, int]:
     """(since, closes_at) for a row GitHub has not answered about. Its clock starts at the first
     run that left it unanswered; RETRY_HORIZON_DAYS later the row closes. Every horizon close and
@@ -3645,13 +4095,13 @@ def _wait_or_close(
     *,
     pr_number: int | None = None,
     how: str | None = None,
-) -> None:
+) -> bool:
     """Leave a row GitHub has not answered about pending in `drain` until its horizon, then close it
-    as unjudgeable with the class RETRY_HORIZON_CLOSE names for that drain."""
+    as unjudgeable with the class RETRY_HORIZON_CLOSE names for that drain. True when it closed."""
     since, closes_at = _retry_close_at(clocks, run["run_id"], now)
     if now < closes_at:
         _leave_pending(summary, run, reason, drain, closes_at)
-        return
+        return False
     failure_class, waited = RETRY_HORIZON_CLOSE[drain]
     if drain == DRAIN_FIX_SEARCH:
         summary["fix_search"]["closed"] += 1
@@ -3666,6 +4116,7 @@ def _wait_or_close(
         pr_number=pr_number,
         how=how,
     )
+    return True
 
 
 def _leave_pending(
@@ -3780,6 +4231,31 @@ def summary_line(summary: dict) -> str:
         )
     if fix["unstated"]:
         head += f" (named without a stated repair {fix['unstated']}, closed unjudgeable)"
+    readers = summary.get("stated_repair") or {}
+    head += (
+        f"; stated-repair readers confirmed {readers.get('confirmed', 0)}, "
+        f"rejected {readers.get('rejected', 0)}, split {readers.get('split', 0)}, "
+        f"waiting {readers.get('waiting', 0)}"
+    )
+    backfill = summary.get("reader_backfill") or {}
+    if backfill.get("remaining") is None:
+        head += f"; stated-repair backfill off ({READER_RECHECK_SWITCH}=0)"
+    elif not backfill.get("remaining"):
+        head += "; stated-repair backfill fully drained"
+    elif backfill.get("selected"):
+        head += (
+            f"; stated-repair backfill {backfill['remaining']} remaining, "
+            f"re-read {backfill['selected']} (confirmed {backfill.get('confirmed', 0)}, "
+            f"rejected {backfill.get('rejected', 0)}, split {backfill.get('split', 0)}, "
+            f"waiting {backfill.get('waiting', 0)}, durable {backfill.get('durable', 0)}, "
+            f"closed {backfill.get('closed', 0)}"
+            + (
+                f", deferred {backfill.get('deferred', 0)} (reader offload budget)"
+                if backfill.get("deferred")
+                else ""
+            )
+            + ")"
+        )
     fixed = summary["restated"]
     if fixed["selected"] == 0:
         head += "; bare-reference 0"
@@ -4083,7 +4559,13 @@ def _selftest_broke_later(now: int):
         ], True
 
     got = classify_durability(
-        run, pr, now=now, _revert_fn=_no_revert, _fix_fn=_fix_names_it, fix_cache={}
+        run,
+        pr,
+        now=now,
+        _revert_fn=_no_revert,
+        _fix_fn=_fix_names_it,
+        fix_cache={},
+        _reader_fn=lambda _a, _p: {"exit": 0, "output": '{"relation": "fault_repaired"}'},
     )
     assert got["durability"] == "broke_later", got
     assert "#11" in got["notes"], got

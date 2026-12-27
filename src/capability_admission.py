@@ -991,6 +991,59 @@ def preflight(
     }
 
 
+# A NEW DECLARATION IS JUDGED IN CI, FROM THE TREE ALONE (2026-12-25). `report` judges the ledger, and
+# CI's ledger is bootstrapped: `test_new_capabilities_carry_all_required_parts` skips there. The other
+# place it ran, the suite before each deploy, ended on 2026-11-08. So for seven weeks an incomplete new
+# capability could merge with nothing red. The rows below were declared before this check and are
+# judged on the live ledger, as they were. Every later declaration is judged on what a spec can answer
+# (`preflight`); its caller, heartbeat and fixture stay obligations that `report` verifies.
+DECLARED_BEFORE_CI_JUDGED = frozenset(
+    {
+        "closer-core",
+        "comparative-tilt",
+        "completion-event-lineage",
+        "live-keepalive-supervisor",
+        "local-loop",
+        "local-model-profile-trial",
+        "opener-core",
+        "range-lane-rollout",
+        "redirect-apply-bootstrap",
+        "research-usage-guard",
+        "review-outcomes",
+        "role-adjudicator",
+        "role-decomposer",
+        "role-prompt",
+        "role-redirect",
+        "role-triage",
+        "route-weights-export",
+        "runtime-ac-checks",
+        "strategy-experiments",
+        "sync-core",
+        "synthesis-promotion",
+        "thompson-hybrid-routing",
+        "value-chain-monitor",
+    }
+)
+
+
+def incomplete_new_declarations(names: "list[str] | None" = None) -> dict[str, list[str]]:
+    """{capability: missing parts} for each row this tree declares that CI has not judged before."""
+    import tempfile
+
+    names = capabilities.declared_row_ids() if names is None else names
+    new = [name for name in names if name not in DECLARED_BEFORE_CI_JUDGED]
+    if not new:
+        return {}
+    with tempfile.TemporaryDirectory() as tmp:
+        rows = capabilities.load(pathlib.Path(tmp) / "capabilities.json")
+    out: dict[str, list[str]] = {}
+    for name in new:
+        missing = preflight({**rows[name], "capability_id": name})["declarable_missing"]
+        if missing:
+            out[name] = missing
+    return out
+
+
 # --------------------------------------------------------------------------------------------
 # A2. Dedup: what already exists, from the feature scan's findings (owner decision 2026-12-10).
 # --------------------------------------------------------------------------------------------
@@ -1242,6 +1295,8 @@ def record_preflight_run(result: dict, *, now: int | None = None) -> str | None:
         "hits": int(scan.get("hits") or 0),
         "registry_hits": int(scan.get("registry_hits") or 0),
         "matched": [m.get("name") for m in (scan.get("matches") or [])][:SCAN_MATCH_LIMIT],
+        # The parts this spec lacked: what `admission_catches` counts as caught once a later run lacks none.
+        "missing": list(result.get("declarable_missing") or []),
     }
     path = preflight_runs_path()
     try:

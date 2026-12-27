@@ -17,14 +17,14 @@ PASS_LOWER_MARGIN = 0.10
 PASS_UPPER_MARGIN = 0.05
 PASS_SHARE_MULTIPLIER = 2
 # Owner 2026-12-10 ~14:50Z ("warn should steer"): a warn pool's routing weight is capped so its dispatch share falls to
-# at most 1/PASS_SHARE_MULTIPLIER of its own-ok share (G3, pass 3). Measured that day: codex carried weight 1.0 in 97
-# of 123 warn snapshots, because the weight's budget counts a banked reset ((1 - reserve) + n_usable) while the warn
-# state compares the projection with 1 - reserve alone; its warn-hour share stayed 0.380 against 0.425 ok. Sampling
-# by posterior x weight, a pool with share s at weight w gets about s*w / (1 - s + s*w), which is <= s/2 when
-# w <= (1 - s) / (2 - s); 0.25 holds for any own-ok share up to 2/3. A capped pool keeps a positive weight, so it
-# still competes (fail toward motion); a zero weight stays zero and keeps the router's second tier. The #698
-# low-usage protection (u < 0.5 with no full burn window projecting exhaustion) is exempt.
-WARN_WEIGHT_CAP = 0.25
+# at most 1/PASS_SHARE_MULTIPLIER of its own-ok share (G3, pass 3). Measured 2026-12-24 (#1045): WARN_WEIGHT_CAP=0.25
+# still left codex at 0.155 warn vs 0.223 ok (and 0.108 vs 0.189 in-progress), because when peer pacing pools
+# (claude) are shed, codex competes mostly against cursor (0.25/(1+0.25)=0.200) and #698 low-usage protection kept
+# w=0.5/0.75 on 164 of 401 warn starts (26/164=0.159). Lowering the cap to 0.10 keeps a warn pool's share against a
+# single equal-posterior peer at 0.10/(1+0.10)=0.091 (under half of ~0.19-0.25 ok share), and applying it whenever
+# state == "warn" aligns pacing.evaluate() with router._pacing_choice(). A capped pool keeps a positive weight, so it
+# still competes (fail toward motion); a zero weight stays zero and keeps the router's second tier.
+WARN_WEIGHT_CAP = 0.10
 # The pools pacing steers between, and therefore the only pools whose quota incidents pass 2 counts (owner decision
 # 2026-11-24, Orchestrator#1045: all 23 incidents of 11-15..22 were vibe's 402 billing outage, none a pacing failure).
 PACING_POOLS = ("codex", "claude")
@@ -330,9 +330,10 @@ def evaluate(
         state = "warn" if withheld else state
         weight = max(weight, ESTIMATE_WEIGHT_FLOOR)
     uncapped = weight
-    # #698's low-usage protection keeps its floor: a cold-start warn from the early schedule is not a measured
-    # over-pace (2026-12-10: 1 of 123 codex and 9 of 29 claude warn snapshots in the latest period).
-    warn_capped = state == "warn" and not low_usage_protected and weight > WARN_WEIGHT_CAP
+    # Every warn tick is graded by pass 3 (G3): cap weight whenever state == "warn", including when #698
+    # low_usage_protected floored target_weight (live #1045 data: #698 warn rows kept 26/164=0.159 codex share).
+    # #698 still floors target_weight >= 0.5 for ok ticks and post-warn recovery.
+    warn_capped = state == "warn" and weight > WARN_WEIGHT_CAP
     if warn_capped:
         # Immediate, not stepped by MAX_WEIGHT_CHANGE: most warn spells are a few ticks long, and a 3-tick descent
         # would leave them uncut. Recovery after warn still climbs by MAX_WEIGHT_CHANGE a tick.

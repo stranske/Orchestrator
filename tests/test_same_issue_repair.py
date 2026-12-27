@@ -80,7 +80,7 @@ def _status(
             calls.append((repo, merge_sha, repair_sha))
         return line(repo, merge_sha, repair_sha)
 
-    return ds._fix_followup_status(
+    status, note, _ctx = ds._fix_followup_status(
         REPO,
         457,
         MERGED,
@@ -91,6 +91,7 @@ def _status(
         _line_fn=line_fn,
         _closing_prs_fn=lambda *_a: closing_prs,
     )
+    return status, note
 
 
 def test_a_same_issue_fix_that_changes_the_merge_lines_is_its_repair():
@@ -144,7 +145,7 @@ def test_a_stated_repair_still_wins_without_a_line_check():
     stated["body"] = "This PR repairs #457, which committed conflict markers."
     calls: list = []
     broke, note = _status(stated, calls=calls)
-    assert broke is True and "states it repairs" in note and calls == []
+    assert broke is ds.STATED_REPAIR and "states it repairs" in note and calls == []
 
 
 def test_closed_issues_reads_both_shapes_and_only_this_repository():

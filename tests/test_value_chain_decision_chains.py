@@ -2,8 +2,8 @@
 nothing writes a Brain influence edge for them (2026-12-11; audit 2026-12-10-not-acted-on.md §3-§4).
 
 switch-review: read from the owner's answers to its `switch:<FLAG>` questions and from the switch's
-position in a later review. capability-admission-gate: graded on `enforced_failing` directly, so a
-quiet window reads `works`, never `unusable`. An unread source is None (unmeasured), never 0.
+position in a later review. capability-admission-gate: graded on what it caught (owner decision
+2026-12-25). An unread source is None (unmeasured), never 0.
 """
 
 import sqlite3
@@ -218,40 +218,41 @@ def test_review_feeds_the_monitor_its_own_positions():
 # --- capability-admission-gate ---------------------------------------------------------------------
 
 
-def _admission(monkeypatch, judged, enforced, failing):
+NO_CATCH = {"caught": 0, "completed": 0, "gate_edited": 0, "names": []}
+
+
+def _admission(monkeypatch, judged, enforced, failing, catches=NO_CATCH):
     registered = {"type": "declaration_registered", "timestamp": IN}
     extra = {
         cid: {"capability_id": cid, "status": "wired", "event_history": [registered]}
         for cid in ("new-a", "new-b")
     }
-    population = {"judged": judged, "enforced": enforced, "enforced_failing": failing}
+    population = {
+        "judged": judged,
+        "enforced": enforced,
+        "enforced_failing": failing,
+        "catches": catches,
+    }
     row, rep = _graded("capability-admission-gate", population, monkeypatch, ledger_extra=extra)
     return row, rep
 
 
-def test_a_quiet_window_reads_works_not_unusable(monkeypatch):
-    """2026-12-10's live state: every new row binding, none failing. Nothing to block is the
-    gate's outcome, not a defect."""
+def test_a_window_with_no_catch_reads_not_acted_on(monkeypatch):
+    """Complete rows are not the gate's work: until 2026-12-25 this window read `works`."""
     row, rep = _admission(monkeypatch, ["new-a", "new-b", "old"], ["new-a", "new-b"], [])
     assert (row["situation_count"], row["invocation_count"], row["usable"]) == (2, 2, 2)
-    assert (row["acted_on"], row["outcome"], row["outcome_success"]) == (2, 2, 2)
-    assert row["first_break"] == "works"
+    assert (row["acted_on"], row["outcome"], row["outcome_success"]) == (0, 0, 0)
+    assert row["first_break"] == "not_acted_on"
     line = next(x for x in monitor.format_lines(rep) if x.startswith("  capability-admission-gate"))
     assert "ledger-wide enforced failing 0" in line, line
 
 
-def test_a_failing_binding_verdict_is_not_a_success(monkeypatch):
-    row, _ = _admission(monkeypatch, ["new-a", "new-b"], ["new-a", "new-b"], ["new-b"])
-    assert (row["acted_on"], row["outcome_success"]) == (2, 1)
-    row, _ = _admission(monkeypatch, ["new-a", "new-b"], ["new-a", "new-b"], ["new-a", "new-b"])
+def test_a_catch_is_a_success_once_it_was_completed(monkeypatch):
+    judged = (["new-a", "new-b"], ["new-a", "new-b"], [])
+    row, _ = _admission(monkeypatch, *judged, {**NO_CATCH, "caught": 2, "completed": 1})
+    assert (row["acted_on"], row["outcome_success"], row["first_break"]) == (2, 1, "works")
+    row, _ = _admission(monkeypatch, *judged, {**NO_CATCH, "caught": 1})
     assert row["first_break"] == "no_success"
-
-
-def test_advisory_verdicts_only_read_not_acted_on(monkeypatch):
-    """Legacy or waived rows: the verdict binds nothing, so nothing acted on it."""
-    row, _ = _admission(monkeypatch, ["new-a", "new-b"], [], [])
-    assert (row["usable"], row["acted_on"]) == (2, 0)
-    assert row["first_break"] == "not_acted_on"
 
 
 def test_an_artifact_without_the_enforced_list_is_unmeasured(monkeypatch):

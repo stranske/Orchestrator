@@ -1607,14 +1607,14 @@ PERIOD_BOUNDARY_JITTER_SECONDS = pacing.TICK_SECONDS
 
 
 def source_confirmed_periods(
-    snapshots: list[dict], pool: str, now: float
+    snapshots: list[dict], pool: str, now: float | None
 ) -> list[tuple[float, float]]:
-    """Completed pool periods with both boundaries present in pacing evidence."""
+    """Pool periods with both boundaries present, optionally restricted to completed periods."""
     periods: list[tuple[float, float]] = []
     for snap in snapshots:
         p = (snap.get("agents", {}).get(pool) or {}).get("pacing") or {}
         begin, end = p.get("period_start"), p.get("period_end")
-        if begin is not None and end is not None and end <= now:
+        if begin is not None and end is not None and (now is None or end <= now):
             periods.append((float(begin), float(end)))
     return periods
 
@@ -1728,7 +1728,27 @@ def pool_state_at(pool: str, ts: float, snapshots: list[dict], polls: list[dict]
 
 
 # Owner 2026-12-10: pass 3 grades a pool's own warn and shed hours apart, each against its own ok hours.
+PASS3_SHARE_REPORT_KEY = "constrained_pool_share_halved"
 SHARE_CONSTRAINED_STATES = ("warn", "shed")
+_PASS3_GRADED_STATES = ("ok",) + SHARE_CONSTRAINED_STATES
+
+
+def pass3_pool_state(agents: dict, pool: str, dispatch_ts: float) -> str | None:
+    """The pool's pacing state in force at the dispatch time.
+
+    capacity.build merges infrastructure shed into agents[pool].state while routing and pass 3 grade the
+    pacing row recorded on each pacing_snapshot (#1045).
+    """
+    block = agents.get(pool) or {}
+    pace = block.get("pacing", {})
+    if not isinstance(pace, dict):
+        return None  # pacing_snapshot writes null when the pool has no pacing reading.
+    period_end = pacing.timestamp(pace.get("period_end"))
+    if period_end is not None and dispatch_ts >= period_end:
+        return None  # The old pacing state expires at reset, even while the snapshot is fresh.
+    # Older snapshots omitted the nested state. An explicit null or unknown is unclassified.
+    state = pace.get("state", block.get("state"))
+    return state if state in _PASS3_GRADED_STATES else None
 
 
 def share_drain(n: int, m: int, floor: int, periods_used: int = 1) -> str:
@@ -1753,7 +1773,7 @@ def share_drain(n: int, m: int, floor: int, periods_used: int = 1) -> str:
 
 
 def period_results(handoff: Path, snapshots: list[dict], now: float) -> dict:
-    """Pass numbers 2 and 3 over the latest completed pool period, with their report lines.
+    """Pass 2 over the latest completed period and pass 3 over each pool's completed periods.
 
     `incidents`/`share` carry a measured value or None; None is unmeasured, never zero.
     """
@@ -1769,14 +1789,15 @@ def period_results(handoff: Path, snapshots: list[dict], now: float) -> dict:
     def observed(ts):
         return observed_agents(snapshots, ts)
 
-    # Use the latest completed pool period for both population queries.
-    periods: list[tuple[float, float]] = []
-    for snapshot in snapshots:
-        for pool in ("codex", "claude"):
-            p = (snapshot.get("agents", {}).get(pool) or {}).get("pacing") or {}
-            begin, finish = p.get("period_start"), p.get("period_end")
-            if begin is not None and finish is not None and finish <= now:
-                periods.append((float(begin), float(finish)))
+    periods_by_pool = {
+        pool: source_confirmed_periods(snapshots, pool, None) for pool in pacing.PACING_POOLS
+    }
+    periods = [
+        period
+        for pool_periods in periods_by_pool.values()
+        for period in pool_periods
+        if period[1] <= now
+    ]
     if not periods:
         lines += [
             f"2: unmeasured — would need completed-period snapshots and rate-limit ledger coverage; coverage=0/unknown ticks; longest poll gap=unknown/1800s allowance; observed incidents={len(incidents)} [usage store + rate-limit ledger]",
@@ -1852,44 +1873,73 @@ def period_results(handoff: Path, snapshots: list[dict], now: float) -> dict:
     # completed periods (k <= SHARE_POOL_PERIODS) until every cell with dispatches reaches it. A pool's dispatches
     # whose own state is unknown are excluded up to SHARE_UNCLASSIFIED_MAX and printed; above it the pool is
     # unmeasured. A graded FAIL fails the pass whatever else is unmeasured; PASS needs every cell graded.
-    ends: list[tuple[float, float]] = []
-    for begin, finish in sorted(set(periods), key=lambda p: -p[1]):
-        if all(abs(finish - e) > PERIOD_BOUNDARY_JITTER_SECONDS for _, e in ends):
-            ends.append((begin, finish))
-    window_starts = []
-    for k in range(1, min(pacing.SHARE_POOL_PERIODS, len(ends)) + 1):
-        window_starts.append(min(b for b, _ in ends[:k]))
+    # A peer's reset can occur while this pool's period is still in progress.
+    share_periods: dict[str, list[tuple[float, float]]] = {}
+    for pool, observed_periods in periods_by_pool.items():
+        pool_periods = set(observed_periods)
+        windows: list[tuple[float, float]] = []
+        scheduled_ends: list[float] = []
+        for begin, finish in sorted(pool_periods, key=lambda period: (-period[1], period[0])):
+            # A later snapshot can establish that the reset happened before the old scheduled end.
+            # Starts between that reset and the first new snapshot belong to the new period.
+            actual_end = min(
+                (
+                    later_begin
+                    for later_begin, later_end in pool_periods
+                    if begin < later_begin < finish
+                    and later_end > finish + PERIOD_BOUNDARY_JITTER_SECONDS
+                ),
+                default=finish,
+            )
+            if actual_end > now or any(
+                abs(finish - other) <= PERIOD_BOUNDARY_JITTER_SECONDS for other in scheduled_ends
+            ):
+                continue
+            windows.append((begin, actual_end))
+            scheduled_ends.append(finish)
+            if len(windows) == pacing.SHARE_POOL_PERIODS:
+                break
+        share_periods[pool] = windows
+    earliest = min(begin for windows in share_periods.values() for begin, _ in windows)
+    latest = max(
+        (finish for windows in share_periods.values() for _, finish in windows), default=end
+    )
     floor = pacing.SHARE_MIN_DISPATCHES
-    graded_states = ("ok",) + SHARE_CONSTRAINED_STATES
-    classified_starts = []
+    graded_states = _PASS3_GRADED_STATES
+    starts_by_pool: dict[str, list[tuple[float, str, str | None]]] = {
+        pool: [] for pool in share_periods
+    }
     for event in starts:
         ts = pacing.timestamp(event.get("ts"))
-        if ts is None or not window_starts[-1] <= ts < end:
+        if ts is None or not earliest <= ts < latest:
             continue
         agents = observed(ts) or {}
-        states = {pool: (agents.get(pool) or {}).get("state") for pool in pacing.PACING_POOLS}
-        classified_starts.append((ts, event, states))
+        for pool, pool_starts in starts_by_pool.items():
+            pool_starts.append((ts, event["agent"], pass3_pool_state(agents, pool, ts)))
 
-    def count(pool: str, window_start: float) -> tuple[dict, int, int]:
+    def count(pool: str, windows: list[tuple[float, float]]) -> tuple[dict, int, int]:
         """{state: [dispatches to POOL, all dispatches]} in POOL's own state, plus (unclassified, total)."""
         sides = {state: [0, 0] for state in graded_states}
         omitted = total = 0
-        for ts, event, states in classified_starts:
-            if ts < window_start:
+        for ts, agent, state in starts_by_pool[pool]:
+            if not any(begin <= ts < finish for begin, finish in windows):
                 continue
             total += 1
-            state = states[pool]
             if state is None or state not in sides:
                 omitted += 1
                 continue
-            sides[state][0] += int(event["agent"] == pool)
+            sides[state][0] += int(agent == pool)
             sides[state][1] += 1
         return sides, omitted, total
 
     parts: list[str] = []
     cells: dict[str, bool | None] = {}
-    for pool in pacing.PACING_POOLS:
-        counted = [count(pool, ws) for ws in window_starts]
+    for pool, windows in share_periods.items():
+        if not windows:
+            cells[pool] = None
+            parts.append(f"{pool} unmeasured (no completed pool periods)")
+            continue
+        counted = [count(pool, windows[:k]) for k in range(1, len(windows) + 1)]
         whole = counted[-1][0]
         present = [s for s in SHARE_CONSTRAINED_STATES if whole[s][1]]
         k_used = len(counted)
@@ -1952,7 +2002,7 @@ def period_results(handoff: Path, snapshots: list[dict], now: float) -> dict:
             else "no pool had dispatches in a warn or shed hour"
         )
         lines.append(
-            f"3: unmeasured — {why} in {len(window_starts)} period(s) ({target}): {' | '.join(parts)}; "
+            f"3: unmeasured — {why} in completed pool periods ({target}): {' | '.join(parts)}; "
             f"{coverage_text} [usage store + rate-limit ledger]"
         )
     return out
@@ -2159,7 +2209,7 @@ def pass_numbers(handoff: Path, now: float) -> dict:
             "as_of": as_of,
             "reason": line2[:400],
         },
-        "constrained_pool_share_halved": {
+        PASS3_SHARE_REPORT_KEY: {
             "value": None if share is None else float(share["passed"]),
             "evidence_class": PASS_EVIDENCE,
             "as_of": as_of,

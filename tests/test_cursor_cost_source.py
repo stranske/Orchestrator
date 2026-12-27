@@ -263,7 +263,8 @@ def test_cursor_dispatch_completion_flag_matches_transport(
     assert start["event"] == "start"
     assert start.get("cursor_json_output") is (True if output_format == "json" else None)
     shell = popen.call_args.args[0][-1]
-    assert shlex.join(argv) in shell
+    # The agent command is one quoted argument of the supervisor, so unquote the wrapper first.
+    assert any(shlex.join(argv) in part for part in shlex.split(shell))
     assert ("--cursor-json-output" in shell) == (output_format == "json")
 
 

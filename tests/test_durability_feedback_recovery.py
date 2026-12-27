@@ -155,6 +155,10 @@ class DurabilityFeedbackRecoveryTests(unittest.TestCase):
             summary = self.sweep(
                 _state_fn=lambda _target: _pr(42, merged_at=NOW - 30 * DAY),
                 _revert_fn=lambda _pr: (None, EXHAUSTED_REVERT),
+                _reader_fn=lambda _a, _p: {
+                    "exit": 0,
+                    "output": '{"relation": "fault_repaired"}',
+                },
             )
         self.assertEqual(
             (summary["broke_later"], summary["unjudgeable"], summary["judged"]), (1, 0, 1)

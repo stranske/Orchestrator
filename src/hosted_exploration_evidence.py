@@ -4,6 +4,11 @@
 Runs the retained sqlite3 counts against the feedback database, ties results to the
 verified challenger-deployment receipt (including GitHub push audit), and applies the
 one-sided binomial decision rule from the narrowed acceptance criterion.
+
+CLI:
+  python3 src/hosted_exploration_evidence.py --write
+  python3 src/hosted_exploration_evidence.py --recheck
+  python3 src/hosted_exploration_evidence.py --recheck --write
 """
 
 from __future__ import annotations

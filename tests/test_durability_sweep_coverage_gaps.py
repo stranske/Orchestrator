@@ -352,7 +352,7 @@ def test_recheck_truncated_closes_bad_merge_and_unstated():
     with patch.object(
         sweep,
         "_fix_followup_status",
-        return_value=(sweep.UNSTATED_REFERENCE, "named without repair"),
+        return_value=(sweep.UNSTATED_REFERENCE, "named without repair", None),
     ):
         sweep._recheck_truncated(
             summary,

@@ -148,7 +148,7 @@ def test_a_lookup_github_never_answers_waits_then_closes_at_the_horizon(brain):
     closes = _iso(NOW + HORIZON)[:10]
     assert (first["next_retry_close"], first["next_grace_drain"]) == (closes, None), first
     assert first["line"].endswith(
-        "pending 1, drainable 1 (grace 0, retry 1, fix_search 0, acting_run 0, "
+        "pending 1, drainable 1 (grace 0, retry 1, fix_search 0, repair_reader 0, acting_run 0, "
         f"next retry close {closes}), undrainable 0"
     ), first["line"]
     assert _clocks(brain) == {"gone": NOW}
@@ -317,7 +317,13 @@ def test_a_role_run_waiting_on_an_unanswered_acting_run_drains_with_it(brain):
     feedback.record_outcome("acting", adjudicated_verdict="PASS", merged=True, durability="pending")
     gh = Gh(fail={20: REPO_GONE})
     first = _sweep(gh)
-    assert first["drains"] == {"grace": 0, "retry": 1, "fix_search": 0, "acting_run": 1}, first
+    assert first["drains"] == {
+        "grace": 0,
+        "retry": 1,
+        "fix_search": 0,
+        "repair_reader": 0,
+        "acting_run": 1,
+    }, first
     closed = _sweep(gh, now=NOW + HORIZON)
     assert (closed["retry_closed"], closed["lineage_resolved"], closed["skipped"]) == (1, 1, 0)
     assert _row("role:triage:gemini:1")[:2] == ("unjudgeable", feedback.UNJUDGEABLE_MERGE)

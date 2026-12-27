@@ -1,4 +1,10 @@
-"""Read and conditionally update Codex's default subagent model through app-server."""
+"""Read and conditionally update Codex's default subagent model through app-server.
+
+CLI:
+  python3 src/codex_subagent_setting.py --config ~/.codex/config.toml read
+  python3 src/codex_subagent_setting.py --config ~/.codex/config.toml set \\
+    --expected-model ... --expected-effort ... --expected-version ... --successor ...
+"""
 
 from __future__ import annotations
 

@@ -455,9 +455,12 @@ a BLOCKED verdict. The owner decided: on by default, advisory, one reviewer, and
 (`adversarial.spawn_post_merge_panel`): the merged head is the head it judges, and a ~13-minute
 panel inside the merge call would stall the lane. The seat goes to ONE reviewer the router chooses on
 the `review` route (`adversarial.choose_reviewer` over `router.select_agent`: ability, then capacity
-and load, with exploration re-testing the others), never the change's author agent, vibe only when
-nothing else is selectable. A reviewer that returns nothing or changes the tree is replaced, up to
-three. The tree is checked after the panel as well as before, and a changed tree is restored with its
+and load), never the change's author agent. Since 2026-12-25 (owner decision) the seat is offered in a
+fixed order, `adversarial.REVIEW_SEAT_TIERS`: codex, then every other agent on the route, then claude,
+then vibe; the router chooses only within a tier. In the audit of 2026-12-23, 8 of the 17 merges claude
+had passed held a real fault. codex blocks nearly everything (39 of 39 there) and about half of its
+findings stand, so its cost is follow-ups to check. A reviewer that returns nothing or changes the tree
+is replaced, up to three. The tree is checked after the panel as well as before, and a changed tree is restored with its
 verdict discarded. A BLOCKED verdict files one follow-up issue in the target repo
 (`adversarial.file_followup`), idempotent per panel key, and closes the PR's still-open source issue so
 it is not left hanging. The checkout is the actual squash merge commit; the original PR head remains
@@ -466,6 +469,25 @@ when coverage is lost. Unavailable confinement dispatches no reviewer; the exist
 protects sibling checkouts, live home state and Git metadata. Dirty or untracked review trees are
 refused, restoration is verified before retry, and failed source closure is retried independently
 of the already-filed follow-up. Selection stays a rail; only the reviewer's judgment is a role.
+
+**Second-reader trial on codex-reviewed merges (owner decision 2026-12-25).** After
+`adversarial.review_at_head` records a conclusive verdict whose `reviewed_by` is `codex`, it runs
+`gemini` once on the same evaluated head and worktree (skipped when `gemini` authored the change).
+The second reader's result is written separately under `$ORCH_STATE_DIR/adversarial-second-reader/`
+(one JSON file per panel key holding the target, evaluated head, both verdicts and both finding
+lists, with each finding's optional `stands` boolean and one-line reason) and never changes the
+panel verdict, panel artifact, or learned review record. High-severity gemini findings that codex
+did not file for that head are filed through `adversarial.file_followup` marked as the second
+reader's (`adversarial-second-reader` marker and separate follow-up receipt under the same folder,
+leaving source-issue closure to the primary panel). The trial stops itself in `adversarial.py`
+once `adversarial.SECOND_READER_LIMIT` (20) merges have conclusive verdicts from both readers; a
+gemini failure does not consume one of the 20, and an unreadable store fails closed on new reads.
+`python3 src/adversarial.py second-reader-status` reports progress using that same constant (and
+distinguishes measured zero from unreadable), and `python3 src/adversarial.py second-reader-judge`
+records each finding's `stands` verdict and one-line reason. Pass bar at 20 of 20 with every
+finding judged: at least 5 standing gemini findings codex missed; below 5, remove the second
+reader in a follow-up change. No stage, role, or feedback surface moved, so `orchestrator-loop.svg`
+is unchanged.
 
 **The merge goes to the main its CI tested (owner, 2026-11-27).** On `pull_request`, ci.yml checks out
 GitHub's test merge, the PR head merged into main as main stood when the run started, so a green PR run
@@ -932,6 +954,17 @@ still leaves that seam off, and the delegate CLI reports the unset gate once.
 Single-body, one-prompt, and no-batch declines are `wrong_moment`, so they remain
 visible in surface counts without demoting the binding or rewriting past events.
 
+**What four rows count, and the test each is held to (owner decisions 2026-12-25).**
+capability-admission-gate counts incomplete capabilities it stopped: `admission_catches.scan`, called by
+the weekly review, reads every red pull request run of `ci.yml` once, counts one that failed the gate's
+test on a commit that changed `capabilities.py`, and keeps the answer in `$ORCH_STATE_DIR/admission-catches.json`, beside preflights that named a missing part. CI judges
+every row declared since then from the tree alone (`capability_admission.incomplete_new_declarations`),
+because its ledger is bootstrapped. research-usage-guard counts requests that met a limit, and only a
+refusal is a success. offload counts runs a lane acted on (`review_outcomes.lane_use`), issues closed on
+such an answer, and those not reopened, by agent. value-chain-monitor counts capabilities changed and then
+better: a merged PR that quoted a row and touched no instrument (`INSTRUMENT_FILES`), or a held test
+passed. The probes `admission_catches`, `guard_no_false_alarm` and `monitor_improvements` read them.
+
 The weekly `switch_review` also consumes `value_chain_monitor`, a deterministic
 read-only rail beside Monitor and verify. It compares independent situation populations
 with ledger invocations and existing Brain influence edges, naming the earliest broken
@@ -1190,6 +1223,12 @@ the row read demand 5 / not_offered while all five predated the detector). Offer
 and prints `blocker no_screen` when enabled `screen_runs` is 0; `lane_hooks.OWN_SITUATION` reads the
 arms and distinguishes `no_screen` (detector uncalled) from `no_campaign` (detector ran and saw none).
 The loop diagram records the connection.
+
+*The bar (owner decision 2026-12-25).* In each of the first three batches assigned since that date the
+range side must close faster with no more repairs (`batch_verdict`); one miss, or fewer than three by the
+stop rule, retires the capability. A batch in which nothing launched is named and not scored. The renewal
+probe `campaign_batches` and the row's acted_on, outcome and success read the same `batch_verdicts`. A
+retirement by decision turns `enabled()` off, which releases every lease at the next screen.
 
 Released unowned feed issues retain the existing claim, fresh subject read, production
 reservation and per-issue cooldown gates. With probability 0.5 the oldest forum item

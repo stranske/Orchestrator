@@ -215,6 +215,7 @@ for label, path in (
     ("mirror/CLAUDE.md", src / "CLAUDE.md"),
     ("mirror/AGENTS.md", src / "AGENTS.md"),
     ("mirror/ORCHESTRATOR.md", src / "ORCHESTRATOR.md"),
+    ("mirror/FEEDBACK_LOOP.md", src / "FEEDBACK_LOOP.md"),
     ("mirror/IMPROVEMENT_BACKLOG.md", src / "IMPROVEMENT_BACKLOG.md"),
     ("mirror/orchestrator-loop.svg", src / "orchestrator-loop.svg"),
     ("mirror/ARCHITECTURE.md", src / "ARCHITECTURE.md"),
