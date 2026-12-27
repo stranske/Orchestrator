@@ -52,6 +52,31 @@ def test_merge_inserts_evidence_and_ticks_acceptance() -> None:
     assert ac.count("- [ ]") == 1
 
 
+def test_merge_refreshes_partial_evidence_block() -> None:
+    mod = _load_mod()
+    bootstrap = _BOOTSTRAP.read_text(encoding="utf-8")
+    partial = (
+        "## First broken step (#2139)\n\nstale partial\n\n"
+        + _SAMPLE_PR_BODY.split("<!-- auto-status-summary:start -->", 1)[1]
+    )
+    assert mod.missing_evidence(partial)
+    merged = mod.merge_pr_body(partial, bootstrap)
+    assert mod.missing_evidence(merged) == []
+
+
+def test_strip_issue_2139_evidence_removes_marker() -> None:
+    mod = _load_mod()
+    body = (
+        "intro\n\n## First broken step (#2139)\npartial\n\n"
+        "<!-- deliberate-break: test=x break-file=y -->\n\n"
+        "<!-- auto-status-summary:start -->\n"
+    )
+    stripped = mod._strip_issue_2139_evidence(body)
+    assert "## First broken step" not in stripped
+    assert "deliberate-break:" not in stripped
+    assert "auto-status-summary:start" in stripped
+
+
 def test_check_subcommand_on_bootstrap() -> None:
     import subprocess
 

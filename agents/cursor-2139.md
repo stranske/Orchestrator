@@ -75,7 +75,11 @@ python3 scripts/check_deliberate_break.py --base "$BASE" --head HEAD \
 # CI Gate passes PR_BODY from GitHub; keep this file in sync and copy sections above into PR #2142.
 ```
 
-**This runner (2026-12-27 07:24Z):**
+**This runner (2026-12-27 09:10Z):**
+`scripts/issue_2139_pr_evidence.py --publish` merges bootstrap into PR #2142 when a token is set;
+`--merge` refreshes a partial evidence block (Gate `pr-evidence-missing` drain).
+
+**Earlier runner (2026-12-27 07:24Z):**
 `pytest tests/test_issue_2139_acceptance_marker.py tests/test_review_outcomes_value_chain.py -m "not slow"`
 — 10 passed; deliberate-break gate PASS (`merge-base` base ref).
 `python3 src/switch_review.py --text-out /tmp/sr.md` — no Brain on Actions (`integrity: 0 inconsistent`, no row).
@@ -90,6 +94,10 @@ no `review-outcomes` row. That is expected here; live before/after evidence is t
 evidence into the live PR body and include the deliberate-break marker for Gate:
 
 ```bash
+# Preferred (merge + PATCH when GITHUB_TOKEN or GH_TOKEN is set):
+python3 scripts/issue_2139_pr_evidence.py --publish --repo stranske/Orchestrator --pr 2142
+
+# Manual equivalent:
 curl -sS https://api.github.com/repos/stranske/Orchestrator/pulls/2142 \
   | python3 -c "import json,sys; print(json.load(sys.stdin)['body'])" \
   > /tmp/pr-2142-body.md

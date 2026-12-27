@@ -4,8 +4,12 @@
 from __future__ import annotations
 
 import argparse
+import json
+import os
 import re
 import sys
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
@@ -87,11 +91,80 @@ def _check_acceptance_criteria(summary: str) -> str:
     return "\n".join(out)
 
 
+def _strip_issue_2139_evidence(pr_body: str) -> str:
+    """Drop a partial #2139 evidence block so merge can re-insert from bootstrap."""
+    if EVIDENCE_START not in pr_body:
+        return pr_body
+    start = pr_body.index(EVIDENCE_START)
+    candidates = [
+        pr_body.find(AUTO_SUMMARY_START, start),
+        pr_body.find(EVIDENCE_END, start),
+    ]
+    for line in pr_body[start:].splitlines():
+        if "deliberate-break:" in line and "test=" in line:
+            candidates.append(start + pr_body[start:].index(line))
+            break
+    end = (
+        min(x for x in candidates if x != -1) if any(x != -1 for x in candidates) else len(pr_body)
+    )
+    trimmed = (pr_body[:start] + pr_body[end:]).strip()
+    marker = deliberate_break_marker(pr_body)
+    if marker and marker in trimmed:
+        trimmed = trimmed.replace(marker, "").strip()
+    return trimmed + "\n" if trimmed else ""
+
+
+def github_token() -> str | None:
+    for key in ("GITHUB_TOKEN", "GH_TOKEN"):
+        value = os.environ.get(key, "").strip()
+        if value:
+            return value
+    return None
+
+
+def fetch_pr_body(repo: str, pr_number: int, token: str) -> str:
+    url = f"https://api.github.com/repos/{repo}/pulls/{pr_number}"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "orchestrator-issue-2139-pr-evidence",
+            "X-GitHub-Api-Version": "2022-11-28",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+    return str(payload.get("body") or "")
+
+
+def update_pr_body(repo: str, pr_number: int, body: str, token: str) -> None:
+    url = f"https://api.github.com/repos/{repo}/pulls/{pr_number}"
+    data = json.dumps({"body": body}).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        method="PATCH",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "Content-Type": "application/json",
+            "User-Agent": "orchestrator-issue-2139-pr-evidence",
+            "X-GitHub-Api-Version": "2022-11-28",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=60):
+        pass
+
+
 def merge_pr_body(pr_body: str, bootstrap_text: str) -> str:
     """Insert bootstrap evidence and tick pre-merge acceptance boxes in auto-status-summary."""
     block = evidence_block(bootstrap_text)
     marker = deliberate_break_marker(bootstrap_text)
     body = pr_body
+    if EVIDENCE_START not in body or missing_evidence(body):
+        if EVIDENCE_START in body:
+            body = _strip_issue_2139_evidence(body)
     if EVIDENCE_START not in body:
         insert_at = body.find(AUTO_SUMMARY_START)
         if insert_at == -1:
@@ -121,6 +194,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--write", type=Path, help="With --merge, write result here instead of stdout"
     )
+    parser.add_argument(
+        "--publish",
+        action="store_true",
+        help="Fetch PR body from GitHub, merge bootstrap evidence, PATCH when changed",
+    )
+    parser.add_argument("--repo", default="stranske/Orchestrator", help="owner/repo for --publish")
+    parser.add_argument("--pr", type=int, default=2142, help="PR number for --publish")
     args = parser.parse_args(argv)
 
     if not args.bootstrap.is_file():
@@ -133,6 +213,33 @@ def main(argv: list[str] | None = None) -> int:
         pr_body = args.pr_body_file.read_text(encoding="utf-8")
     elif not sys.stdin.isatty():
         pr_body = sys.stdin.read()
+
+    if args.publish:
+        token = github_token()
+        if not token:
+            print("publish requires GITHUB_TOKEN or GH_TOKEN", file=sys.stderr)
+            return 2
+        try:
+            live_body = fetch_pr_body(args.repo, args.pr, token)
+        except urllib.error.HTTPError as exc:
+            print(f"fetch PR failed: {exc}", file=sys.stderr)
+            return 1
+        merged = merge_pr_body(live_body, bootstrap_text)
+        still_missing = missing_evidence(merged)
+        if still_missing:
+            for item in still_missing:
+                print(f"missing after merge: {item[:80]}", file=sys.stderr)
+            return 1
+        if merged.strip() == live_body.strip():
+            print(json.dumps({"changed": False, "pr": args.pr}))
+            return 0
+        try:
+            update_pr_body(args.repo, args.pr, merged, token)
+        except urllib.error.HTTPError as exc:
+            print(f"update PR failed: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps({"changed": True, "pr": args.pr}))
+        return 0
 
     if args.merge:
         merged = merge_pr_body(pr_body, bootstrap_text)
@@ -150,7 +257,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         return 0
 
-    parser.error("specify --merge or --check")
+    parser.error("specify --merge, --check, or --publish")
     return 2
 
 
