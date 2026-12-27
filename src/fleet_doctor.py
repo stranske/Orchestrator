@@ -127,7 +127,7 @@ def _inspect_claim(handoff: Path, target: str, meta: dict, *, now: float) -> dic
     }
 
 
-def _read_local_slots(handoff: Path, *, now: float, target: str | None) -> list[dict[str, Any]]:
+def _read_local_slots(handoff: Path, *, now: float) -> list[dict[str, Any]]:
     import claims
 
     active = claims.active_claims(include_meta=True, handoff_dir=handoff, now=now)
@@ -135,8 +135,6 @@ def _read_local_slots(handoff: Path, *, now: float, target: str | None) -> list[
     rows: list[dict[str, Any]] = []
     for tgt, meta in sorted(active.items()):
         if not isinstance(meta, dict) or not _claim_is_local(meta):
-            continue
-        if not _matches_target(tgt, target):
             continue
         rows.append(_inspect_claim(handoff, tgt, meta, now=now))
     return rows
@@ -164,9 +162,7 @@ def _dedupe_questions(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [merged[k] for k in sorted(merged)]
 
 
-def _read_owner_questions(
-    conn: sqlite3.Connection, *, now: int, target: str | None
-) -> dict[str, Any]:
+def _read_owner_questions(conn: sqlite3.Connection, *, now: int) -> dict[str, Any]:
     rows = conn.execute(
         "SELECT question_id, ts, target, repo, question, default_action, expires_ts, status "
         "FROM owner_questions WHERE status IN ('open','informational') "
@@ -180,8 +176,6 @@ def _read_owner_questions(
             continue
         if str(default_action or "").strip() == FILTERED_DEFAULT_ACTION:
             filtered_test += 1
-            continue
-        if not _matches_target(tgt, target) and repo != target:
             continue
         open_rows.append(
             {
@@ -320,7 +314,7 @@ def _unchecked_no_push_rounds(rounds: list[Any]) -> int:
     return count
 
 
-def _read_local_loop(state_dir: Path, *, target: str | None) -> dict[str, Any]:
+def _read_local_loop(state_dir: Path) -> dict[str, Any]:
     """Read local_loop.py's per-PR state files; never dispatches, reaps, or writes."""
     by_status: dict[str, int] = {}
     handed_off: list[dict[str, Any]] = []
@@ -337,8 +331,6 @@ def _read_local_loop(state_dir: Path, *, target: str | None) -> dict[str, Any]:
         if not isinstance(st, dict):
             continue
         tgt = st.get("target")
-        if not _matches_target(tgt if isinstance(tgt, str) else None, target):
-            continue
         rounds = st.get("rounds") or []
         if isinstance(rounds, list):
             if _first_round_credited(rounds):
@@ -381,14 +373,14 @@ def diagnose(
     target_runs: list[dict[str, Any]] = []
     with closing(_ro_connect(db)) as conn:
         conn.row_factory = sqlite3.Row
-        questions = _read_owner_questions(conn, now=clock, target=target_norm)
+        questions = _read_owner_questions(conn, now=clock)
         learning = _learning_state(conn)
         if target_norm:
             target_runs = _read_target_runs(conn, target=target_norm)
 
-    local_slots = _read_local_slots(handoff, now=float(clock), target=target_norm)
+    local_slots = _read_local_slots(handoff, now=float(clock))
     hung_count = sum(1 for slot in local_slots if slot.get("hung"))
-    local_loop = _read_local_loop(_local_loop_dir(state_dir), target=target_norm)
+    local_loop = _read_local_loop(_local_loop_dir(state_dir))
 
     result: dict[str, Any] = {
         "ts": clock,
@@ -604,9 +596,13 @@ def _selftest() -> None:
     targeted = diagnose(db_path=db, handoff_dir=handoff, target=target, now=now)
     assert targeted["target_filter"] == target
     assert len(targeted["local_slots"]) == 1
+    assert len(targeted["owner_questions"]) == 1
+    assert [run["run_id"] for run in targeted["target_runs"]] == ["r-excl"]
     repo = target.split("#", 1)[0]
     repo_report = diagnose(db_path=db, handoff_dir=handoff, target=repo, now=now)
     assert [slot["target"] for slot in repo_report["local_slots"]] == [target]
+    assert len(repo_report["owner_questions"]) == 1
+    assert [run["run_id"] for run in repo_report["target_runs"]] == ["r-excl"]
 
     # With no stamped PID, the lease's age at the report time determines whether it is held.
     meta.pop("pid")
@@ -623,7 +619,13 @@ def _selftest() -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="fleet_doctor.py")
     parser.add_argument("--json", action="store_true", help="emit JSON")
-    parser.add_argument("--target", help="limit to one target or repo scope")
+    parser.add_argument(
+        "--target",
+        help=(
+            "add target_runs for owner/repo#N or owner/repo without hiding "
+            "fleet-wide claims, loop status, or owner questions"
+        ),
+    )
     parser.add_argument("--db", type=Path, help="Brain SQLite path (default: feedback.DB_PATH)")
     parser.add_argument("--handoff-dir", type=Path, help="handoff dir for claims/logs")
     parser.add_argument("--state-dir", type=Path, help="local-loop state dir (*.json)")

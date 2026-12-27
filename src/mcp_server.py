@@ -67,8 +67,10 @@ TOOLS: list[dict] = [
         "name": "fleet_diagnose",
         "description": (
             "Fast read-only fleet doctor: hung local claims, deduped owner questions "
-            "(no test_value, no silent 20-row cap), and route_weights staleness vs newer "
+            "(no test_value, no silent 20-row cap), route_weights staleness vs newer "
             "excluded outcomes, broke_later count, and local-loop status/handoff reasons. "
+            "Passing target (owner/repo#N or owner/repo) adds target_runs without hiding "
+            "fleet-wide claims, loop status, or owner questions. "
             "Opens the Brain with SQLite mode=ro only."
         ),
         "inputSchema": {
@@ -76,7 +78,10 @@ TOOLS: list[dict] = [
             "properties": {
                 "target": {
                     "type": "string",
-                    "description": "Optional owner/repo#N or repo scope to narrow the report",
+                    "description": (
+                        "Optional owner/repo#N or owner/repo to add target_runs without "
+                        "hiding fleet-wide claims, loop status, or owner questions"
+                    ),
                 }
             },
         },
