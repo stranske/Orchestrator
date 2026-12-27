@@ -160,11 +160,15 @@ def test_diagnose_is_readonly_and_detects_hung_claims_and_dupes(tmp_path):
     assert hung[0]["silent_log"] is True
 
     assert report["owner_questions_meta"]["filtered_test_value"] >= 1
+    returned_ids = {q["question_id"] for q in report["owner_questions"]}
+    assert "q-test" not in returned_ids
     assert len(report["owner_questions"]) == 1 + len(EXTRA_QUESTIONS)
     by_text = {q["question"]: q for q in report["owner_questions"]}
     for qid, text in EXTRA_QUESTIONS.items():
         assert by_text[text]["question_id"] == qid
     dup = by_text["Same question?"]
+    same_question_rows = [q for q in report["owner_questions"] if q["question"] == "Same question?"]
+    assert len(same_question_rows) == 1
     assert set(dup["scopes"]) == {
         "offload:/tmp/x",
         "stranske/Workflows",
@@ -175,6 +179,7 @@ def test_diagnose_is_readonly_and_detects_hung_claims_and_dupes(tmp_path):
         for q in report["owner_questions"]
     )
     assert report["owner_questions_meta"]["truncated"] is False
+    assert report["owner_questions_meta"]["unique_after_dedupe"] == len(report["owner_questions"])
     assert report["learning_state"]["route_weights_version"] == 1
     assert report["learning_state"]["stale_vs_excluded_outcomes"] is True
     assert report["learning_state"]["newer_excluded_outcomes"] >= 1
@@ -280,6 +285,113 @@ def test_mcp_fleet_diagnose_round_trip(tmp_path):
     assert body["learning_state"]["stale_vs_excluded_outcomes"] is True
 
 
+def test_mcp_fleet_diagnose_call_tool_delegates(monkeypatch, tmp_path):
+    """TOOLS lists fleet_diagnose; _call_tool forwards optional target to fleet_doctor.diagnose."""
+    import mcp_server
+
+    tool = next(t for t in mcp_server.TOOLS if t["name"] == "fleet_diagnose")
+    props = tool["inputSchema"]["properties"]
+    assert "target" in props
+    assert "target" not in tool["inputSchema"].get("required", [])
+
+    captured: dict = {}
+
+    def fake_diagnose(**kwargs):
+        captured.update(kwargs)
+        return {"local_slots": [], "owner_questions": [], "learning_state": {}}
+
+    db = tmp_path / "brain.db"
+    handoff = tmp_path / "handoff"
+    handoff.mkdir()
+    monkeypatch.setattr("fleet_doctor.diagnose", fake_diagnose)
+    monkeypatch.setattr(mcp_server.feedback, "resolve_db_path", lambda: db)
+    monkeypatch.setattr(mcp_server, "HANDOFF", handoff)
+
+    mcp_server._call_tool("fleet_diagnose", {})
+    assert captured["db_path"] == db
+    assert captured["handoff_dir"] == handoff
+    assert captured["target"] is None
+
+    captured.clear()
+    mcp_server._call_tool("fleet_diagnose", {"target": f"  {TARGET}  "})
+    assert captured["target"] == TARGET
+
+
+def test_mcp_fleet_diagnose_forwards_target(tmp_path):
+    fixture_now = int(time.time())
+    db, handoff = _bootstrap_fixture(tmp_path, now=fixture_now)
+    other_target = "stranske/Workflows#99"
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute(
+            "INSERT INTO runs VALUES (?,?,?,?,?,?)",
+            ("r-other", fixture_now - 200, other_target, "implement", AGENT, "local"),
+        )
+    other_claim = handoff / "claims" / claims._slug(other_target)  # noqa: SLF001
+    other_claim.mkdir()
+    (other_claim / "meta").write_text(
+        json.dumps(
+            {
+                "target": other_target,
+                "agent": AGENT,
+                "lane": "closer",
+                "mode": "mid",
+                "ts": fixture_now - 3 * 3600,
+                "pid": os.getpid(),
+            }
+        )
+    )
+    loop_dir = tmp_path / "local-loop"
+    loop_dir.mkdir()
+    (loop_dir / "stranske__Orchestrator__42.json").write_text(
+        json.dumps({"target": TARGET, "status": "done"})
+    )
+    (loop_dir / "stranske__Workflows__99.json").write_text(
+        json.dumps({"target": other_target, "status": "active"})
+    )
+    env = dict(
+        os.environ,
+        ORCH_FEEDBACK_DB=str(db),
+        HANDOFF_DIR=str(handoff),
+        ORCH_LOCAL_LOOP_STATE=str(loop_dir),
+    )
+    server = paths.MODULE_DIR / "mcp_server.py"
+    requests = [
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18"},
+        },
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "fleet_diagnose", "arguments": {"target": TARGET}},
+        },
+    ]
+    payload = "".join(json.dumps(r) + "\n" for r in requests)
+    proc = subprocess.run(
+        [sys.executable, str(server)],
+        input=payload,
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
+    lines = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+    by_id = {m.get("id"): m for m in lines}
+    assert not by_id[2]["result"].get("isError"), by_id[2]
+    body = json.loads(by_id[2]["result"]["content"][0]["text"])
+    assert body["target_filter"] == TARGET
+    assert [run["run_id"] for run in body["target_runs"]] == ["r-excl"]
+    assert {slot["target"] for slot in body["local_slots"]} == {TARGET, other_target}
+    assert body["local_loop"]["by_status"] == {"active": 1, "done": 1}
+    assert len(body["owner_questions"]) == 1 + len(EXTRA_QUESTIONS)
+    assert "Same question?" in {q["question"] for q in body["owner_questions"]}
+
+
 def test_target_lookup(tmp_path):
     db, handoff = _bootstrap_fixture(tmp_path)
     completed_target = "stranske/Orchestrator#99"
@@ -308,17 +420,41 @@ def test_target_lookup(tmp_path):
             }
         )
     )
-    report = fleet_doctor.diagnose(db_path=db, handoff_dir=handoff, target=TARGET, now=NOW)
+    loop_dir = tmp_path / "local-loop"
+    loop_dir.mkdir()
+    (loop_dir / "stranske__Orchestrator__42.json").write_text(
+        json.dumps({"target": TARGET, "status": "active"})
+    )
+    (loop_dir / "stranske__Workflows__9.json").write_text(
+        json.dumps(
+            {
+                "target": "stranske/Workflows#9",
+                "status": "handed-off",
+                "handoff_reason": "no runnable agent",
+            }
+        )
+    )
+    report = fleet_doctor.diagnose(
+        db_path=db, handoff_dir=handoff, state_dir=loop_dir, target=TARGET, now=NOW
+    )
     assert report["target_filter"] == TARGET
+    assert [run["run_id"] for run in report["target_runs"]] == ["r-excl"]
     assert [slot["target"] for slot in report["local_slots"]] == [TARGET]
+    assert report["local_loop"]["by_status"] == {"active": 1, "handed-off": 1}
+    assert len(report["owner_questions"]) == 1 + len(EXTRA_QUESTIONS)
     remote_report = fleet_doctor.diagnose(
-        db_path=db, handoff_dir=handoff, target=remote_target, now=NOW
+        db_path=db, handoff_dir=handoff, state_dir=loop_dir, target=remote_target, now=NOW
     )
-    assert remote_report["local_slots"] == []
+    assert remote_report["target_runs"] == []
+    assert [slot["target"] for slot in remote_report["local_slots"]] == [TARGET]
+    assert remote_report["local_loop"]["by_status"] == {"active": 1, "handed-off": 1}
+    assert len(remote_report["owner_questions"]) == 1 + len(EXTRA_QUESTIONS)
     completed_report = fleet_doctor.diagnose(
-        db_path=db, handoff_dir=handoff, target=completed_target, now=NOW
+        db_path=db, handoff_dir=handoff, state_dir=loop_dir, target=completed_target, now=NOW
     )
-    assert completed_report["local_slots"] == []
+    assert [slot["target"] for slot in completed_report["local_slots"]] == [TARGET]
+    assert completed_report["local_loop"]["by_status"] == {"active": 1, "handed-off": 1}
+    assert len(completed_report["owner_questions"]) == 1 + len(EXTRA_QUESTIONS)
     assert completed_report["target_runs"] == [
         {
             "run_id": "r-done",
@@ -343,21 +479,56 @@ def test_diagnose_checks_claim_leases_at_report_time(tmp_path):
     )
 
     report = fleet_doctor.diagnose(db_path=db, handoff_dir=handoff, target=target, now=NOW)
-    assert [(slot["target"], slot["age_s"], slot["hung"]) for slot in report["local_slots"]] == [
-        (target, 10, False)
-    ]
+    by_target = {slot["target"]: (slot["age_s"], slot["hung"]) for slot in report["local_slots"]}
+    assert by_target[target] == (10, False)
+    assert TARGET in by_target
     expired = fleet_doctor.diagnose(
         db_path=db, handoff_dir=handoff, target=target, now=NOW + claims.CLAIM_TTL_DEFAULT
     )
-    assert expired["local_slots"] == []
+    expired_targets = {slot["target"] for slot in expired["local_slots"]}
+    assert target not in expired_targets
+    assert TARGET in expired_targets
 
 
 def test_cli_repo_target_includes_claims_and_all_issue_questions(tmp_path):
     now = int(time.time())
     db, handoff = _bootstrap_fixture(tmp_path, now=now)
     repo = TARGET.split("#", 1)[0]
+    other_target = "stranske/Workflows#77"
+    other_claim = handoff / "claims" / claims._slug(other_target)  # noqa: SLF001
+    other_claim.mkdir()
+    (other_claim / "meta").write_text(
+        json.dumps(
+            {
+                "target": other_target,
+                "agent": AGENT,
+                "lane": "closer",
+                "mode": "mid",
+                "ts": now - 3 * 3600,
+                "pid": os.getpid(),
+            }
+        )
+    )
+    loop_dir = tmp_path / "local-loop"
+    loop_dir.mkdir()
+    (loop_dir / "stranske__Orchestrator__50.json").write_text(
+        json.dumps({"target": "stranske/Orchestrator#50", "status": "active"})
+    )
+    (loop_dir / "stranske__Workflows__77.json").write_text(
+        json.dumps(
+            {
+                "target": other_target,
+                "status": "handed-off",
+                "handoff_reason": "round cap reached",
+            }
+        )
+    )
     questions = {f"Question {number}?" for number in range(21)}
     with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute(
+            "INSERT INTO runs VALUES (?,?,?,?,?,?)",
+            ("r-other-repo", now - 200, other_target, "implement", AGENT, "local"),
+        )
         conn.executemany(
             "INSERT INTO owner_questions "
             "(question_id, ts, target, question, default_action, expires_ts, status) "
@@ -382,6 +553,8 @@ def test_cli_repo_target_includes_claims_and_all_issue_questions(tmp_path):
             str(db),
             "--handoff-dir",
             str(handoff),
+            "--state-dir",
+            str(loop_dir),
             "--target",
             repo,
             "--json",
@@ -393,10 +566,12 @@ def test_cli_repo_target_includes_claims_and_all_issue_questions(tmp_path):
     assert proc.returncode == 0, proc.stderr
     report = json.loads(proc.stdout)
     assert report["target_filter"] == repo
-    assert [slot["target"] for slot in report["local_slots"]] == [TARGET]
-    assert {question["question"] for question in report["owner_questions"]} == questions | {
-        "Repository question?"
-    }
+    assert [run["run_id"] for run in report["target_runs"]] == ["r-excl"]
+    assert {slot["target"] for slot in report["local_slots"]} == {TARGET, other_target}
+    assert report["local_loop"]["by_status"] == {"active": 1, "handed-off": 1}
+    assert {question["question"] for question in report["owner_questions"]} == (
+        questions | {"Repository question?", "Same question?"} | set(EXTRA_QUESTIONS.values())
+    )
     assert report["owner_questions_meta"]["truncated"] is False
 
 
@@ -495,14 +670,57 @@ def test_learning_state_reports_cumulative_broke_later(tmp_path):
 
 def test_local_loop_status_and_handoff_reasons(tmp_path, monkeypatch):
     db, handoff = _bootstrap_fixture(tmp_path)
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute(
+            "INSERT INTO runs VALUES (?,?,?,?,?,?)",
+            ("r-wf-9", NOW - 200, "stranske/Workflows#9", "implement", AGENT, "local"),
+        )
     loop_dir = tmp_path / "local-loop"
     loop_dir.mkdir()
+    unchecked_cause = "task/criterion box(es) are unchecked"
+    negative_control_rounds = [
+        # (a) not closed
+        {
+            "cause": f"CI is green but 2 {unchecked_cause}",
+            "closed": False,
+            "pushed": False,
+        },
+        # (b) never_ran set
+        {
+            "cause": f"CI is green but 2 {unchecked_cause}",
+            "closed": True,
+            "never_ran": "rate_limited",
+            "pushed": False,
+        },
+        # (c) pushed=True
+        {
+            "cause": f"CI is green but 2 {unchecked_cause}",
+            "closed": True,
+            "pushed": True,
+        },
+    ]
+    for neg_round in negative_control_rounds:
+        assert fleet_doctor._unchecked_no_push_rounds([neg_round]) == 0  # noqa: SLF001
+
     states = {
         "stranske__Orchestrator__50.json": {
             "target": "stranske/Orchestrator#50",
             "status": "active",
+            "rounds": [{"ticked": True, "started": NOW}],
         },
-        "stranske__Orchestrator__51.json": {"target": "stranske/Orchestrator#51", "status": "done"},
+        "stranske__Orchestrator__51.json": {
+            "target": "stranske/Orchestrator#51",
+            "status": "done",
+            "rounds": [
+                {"ticked": False},
+                *negative_control_rounds,
+                {
+                    "cause": f"CI is green but 2 {unchecked_cause}",
+                    "closed": True,
+                    "pushed": False,
+                },
+            ],
+        },
         "stranske__Orchestrator__52.json": {
             "target": "stranske/Orchestrator#52",
             "status": "handed-off",
@@ -523,6 +741,8 @@ def test_local_loop_status_and_handoff_reasons(tmp_path, monkeypatch):
     report = fleet_doctor.diagnose(db_path=db, handoff_dir=handoff, state_dir=loop_dir, now=NOW)
     loop = report["local_loop"]
     assert loop["by_status"] == {"active": 1, "done": 1, "handed-off": 2}
+    assert loop["first_round_credited"] == 1
+    assert loop["unchecked_no_push_rounds"] == 1
     assert {(h["target"], h["handoff_reason"]) for h in loop["handed_off"]} == {
         ("stranske/Orchestrator#52", "round cap reached"),
         ("stranske/Workflows#9", "no runnable agent"),
@@ -530,10 +750,14 @@ def test_local_loop_status_and_handoff_reasons(tmp_path, monkeypatch):
     assert len(loop["errors"]) == 1 and loop["errors"][0].startswith("broken.json")
     assert {p.name: p.read_bytes() for p in loop_dir.iterdir()} == before
 
-    scoped = fleet_doctor.diagnose(
+    scoped_report = fleet_doctor.diagnose(
         db_path=db, handoff_dir=handoff, state_dir=loop_dir, target="stranske/Workflows", now=NOW
-    )["local_loop"]
-    assert scoped["by_status"] == {"handed-off": 1}
+    )
+    assert scoped_report["target_filter"] == "stranske/Workflows"
+    assert [run["run_id"] for run in scoped_report["target_runs"]] == ["r-wf-9"]
+    assert scoped_report["local_loop"]["by_status"] == {"active": 1, "done": 1, "handed-off": 2}
+    assert [slot["target"] for slot in scoped_report["local_slots"]] == [TARGET]
+    assert len(scoped_report["owner_questions"]) == 1 + len(EXTRA_QUESTIONS)
 
     # Default resolution reads ORCH_LOCAL_LOOP_STATE, as local_loop.py does.
     monkeypatch.setenv("ORCH_LOCAL_LOOP_STATE", str(loop_dir))
@@ -557,6 +781,8 @@ def test_local_loop_status_and_handoff_reasons(tmp_path, monkeypatch):
     )
     assert proc.returncode == 0, proc.stderr
     assert "HANDED-OFF stranske/Orchestrator#52 reason=round cap reached" in proc.stdout
+    assert "first_round_credited=1" in proc.stdout
+    assert "unchecked_no_push_rounds=1" in proc.stdout
 
 
 def test_local_loop_dir_matches_local_loop_without_orch_state_dir(tmp_path, monkeypatch):
@@ -609,3 +835,13 @@ def test_value(tmp_path):
         q.get("default_action") == fleet_doctor.FILTERED_DEFAULT_ACTION
         for q in report["owner_questions"]
     )
+    assert "q-test" not in {q["question_id"] for q in report["owner_questions"]}
+
+
+def test_test_value_filter_deliberate_break(monkeypatch, tmp_path):
+    """Deliberate-break: disabling the filter surfaces the fixture ``q-test`` row."""
+    db, handoff = _bootstrap_fixture(tmp_path)
+    monkeypatch.setattr(fleet_doctor, "FILTERED_DEFAULT_ACTION", "__no_match__")
+    report = fleet_doctor.diagnose(db_path=db, handoff_dir=handoff, now=NOW)
+    assert report["owner_questions_meta"]["filtered_test_value"] == 0
+    assert "q-test" in {q["question_id"] for q in report["owner_questions"]}

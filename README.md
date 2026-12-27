@@ -537,8 +537,9 @@ capabilities, and default retirements are defined once in
 - **fleet_doctor.py** (on demand) — read-only fleet check in sub-second time: hung local claims,
   owner questions with cross-scope dedupe and ``test_value`` filtered (full open set, no 20-row cap),
   and whether ``route_weights`` predates excluded outcomes. ``python3 src/fleet_doctor.py [--json]
-  [--target owner/repo#N]``; MCP ``fleet_diagnose``. Use ``owner/repo`` as the target to include
-  local claims and owner questions across that repository.
+  [--target owner/repo#N]``; MCP ``fleet_diagnose``. Passing ``target`` (``owner/repo#N`` or
+  ``owner/repo``) adds ``target_runs`` for that target or repository without hiding fleet-wide
+  claims, loop status, or owner questions.
 
 ### Interfaces
 - **agent_auth_check.py** (CLI-only) — "can every seat actually authenticate and dispatch, right

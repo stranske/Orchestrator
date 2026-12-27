@@ -32,6 +32,8 @@ import feedback
 HUNG_AGE_S = 2 * 3600
 SILENT_LOG_MAX_BYTES = 512
 FILTERED_DEFAULT_ACTION = "test_value"
+# Matches local_loop.py — idle checklist rounds with green CI but no push.
+_UNCHECKED_BOXES_CAUSE = "task/criterion box(es) are unchecked"
 
 
 def _db_path(explicit: Path | None) -> Path:
@@ -125,7 +127,7 @@ def _inspect_claim(handoff: Path, target: str, meta: dict, *, now: float) -> dic
     }
 
 
-def _read_local_slots(handoff: Path, *, now: float, target: str | None) -> list[dict[str, Any]]:
+def _read_local_slots(handoff: Path, *, now: float) -> list[dict[str, Any]]:
     import claims
 
     active = claims.active_claims(include_meta=True, handoff_dir=handoff, now=now)
@@ -133,8 +135,6 @@ def _read_local_slots(handoff: Path, *, now: float, target: str | None) -> list[
     rows: list[dict[str, Any]] = []
     for tgt, meta in sorted(active.items()):
         if not isinstance(meta, dict) or not _claim_is_local(meta):
-            continue
-        if not _matches_target(tgt, target):
             continue
         rows.append(_inspect_claim(handoff, tgt, meta, now=now))
     return rows
@@ -162,9 +162,7 @@ def _dedupe_questions(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [merged[k] for k in sorted(merged)]
 
 
-def _read_owner_questions(
-    conn: sqlite3.Connection, *, now: int, target: str | None
-) -> dict[str, Any]:
+def _read_owner_questions(conn: sqlite3.Connection, *, now: int) -> dict[str, Any]:
     rows = conn.execute(
         "SELECT question_id, ts, target, repo, question, default_action, expires_ts, status "
         "FROM owner_questions WHERE status IN ('open','informational') "
@@ -178,8 +176,6 @@ def _read_owner_questions(
             continue
         if str(default_action or "").strip() == FILTERED_DEFAULT_ACTION:
             filtered_test += 1
-            continue
-        if not _matches_target(tgt, target) and repo != target:
             continue
         open_rows.append(
             {
@@ -299,11 +295,32 @@ def _read_target_runs(
     return out
 
 
-def _read_local_loop(state_dir: Path, *, target: str | None) -> dict[str, Any]:
+def _first_round_credited(rounds: list[Any]) -> bool:
+    if not rounds or not isinstance(rounds[0], dict):
+        return False
+    return bool(rounds[0].get("ticked"))
+
+
+def _unchecked_no_push_rounds(rounds: list[Any]) -> int:
+    count = 0
+    for rnd in rounds:
+        if not isinstance(rnd, dict):
+            continue
+        if _UNCHECKED_BOXES_CAUSE not in str(rnd.get("cause") or ""):
+            continue
+        if not rnd.get("closed") or rnd.get("never_ran") or rnd.get("pushed") is not False:
+            continue
+        count += 1
+    return count
+
+
+def _read_local_loop(state_dir: Path) -> dict[str, Any]:
     """Read local_loop.py's per-PR state files; never dispatches, reaps, or writes."""
     by_status: dict[str, int] = {}
     handed_off: list[dict[str, Any]] = []
     errors: list[str] = []
+    first_round_credited = 0
+    unchecked_no_push_rounds = 0
     files = sorted(state_dir.glob("*.json")) if state_dir.is_dir() else []
     for path in files:
         try:
@@ -314,8 +331,11 @@ def _read_local_loop(state_dir: Path, *, target: str | None) -> dict[str, Any]:
         if not isinstance(st, dict):
             continue
         tgt = st.get("target")
-        if not _matches_target(tgt if isinstance(tgt, str) else None, target):
-            continue
+        rounds = st.get("rounds") or []
+        if isinstance(rounds, list):
+            if _first_round_credited(rounds):
+                first_round_credited += 1
+            unchecked_no_push_rounds += _unchecked_no_push_rounds(rounds)
         status = str(st.get("status") or "unknown")
         by_status[status] = by_status.get(status, 0) + 1
         if status == "handed-off":
@@ -330,6 +350,8 @@ def _read_local_loop(state_dir: Path, *, target: str | None) -> dict[str, Any]:
         "state_dir": str(state_dir),
         "by_status": dict(sorted(by_status.items())),
         "handed_off": handed_off,
+        "first_round_credited": first_round_credited,
+        "unchecked_no_push_rounds": unchecked_no_push_rounds,
         "errors": errors,
     }
 
@@ -351,14 +373,14 @@ def diagnose(
     target_runs: list[dict[str, Any]] = []
     with closing(_ro_connect(db)) as conn:
         conn.row_factory = sqlite3.Row
-        questions = _read_owner_questions(conn, now=clock, target=target_norm)
+        questions = _read_owner_questions(conn, now=clock)
         learning = _learning_state(conn)
         if target_norm:
             target_runs = _read_target_runs(conn, target=target_norm)
 
-    local_slots = _read_local_slots(handoff, now=float(clock), target=target_norm)
+    local_slots = _read_local_slots(handoff, now=float(clock))
     hung_count = sum(1 for slot in local_slots if slot.get("hung"))
-    local_loop = _read_local_loop(_local_loop_dir(state_dir), target=target_norm)
+    local_loop = _read_local_loop(_local_loop_dir(state_dir))
 
     result: dict[str, Any] = {
         "ts": clock,
@@ -432,7 +454,12 @@ def _format_human(report: dict[str, Any]) -> str:
                 lines.append(f"  {run.get('run_id')} {run.get('ts')} {fc}{durability_str}")
     loop = report.get("local_loop") or {}
     counts = ", ".join(f"{k}={v}" for k, v in (loop.get("by_status") or {}).items())
-    lines.append(f"local_loop: {counts or 'no state files'} ({loop.get('state_dir')})")
+    lines.append(
+        f"local_loop: {counts or 'no state files'} "
+        f"first_round_credited={loop.get('first_round_credited', 0)} "
+        f"unchecked_no_push_rounds={loop.get('unchecked_no_push_rounds', 0)} "
+        f"({loop.get('state_dir')})"
+    )
     for item in loop.get("handed_off") or []:
         lines.append(f"  HANDED-OFF {item.get('target')} reason={item.get('handoff_reason')}")
     for err in loop.get("errors") or []:
@@ -569,9 +596,13 @@ def _selftest() -> None:
     targeted = diagnose(db_path=db, handoff_dir=handoff, target=target, now=now)
     assert targeted["target_filter"] == target
     assert len(targeted["local_slots"]) == 1
+    assert len(targeted["owner_questions"]) == 1
+    assert [run["run_id"] for run in targeted["target_runs"]] == ["r-excl"]
     repo = target.split("#", 1)[0]
     repo_report = diagnose(db_path=db, handoff_dir=handoff, target=repo, now=now)
     assert [slot["target"] for slot in repo_report["local_slots"]] == [target]
+    assert len(repo_report["owner_questions"]) == 1
+    assert [run["run_id"] for run in repo_report["target_runs"]] == ["r-excl"]
 
     # With no stamped PID, the lease's age at the report time determines whether it is held.
     meta.pop("pid")
@@ -588,7 +619,13 @@ def _selftest() -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="fleet_doctor.py")
     parser.add_argument("--json", action="store_true", help="emit JSON")
-    parser.add_argument("--target", help="limit to one target or repo scope")
+    parser.add_argument(
+        "--target",
+        help=(
+            "add target_runs for owner/repo#N or owner/repo without hiding "
+            "fleet-wide claims, loop status, or owner questions"
+        ),
+    )
     parser.add_argument("--db", type=Path, help="Brain SQLite path (default: feedback.DB_PATH)")
     parser.add_argument("--handoff-dir", type=Path, help="handoff dir for claims/logs")
     parser.add_argument("--state-dir", type=Path, help="local-loop state dir (*.json)")
