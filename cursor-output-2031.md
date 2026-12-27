@@ -1,31 +1,37 @@
-# Autofix attempt 2 — PR #2031 Gate shard failures
+# Autofix — PR #2031 Gate shard failures (attempt 2, workflows applied)
 
-## Root cause (reproduced locally)
+## Root cause
 
-Gate `reusable-10-ci-python.yml` appends `--no-cov` when `python -c "import pytest_cov"` succeeds
-on coverage-off shards. A **namespace-only** `pytest_cov` directory (or broken cache) makes that
-import succeed without a loadable `pytest_cov.plugin`, so pytest exits with:
+`Install dependencies` on pytest shards runs:
 
-`error: unrecognized arguments: --no-cov`
+```bash
+python -m pip install … pytest-cov==7.0.0 … -r requirements.lock
+```
 
-Commit `622bd170` correctly pins `pytest-cov==7.1.0` in `requirements.lock` so the real plugin is
-installed via `-r requirements.lock` even when coverage tooling is skipped.
+`requirements.lock` pins `pytest-cov==7.1.0` (issue #2031 / namespace `--no-cov` fix). Pip raises
+`ResolutionImpossible`, so shards never run pytest; **Finalize check results** fails.
 
-## Additional fix in this attempt
+Reproduced locally: `pip install --dry-run pytest-cov==7.0.0 -r requirements.lock`.
 
-`ci.yml` / `whole-suite.yml` / `delivered-verifier.yml` still installed `pytest-cov==7.0.0` alongside
-`-r requirements.lock` containing `pytest-cov==7.1.0`, which makes `pip` refuse resolution
-(`ResolutionImpossible`). Those jobs now use `"pytest-cov==${PYTEST_COV_VERSION}"` with the same
-env sourcing as pytest-xdist. `ci-python-versions.env` defaults were aligned with
-`autofix-versions.env` (mypy 2.5.0, pytest-xdist 3.9.0, coverage 7.18.0).
+## Fix
+
+Replace hard-coded `pytest-cov==7.0.0` with `"pytest-cov==${PYTEST_COV_VERSION}"` in:
+
+- `.github/workflows/ci.yml` (5 install blocks)
+- `.github/workflows/whole-suite.yml`
+- `.github/workflows/delivered-verifier.yml`
+
+(`${PYTEST_COV_VERSION}` is already sourced from `autofix-versions.env` / `ci-python-versions.env`.)
+
+A prior autofix commit (`ba4c3896`) documented this but **GitHub refused workflow file edits** from
+that bot push; only `cursor-output-2031.md` landed.
 
 ## Local verification
 
-- All six Gate shards: `pytest -q --no-cov -n 4 --dist=loadgroup -m "not quarantine and not slow"` — green
-- `pip install … "pytest-cov==${PYTEST_COV_VERSION}" … -r requirements.lock` — green
-- `tests/test_ci_gate_config.py`, `tests/test_ci_workflow_pytest_xdist_pin.py` — green
+- `pip install --dry-run … "pytest-cov==${PYTEST_COV_VERSION}" … -r requirements.lock` — resolves
+- `tests/test_ci_workflow_pytest_xdist_pin.py`, `tests/test_ci_gate_config.py` (baseline subset) — green
 
 ## CI logs
 
-Run `52022618037` logs were not readable here (`GH_TOKEN` / API returned 401). Diagnosis is from
-workflow source (`stranske/Workflows` `reusable-10-ci-python.yml`) and local reproduction.
+Run `52028021731`: `gh run view` unavailable here (no `GH_TOKEN` on runner). Failure mode inferred from
+workflow source + pip repro above.
