@@ -1,0 +1,97 @@
+"""Check local Python module references in current governing docs."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+
+import paths
+
+# Accept repo-root and relative links. Git object references such as revision:src/module.py
+# point into history, and paths below another directory do not refer to this repo's src/.
+# A Markdown reference definition can place the destination directly after `]:`.
+_SRC_PATH = re.compile(r"(?:(?<![\w./:-])|(?<=\]:))(?:/|(?:\.\.?/)*)src/([\w.-]+\.py)\b(?![./-]\w)")
+# The pre-retirement architecture opening also uses unqualified closer module names.
+_CLOSER_MODULE = re.compile(r"`(closer_\w+\.py)`")
+_HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.+?)[ \t]*$")
+_RETIRED = re.compile(r"\bretired\b", re.IGNORECASE)
+_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+
+
+def _missing_modules(text: str, module_dir: Path) -> Iterator[tuple[int, str]]:
+    retired_levels: list[int] = []
+    fence = ""
+    for line_number, line in enumerate(text.splitlines(), start=1):
+        marker = _FENCE.match(line)
+        if marker:
+            delimiter, suffix = marker.groups()
+            if not fence:
+                fence = delimiter
+            elif delimiter.startswith(fence) and not suffix.strip():
+                fence = ""
+        elif not fence and (heading := _HEADING.match(line)):
+            level = len(heading[1])
+            while retired_levels and retired_levels[-1] >= level:
+                retired_levels.pop()
+            if _RETIRED.search(heading[2]):
+                retired_levels.append(level)
+
+        if retired_levels:
+            continue
+        modules = set(_SRC_PATH.findall(line)) | set(_CLOSER_MODULE.findall(line))
+        for module in sorted(modules):
+            if not (module_dir / module).is_file():
+                yield line_number, f"src/{module}"
+
+
+def _missing_doc_references(root: Path, module_dir: Path) -> list[str]:
+    docs = root / "docs"
+    documents = [root / "ARCHITECTURE.md", root / "ORCHESTRATOR.md"]
+    documents.extend(
+        path
+        for path in sorted(docs.rglob("*"))
+        if path.suffix.lower() in {".md", ".rst", ".txt"}
+        and not path.is_relative_to(docs / "archive")
+        and path.is_file()
+    )
+    return [
+        f"{path.relative_to(root)}:{line}: missing {module}"
+        for path in documents
+        for line, module in _missing_modules(path.read_text(encoding="utf-8"), module_dir)
+    ]
+
+
+def test_governing_docs_do_not_present_deleted_modules_as_current() -> None:
+    problems = _missing_doc_references(paths.REPO_ROOT, paths.MODULE_DIR)
+    assert not problems, "Missing modules in governing docs:\n" + "\n".join(problems)
+
+
+def test_restoring_architecture_closer_opening_fails_governing_docs_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = paths.REPO_ROOT
+    architecture = (root / "ARCHITECTURE.md").read_text(encoding="utf-8")
+    history = (root / "docs/archive/2026-12-24-architecture-history.md").read_text(encoding="utf-8")
+    preamble, _, following_sections = architecture.split("\n## ", 2)
+    _, old_opening, _ = history.split("\n## ", 2)
+    broken_architecture = "\n## ".join((preamble, old_opening, following_sections))
+
+    architecture_copy = tmp_path / "ARCHITECTURE.md"
+    architecture_copy.write_text(architecture, encoding="utf-8")
+    (tmp_path / "ORCHESTRATOR.md").write_text(
+        (root / "ORCHESTRATOR.md").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    monkeypatch.setattr(paths, "REPO_ROOT", tmp_path)
+    test_governing_docs_do_not_present_deleted_modules_as_current()
+
+    architecture_copy.write_text(broken_architecture, encoding="utf-8")
+    with pytest.raises(
+        AssertionError, match=r"ARCHITECTURE\.md:\d+: missing src/closer_dispatcher\.py"
+    ):
+        test_governing_docs_do_not_present_deleted_modules_as_current()
+
+    architecture_copy.write_text(architecture, encoding="utf-8")
+    test_governing_docs_do_not_present_deleted_modules_as_current()

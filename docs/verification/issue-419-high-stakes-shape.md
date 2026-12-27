@@ -4,7 +4,7 @@ Integrated current main ea92f548 (including #418 withholding and #420 fixture pr
 
 Current-main focused suite: 52 passed. Final full verifier: 2,105 passed, one named prerequisite skip (2,106 collected); all 100 selftests ran; four of five gates green with the value-chain-monitor ledger prerequisite named for the fifth; mypy checked all117 modules with zero exemptions. Black, Ruff and diff checks pass. Source/private-state evidence is not live dispatcher publication. The original large floor notes are retained in Git history and the round evidence; the floor note is now compact to avoid truncating acceptance packets.
 
-Actual private-copy deliberate controls:
+## Retired test run — private-copy deliberate controls
 
 - workflow-return-none: baseline0, deliberate mutation1, restored0; byte-identical restoration.
 

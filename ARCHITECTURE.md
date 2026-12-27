@@ -9,7 +9,13 @@
 
 ![Orchestrator loop: deterministic rails vs. callable agent-roles](orchestrator-loop.svg)
 
-Dated architecture history and retired components (legacy `src/closer_*.py` modules and caller inventory, retired `RedirectAgent` / `PromptAgent` / `DecomposerAgent` notes, and retired tick/premerge notes): [`docs/archive/2026-12-24-architecture-history.md`](docs/archive/2026-12-24-architecture-history.md).
+## Where the closer runs
+
+**closer-core** runs outside this repository on the local and hosted controller seats. It handles
+merge, verification, and source issue closure. See [Where this sits in the larger pipeline](#where-this-sits-in-the-larger-pipeline-read-first)
+for the lane boundary.
+
+Dated notes on retired roles, ticks, and premerge checks, and the index of retired closer coordinator contracts, are in the [architecture history](docs/archive/2026-12-24-architecture-history.md).
 
 ## Where this sits in the larger pipeline (READ FIRST)
 
@@ -3804,7 +3810,8 @@ cannot repair a missed admission deadline, and timely evidence remains creditabl
 the weekly view. Missing Brain evidence remains unmeasured. Reads are cached per Brain path,
 hour, and first-invocation binding; this change does not activate the installed mirror.
 
-Native wrapper capability: `closer_native_observer.py` implements the separately versioned native-handoff mechanism, with canonical configured pause policy, owned-process observations, signed durable worker handoffs, and no-effect qualification. It never substitutes wrapper provenance for Desktop scheduler events. The preview exporter and deployment contract are documented in `docs/CLOSER_NATIVE_HANDOFF.md`. Exact admitted-domain continuation retains global stop and acceptance as false.
+The retired native wrapper contract (listed in the architecture history's closer index) documents the
+in-tree preview exporter and deployment procedure used before the closer moved out of this repository.
 
 ### Verification events and native control IO
 
@@ -3834,5 +3841,5 @@ control-plane-only report grants no model capacity. Exact pending execution reco
 requires a terminal attempt, complete authenticated jobs and skipped evaluator proof;
 uncertain execution remains scoped recovery. Existing operation receipts prevent
 repeating accepted requests. Request deadlines bound attribution/reservation locks,
-without clearing holders or changing concurrent reservation accounting. See
-`docs/CLOSER_EVIDENCE_RECOVERY.md` for the producer/consumer rollout contract.
+without clearing holders or changing concurrent reservation accounting. The archived closer evidence recovery contract, listed in the architecture history's closer
+index, records the earlier rollout.
