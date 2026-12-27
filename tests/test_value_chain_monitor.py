@@ -1675,15 +1675,15 @@ def test_route_weights_export_value_chain_units():
             # With the fix: demand, acted_on, outcome, outcome_success should be None
             # invocation should be 10, usable should be 8
             assert rwe_row["demand"] is None, f"Expected demand=None, got {rwe_row['demand']}"
-            assert rwe_row["invocation_count"] == 10, (
-                f"Expected invocation_count=10, got {rwe_row['invocation_count']}"
-            )
+            assert (
+                rwe_row["invocation_count"] == 10
+            ), f"Expected invocation_count=10, got {rwe_row['invocation_count']}"
             assert rwe_row["usable"] == 8, f"Expected usable=8, got {rwe_row['usable']}"
             assert rwe_row["acted_on"] is None, f"Expected acted_on=None, got {rwe_row['acted_on']}"
             assert rwe_row["outcome"] is None, f"Expected outcome=None, got {rwe_row['outcome']}"
-            assert rwe_row["outcome_success"] is None, (
-                f"Expected outcome_success=None, got {rwe_row['outcome_success']}"
-            )
+            assert (
+                rwe_row["outcome_success"] is None
+            ), f"Expected outcome_success=None, got {rwe_row['outcome_success']}"
 
             # Check that the row has no chain violations
             violations = monitor.chain_violations(rwe_row)
@@ -1692,9 +1692,9 @@ def test_route_weights_export_value_chain_units():
             # Check integrity - should be "unverifiable" (ledger's generic invocation, not own_record)
             # or "consistent" (if invocation_source is own_record). The key is it's NOT "inconsistent".
             integrity = monitor.integrity_of(rwe_row)
-            assert integrity != "inconsistent", (
-                f"Expected integrity to not be inconsistent, got {integrity}"
-            )
+            assert (
+                integrity != "inconsistent"
+            ), f"Expected integrity to not be inconsistent, got {integrity}"
 
     finally:
         # Restore originals
@@ -1798,9 +1798,9 @@ def test_route_weights_export_old_reader_inconsistent():
 
         # Verify integrity is inconsistent
         integrity = monitor.integrity_of(old_row)
-        assert integrity == "inconsistent", (
-            f"Expected integrity=inconsistent with old reader, got {integrity}"
-        )
+        assert (
+            integrity == "inconsistent"
+        ), f"Expected integrity=inconsistent with old reader, got {integrity}"
 
         # Verify the specific violation: acted_on > usable
         assert "acted_on" in violations[0], f"Expected acted_on violation, got {violations}"

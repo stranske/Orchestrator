@@ -5773,9 +5773,9 @@ def collect_inputs(
         ] = _campaign_chain(batches)
     if gh_fn is not None:
         offload_use = _offload_use(db, now, gh_fn)
-        inputs.setdefault("populations", {}).setdefault("offload", {})["situation_chain"] = (
-            offload_use
-        )
+        inputs.setdefault("populations", {}).setdefault("offload", {})[
+            "situation_chain"
+        ] = offload_use
         if offload_use["acted_on"] is None:
             inputs["errors"].append("offload use unread (lane rounds or Brain)")
         elif offload_use["outcome_open"]:
@@ -6414,9 +6414,7 @@ def report(
         counts["coverage_basis"] = (
             "since_live"
             if counts.get("surface_live")
-            else "window"
-            if _registered_before(cap, now - WINDOW_DAYS * 86400)
-            else None
+            else "window" if _registered_before(cap, now - WINDOW_DAYS * 86400) else None
         )
         counts["first_break"] = first_break(counts)
         if retired_by_expiry:
