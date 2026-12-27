@@ -497,12 +497,25 @@ def test_local_loop_status_and_handoff_reasons(tmp_path, monkeypatch):
     db, handoff = _bootstrap_fixture(tmp_path)
     loop_dir = tmp_path / "local-loop"
     loop_dir.mkdir()
+    unchecked_cause = "task/criterion box(es) are unchecked"
     states = {
         "stranske__Orchestrator__50.json": {
             "target": "stranske/Orchestrator#50",
             "status": "active",
+            "rounds": [{"ticked": True, "started": NOW}],
         },
-        "stranske__Orchestrator__51.json": {"target": "stranske/Orchestrator#51", "status": "done"},
+        "stranske__Orchestrator__51.json": {
+            "target": "stranske/Orchestrator#51",
+            "status": "done",
+            "rounds": [
+                {"ticked": False},
+                {
+                    "cause": f"CI is green but 2 {unchecked_cause}",
+                    "closed": True,
+                    "pushed": False,
+                },
+            ],
+        },
         "stranske__Orchestrator__52.json": {
             "target": "stranske/Orchestrator#52",
             "status": "handed-off",
@@ -523,6 +536,8 @@ def test_local_loop_status_and_handoff_reasons(tmp_path, monkeypatch):
     report = fleet_doctor.diagnose(db_path=db, handoff_dir=handoff, state_dir=loop_dir, now=NOW)
     loop = report["local_loop"]
     assert loop["by_status"] == {"active": 1, "done": 1, "handed-off": 2}
+    assert loop["first_round_credited"] == 1
+    assert loop["unchecked_no_push_rounds"] == 1
     assert {(h["target"], h["handoff_reason"]) for h in loop["handed_off"]} == {
         ("stranske/Orchestrator#52", "round cap reached"),
         ("stranske/Workflows#9", "no runnable agent"),

@@ -32,6 +32,8 @@ import feedback
 HUNG_AGE_S = 2 * 3600
 SILENT_LOG_MAX_BYTES = 512
 FILTERED_DEFAULT_ACTION = "test_value"
+# Matches local_loop.py — idle checklist rounds with green CI but no push.
+_UNCHECKED_BOXES_CAUSE = "task/criterion box(es) are unchecked"
 
 
 def _db_path(explicit: Path | None) -> Path:
@@ -299,11 +301,32 @@ def _read_target_runs(
     return out
 
 
+def _first_round_credited(rounds: list[Any]) -> bool:
+    if not rounds or not isinstance(rounds[0], dict):
+        return False
+    return bool(rounds[0].get("ticked"))
+
+
+def _unchecked_no_push_rounds(rounds: list[Any]) -> int:
+    count = 0
+    for rnd in rounds:
+        if not isinstance(rnd, dict):
+            continue
+        if _UNCHECKED_BOXES_CAUSE not in str(rnd.get("cause") or ""):
+            continue
+        if not rnd.get("closed") or rnd.get("never_ran") or rnd.get("pushed") is not False:
+            continue
+        count += 1
+    return count
+
+
 def _read_local_loop(state_dir: Path, *, target: str | None) -> dict[str, Any]:
     """Read local_loop.py's per-PR state files; never dispatches, reaps, or writes."""
     by_status: dict[str, int] = {}
     handed_off: list[dict[str, Any]] = []
     errors: list[str] = []
+    first_round_credited = 0
+    unchecked_no_push_rounds = 0
     files = sorted(state_dir.glob("*.json")) if state_dir.is_dir() else []
     for path in files:
         try:
@@ -316,6 +339,11 @@ def _read_local_loop(state_dir: Path, *, target: str | None) -> dict[str, Any]:
         tgt = st.get("target")
         if not _matches_target(tgt if isinstance(tgt, str) else None, target):
             continue
+        rounds = st.get("rounds") or []
+        if isinstance(rounds, list):
+            if _first_round_credited(rounds):
+                first_round_credited += 1
+            unchecked_no_push_rounds += _unchecked_no_push_rounds(rounds)
         status = str(st.get("status") or "unknown")
         by_status[status] = by_status.get(status, 0) + 1
         if status == "handed-off":
@@ -330,6 +358,8 @@ def _read_local_loop(state_dir: Path, *, target: str | None) -> dict[str, Any]:
         "state_dir": str(state_dir),
         "by_status": dict(sorted(by_status.items())),
         "handed_off": handed_off,
+        "first_round_credited": first_round_credited,
+        "unchecked_no_push_rounds": unchecked_no_push_rounds,
         "errors": errors,
     }
 
@@ -432,7 +462,12 @@ def _format_human(report: dict[str, Any]) -> str:
                 lines.append(f"  {run.get('run_id')} {run.get('ts')} {fc}{durability_str}")
     loop = report.get("local_loop") or {}
     counts = ", ".join(f"{k}={v}" for k, v in (loop.get("by_status") or {}).items())
-    lines.append(f"local_loop: {counts or 'no state files'} ({loop.get('state_dir')})")
+    lines.append(
+        f"local_loop: {counts or 'no state files'} "
+        f"first_round_credited={loop.get('first_round_credited', 0)} "
+        f"unchecked_no_push_rounds={loop.get('unchecked_no_push_rounds', 0)} "
+        f"({loop.get('state_dir')})"
+    )
     for item in loop.get("handed_off") or []:
         lines.append(f"  HANDED-OFF {item.get('target')} reason={item.get('handoff_reason')}")
     for err in loop.get("errors") or []:
