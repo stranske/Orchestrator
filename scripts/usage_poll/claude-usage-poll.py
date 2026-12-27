@@ -20,17 +20,21 @@ from zoneinfo import ZoneInfo
 from usage_history import append_history
 
 OUT = Path.home() / ".codex/orchestrator/usage-poll"
+# Parts between the percentage and the reset (since December 2026: "day 1 of 7", "2h 7m of 5h") are skipped.
 LINE = re.compile(
-    r"^Current (session|week)(?: \(([^)]*)\))?: (\d+)% used\s*·\s*resets (.+?) \(([^)]+)\)\s*$"
+    r"^Current (session|week)(?: \(([^)]*)\))?: (\d+)% used\s*·\s*(?:(?!resets )[^·]+·\s*)*"
+    r"resets (.+?) \(([^)]+)\)\s*$"
 )
-WHEN = re.compile(r"^(?:(\w{3}) (\d{1,2}) at )?(\d{1,2})(?::(\d{2}))?\s*(am|pm)$", re.I)
+WHEN = re.compile(
+    r"^(?:(\w{3}) (\d{1,2})(?:, (\d{4}))? at )?(\d{1,2})(?::(\d{2}))?\s*(am|pm)$", re.I
+)
 
 
 def parse_reset(text, tz, now):
     match = WHEN.fullmatch(text.strip())
     if not match:
         raise ValueError("unrecognized reset time")
-    month, day, hour, minute, am_pm = match.groups()
+    month, day, stated_year, hour, minute, am_pm = match.groups()
     hour, minute = int(hour), int(minute or 0)
     if not 1 <= hour <= 12 or not 0 <= minute < 60:
         raise ValueError("invalid reset time")
@@ -40,7 +44,9 @@ def parse_reset(text, tz, now):
         month = dt.datetime.strptime(month, "%b").month
         # Include the preceding year for a late-Dec reset polled in early Jan.
         candidates = []
-        for year in (local.year - 1, local.year, local.year + 1):
+        # The CLI prints the year when the reset falls in another one.
+        years = (local.year - 1, local.year, local.year + 1)
+        for year in (int(stated_year),) if stated_year else years:
             try:
                 candidate = dt.datetime(year, month, int(day), hour, minute, tzinfo=tz)
             except ValueError:
