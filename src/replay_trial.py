@@ -210,9 +210,13 @@ def _replay_tree_size(path: Path) -> int:
     return total
 
 
+def _venv_lock_path(venv_dir: Path) -> Path:
+    return VENVS / f"{venv_dir.name}.lock"
+
+
 def _venv_lock_held(venv_dir: Path) -> bool:
-    """True if `VENVS / f'{venv_dir.name}.lock'` is currently flocked (or unreadable)."""
-    lock_path = VENVS / f"{venv_dir.name}.lock"
+    """True if the repo's lock file is currently flocked by another process (or unreadable)."""
+    lock_path = _venv_lock_path(venv_dir)
     if not os.path.lexists(lock_path):
         return False
     if lock_path.is_symlink():
@@ -326,7 +330,8 @@ def prune_replay_trial(
 
     Only removes virtual environments (venvs) that are older than the retention period,
     not locked, not referenced by current/active trials or stored evidence, and not
-    symlinks outside `VENVS`. Calls `unseal()` before removal.
+    symlinks outside `VENVS`. Takes each environment's repo lock without waiting before removal
+    and holds it through `unseal()` and the delete; the lock file stays on disk after release.
 
     The report carries: `bytes_found` (total size of venvs), `bytes_removable` (size of expired venvs),
     `bytes_removed`, `venvs_removed`, `venvs_protected`, and `dry_run` status."""
@@ -392,45 +397,61 @@ def prune_replay_trial(
         report["venvs_found"] += 1
         report["bytes_found"] += venv_size
 
-        # Protect locked venvs, current/active trials, and stored evidence
+        # Protect current/active trials and stored evidence; take the repo lock before delete.
         vid = venv_id(venv_dir)
-        if (
-            _venv_lock_held(venv_dir)
-            or venv_dir.name in protected_repos
-            or (vid is not None and vid in protected_venv_ids)
-        ):
+        if venv_dir.name in protected_repos or (vid is not None and vid in protected_venv_ids):
             report["venvs_protected"] += 1
             continue
 
-        # Get age from recursive max mtime
-        max_mtime = _replay_tree_max_mtime(venv_dir)
-        if max_mtime is None:
-            continue
-        age_days = (now - max_mtime) / 86400.0
-        if age_days < retention_days:
+        lock_path = _venv_lock_path(venv_dir)
+        if lock_path.is_symlink():
+            report["venvs_protected"] += 1
             continue
 
-        # This venv is old enough and unreferenced; eligible to remove
-        report["venvs_removable"] += 1
-        report["bytes_removable"] += venv_size
-
-        if dry_run:
-            continue
-
-        # Unseal read-only lib/ and bin/ before removing the venv
-        errors: list[str] = []
+        lock_fh = None
         try:
-            unseal(venv_dir)
-            shutil.rmtree(venv_dir, onexc=lambda _fn, p, exc: errors.append(f"{p}: {exc}"))
-        except Exception as exc:
-            errors.append(str(exc))
+            lock_fh = lock_path.open("a")
+            fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            if lock_fh is not None:
+                with contextlib.suppress(OSError):
+                    lock_fh.close()
+            report["venvs_protected"] += 1
+            continue
 
-        if os.path.lexists(venv_dir):
-            report["failed"] += 1
-            report["failures"].append(f"{venv_dir.name}: {'; '.join(errors[:2])}")
-        else:
-            report["venvs_removed"] += 1
-            report["bytes_removed"] += venv_size
+        try:
+            max_mtime = _replay_tree_max_mtime(venv_dir)
+            if max_mtime is None:
+                continue
+            age_days = (now - max_mtime) / 86400.0
+            if age_days < retention_days:
+                continue
+
+            report["venvs_removable"] += 1
+            report["bytes_removable"] += venv_size
+
+            if dry_run:
+                continue
+
+            errors: list[str] = []
+            try:
+                unseal(venv_dir)
+                shutil.rmtree(venv_dir, onexc=lambda _fn, p, exc: errors.append(f"{p}: {exc}"))
+            except Exception as exc:
+                errors.append(str(exc))
+
+            if os.path.lexists(venv_dir):
+                report["failed"] += 1
+                report["failures"].append(f"{venv_dir.name}: {'; '.join(errors[:2])}")
+            else:
+                report["venvs_removed"] += 1
+                report["bytes_removed"] += venv_size
+        finally:
+            if lock_fh is not None:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(lock_fh, fcntl.LOCK_UN)
+                with contextlib.suppress(OSError):
+                    lock_fh.close()
 
     return report
 

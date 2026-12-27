@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import sys
@@ -506,6 +507,39 @@ def test_agent_runtime_retention_env_override_and_disable(
     assert out["retention_days"] == 5.0
     assert out["bytes_removed"] > 0
     assert not ten_day_chat.exists()
+
+
+def test_prune_replay_trial_holds_the_lock_while_deleting(isolated_replay_state, monkeypatch):
+    """prune_replay_trial keeps the repo lock exclusive through unseal and delete."""
+    _tmp_path, _data_dir, venvs_dir = isolated_replay_state
+
+    now = time.time()
+    old_time = now - (45 * 86400)
+    expired = _make_fake_venv(venvs_dir, "owner/old", mtime=old_time, sealed=True)
+    lock_path = venvs_dir / f"{expired.name}.lock"
+    lock_path.write_text("")
+
+    real_unseal = replay_trial.unseal
+    lock_taken_during_delete: list[bool] = []
+
+    def unseal_probe(path: Path) -> None:
+        with lock_path.open("a") as fh:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock_taken_during_delete.append(True)
+                fcntl.flock(fh, fcntl.LOCK_UN)
+            except OSError:
+                lock_taken_during_delete.append(False)
+        real_unseal(path)
+
+    monkeypatch.setattr(replay_trial, "unseal", unseal_probe)
+
+    report = replay_trial.prune_replay_trial(retention_days=30.0, now=now, dry_run=False)
+
+    assert report["venvs_removed"] == 1
+    assert not expired.exists()
+    assert lock_taken_during_delete == [False], "delete must run while the repo lock is held"
+    assert lock_path.exists(), "lock file stays on disk after prune releases the flock"
 
 
 def test_prune_replay_trial_unseals_expired_and_protects_active_or_referenced(
