@@ -24,6 +24,8 @@ _SAMPLE_PR_BODY = """\
 <!-- pr-preamble:end -->
 """
 
+_AUTO_SUMMARY_START = "<!-- auto-status-summary:start -->"
+
 
 def _load_mod():
     spec = importlib.util.spec_from_file_location("issue_2139_pr_evidence", _SCRIPT)
@@ -45,9 +47,13 @@ def test_merge_inserts_evidence_and_ticks_acceptance() -> None:
     merged = mod.merge_pr_body(_SAMPLE_PR_BODY, bootstrap)
     assert mod.missing_evidence(merged) == []
     assert "deliberate-break:" in merged
-    ac = merged.split("#### Acceptance criteria", 1)[1].split(
-        "<!-- auto-status-summary:end -->", 1
-    )[0]
+    summary = merged.split(_AUTO_SUMMARY_START, 1)[1].split("<!-- auto-status-summary:end -->", 1)[
+        0
+    ]
+    tasks = summary.split("#### Acceptance criteria", 1)[0]
+    ac = summary.split("#### Acceptance criteria", 1)[1]
+    assert tasks.count("- [x]") == 3
+    assert tasks.count("- [ ]") == 0
     assert ac.count("- [x]") == 3
     assert ac.count("- [ ]") == 1
 

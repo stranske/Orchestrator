@@ -91,6 +91,52 @@ def _check_acceptance_criteria(summary: str) -> str:
     return "\n".join(out)
 
 
+def _extract_keepalive_checklists(bootstrap_text: str) -> tuple[str, str]:
+    """Tasks and acceptance markdown from the bootstrap keepalive checklist."""
+    if EVIDENCE_END not in bootstrap_text:
+        return "", ""
+    tail = bootstrap_text.split(EVIDENCE_END, 1)[1]
+    for marker in ("\n## Tasks (implementation)", "\n## Acceptance criteria (PR body)"):
+        if marker in tail:
+            tail = tail[: tail.index(marker)]
+    if "### Tasks" not in tail:
+        return "", ""
+    after_tasks = tail.split("### Tasks", 1)[1]
+    if "### Acceptance Criteria" not in after_tasks:
+        return after_tasks.strip(), ""
+    tasks, acceptance = after_tasks.split("### Acceptance Criteria", 1)
+    return tasks.strip(), acceptance.strip()
+
+
+def _upsert_summary_heading_block(summary: str, heading: str, body: str) -> str:
+    """Replace or insert a #### section (heading line must match exactly)."""
+    body = body.strip()
+    if not body:
+        return summary
+    block = f"{heading}\n{body}\n\n"
+    section = re.compile(
+        rf"^{re.escape(heading)}\s*$\n(.*?)(?=^#### |\Z)",
+        re.MULTILINE | re.DOTALL,
+    )
+    if section.search(summary):
+        return section.sub(block, summary, count=1)
+    anchor = "## Automated Status Summary"
+    if anchor in summary:
+        idx = summary.index(anchor) + len(anchor)
+        return summary[:idx] + "\n\n" + block + summary[idx:].lstrip("\n")
+    return block + summary.lstrip("\n")
+
+
+def _sync_keepalive_checklists(summary: str, bootstrap_text: str) -> str:
+    """Copy reconciled Tasks/Acceptance from agents/cursor-2139.md into auto-status-summary."""
+    tasks, acceptance = _extract_keepalive_checklists(bootstrap_text)
+    if tasks:
+        summary = _upsert_summary_heading_block(summary, "#### Tasks", tasks)
+    if acceptance:
+        summary = _upsert_summary_heading_block(summary, "#### Acceptance criteria", acceptance)
+    return summary
+
+
 def _strip_issue_2139_evidence(pr_body: str) -> str:
     """Drop a partial #2139 evidence block so merge can re-insert from bootstrap."""
     if EVIDENCE_START not in pr_body:
@@ -178,6 +224,7 @@ def merge_pr_body(pr_body: str, bootstrap_text: str) -> str:
         prefix = body[: start + len(AUTO_SUMMARY_START)]
         summary = body[start + len(AUTO_SUMMARY_START) : end]
         suffix = body[end:]
+        summary = _sync_keepalive_checklists(summary, bootstrap_text)
         summary = _check_acceptance_criteria(summary)
         body = prefix + summary + suffix
     return body
