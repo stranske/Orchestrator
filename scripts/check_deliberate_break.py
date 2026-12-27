@@ -22,7 +22,7 @@ from pathlib import Path
 _SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
-import issue_2139_pr_evidence as _issue_2139_pr_evidence
+import issue_2139_pr_evidence as _issue_2139_pr_evidence  # noqa: E402
 
 _OSERROR_UNICODE_INDEX_ERRORS = (OSError, UnicodeError, IndexError)
 _SUBPROCESS_IMPORT_OS_ERRORS = (

@@ -6,8 +6,6 @@ import importlib.util
 import sys
 from pathlib import Path
 
-import pytest
-
 _REPO = Path(__file__).resolve().parent.parent
 _SCRIPT = _REPO / "scripts" / "issue_2139_pr_evidence.py"
 _BOOTSTRAP = _REPO / "agents" / "cursor-2139.md"
