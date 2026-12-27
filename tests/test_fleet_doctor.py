@@ -179,6 +179,7 @@ def test_diagnose_is_readonly_and_detects_hung_claims_and_dupes(tmp_path):
         for q in report["owner_questions"]
     )
     assert report["owner_questions_meta"]["truncated"] is False
+    assert report["owner_questions_meta"]["unique_after_dedupe"] == len(report["owner_questions"])
     assert report["learning_state"]["route_weights_version"] == 1
     assert report["learning_state"]["stale_vs_excluded_outcomes"] is True
     assert report["learning_state"]["newer_excluded_outcomes"] >= 1
@@ -703,3 +704,13 @@ def test_value(tmp_path):
         q.get("default_action") == fleet_doctor.FILTERED_DEFAULT_ACTION
         for q in report["owner_questions"]
     )
+    assert "q-test" not in {q["question_id"] for q in report["owner_questions"]}
+
+
+def test_test_value_filter_deliberate_break(monkeypatch, tmp_path):
+    """Deliberate-break: disabling the filter surfaces the fixture ``q-test`` row."""
+    db, handoff = _bootstrap_fixture(tmp_path)
+    monkeypatch.setattr(fleet_doctor, "FILTERED_DEFAULT_ACTION", "__no_match__")
+    report = fleet_doctor.diagnose(db_path=db, handoff_dir=handoff, now=NOW)
+    assert report["owner_questions_meta"]["filtered_test_value"] == 0
+    assert "q-test" in {q["question_id"] for q in report["owner_questions"]}
