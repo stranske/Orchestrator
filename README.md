@@ -534,6 +534,11 @@ capabilities, and default retirements are defined once in
   to 4 open questions to a top-level attended session, at most 8 asks a week; `questions defer
   <id>` records a skip, and `questions --funnel` prints the answered share (ARCHITECTURE.md).
 - **periodic_report.py / observability_dashboard.py** (weekly) — FYI dashboards, not action queues.
+- **fleet_doctor.py** (on demand) — read-only fleet check in sub-second time: hung local claims,
+  owner questions with cross-scope dedupe and ``test_value`` filtered (full open set, no 20-row cap),
+  and whether ``route_weights`` predates excluded outcomes. ``python3 src/fleet_doctor.py [--json]
+  [--target owner/repo#N]``; MCP ``fleet_diagnose``. Use ``owner/repo`` as the target to include
+  local claims and owner questions across that repository.
 
 ### Interfaces
 - **agent_auth_check.py** (CLI-only) — "can every seat actually authenticate and dispatch, right
@@ -543,8 +548,8 @@ capabilities, and default retirements are defined once in
   "Not logged in" with a live one). Prints the per-seat refresh hint; never prints secret values.
   `--json` for machines; exit 1 only when a seat is *definitively* broken, never on UNKNOWN.
 - **mcp_server.py** — exposes the fleet to any MCP client (registered user-scope as `orchestrator`):
-  capacity, fleet summary, route weights, capability advice, owner-question list/answer, resume
-  hints. Read-only plus three bounded actions — the two owner-question ones and
+  capacity, fleet summary, **fleet_diagnose** (read-only doctor), route weights, capability advice,
+  owner-question list/answer, resume hints. Read-only plus three bounded actions — the two owner-question ones and
   `capability_decline`, which records that an OFFERED capability was rejected, why, and of which
   `kind`. No dispatch through this door. A decline is append-only evidence and never a verdict: it
   cannot reach the usefulness posterior, because the capability did not run. Only the kinds that

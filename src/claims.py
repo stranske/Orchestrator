@@ -421,13 +421,20 @@ def holder(target: str, *, ttl: int = CLAIM_TTL_DEFAULT) -> dict | None:
     return meta
 
 
-def active_claims(*, ttl: int = CLAIM_TTL_DEFAULT, include_meta: bool = False) -> dict:
-    """All live, stamped claims: {target: {agent, age_s}}. For the planner + dashboard."""
-    cdir = _claims_dir()
+def active_claims(
+    *,
+    ttl: int = CLAIM_TTL_DEFAULT,
+    include_meta: bool = False,
+    handoff_dir: Path | None = None,
+    now: float | None = None,
+) -> dict:
+    """All live, stamped claims in the selected handoff directory at the given time."""
+    cdir = _claims_dir() if handoff_dir is None else handoff_dir / "claims"
     out: dict = {}
     if not cdir.is_dir():
         return out
-    now = time.time()
+    if now is None:
+        now = time.time()
     for path in cdir.iterdir():
         if not path.is_dir() or ".dead." in path.name:
             continue
