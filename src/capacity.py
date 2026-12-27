@@ -752,11 +752,16 @@ def _recovery_clears_marker(
         used, observed = datum.get("used_fraction"), datum.get("ts")
         short = datum.get("short_used_fraction")
         short_ts = datum.get("short_ts", observed)
+        # A provider that reports no short window can never supply the short reading. Its own fresh
+        # statement that ordinary use is open stands in for it, dated by the poll that carried it.
+        usage_poll = datum.get("poll") or {}
+        no_short_window = short is None and usage_poll.get("open_without_short_window") is True
+        if no_short_window:
+            short_ts = usage_poll.get("ts")
         sample_clears = (
             used is not None
             and 0 <= used < 1
-            and short is not None
-            and 0 <= short < 1
+            and (no_short_window or (short is not None and 0 <= short < 1))
             and observed is not None
             and short_ts is not None
             and created < short_ts <= now
@@ -768,7 +773,8 @@ def _recovery_clears_marker(
             print(
                 f"pool {agent}: quota marker age={now - created:.0f}s; weekly u={used}; "
                 f"short-window u={short if short is not None else 'unmeasured'}; "
-                f"drain: fresh post-incident weekly AND short-window u<1, confirmed reset, "
+                f"drain: fresh post-incident weekly AND short-window u<1 (or the provider reporting no "
+                f"short window and use allowed), confirmed reset, "
                 f"or cooldown in {marker['expires_at'] - now:.0f}s",
                 file=sys.stderr,
             )

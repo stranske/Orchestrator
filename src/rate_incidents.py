@@ -1057,6 +1057,7 @@ def ensure_shed(
     model: str | None = None,
     tier_scope: str | None = None,
     hold: str | None = None,
+    created_at: int | None = None,
 ) -> bool:
     """Write or extend one JSON marker without shortening or narrowing an active shed.
 
@@ -1065,6 +1066,9 @@ def ensure_shed(
 
     A whole-seat marker (no `tier_scope`) is never narrowed to one tier while it is active; a
     tier-scoped marker is widened to the whole seat when a whole-seat incident arrives.
+
+    `created_at` is when the provider refused, for a marker restored from an older incident. Recovery needs
+    evidence newer than it, so dating a restored marker "now" discards every reading taken since the refusal.
     """
     if category == "model_rejected":
         return False  # A rejected model says nothing about the seat's remaining capacity.
@@ -1112,7 +1116,7 @@ def ensure_shed(
                         if widening and (expires_at is None or expires_at < existing_expiry):
                             expires_at = int(existing_expiry)
             payload = {
-                "created_at": int(time.time()),
+                "created_at": int(time.time()) if created_at is None else created_at,
                 "category": category,
                 "incident_id": incident_id,
             }
@@ -1284,6 +1288,14 @@ def _marker_is_manual(agent: str) -> bool:
     )
 
 
+def _incident_time(row: Mapping[str, Any], now: int) -> int:
+    """When the ledger row says the provider refused; `now` when it does not say or says the future."""
+    ts = row.get("ts")
+    if isinstance(ts, bool) or not isinstance(ts, (int, float)) or not math.isfinite(ts):
+        return now
+    return min(int(ts), now)
+
+
 def _repair_dedup_incident(
     *,
     existing_id: str,
@@ -1354,6 +1366,7 @@ def _repair_dedup_incident(
         category=row_category,
         incident_id=existing_id,
         expires_at=orig_expires_at,
+        created_at=_incident_time(existing_row, now),
         reset_at=existing_row.get("reset_at"),
         model=existing_row.get("model"),
         tier_scope=existing_row.get("tier_scope"),
