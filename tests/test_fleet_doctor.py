@@ -280,6 +280,49 @@ def test_mcp_fleet_diagnose_round_trip(tmp_path):
     assert body["learning_state"]["stale_vs_excluded_outcomes"] is True
 
 
+def test_mcp_fleet_diagnose_forwards_target(tmp_path):
+    fixture_now = int(time.time())
+    db, handoff = _bootstrap_fixture(tmp_path, now=fixture_now)
+    env = dict(
+        os.environ,
+        ORCH_FEEDBACK_DB=str(db),
+        HANDOFF_DIR=str(handoff),
+    )
+    server = paths.MODULE_DIR / "mcp_server.py"
+    requests = [
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18"},
+        },
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "fleet_diagnose", "arguments": {"target": TARGET}},
+        },
+    ]
+    payload = "".join(json.dumps(r) + "\n" for r in requests)
+    proc = subprocess.run(
+        [sys.executable, str(server)],
+        input=payload,
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
+    lines = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+    by_id = {m.get("id"): m for m in lines}
+    assert not by_id[2]["result"].get("isError"), by_id[2]
+    body = json.loads(by_id[2]["result"]["content"][0]["text"])
+    assert body["target_filter"] == TARGET
+    assert len(body["local_slots"]) == 1
+    assert body["local_slots"][0]["target"] == TARGET
+
+
 def test_target_lookup(tmp_path):
     db, handoff = _bootstrap_fixture(tmp_path)
     completed_target = "stranske/Orchestrator#99"
