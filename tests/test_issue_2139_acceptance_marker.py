@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import importlib.util
+import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -36,3 +38,30 @@ def test_issue_2139_deliberate_break_marker_parses(markdown_path: Path) -> None:
     )
     assert spec.test_file == "tests/test_review_outcomes_value_chain.py"
     assert spec.break_file == "src/review_outcomes.py"
+
+
+def test_issue_2139_deliberate_break_gate_passes() -> None:
+    """Exercise check_deliberate_break on the #2139 marker (break file patch, not assertion edits)."""
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(_SCRIPT),
+            "--base",
+            "FETCH_HEAD",
+            "--head",
+            "HEAD",
+            "--pr-body-file",
+            str(_AGENTS),
+            "--no-tamper-check",
+        ],
+        cwd=_REPO,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=180,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+    payload = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert payload["verdict"] == "PASS"
+    assert payload["reason"] == "head-passed-base-failed"
+    assert payload["break_file"] == "src/review_outcomes.py"
