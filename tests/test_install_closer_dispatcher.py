@@ -78,6 +78,27 @@ def fake_home(tmp_path, *, label_repair=False):
     return home, prompt, postrun, renderer
 
 
+_ARCHIVED_CLOSER_POLICY = Path("docs/archive/closer/closer-dispatcher-policy.md")
+
+
+def test_closer_dispatcher_policy_doc_is_archived(tmp_path):
+    """Installer must read closer dispatcher policy from docs/archive/closer/."""
+    repo_root = Path(__file__).resolve().parents[1]
+    policy_path = repo_root / _ARCHIVED_CLOSER_POLICY
+    assert policy_path.is_file(), f"missing archived policy doc: {_ARCHIVED_CLOSER_POLICY}"
+
+    installer_source = repo_root / "scripts" / "install_closer_dispatcher.py"
+    text = installer_source.read_text(encoding="utf-8")
+    needle = _ARCHIVED_CLOSER_POLICY.as_posix()
+    assert needle in text, (
+        f"install_closer_dispatcher.py must load policy from {needle} after closer-doc archival"
+    )
+
+    home, _, _, _ = fake_home(tmp_path)
+    receipt = installer.install(home)
+    assert receipt["mode"] == "dry-run"
+
+
 def test_dry_run_preserves_every_runtime_byte_and_nonprompt_field(tmp_path):
     home, prompt, postrun, _ = fake_home(tmp_path)
     before = {p: p.read_bytes() for p in home.rglob("*") if p.is_file()}
