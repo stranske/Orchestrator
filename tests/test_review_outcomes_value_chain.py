@@ -189,3 +189,6 @@ def test_grading_pass_fail_as_usable_made_the_chain_inconsistent(brain):
     assert (row["usable"], row["acted_on"], old_usable) == (2, 2, 1)
     broken = {**row, "usable": old_usable}
     assert monitor.chain_violations(broken) == ["acted_on 2 > usable 1"]
+    with sqlite3.connect(db_path) as con:
+        chain = ro.value_chain(con, NOW - monitor.WINDOW_DAYS * 86400, NOW)
+    assert chain["usable"] == chain["acted_on"]
