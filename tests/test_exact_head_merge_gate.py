@@ -149,6 +149,13 @@ def _activity(
     ]
 
 
+def _cmd_page(cmd: list[str]) -> int:
+    for index in range(len(cmd) - 1):
+        if cmd[index] == "-f" and cmd[index + 1].startswith("page="):
+            return int(cmd[index + 1].split("=", 1)[1])
+    return 1
+
+
 def _runner(
     *pages: dict[str, Any],
     activity: Any = None,
@@ -156,17 +163,28 @@ def _runner(
     activity_stdout: str | None = None,
     calls: list[list[str]] | None = None,
     gate_runs: Any | None = None,
+    gate_run_pages: list[Any] | None = None,
     gate_runs_rc: int = 0,
     gate_runs_stderr: str = "",
     actions_permissions: dict[str, Any] | None = None,
     gate_workflow: dict[str, Any] | None = None,
     gate_workflow_rc: int = 0,
+    workflows_pages: list[dict[str, Any]] | None = None,
 ):
     remaining = list(pages)
     entries = _activity() if activity is None else activity
     default_runs = {"workflow_runs": []}
     permissions = actions_permissions if actions_permissions is not None else {"enabled": True}
     workflow = gate_workflow if gate_workflow is not None else {"id": 1, "path": gate.GATE_WORKFLOW}
+    if gate_run_pages is None:
+        gate_run_pages = [gate_runs if gate_runs is not None else default_runs]
+    run_page_queue = list(gate_run_pages)
+    workflow_pages = list(
+        workflows_pages
+        if workflows_pages is not None
+        else [{"workflows": [{"id": 9, "path": ".github/workflows/ci.yml"}]}]
+    )
+    fail_gate_runs_once = gate_runs_rc != 0
 
     def run(cmd, capture_output=True, text=True):
         if calls is not None:
@@ -179,12 +197,37 @@ def _runner(
             stdout = json.dumps(entries) if activity_stdout is None else activity_stdout
             return subprocess.CompletedProcess(cmd, activity_rc, stdout=stdout, stderr="")
         if len(cmd) >= 5 and cmd[4].endswith(f"/actions/workflows/{gate.GATE_WORKFLOW}/runs"):
-            payload = default_runs if gate_runs is None else gate_runs
-            return subprocess.CompletedProcess(
-                cmd, gate_runs_rc, stdout=json.dumps(payload), stderr=gate_runs_stderr
-            )
+            nonlocal fail_gate_runs_once
+            if fail_gate_runs_once:
+                fail_gate_runs_once = False
+                return subprocess.CompletedProcess(
+                    cmd, gate_runs_rc, stdout="", stderr=gate_runs_stderr
+                )
+            if not run_page_queue:
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout=json.dumps(default_runs), stderr=""
+                )
+            spec = run_page_queue.pop(0)
+            if isinstance(spec, tuple):
+                rc, stderr, payload = spec
+                stdout = "" if payload is None else json.dumps(payload)
+                return subprocess.CompletedProcess(cmd, rc, stdout=stdout, stderr=stderr)
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(spec), stderr="")
         if len(cmd) >= 5 and cmd[4].endswith("/actions/permissions"):
             return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(permissions), stderr="")
+        if len(cmd) >= 5 and cmd[4] == "repos/o/r/actions/workflows":
+            page = _cmd_page(cmd)
+            index = page - 1
+            if index >= len(workflow_pages):
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout=json.dumps({"workflows": []}), stderr=""
+                )
+            spec = workflow_pages[index]
+            if isinstance(spec, tuple):
+                rc, stderr, payload = spec
+                stdout = "" if payload is None else json.dumps(payload)
+                return subprocess.CompletedProcess(cmd, rc, stdout=stdout, stderr=stderr)
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(spec), stderr="")
         if len(cmd) >= 5 and cmd[4].endswith(f"/actions/workflows/{gate.GATE_WORKFLOW}"):
             if gate_workflow_rc != 0:
                 return subprocess.CompletedProcess(
@@ -891,6 +934,7 @@ def test_green_gate_run_counts_when_its_status_was_lost() -> None:
 
 
 def test_repository_with_actions_off_is_not_blocked_by_the_gate_rule() -> None:
+    calls: list[list[str]] = []
     result = gate.snapshot(
         "o/r#5",
         expected_head=HEAD,
@@ -898,12 +942,17 @@ def test_repository_with_actions_off_is_not_blocked_by_the_gate_rule() -> None:
             _page(gate_state=None),
             gate_runs={"workflow_runs": []},
             actions_permissions={"enabled": False},
+            calls=calls,
         ),
         now_fn=lambda: NOW,
     )
 
     assert result["blocked"] is False, result
     assert result["gate"] == "actions-off"
+    assert not any(
+        len(cmd) >= 5 and cmd[4].endswith(f"/actions/workflows/{gate.GATE_WORKFLOW}")
+        for cmd in calls
+    )
 
 
 def test_unreadable_gate_blocks() -> None:
@@ -927,12 +976,92 @@ def test_missing_gate_workflow_when_runs_endpoint_404_is_exempt() -> None:
             gate_runs_rc=1,
             gate_runs_stderr='{"message":"Not Found"}',
             gate_workflow_rc=1,
+            workflows_pages=[{"workflows": [{"id": 9, "path": ".github/workflows/ci.yml"}]}],
         ),
         now_fn=lambda: NOW,
     )
 
     assert result["blocked"] is False, result
     assert result["gate"] == "no-gate-workflow"
+
+
+def test_newest_eligible_gate_run_on_a_later_runs_page_allows() -> None:
+    filler = [
+        _gate_run(
+            run_id=index,
+            conclusion="failure",
+            created_at=f"2026-12-27T10:{index:02d}:00Z",
+        )
+        for index in range(30)
+    ]
+    result = gate.snapshot(
+        "o/r#5",
+        expected_head=HEAD,
+        run_fn=_runner(
+            _page(gate_state=None),
+            gate_run_pages=[
+                {"workflow_runs": filler},
+                {"workflow_runs": [_gate_run(run_id=9003, created_at="2026-12-27T13:00:00Z")]},
+            ],
+        ),
+        now_fn=lambda: NOW,
+    )
+
+    assert result["blocked"] is False, result
+    assert result["gate"] == "run 9003"
+
+
+def test_failed_later_runs_page_blocks() -> None:
+    filler = [_gate_run(run_id=index, conclusion="failure") for index in range(30)]
+    result = gate.snapshot(
+        "o/r#5",
+        expected_head=HEAD,
+        run_fn=_runner(
+            _page(gate_state=None),
+            gate_run_pages=[
+                {"workflow_runs": filler},
+                (1, "HTTP 502", {"workflow_runs": []}),
+            ],
+        ),
+        now_fn=lambda: NOW,
+    )
+
+    assert result["blocked"] is True
+    assert "could not be read" in result["reason"]
+
+
+def test_runs_404_with_present_gate_workflow_metadata_blocks() -> None:
+    result = gate.snapshot(
+        "o/r#5",
+        expected_head=HEAD,
+        run_fn=_runner(
+            _page(gate_state=None),
+            gate_runs_rc=1,
+            gate_runs_stderr='{"message":"Not Found"}',
+            gate_workflow={"id": 1, "path": gate.GATE_WORKFLOW},
+        ),
+        now_fn=lambda: NOW,
+    )
+
+    assert result["blocked"] is True
+    assert "could not be read" in result["reason"]
+
+
+def test_unconfirmed_gate_workflow_absence_blocks() -> None:
+    result = gate.snapshot(
+        "o/r#5",
+        expected_head=HEAD,
+        run_fn=_runner(
+            _page(gate_state=None),
+            gate_runs={"workflow_runs": []},
+            gate_workflow_rc=1,
+            workflows_pages=[(1, "HTTP 502", None)],
+        ),
+        now_fn=lambda: NOW,
+    )
+
+    assert result["blocked"] is True
+    assert "could not be read" in result["reason"]
 
 
 def test_malformed_gate_workflow_response_blocks() -> None:
