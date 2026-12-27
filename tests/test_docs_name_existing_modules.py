@@ -8,8 +8,9 @@ from pathlib import Path
 
 import paths
 
-# A Git object reference such as revision:src/module.py points into history.
-_SRC_PATH = re.compile(r"(?<![\w./:-])(?:\.\.?/)*src/([\w.-]+\.py)\b(?![./-]\w)")
+# Accept repo-root and relative links. Git object references such as revision:src/module.py
+# point into history, and paths below another directory do not refer to this repo's src/.
+_SRC_PATH = re.compile(r"(?<![\w./:-])(?:/|(?:\.\.?/)*)src/([\w.-]+\.py)\b(?![./-]\w)")
 # The pre-retirement architecture opening also uses unqualified closer module names.
 _CLOSER_MODULE = re.compile(r"`(closer_\w+\.py)`")
 _HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.+?)\s*$")
@@ -73,6 +74,9 @@ def test_governing_docs_check_current_paths_and_skip_archive(tmp_path: Path) -> 
     guide.parent.mkdir(parents=True)
     guide.write_text(
         "Run [the script](../../src/old.guide.py) or `src/live.py`.\n"
+        "See [the former entry point](/src/old_entry.py) and [the live one](/src/live.py).\n"
+        "History: `abc1234:src/historical.py`. External: [example](https://example.com/src/other.py).\n"
+        "Vendored example: `vendor/src/another.py`.\n"
         "## Retired procedure\n"
         "Run `src/retired.py`.\n",
         encoding="utf-8",
@@ -85,6 +89,7 @@ def test_governing_docs_check_current_paths_and_skip_archive(tmp_path: Path) -> 
         "ARCHITECTURE.md:1: missing src/old_arch.py",
         "ORCHESTRATOR.md:1: missing src/old_ops.py",
         "docs/guides/current.md:1: missing src/old.guide.py",
+        "docs/guides/current.md:2: missing src/old_entry.py",
     ]
 
 
