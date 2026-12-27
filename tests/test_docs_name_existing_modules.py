@@ -9,7 +9,7 @@ from pathlib import Path
 import paths
 
 # A Git object reference such as revision:src/module.py points into history.
-_SRC_PATH = re.compile(r"(?<![\w./:-])(?:\.\.?/)*src/([\w-]+\.py)\b(?![./-]\w)")
+_SRC_PATH = re.compile(r"(?<![\w./:-])(?:\.\.?/)*src/([\w.-]+\.py)\b(?![./-]\w)")
 # The pre-retirement architecture opening also uses unqualified closer module names.
 _CLOSER_MODULE = re.compile(r"`(closer_\w+\.py)`")
 _HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.+?)\s*$")
@@ -43,8 +43,7 @@ def _missing_modules(text: str, module_dir: Path) -> Iterator[tuple[int, str]]:
                 yield line_number, f"src/{module}"
 
 
-def test_governing_docs_do_not_present_deleted_modules_as_current() -> None:
-    root = paths.REPO_ROOT
+def _missing_doc_references(root: Path, module_dir: Path) -> list[str]:
     docs = root / "docs"
     documents = [root / "ARCHITECTURE.md", root / "ORCHESTRATOR.md"]
     documents.extend(
@@ -54,12 +53,39 @@ def test_governing_docs_do_not_present_deleted_modules_as_current() -> None:
         and not path.is_relative_to(docs / "archive")
         and path.is_file()
     )
-    problems = [
+    return [
         f"{path.relative_to(root)}:{line}: missing {module}"
         for path in documents
-        for line, module in _missing_modules(path.read_text(encoding="utf-8"), paths.MODULE_DIR)
+        for line, module in _missing_modules(path.read_text(encoding="utf-8"), module_dir)
     ]
+
+
+def test_governing_docs_do_not_present_deleted_modules_as_current() -> None:
+    problems = _missing_doc_references(paths.REPO_ROOT, paths.MODULE_DIR)
     assert not problems, "Missing modules in governing docs:\n" + "\n".join(problems)
+
+
+def test_governing_docs_check_current_paths_and_skip_archive(tmp_path: Path) -> None:
+    (tmp_path / "live.py").touch()
+    (tmp_path / "ARCHITECTURE.md").write_text("Run `src/old_arch.py`.\n", encoding="utf-8")
+    (tmp_path / "ORCHESTRATOR.md").write_text("Run `src/old_ops.py`.\n", encoding="utf-8")
+    guide = tmp_path / "docs" / "guides" / "current.md"
+    guide.parent.mkdir(parents=True)
+    guide.write_text(
+        "Run [the script](../../src/old.guide.py) or `src/live.py`.\n"
+        "## Retired procedure\n"
+        "Run `src/retired.py`.\n",
+        encoding="utf-8",
+    )
+    archive = tmp_path / "docs" / "archive" / "closer" / "notes.md"
+    archive.parent.mkdir(parents=True)
+    archive.write_text("Run `src/archived.py`.\n", encoding="utf-8")
+
+    assert _missing_doc_references(tmp_path, tmp_path) == [
+        "ARCHITECTURE.md:1: missing src/old_arch.py",
+        "ORCHESTRATOR.md:1: missing src/old_ops.py",
+        "docs/guides/current.md:1: missing src/old.guide.py",
+    ]
 
 
 def test_retired_heading_exempts_only_its_own_section(tmp_path: Path) -> None:
