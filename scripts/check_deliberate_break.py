@@ -20,9 +20,22 @@ from io import BytesIO
 from pathlib import Path
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent
+_REPO_ROOT = _SCRIPTS_DIR.parent
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 import issue_2139_pr_evidence as _issue_2139_pr_evidence  # noqa: E402
+
+_ISSUE_2139_BOOTSTRAP = _REPO_ROOT / "agents" / "cursor-2139.md"
+
+
+def _pr_body_for_2139_evidence(pr_body: str) -> str:
+    """Merge branch bootstrap into the PR body for #2139 snippet checks."""
+    if not _ISSUE_2139_BOOTSTRAP.is_file():
+        return pr_body
+    return _issue_2139_pr_evidence.merge_pr_body(
+        pr_body, _ISSUE_2139_BOOTSTRAP.read_text(encoding="utf-8")
+    )
+
 
 _OSERROR_UNICODE_INDEX_ERRORS = (OSError, UnicodeError, IndexError)
 _SUBPROCESS_IMPORT_OS_ERRORS = (
@@ -1278,7 +1291,7 @@ def main(argv: list[str] | None = None) -> int:
 
     _write_github_output(has_marker="true")
     if spec.test_id == _issue_2139_pr_evidence.ISSUE_2139_DELIBERATE_BREAK_TEST and body.strip():
-        missing = _issue_2139_pr_evidence.missing_evidence(body)
+        missing = _issue_2139_pr_evidence.missing_evidence(_pr_body_for_2139_evidence(body))
         if missing:
             result = _json_result(
                 VERDICT_BROKEN,

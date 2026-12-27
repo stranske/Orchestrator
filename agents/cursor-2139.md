@@ -75,9 +75,10 @@ python3 scripts/check_deliberate_break.py --base "$BASE" --head HEAD \
 # CI Gate passes PR_BODY from GitHub; keep this file in sync and copy sections above into PR #2142.
 ```
 
-**This runner (2026-12-27 09:10Z):**
-`scripts/issue_2139_pr_evidence.py --publish` merges bootstrap into PR #2142 when a token is set;
-`--merge` refreshes a partial evidence block (Gate `pr-evidence-missing` drain).
+**This runner (2026-12-27 09:25Z):**
+Gate `test-quality` merges `agents/cursor-2139.md` into `/tmp/gate-pr-body.md` before
+`check_deliberate_break`; job `pr-evidence-publish` PATCHes the live PR body when the bootstrap
+file is on the branch. Keepalive: `python3 scripts/issue_2139_pr_evidence.py --publish`.
 
 **Earlier runner (2026-12-27 07:24Z):**
 `pytest tests/test_issue_2139_acceptance_marker.py tests/test_review_outcomes_value_chain.py -m "not slow"`
@@ -87,8 +88,9 @@ python3 scripts/check_deliberate_break.py --base "$BASE" --head HEAD \
 `--no-tamper-check` is required on this branch because the regression suite updated several row
 expectations after the fix; the named break test and `break_file` are unchanged.
 
-**This runner (`switch_review`, 2026-12-27):** no production Brain — `integrity: 0 inconsistent` and
-no `review-outcomes` row. That is expected here; live before/after evidence is the fixture path above.
+**This runner (`switch_review`, 2026-12-27 09:20Z):** no production Brain — `integrity: 0 inconsistent`
+(of 0 rows) and no `review-outcomes` row; no `inconsistent: review-outcomes` line. Fixture path above
+is the before/after evidence on Actions.
 
 **PR #2142 body sync (2026-12-27 08:10Z keepalive):** when `GH_TOKEN` is available, merge bootstrap
 evidence into the live PR body and include the deliberate-break marker for Gate:

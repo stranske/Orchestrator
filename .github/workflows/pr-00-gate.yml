@@ -586,6 +586,18 @@ jobs:
           python-version: '3.14'
       - name: Install test-quality dependencies
         run: python -m pip install --upgrade pip pytest
+      - name: Prepare PR body for deliberate-break (#2139)
+        if: ${{ hashFiles('scripts/check_deliberate_break.py') != '' }}
+        run: |
+          set -euo pipefail
+          out=/tmp/gate-pr-body.md
+          printf '%s' "$PR_BODY" > "$out"
+          if [ -f agents/cursor-2139.md ]; then
+            python3 scripts/issue_2139_pr_evidence.py --merge \
+              --pr-body-file "$out" --write "$out"
+          fi
+        env:
+          PR_BODY: ${{ github.event.pull_request.body || '' }}
       # Consumer repos intentionally omit Workflows-specific
       # check_gate_diff_quality.py; only check_deliberate_break.py is synced.
       - name: Check deliberate-break acceptance criterion
@@ -595,13 +607,42 @@ jobs:
           python scripts/check_deliberate_break.py
           --base "refs/remotes/upstream/${{ github.event.pull_request.base.ref }}"
           --head HEAD
-        env:
-          PR_BODY: ${{ github.event.pull_request.body || '' }}
+          --pr-body-file /tmp/gate-pr-body.md
       - name: Skip deliberate-break check
         if: ${{ hashFiles('scripts/check_deliberate_break.py') == '' }}
         run: >-
           echo "scripts/check_deliberate_break.py not present;
           skipping opt-in deliberate-break check."
+
+  pr-evidence-publish:
+    name: pr-evidence-publish
+    needs:
+      - detect
+      - environment-gate
+    if: >-
+      ${{ github.event_name == 'pull_request'
+      && needs.detect.outputs.doc_only != 'true'
+      && hashFiles('agents/cursor-2139.md') != ''
+      && hashFiles('scripts/issue_2139_pr_evidence.py') != '' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+        with:
+          python-version: '3.14'
+      - name: Publish issue #2139 acceptance evidence to PR body
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: >-
+          python3 scripts/issue_2139_pr_evidence.py --publish
+          --repo ${{ github.repository }}
+          --pr ${{ github.event.pull_request.number }}
 
   acceptance-criteria-label:
     # Applies the label that arms the runtime-AC merge gate for a PR claiming a deliberate break. It

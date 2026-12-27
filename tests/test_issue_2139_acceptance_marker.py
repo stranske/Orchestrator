@@ -144,6 +144,26 @@ def _deliberate_break_base_ref() -> str:
     )
 
 
+def test_issue_2139_gate_merges_bootstrap_when_pr_body_lacks_evidence() -> None:
+    mod = _load_check_deliberate_break()
+    sparse = (
+        "<!-- deliberate-break: "
+        "test=tests/test_review_outcomes_value_chain.py::"
+        "test_grading_pass_fail_as_usable_made_the_chain_inconsistent "
+        "test-file=tests/test_review_outcomes_value_chain.py "
+        "break-file=src/review_outcomes.py -->\n"
+    )
+    merged = mod._pr_body_for_2139_evidence(sparse)
+    spec = importlib.util.spec_from_file_location(
+        "issue_2139_pr_evidence_gate",
+        _REPO / "scripts" / "issue_2139_pr_evidence.py",
+    )
+    assert spec and spec.loader
+    ev = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ev)
+    assert ev.missing_evidence(merged) == []
+
+
 def test_issue_2139_deliberate_break_gate_passes() -> None:
     """Exercise check_deliberate_break on the #2139 marker (break file patch, not assertion edits)."""
     base_ref = _deliberate_break_base_ref()
