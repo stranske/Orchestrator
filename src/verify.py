@@ -431,7 +431,9 @@ def run_pytest(
     except ValueError:
         workers = 0
     if workers > 0:
-        cmd += ["-n", str(workers)]
+        # loadgroup: tests marked `xdist_group(name)` share one worker (ungrouped tests distribute
+        # as under the default `load`), so a group that mutates a tracked file cannot race itself.
+        cmd += ["-n", str(workers), "--dist=loadgroup"]
     if junit is not None:
         cmd.append(f"--junitxml={junit}")
     cmd += extra or []

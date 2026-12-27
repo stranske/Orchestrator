@@ -13,7 +13,8 @@ Before proposing a delivery shape, read `docs/TARGET_WORK_ENVIRONMENT.md`. It re
 ## Architecture And Lane Design
 
 Read `ARCHITECTURE.md` and `orchestrator-loop.svg` before changing this tree; they are a contract (update both
-together). The automation lanes outside this tree (controller seats, opener-core, closer-core, sync-core, the
+together). The eleven promised product functions and how each is checked live in
+[`docs/PRODUCT_CONTRACT.md`](docs/PRODUCT_CONTRACT.md). The automation lanes outside this tree (controller seats, opener-core, closer-core, sync-core, the
 local loop, holds, model families) are summarised in `ARCHITECTURE.md`'s external-boundary section and described
 in full in the owner's lane design document, `Audits/closer-lane-2026-11/design/lane-design.html` (+ `.pdf`),
 in the owner's workspace.
