@@ -96,8 +96,15 @@ def _run_auto_reconcile(body: str, llm_completed_tasks: list[str]) -> dict[str, 
         return json.loads(out_path.read_text(encoding="utf-8"))
 
 
+_UPSTREAM_GAP_REASON = (
+    "Upstream stranske/Workflows autoReconcileTasks (PR #2125 sync/workflows-delivery) "
+    "uses an unanchored regex over the full PR body without excluding Acceptance Criteria; "
+    "PR #2117 fixed only this repo's copy, which the fleet template sync replaces"
+)
+
+
 def test_auto_reconcile_tasks_checks_matching_unchecked_task() -> None:
-    """Harness sanity check: an exact unchecked task under Tasks is checked on every copy."""
+    """Harness sanity check: an exact unchecked task under Tasks is checked."""
     body = "\n".join(
         [
             "### Tasks",
@@ -116,14 +123,75 @@ def test_auto_reconcile_tasks_checks_matching_unchecked_task() -> None:
     assert lines[5] == "- [ ] All tests pass"
 
 
-@pytest.mark.xfail(
-    strict=False,
-    reason=(
-        "Upstream stranske/Workflows autoReconcileTasks (PR #2125 sync/workflows-delivery) "
-        "uses an unanchored regex over the full PR body without excluding Acceptance Criteria; "
-        "PR #2117 fixed only this repo's copy, which the fleet template sync replaces"
-    ),
+def test_auto_reconcile_tasks_escapes_regex_metacharacters() -> None:
+    """Regex metacharacters like `.` in task text must be matched literally."""
+    body = "\n".join(
+        [
+            "### Tasks",
+            "- [x] Add widget.js",
+            "- [ ] Add widgetXjs",
+            "",
+            "### Acceptance Criteria",
+            "- [ ] All tests pass",
+        ]
+    )
+    outcome = _run_auto_reconcile(body, ["Add widget.js"])
+    assert outcome["result"]["updated"] is False, outcome["result"]
+    assert outcome["body"].splitlines()[2] == "- [ ] Add widgetXjs"
+
+
+@pytest.mark.xfail(strict=False, reason=_UPSTREAM_GAP_REASON)
+@pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["lf", "crlf"])
+def test_auto_reconcile_tasks_does_not_prefix_match_longer_task(newline: str) -> None:
+    """Completing an already checked task must not prefix-match a longer unchecked task."""
+    task = "Add widget.js"
+    body = newline.join(
+        [
+            "### Tasks",
+            f"- [x] {task}",
+            f"- [ ] {task} tests",
+            "",
+            "### Acceptance Criteria",
+            "- [ ] All tests pass",
+        ]
+    )
+    outcome = _run_auto_reconcile(body, [task])
+    lines = outcome["body"].splitlines()
+    assert outcome["result"]["updated"] is False, outcome["result"]
+    assert outcome["result"]["tasksChecked"] == 0, outcome["result"]
+    assert lines[1] == f"- [x] {task}"
+    assert lines[2] == f"- [ ] {task} tests", "a longer task is not a prefix match"
+
+
+@pytest.mark.xfail(strict=False, reason=_UPSTREAM_GAP_REASON)
+@pytest.mark.parametrize(
+    "heading",
+    ["### Acceptance Criteria", "#### Acceptance criteria", "### Definition of Done"],
+    ids=["h3_ac", "h4_summary_ac", "h3_dod"],
 )
+@pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["lf", "crlf"])
+def test_auto_reconcile_tasks_never_checks_acceptance_criteria(heading: str, newline: str) -> None:
+    """PR #228 invariant: when no unchecked task matches, acceptance lines stay unchecked."""
+    task = "Add widget.js"
+    body = newline.join(
+        [
+            "### Tasks",
+            f"- [x] {task}",
+            "",
+            heading,
+            f"- [ ] {task} without regressions",
+            f"- [ ] {task}",
+        ]
+    )
+    outcome = _run_auto_reconcile(body, [task])
+    lines = outcome["body"].splitlines()
+    assert outcome["result"]["updated"] is False, outcome["result"]
+    assert outcome["result"]["tasksChecked"] == 0, outcome["result"]
+    assert lines[4] == f"- [ ] {task} without regressions", "acceptance stays unchecked"
+    assert lines[5] == f"- [ ] {task}", "same-text acceptance stays unchecked"
+
+
+@pytest.mark.xfail(strict=False, reason=_UPSTREAM_GAP_REASON)
 def test_auto_reconcile_tasks_checks_every_task_copy_but_never_an_acceptance_criterion() -> None:
     """autoReconcileTasks checks every task copy but never an acceptance criterion."""
     task = "Add widget.js"
