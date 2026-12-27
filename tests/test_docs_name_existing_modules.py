@@ -21,8 +21,10 @@ _HEADING = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*$")
 _UNDERLINED_HEADING = re.compile(
     r"^ {0,3}(?![>]|(?:[-+*]|\d{1,9}[.)])(?:[ \t]|$))(\S[^\n]*)\n {0,3}(=+|-+)[ \t]*$"
 )
-# A retirement label can lead the heading or end it in parentheses.
-_RETIRED = re.compile(r"^retired\b|\(retired\b[^()]*\)(?:[ \t]+#+)?$", re.IGNORECASE)
+# A retirement label can lead the heading or appear in its final parenthetical status.
+_RETIRED = re.compile(
+    r"^retired\b|\((?:[^()]*,[ \t]*)?retired\b[^()]*\)(?:[ \t]+#+)?$", re.IGNORECASE
+)
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 
 
@@ -156,7 +158,7 @@ def test_retired_heading_exempts_only_its_own_section(tmp_path: Path) -> None:
         "## Retired heading in an example\n"
         "   ~~~~\n"
         "Run `src/live.py` and `src/missing.py`.\n"
-        "## Legacy migration (retired 2026-11-08)\n"
+        "## Legacy migration (built 2026-06-19, retired 2026-11-08)\n"
         "Run `src/old_migration.py`.\n"
         "##\n"
         "Run `src/missing_after_retirement.py`.\n"
