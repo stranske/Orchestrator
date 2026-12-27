@@ -477,6 +477,6 @@ def test_closer_core_journal_string_target_filtering(journal_with_non_string_tar
         "stranske/Orchestrator#4",
         "stranske/Orchestrator#5",
     ]
-    assert set(targets) == set(expected_targets), (
-        f"Expected targets {expected_targets}, got {targets}"
-    )
+    assert set(targets) == set(
+        expected_targets
+    ), f"Expected targets {expected_targets}, got {targets}"
