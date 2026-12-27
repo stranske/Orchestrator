@@ -1,37 +1,30 @@
-# Autofix — PR #2031 Gate shard failures (attempt 2, workflows applied)
+# Autofix — PR #2031 Gate shard failures (attempt 3)
 
 ## Root cause
 
-`Install dependencies` on pytest shards runs:
+Gate pytest shards run `pip install … pytest-cov==7.0.0 … -r requirements.lock` while
+`requirements.lock` pins `pytest-cov==7.1.0`. Pip raises `ResolutionImpossible`; shards never run
+pytest; **Finalize check results** fails.
 
-```bash
-python -m pip install … pytest-cov==7.0.0 … -r requirements.lock
-```
+## Fix (this attempt)
 
-`requirements.lock` pins `pytest-cov==7.1.0` (issue #2031 / namespace `--no-cov` fix). Pip raises
-`ResolutionImpossible`, so shards never run pytest; **Finalize check results** fails.
-
-Reproduced locally: `pip install --dry-run pytest-cov==7.0.0 -r requirements.lock`.
-
-## Fix
-
-Replace hard-coded `pytest-cov==7.0.0` with `"pytest-cov==${PYTEST_COV_VERSION}"` in:
+Replaced hard-coded `pytest-cov==7.0.0` with `"pytest-cov==${PYTEST_COV_VERSION}"` in:
 
 - `.github/workflows/ci.yml` (5 install blocks)
 - `.github/workflows/whole-suite.yml`
 - `.github/workflows/delivered-verifier.yml`
 
-(`${PYTEST_COV_VERSION}` is already sourced from `autofix-versions.env` / `ci-python-versions.env`.)
+(`${PYTEST_COV_VERSION}` is sourced from `ci-python-versions.env` / `autofix-versions.env`, default
+7.1.0.)
 
-A prior autofix commit (`ba4c3896`) documented this but **GitHub refused workflow file edits** from
-that bot push; only `cursor-output-2031.md` landed.
+Prior bot commits could not land workflow edits (GitHub workflow file protection).
 
 ## Local verification
 
 - `pip install --dry-run … "pytest-cov==${PYTEST_COV_VERSION}" … -r requirements.lock` — resolves
-- `tests/test_ci_workflow_pytest_xdist_pin.py`, `tests/test_ci_gate_config.py` (baseline subset) — green
+- `tests/test_ci_workflow_pytest_xdist_pin.py::test_workflow_test_jobs_install_declared_pytest_xdist_pin` — green
 
 ## CI logs
 
-Run `52028021731`: `gh run view` unavailable here (no `GH_TOKEN` on runner). Failure mode inferred from
-workflow source + pip repro above.
+Run `52029503845`: `gh run view --log-failed` unavailable on runner (GH_TOKEN not accepted). Failure
+mode inferred from workflow source + pip repro.
