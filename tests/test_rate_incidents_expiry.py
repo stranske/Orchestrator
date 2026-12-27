@@ -3,6 +3,8 @@
 import json
 import time
 
+import pytest
+
 import capacity
 import rate_incidents
 
@@ -357,5 +359,97 @@ def test_shed_cleanup_lock_failure_and_unchanged_expiry_controls(tmp_path, monke
 
     # Unchanged-expiry positive control: once the lock is available and the expired marker is
     # unchanged across the reread, cleanup deletes it and returns False.
+    assert capacity._shed("codex") is False
+    assert not marker.exists()
+
+
+# Codex reports one weekly window and an explicit null for the short one (since December 2026).
+_CODEX_POLL = {
+    "source": "codex-app-server:account/rateLimits/read",
+    "secondary": None,
+    "warnings": [],
+    "rate_limit_reached_type": None,
+    "ordinary_usage_allowed": True,
+}
+
+
+def _codex_refusal_then_poll(tmp_path, monkeypatch, *, used=1, age=60, drop=(), **answer):
+    """A refusal two days before `now`, its marker lifted by hand, and one provider poll `age` old.
+
+    Goes through the real usage reader, so the poll file's shape is part of what is tested.
+    """
+    import pacing_usage
+
+    marker = _isolate_incident_paths(tmp_path, monkeypatch)
+    now = 1_798_260_000
+    refused = now - 2 * 86400
+    for name in ("RESETS_FILE", "CALIBRATION_FILE"):
+        monkeypatch.setattr(pacing_usage, name, tmp_path / f"absent-{name}")
+    monkeypatch.setattr(pacing_usage, "POLL_DIR", tmp_path / "poll")
+    monkeypatch.setattr(pacing_usage, "CODEX_SESSIONS", tmp_path / "no-sessions")
+    (tmp_path / "poll").mkdir()
+
+    clock = [refused]
+    monkeypatch.setattr(capacity.time, "time", lambda: clock[0])
+    monkeypatch.setattr(rate_incidents.time, "time", lambda: clock[0])
+    refusal = dict(
+        agent="codex",
+        surface="completion",
+        category="quota",
+        run_id="run-1",
+        reset_at=now + 72_000,
+    )
+    rate_incidents.record_incident(timestamp=refused, **refusal)
+    assert marker.exists()
+
+    clock[0] = now
+    poll = {
+        **_CODEX_POLL,
+        "ts": now - age,
+        "primary": {"used_percent": used, "window_minutes": 10080, "resets_at": now + 500_000},
+        **answer,
+    }
+    for key in drop:
+        del poll[key]
+    (tmp_path / "poll" / "codex-usage.json").write_text(json.dumps(poll))
+    return marker, now, refused, refusal
+
+
+def test_codex_marker_clears_when_the_provider_has_no_short_window(tmp_path, monkeypatch):
+    marker, _, _, _ = _codex_refusal_then_poll(tmp_path, monkeypatch)
+    assert capacity._shed("codex") is False
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        {"used": 100},
+        {"ordinary_usage_allowed": False},
+        {"ordinary_usage_allowed": None},
+        {"rate_limit_reached_type": "primary"},
+        {"warnings": ["secondary window invalid"]},
+        {"drop": ("secondary",)},
+        {"drop": ("rate_limit_reached_type",)},
+        {"age": 6 * 3600},  # stale
+        {"age": 3 * 86400},  # from before the refusal
+    ],
+    ids=lambda case: "-".join(map(str, next(iter(case.items())))),
+)
+def test_codex_marker_stands_without_that_answer(tmp_path, monkeypatch, case):
+    marker, _, _, _ = _codex_refusal_then_poll(tmp_path, monkeypatch, **case)
+    assert capacity._shed("codex") is True
+    assert marker.exists()
+
+
+def test_restored_marker_keeps_the_refusal_time(tmp_path, monkeypatch):
+    """2026-12-26: rereading a two-day-old refusal wrote a marker dated "now", which outranked every
+    usage reading taken since, and the seat stayed shut for 20 hours at 1% to 7% used."""
+    marker, now, refused, refusal = _codex_refusal_then_poll(tmp_path, monkeypatch)
+    marker.unlink()
+
+    rate_incidents.record_incident(timestamp=now, **refusal)
+
+    assert json.loads(marker.read_text())["created_at"] == refused
     assert capacity._shed("codex") is False
     assert not marker.exists()

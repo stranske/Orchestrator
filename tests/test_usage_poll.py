@@ -458,6 +458,7 @@ def test_fresh_poll_blocks_false_hand_reset_marker_release(evidence, monkeypatch
     )
     poll = json.loads((pacing_usage.POLL_DIR / "codex-usage.json").read_text())
     poll["secondary"] = None
+    poll["ordinary_usage_allowed"] = None  # the provider did not say use is open: short is unknown
     write_poll("codex", poll)
     assert capacity._shed("codex") is True
     assert marker.exists()
