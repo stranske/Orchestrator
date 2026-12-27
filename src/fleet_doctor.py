@@ -420,6 +420,18 @@ def _format_human(report: dict[str, Any]) -> str:
             ),
         ]
     )
+    if report.get("target_filter") is not None:
+        target_runs = report.get("target_runs") or []
+        if not target_runs:
+            lines.append("target_runs: none")
+        else:
+            for run in target_runs:
+                fc = run.get("failure_class") or ""
+                dur = run.get("durability") or ""
+                durability_str = f"/{dur}" if dur else ""
+                lines.append(
+                    f"  {run.get('run_id')} {run.get('ts')} {fc}{durability_str}"
+                )
     loop = report.get("local_loop") or {}
     counts = ", ".join(f"{k}={v}" for k, v in (loop.get("by_status") or {}).items())
     lines.append(f"local_loop: {counts or 'no state files'} ({loop.get('state_dir')})")
