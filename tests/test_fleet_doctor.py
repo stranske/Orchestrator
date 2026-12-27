@@ -165,6 +165,8 @@ def test_diagnose_is_readonly_and_detects_hung_claims_and_dupes(tmp_path):
     for qid, text in EXTRA_QUESTIONS.items():
         assert by_text[text]["question_id"] == qid
     dup = by_text["Same question?"]
+    same_question_rows = [q for q in report["owner_questions"] if q["question"] == "Same question?"]
+    assert len(same_question_rows) == 1
     assert set(dup["scopes"]) == {
         "offload:/tmp/x",
         "stranske/Workflows",
