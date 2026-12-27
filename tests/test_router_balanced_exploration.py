@@ -210,6 +210,9 @@ def test_the_recurrence_report_says_the_picker_is_retired_until_the_entry_is_rem
     import capability_recurrence_check as recurrence
 
     name = "thompson-hybrid-routing"
+    recurrence.tick_env()
+    monkeypatch.setattr(recurrence, "_TICK_ENV", None)
+    monkeypatch.setattr(recurrence, "_TICK_ENV_DIAG", None)
     monkeypatch.setenv("ORCH_EXPLORATION_MODE", "balanced")
     check = next(f["check"] for f in recurrence.PREDICATE_FIXTURES if f["capability"] == name)
     decided = check()
