@@ -37,9 +37,15 @@ concurrency:
 
 jobs:
   whole-suite:
-    name: whole suite in one pytest process per worker
+    name: whole suite in one pytest process per worker (python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    # 3.15 was added here (owner, 2026-12-27) rather than to the Gate shards: the 2026-11-11
+    # decision keeps the Gate on one runtime because extra per-PR jobs queued runs ~20 minutes.
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.14', '3.15']
     env:
       VERIFY_PYTEST_WORKERS: "4"
     steps:
@@ -55,7 +61,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
         with:
-          python-version: '3.14'
+          python-version: ${{ matrix.python-version }}
       - name: Install native shell test prerequisite
         uses: ./.github/actions/ci-zsh
       - name: Install dependencies
@@ -81,7 +87,7 @@ jobs:
           rc=${PIPESTATUS[0]}
           set -e
           {
-            echo "## Whole suite on ${GITHUB_SHA:0:8}: exit $rc"
+            echo "## Whole suite on ${GITHUB_SHA:0:8}, Python ${{ matrix.python-version }}: exit $rc"
             echo
             echo "Shard-green, whole-suite-red means a test-isolation defect; it never holds the"
             echo "floor or the mirror deploy (see this workflow's header)."
