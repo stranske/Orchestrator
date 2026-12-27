@@ -37,6 +37,8 @@ remain retained outside synthetic pytest fixture trees. No whole-suite retry is
 justified until this repair is reviewed and the normal 27 GiB space admission
 passes again. Native publication is separate from this repair.
 
+## Retired closer fixture
+
 The first PR CI run exposed a separate flat-distribution fixture amplification:
 `test_closer_native_observer.host` copied the parent of `closer_campaign.py`.
 In a checkout that is `src/`; in the shipped flat distribution it also contains

@@ -1,6 +1,6 @@
 # Verification storage lifecycle
 
-## Persistent verifier attribution evidence
+## Retired closer attribution store
 
 `closer_attribution_store.py` bounds the shared
 `<state>.evidence/verifier-attribution` store at 256 MiB. This is a retained-byte
@@ -50,6 +50,8 @@ growth resumes; this append-only patch grants neither cleanup nor unlimited quot
 Before retry, obtain fresh measured accounting and normal per-target re-screening.
 Expired required archives and uncertain operations retain their evidence. A move to
 recovery alone is not reclaimed capacity, and successful collection is not acceptance.
+
+## Mirror verification storage
 
 `scripts/verify_before_sync.sh` admits and finishes its own storage through
 `src/storage_lifecycle.py`. This is part of the existing verification command;

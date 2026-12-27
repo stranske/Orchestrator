@@ -68,7 +68,7 @@ cannot block. A durable read journal suppresses unchanged no-progress collection
 and resumes saved plans after authoritative capacity resets. Confirmed collector
 root causes are batched through existing duplicate/search/filing primitives after
 processing; upstream reporting never gates a recovered PR. See
-[`docs/CLOSER_EVIDENCE_RECOVERY.md`](docs/CLOSER_EVIDENCE_RECOVERY.md). This adds no
+[the closer evidence recovery contract](closer/CLOSER_EVIDENCE_RECOVERY.md). This adds no
 parallel evaluator, aggregate runtime cutoff, action authority or historical
 queue migration.
 
@@ -119,7 +119,7 @@ record -> `reconcile` -> `next_action` -> bounded `worker` (existing dispatcher,
 -> durable result; the scheduled controller tick (`controller_entry`, loaded from the pinned path and
 digests by `scripts/install_closer_campaign_hook.py`) resumes every `*.campaign.json` after worker
 death or capacity failure. Uncertain dispatched writes reconcile and are never retried. See
-[the campaign contract](docs/CLOSER_CAMPAIGN.md).
+[the campaign contract](closer/CLOSER_CAMPAIGN.md).
 
 The optional pinned dispatcher binding propagates into each child action backend. Native
 freshness, Tasks/AC, exact-head merge guard and verifier rules still run inside the Core
@@ -134,26 +134,26 @@ a token-safe adapter: new apply rounds remain held rather than risking successor
 Source/schema pins and relocatable package checks prove packaging, not desktop acceptance.
 
 
-See [the operating contract](docs/CLOSER_DISPATCHER.md) for trusted disposition input,
+See [the operating contract](closer/CLOSER_DISPATCHER.md) for trusted disposition input,
 resource bounds, recovery and separate operational acceptance.
 
 ### Retired closer entry-point caller inventory (2026-11-21)
 
 The legacy `src/closer_*.py` modules were retired in `0ff92fe3` (#1114) and `bc077c6f`, leaving
 `closer-core` outside this tree and `src/closer_csv_completion.py` as the only remaining
-`src/closer_*.py` module (active `feature_goals.py` completion reader). Historical prose above
-and under `docs/CLOSER_*.md` is preserved unchanged; the tracked script dispositions after
+`src/closer_*.py` module (active `feature_goals.py` completion reader). See the [closer archive](closer/README.md)
+for the retired contracts. The tracked script dispositions after
 inventorying all repository callers (`src/`, `scripts/`, `tests/`, `.github/`, `config/`) are:
 
 | Entry point | Callers in repo | Dependency status after `src/closer_*.py` removal | Disposition |
 |---|---|---|---|
-| `scripts/install_closer_dispatcher.py` | `tests/test_install_closer_dispatcher.py` (sharded), operator dry-run/apply CLI | Reads `docs/closer-dispatcher-policy.md`; `--apply` requires host mirror `closer_dispatcher.py` (retired from `src/`) | **Retained & repaired:** reaches `--help` and default dry-run with zero writes; `--apply` validates every prerequisite (sources, renderers, opener TOML, mirror `closer_dispatcher.py`) and fails cleanly **before** creating `.install-closer-dispatcher.lock` or any backup. |
+| `scripts/install_closer_dispatcher.py` | `tests/test_install_closer_dispatcher.py` (sharded), operator dry-run/apply CLI | Reads the [archived dispatcher policy](closer/closer-dispatcher-policy.md). `--apply` requires host mirror `closer_dispatcher.py` (retired from `src/`) | **Retained & repaired:** reaches `--help` and default dry-run with zero writes; `--apply` validates every prerequisite (sources, renderers, opener TOML, mirror `closer_dispatcher.py`) and fails cleanly **before** creating `.install-closer-dispatcher.lock` or any backup. |
 | `scripts/install_closer_campaign_hook.py` | `tests/test_closer_campaign_hook_loader.py` (sharded), `ARCHITECTURE.md` | Deferred `check_manifest()` imports removed `closer_campaign` | **Retained & repaired:** reaches `--help` and `--dry-run` with zero writes; non-dry-run CLI catches missing retired `closer_campaign` and exits cleanly **before** writing `--out` while preserving compatibility when a validator module is supplied. |
 | `scripts/stage_reviewed_repo_publisher_exclusion.py`, `scripts/apply_reviewed_repo_publisher_exclusion_stage.py` | `tests/test_reviewed_repo_publisher_exclusion_stage.py` (sharded) | Self-contained stdlib; no `src/closer_*.py` dependency | **Active delivery continuity — retained unchanged.** |
 | `scripts/closer_host_restore.py` | None (historical doc/fixtures only) | Imported deleted `src/closer_host_restore_contract.py` (`bc077c6f`) | **Retired & removed** (caller-free). |
 | `scripts/closer_publisher_package.py` | None (historical doc only) | Imported deleted `src/closer_publisher_closure.py` (`bc077c6f`) | **Retired & removed** (caller-free). |
 | `scripts/measure_closer_acceptance.py` | None (historical `artifacts/category46/` only) | Imported deleted `src/closer_stage_feedback.py` (`bc077c6f`) | **Retired & removed** (caller-free). |
-| `scripts/render_closer_admission_hook.py` | None (historical `docs/closer-delivery-continuity.md` only; active publisher exclusion does not call it) | Companion renderer for deleted `src/closer_admission_continuity.py` (`0ff92fe3`) | **Retired & removed** (caller-free). |
+| `scripts/render_closer_admission_hook.py` | None (historical [delivery continuity contract](closer/closer-delivery-continuity.md) only; active publisher exclusion does not call it) | Companion renderer for deleted `src/closer_admission_continuity.py` (`0ff92fe3`) | **Retired & removed** (caller-free). |
 | `scripts/render_closer_native_entry.py` | None (historical doc only) | Imported deleted `src/closer_native_observer.py` (`bc077c6f`) | **Retired & removed** (caller-free). |
 | `scripts/render_closer_native_hooks.py` | None (historical docs only) | Required deleted `src/closer_native_lease.py` and `closer_dispatcher.py` (`bc077c6f`) | **Retired & removed** (caller-free). |
 
