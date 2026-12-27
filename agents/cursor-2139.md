@@ -65,7 +65,20 @@ PYTHONPATH=src python3 -m pytest tests/test_review_outcomes_value_chain.py -m "n
 # 6 passed (includes test_monitor_row_inconsistent_with_pre_2139_usable_reader: integrity + inconsistent line)
 ```
 
-## Post-deploy (acceptance)
+## Acceptance criteria (PR body)
 
-Pending merge: next weekly `value-chain-monitor` run on the owner mirror should read
-`review-outcomes` as consistent and `instrument_findings` should close #2139 automatically.
+- [x] First broken step: `usable` counted graded PASS/FAIL while `acted_on` counted weight-drawn
+  picks; live `acted_on 4284 > usable 1300` (2026-12-27 03:44Z); query in `review_outcomes.value_chain` SQL above.
+- [x] `switch_review`: production Brain absent on GitHub Actions; before/after rows come from
+  `tests/test_review_outcomes_value_chain.py` through `value_chain_monitor.report` (same readers as
+  `switch_review`). Before: `chain_violations` → `acted_on 2 > usable 1` and
+  `inconsistent: review-outcomes` (`test_monitor_row_inconsistent_with_pre_2139_usable_reader`). After:
+  row in **After fix** above; no inconsistency line.
+- [x] Deliberate break (2026-12-27 keepalive): restoring `n["usable"] += graded` in
+  `review_outcomes.value_chain` makes `test_grading_pass_fail_as_usable_made_the_chain_inconsistent`
+  fail with `assert (1, 2, 1) == (2, 2, 1)`; full module reverted → 6 passed.
+
+<!-- deliberate-break: test=tests/test_review_outcomes_value_chain.py::test_grading_pass_fail_as_usable_made_the_chain_inconsistent test-file=tests/test_review_outcomes_value_chain.py break-file=src/review_outcomes.py -->
+
+- [ ] Post-deploy: next weekly `value-chain-monitor` run on the owner mirror reads `review-outcomes`
+  as consistent; `instrument_findings` closes #2139 automatically.
