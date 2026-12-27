@@ -16,15 +16,29 @@ _SRC_PATH = re.compile(r"(?<![\w./:-])(?:/|(?:\.\.?/)*)src/([\w.-]+\.py)\b(?![./
 # The pre-retirement architecture opening also uses unqualified closer module names.
 _CLOSER_MODULE = re.compile(r"`(closer_\w+\.py)`")
 _HEADING = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*$")
+# Underlined headings take a paragraph as their title, so exclude block quotes and list items.
+_UNDERLINED_HEADING = re.compile(
+    r"^ {0,3}(?![>]|(?:[-+*]|\d{1,9}[.)])(?:[ \t]|$))(\S[^\n]*)\n {0,3}(=+|-+)[ \t]*$"
+)
 # A retirement label can lead the heading or end it in parentheses.
 _RETIRED = re.compile(r"^retired\b|\(retired\b[^()]*\)(?:[ \t]+#+)?$", re.IGNORECASE)
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 
 
+def _section_heading(line: str, next_line: str) -> tuple[int, str] | None:
+    if heading := _HEADING.match(line):
+        return len(heading[1]), heading[2] or ""
+    if heading := _UNDERLINED_HEADING.match(f"{line}\n{next_line}"):
+        return (1 if heading[2].startswith("=") else 2), heading[1].rstrip()
+    return None
+
+
 def _missing_modules(text: str, module_dir: Path) -> Iterator[tuple[int, str]]:
     retired_levels: list[int] = []
     fence = ""
-    for line_number, line in enumerate(text.splitlines(), start=1):
+    lines = text.splitlines()
+    for line_number, line in enumerate(lines, start=1):
+        next_line = lines[line_number] if line_number < len(lines) else ""
         marker = _FENCE.match(line)
         if marker:
             delimiter, suffix = marker.groups()
@@ -32,11 +46,11 @@ def _missing_modules(text: str, module_dir: Path) -> Iterator[tuple[int, str]]:
                 fence = delimiter
             elif delimiter.startswith(fence) and not suffix.strip():
                 fence = ""
-        elif not fence and (heading := _HEADING.match(line)):
-            level = len(heading[1])
+        elif not fence and (heading := _section_heading(line, next_line)):
+            level, title = heading
             while retired_levels and retired_levels[-1] >= level:
                 retired_levels.pop()
-            if _RETIRED.search(heading[2] or ""):
+            if _RETIRED.search(title):
                 retired_levels.append(level)
 
         if retired_levels:
@@ -144,3 +158,21 @@ def test_retired_heading_exempts_only_its_own_section(tmp_path: Path) -> None:
         (8, "src/missing.py"),
         (12, "src/missing_after_retirement.py"),
     ]
+
+
+def test_underlined_headings_scope_retirement(tmp_path: Path) -> None:
+    text = (
+        "Closer runtime (retired)\n"
+        "========================\n"
+        "Run `src/old.py`.\n"
+        "\n"
+        "Deployment\n"
+        "----------\n"
+        "Run `src/old_deployment.py`.\n"
+        "\n"
+        "Current runtime\n"
+        "===============\n"
+        "Run `src/missing.py`.\n"
+    )
+
+    assert list(_missing_modules(text, tmp_path)) == [(11, "src/missing.py")]
