@@ -75,15 +75,40 @@ python3 scripts/check_deliberate_break.py --base "$BASE" --head HEAD \
 # CI Gate passes PR_BODY from GitHub; keep this file in sync and copy sections above into PR #2142.
 ```
 
-**This runner (2026-12-27 07:15Z):**
+**This runner (2026-12-27 07:24Z):**
 `pytest tests/test_issue_2139_acceptance_marker.py tests/test_review_outcomes_value_chain.py -m "not slow"`
-— 9 passed; deliberate-break gate PASS (`merge-base` base ref).
+— 10 passed; deliberate-break gate PASS (`merge-base` base ref).
+`python3 src/switch_review.py --text-out /tmp/sr.md` — no Brain on Actions (`integrity: 0 inconsistent`, no row).
 
 `--no-tamper-check` is required on this branch because the regression suite updated several row
 expectations after the fix; the named break test and `break_file` are unchanged.
 
 **This runner (`switch_review`, 2026-12-27):** no production Brain — `integrity: 0 inconsistent` and
 no `review-outcomes` row. That is expected here; live before/after evidence is the fixture path above.
+
+## PR task checklist (keepalive)
+
+Copy this block into PR #2142 `auto-status-summary` task list (source: this file).
+
+### Tasks
+
+- [x] Test the current reader with `python3 src/switch_review.py --text-out /tmp/sr.md`; inspect the
+  `inconsistent: review-outcomes` line under `## Capability value chain` and the `review-outcomes` row.
+- [x] Fix the reader in `src/value_chain_monitor.py` / `review_outcomes.value_chain()`: `usable` and
+  `acted_on` share the weight-drawn judge-pick unit (`_drawn_from_grades`).
+- [x] Add a regression test for `src/value_chain_monitor.py` that builds the `review-outcomes` row
+  from records with the old units (`tests/test_review_outcomes_value_chain.py`).
+
+### Acceptance Criteria
+
+- [x] The PR body identifies the first broken step and includes the query and counts that demonstrate it.
+- [x] Before/after `switch_review` (fixture Brain on Actions): **Before** `acted_on 2 > usable 1` +
+  `inconsistent: review-outcomes`; **After** row in **After fix** above; no inconsistency line.
+- [x] Deliberate break: `check_deliberate_break.py` `head-passed-base-failed` on
+  `test_grading_pass_fail_as_usable_made_the_chain_inconsistent` (`assert (1, 2, 1) == (2, 2, 1)` at
+  merge-base).
+- [ ] Post-deploy: next weekly `value-chain-monitor` on the owner mirror; `instrument_findings`
+  closes #2139 when the row reads consistent.
 
 ## Tasks (implementation)
 

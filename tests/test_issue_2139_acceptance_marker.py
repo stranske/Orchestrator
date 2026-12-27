@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -38,6 +39,38 @@ def test_issue_2139_deliberate_break_marker_parses(markdown_path: Path) -> None:
     )
     assert spec.test_file == "tests/test_review_outcomes_value_chain.py"
     assert spec.break_file == "src/review_outcomes.py"
+
+
+_CHECKBOX = re.compile(r"^- \[([ xX])\] ", re.MULTILINE)
+
+
+def _section(text: str, heading: str) -> str:
+    start = text.index(heading)
+    rest = text[start + len(heading) :]
+    end = len(rest)
+    for line in rest.splitlines():
+        if line.startswith("## ") and not line.startswith(heading):
+            end = rest.index(line)
+            break
+    return rest[:end]
+
+
+def _checked_counts(block: str) -> tuple[int, int]:
+    flags = [m.group(1).lower() == "x" for m in _CHECKBOX.finditer(block)]
+    return sum(flags), len(flags)
+
+
+def test_issue_2139_keepalive_task_checklist_reconciled() -> None:
+    """Implementation tasks and pre-merge acceptance criteria are checked in the bootstrap source."""
+    text = _AGENTS.read_text(encoding="utf-8")
+    block = _section(text, "## PR task checklist (keepalive)")
+    assert "### Tasks" in block and "### Acceptance Criteria" in block
+    tasks = block.split("### Acceptance Criteria", 1)[0]
+    acceptance = block.split("### Acceptance Criteria", 1)[1]
+    done_tasks, n_tasks = _checked_counts(tasks)
+    done_ac, n_ac = _checked_counts(acceptance)
+    assert (done_tasks, n_tasks) == (3, 3)
+    assert (done_ac, n_ac) == (3, 4)
 
 
 def test_issue_2139_bootstrap_documents_pr_acceptance_evidence() -> None:
