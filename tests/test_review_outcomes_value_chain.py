@@ -109,10 +109,11 @@ def test_the_row_exists_and_reads_not_acted_on_before_any_graded_pick(brain):
     ledger, db_path = brain
     _judge_run(db_path, "r1", RELEARN - 10, verdict="PASS", bucket="role:adjudicator")
     row, section = _row(ledger, db_path)
-    assert (row["situation_count"], row["invocation_count"], row["usable"]) == (1, 1, 1)
-    assert row["acted_on"] == 0 and row["first_break"] == "not_acted_on"
+    assert (row["situation_count"], row["invocation_count"], row["usable"]) == (1, 1, 0)
+    assert row["acted_on"] == 0 and row["first_break"] == "unusable"
     rendered = "\n".join(monitor.format_lines(section))
-    assert "review-outcomes: demand 1; invocation 1; usable 1; acted_on 0" in rendered
+    assert "review-outcomes: demand 1; invocation 1; usable 0 (" in rendered
+    assert "; acted_on 0;" in rendered.split("review-outcomes:")[1]
 
 
 def test_judge_picks_from_graded_weights_are_acted_on_and_graded(brain):
@@ -136,7 +137,9 @@ def test_judge_picks_from_graded_weights_are_acted_on_and_graded(brain):
     _judge_run(db_path, "unobserved", RELEARN + 60, bucket="review", n_obs=0)
     _judge_run(db_path, "excluded", RELEARN + 70, verdict="", bucket="review", n_obs=433)
     row, section = _row(ledger, db_path)
-    assert (row["situation_count"], row["invocation_count"], row["usable"]) == (8, 7, 3)
+    assert (row["situation_count"], row["invocation_count"], row["usable"]) == (8, 7, 6)
+    assert row["integrity"] == "consistent"
+    assert monitor.chain_violations(row) == []
     assert (row["acted_on"], row["outcome"], row["outcome_success"]) == (6, 2, 1)
     assert (row["outcome_awaiting_sweep"], row["outcome_ungraded"], row["outcome_excluded"]) == (
         1,
@@ -173,3 +176,16 @@ def test_an_unreadable_brain_is_unmeasured_not_zero(brain, tmp_path):
         monitor.acted_on_index(tmp_path / "missing" / "brain.db", NOW, ["review-outcomes"])[0]
         is None
     )
+
+
+def test_grading_pass_fail_as_usable_made_the_chain_inconsistent(brain):
+    """Regression (#2139): usable once counted graded rows while acted_on counted weight-drawn picks."""
+    ledger, db_path = brain
+    _relearn(db_path)
+    _judge_run(db_path, "graded", RELEARN + 10, verdict="PASS", bucket="review", n_obs=433)
+    _judge_run(db_path, "waiting", RELEARN + 20, bucket="review", n_obs=433)
+    row, _ = _row(ledger, db_path)
+    old_usable = row["outcome"]  # graded PASS/FAIL only; one row awaits label
+    assert (row["usable"], row["acted_on"], old_usable) == (2, 2, 1)
+    broken = {**row, "usable": old_usable}
+    assert monitor.chain_violations(broken) == ["acted_on 2 > usable 1"]
