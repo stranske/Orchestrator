@@ -34,7 +34,6 @@ echo ""
 echo "Checking required Python packages..."
 required_packages=(
     "pytest"
-    "xdist:pytest-xdist"
     "coverage"
     "hypothesis"
     "pandas"

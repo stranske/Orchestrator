@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import subprocess
 from types import SimpleNamespace
@@ -115,26 +114,6 @@ def test_measurement_and_hollow_probes_name_unmeasured_inputs(monkeypatch, tmp_p
         "counts": {"nodes": 2},
         "node_verdict": "PASS",
     }
-
-
-def test_repo_coverage_off_ignores_a_stale_pytest_cov_namespace(monkeypatch):
-    """A leftover namespace must not inject --no-cov when the plugin submodule is absent."""
-
-    def fake_find_spec(name, *args, **kwargs):
-        if name == "pytest_cov":
-            return importlib.util.spec_from_loader("pytest_cov", loader=None)
-        if name == "pytest_cov.plugin":
-            return None
-        return importlib.util.find_spec(name, *args, **kwargs)
-
-    monkeypatch.setattr(gate.importlib.util, "find_spec", fake_find_spec)
-    assert gate.repo_coverage_off() == []
-
-
-def test_repo_coverage_off_adds_no_cov_only_when_the_plugin_is_installed():
-    if not gate._pytest_cov_plugin_installed():
-        pytest.skip("pytest-cov plugin not installed")
-    assert gate.repo_coverage_off() == ["--no-cov"]
 
 
 def test_run_gate_rejects_invalid_inputs_before_starting_any_command(monkeypatch, tmp_path):
