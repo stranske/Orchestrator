@@ -21,9 +21,11 @@ _HEADING = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*$")
 _UNDERLINED_HEADING = re.compile(
     r"^ {0,3}(?![>]|(?:[-+*]|\d{1,9}[.)])(?:[ \t]|$))(\S[^\n]*)\n {0,3}(=+|-+)[ \t]*$"
 )
-# A retirement label can lead the heading or appear in its final parenthetical status.
+# Retirement can be a leading label or an explicit bracketed or parenthetical status.
 _RETIRED = re.compile(
-    r"^retired\b|\((?:[^()]*,[ \t]*)?retired\b[^()]*\)(?:[ \t]+#+)?$", re.IGNORECASE
+    r"^retired\b|^\[retired\](?:$|[ \t:])|"
+    r"(?:[ \t]+\[retired\]|\((?:[^()]*,[ \t]*)?retired\b[^()]*\))(?:[ \t]+#+)?$",
+    re.IGNORECASE,
 )
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 
@@ -179,6 +181,19 @@ def test_invalid_backtick_fence_does_not_hide_current_heading(tmp_path: Path) ->
     )
 
     assert list(_missing_modules(text, tmp_path)) == [(5, "src/missing.py")]
+
+
+def test_bracketed_retirement_labels_scope_retirement(tmp_path: Path) -> None:
+    text = (
+        "## [Retired] Closer runtime\n"
+        "Run `src/old_runtime.py`.\n"
+        "## Closer deployment [retired] ##\n"
+        "Run `src/old_deployment.py`.\n"
+        "## [Retired](archive/closer/README.md) contracts and current runtime\n"
+        "Run `src/missing.py`.\n"
+    )
+
+    assert list(_missing_modules(text, tmp_path)) == [(6, "src/missing.py")]
 
 
 def test_underlined_headings_scope_retirement(tmp_path: Path) -> None:
