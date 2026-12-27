@@ -19,6 +19,11 @@ from importlib import import_module, metadata
 from io import BytesIO
 from pathlib import Path
 
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+import issue_2139_pr_evidence as _issue_2139_pr_evidence
+
 _OSERROR_UNICODE_INDEX_ERRORS = (OSError, UnicodeError, IndexError)
 _SUBPROCESS_IMPORT_OS_ERRORS = (
     subprocess.TimeoutExpired,
@@ -1272,6 +1277,17 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     _write_github_output(has_marker="true")
+    if spec.test_id == _issue_2139_pr_evidence.ISSUE_2139_DELIBERATE_BREAK_TEST and body.strip():
+        missing = _issue_2139_pr_evidence.missing_evidence(body)
+        if missing:
+            result = _json_result(
+                VERDICT_BROKEN,
+                reason="pr-evidence-missing",
+                missing=missing,
+            )
+            _write_github_output(verdict=str(result["verdict"]))
+            print(json.dumps(result, sort_keys=True))
+            return 1
     result = verify_spec(
         spec,
         base=args.base,

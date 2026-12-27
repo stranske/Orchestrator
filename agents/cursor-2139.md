@@ -86,6 +86,19 @@ expectations after the fix; the named break test and `break_file` are unchanged.
 **This runner (`switch_review`, 2026-12-27):** no production Brain — `integrity: 0 inconsistent` and
 no `review-outcomes` row. That is expected here; live before/after evidence is the fixture path above.
 
+**PR #2142 body sync (2026-12-27 08:10Z keepalive):** when `GH_TOKEN` is available, merge bootstrap
+evidence into the live PR body and include the deliberate-break marker for Gate:
+
+```bash
+curl -sS https://api.github.com/repos/stranske/Orchestrator/pulls/2142 \
+  | python3 -c "import json,sys; print(json.load(sys.stdin)['body'])" \
+  > /tmp/pr-2142-body.md
+python3 scripts/issue_2139_pr_evidence.py --merge \
+  --pr-body-file /tmp/pr-2142-body.md --write /tmp/pr-2142-merged.md
+gh pr edit 2142 --body-file /tmp/pr-2142-merged.md
+python3 scripts/issue_2139_pr_evidence.py --check --pr-body-file /tmp/pr-2142-merged.md
+```
+
 ## PR task checklist (keepalive)
 
 Copy this block into PR #2142 `auto-status-summary` task list (source: this file).
