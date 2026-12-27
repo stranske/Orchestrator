@@ -68,11 +68,16 @@ PYTHONPATH=src python3 -m pytest tests/test_review_outcomes_value_chain.py -m "n
 **Gate runner (2026-12-27 keepalive, `scripts/check_deliberate_break.py`):**
 
 ```bash
-python3 scripts/check_deliberate_break.py --base FETCH_HEAD --head HEAD \
+BASE="$(git merge-base HEAD origin/main)"
+python3 scripts/check_deliberate_break.py --base "$BASE" --head HEAD \
   --pr-body-file agents/cursor-2139.md --no-tamper-check
 # {"verdict":"PASS","reason":"head-passed-base-failed","break_file":"src/review_outcomes.py",...}
-# Gate python-ci shard: use merge-base with origin/main, not FETCH_HEAD (often equals HEAD there).
+# CI Gate passes PR_BODY from GitHub; keep this file in sync and copy sections above into PR #2142.
 ```
+
+**This runner (2026-12-27 07:15Z):**
+`pytest tests/test_issue_2139_acceptance_marker.py tests/test_review_outcomes_value_chain.py -m "not slow"`
+— 9 passed; deliberate-break gate PASS (`merge-base` base ref).
 
 `--no-tamper-check` is required on this branch because the regression suite updated several row
 expectations after the fix; the named break test and `break_file` are unchanged.

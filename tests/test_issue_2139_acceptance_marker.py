@@ -40,6 +40,20 @@ def test_issue_2139_deliberate_break_marker_parses(markdown_path: Path) -> None:
     assert spec.break_file == "src/review_outcomes.py"
 
 
+def test_issue_2139_bootstrap_documents_pr_acceptance_evidence() -> None:
+    """PR body must carry the same facts as agents/cursor-2139.md (this file is the branch source)."""
+    text = _AGENTS.read_text(encoding="utf-8")
+    assert "## First broken step (#2139)" in text
+    assert "**Step:** `usable`" in text and "acted_on` counted judge picks" in text
+    assert "acted_on 4284 > usable 1300" in text
+    assert "review_outcomes.value_chain" in text
+    assert "SELECT r.ts, d.producer, d.decision" in text
+    assert "same `_drawn_from_grades` predicate as `acted_on`" in text
+    assert "## Acceptance criteria (PR body)" in text
+    assert "inconsistent: review-outcomes" in text
+    assert "head-passed-base-failed" in text
+
+
 def _deliberate_break_base_ref() -> str:
     """Revision before the fix on this branch (merge-base with main), not PR-head FETCH_HEAD."""
     proc = subprocess.run(
