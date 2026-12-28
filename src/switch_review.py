@@ -168,12 +168,25 @@ CONTINUATION_LOG_MARKER = "Dispatched due Maint 71"
 GH_TIMEOUT_S = 30
 MAINT_68_PROMOTE_LOOKBACK = 40
 MAINT_82_LOG_RUN_BUDGET = 2
+# Mirror of env.REGISTERED_CONSUMER_REPOS in Workflows maint-68-sync-consumer-repos.yml.
 MAINT_68_REGISTRY_FALLBACK = [
+    "stranske/Travel-Plan-Permission",
     "stranske/Template",
+    "stranske/Counter_Risk",
+    "stranske/Pension-Data",
+    "stranske/Inv-Man-Intake",
     "stranske/Ready",
-    "stranske/Collab-Admin",
+    "stranske/trip-planner",
+    "stranske/Manager-Database",
+    "stranske/Portable-Alpha-Extension-Model",
+    "stranske/Trend_Model_Project",
     "stranske/learning-management-system",
     "stranske/Fine-Art-Archive",
+    "stranske/Orchestrator",
+    "stranske/Doc-Lineage",
+    "stranske/Deliverable-Render",
+    "stranske/Manager-Mosaic",
+    "stranske/Manager-Diagnostics",
 ]
 
 # Test-only injection for every `gh` call in this module.
@@ -1324,8 +1337,7 @@ def _registered_consumer_repos(
             reason = f"unmeasured: maint-68 registry parse failed ({exc})"
     if not reason:
         reason = "unmeasured: maint-68 registry fetch failed"
-    # Use the same static fallback as consumer_sync_artifact_ingest.get_maint_68_repos so
-    # offline sweeps still scan the cohort rather than reporting zero repos.
+    # Static copy of Workflows' REGISTERED_CONSUMER_REPOS when the live YAML cannot be read.
     return list(MAINT_68_REGISTRY_FALLBACK), reason
 
 
@@ -1448,12 +1460,14 @@ def _promote_age_days(*, now: int, gh_fn) -> dict:
 
 def _open_canaries(*, now: int, gh_fn, repos_fn) -> dict:
     repos, registry_reason = _registered_consumer_repos(repos_fn, gh_fn=gh_fn)
+    used_registry_fallback = bool(registry_reason)
     if not repos:
         return {
             "open": [],
             "open_count": None,
             "drainable_count": None,
             "repos_checked": 0,
+            "registry_fallback": used_registry_fallback,
             "measurement": registry_reason or "unmeasured: no registered consumer repos",
         }
     import github_api_observer
@@ -1524,6 +1538,7 @@ def _open_canaries(*, now: int, gh_fn, repos_fn) -> dict:
             "open_count": None,
             "drainable_count": None,
             "repos_checked": len(repos),
+            "registry_fallback": used_registry_fallback,
             "measurement": "; ".join(repo_errors[:3]),
         }
     drainable_count = sum(1 for row in open_rows if row.get("drainable"))
@@ -1537,6 +1552,7 @@ def _open_canaries(*, now: int, gh_fn, repos_fn) -> dict:
         "open_count": len(open_rows),
         "drainable_count": drainable_count,
         "repos_checked": len(repos),
+        "registry_fallback": used_registry_fallback,
         "measurement": measurement,
         "repo_errors": repo_errors,
     }
@@ -4197,6 +4213,11 @@ def format_report(rep: dict) -> str:
                 f"({promote.get('display_title', 'n/a')})"
             )
         canaries = fleet.get("canaries") or {}
+        if canaries.get("registry_fallback"):
+            lines.append(
+                "  maint-68 registry: used static fallback "
+                f"({canaries.get('repos_checked', 0)} repositories)"
+            )
         if (
             canaries.get("measurement", "").startswith("unmeasured")
             and canaries.get("open_count") is None
