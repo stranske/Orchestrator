@@ -3898,6 +3898,14 @@ def selftest() -> int:
         }
 
     ok(abs((sign_p(18, 21) or 0) - 0.000745) < 1e-6, "sign test")
+    ok(
+        _venv_lock_path(Path("owner__repo")) == repo_lock_path_from_slug("owner__repo"),
+        "prune resolves the flock file from the venv slug beside VENVS",
+    )
+    ok(
+        repo_lock_path("owner/repo") == repo_lock_path_from_slug(slug("owner/repo")),
+        "prune and repo_lock share one lock path per repo",
+    )
     net = {"infra_error": "['git', 'fetch', '-q'] rc=128: error: RPC failed; curl 56 reset"}
     local = {"infra_error": "['git', 'fetch', '-q'] rc=128: fatal: unpack-objects failed"}
     ok(transport_failure(net) and not transport_failure(local), "only a network failure is exempt")
