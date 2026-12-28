@@ -468,3 +468,36 @@ def test_a_repair_in_another_repository_is_not_matched():
         repo, MERGE_PR, MERGED_AT, only_other, _pr_fn=pr_fn
     )
     assert broke_other is False and note_other == "", (broke_other, note_other)
+
+
+def test_a_repair_reference_with_name_but_no_owner_is_unread():
+    """Bare repository.name without owner.login must not be treated as another repo or a match."""
+    refs = [{"number": REPAIR_PR, "repository": {"name": "Orchestrator"}}]
+    repo = REPO
+    review_cache = {
+        repo: {
+            "complete": True,
+            "items": {
+                FOLLOWUP_ISSUE: {
+                    "number": FOLLOWUP_ISSUE,
+                    "state": "CLOSED",
+                    "closedByPullRequestsReferences": refs,
+                }
+            },
+            "by_merge": {(repo.lower(), MERGE_PR): [FOLLOWUP_ISSUE]},
+        }
+    }
+    repair_pr = {
+        "number": REPAIR_PR,
+        "state": "MERGED",
+        "mergedAt": _iso(MERGED_AT + 2 * 3600),
+        "files": [{"path": "src/durability_sweep.py"}],
+    }
+
+    def pr_fn(r, num):
+        return repair_pr if r == repo and num == REPAIR_PR else None
+
+    broke, note = ds._adversarial_review_followup_check(
+        repo, MERGE_PR, MERGED_AT, review_cache, _pr_fn=pr_fn
+    )
+    assert broke is None and "repository could not be read" in note, (broke, note)
