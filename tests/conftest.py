@@ -285,9 +285,6 @@ _REAL_GH_MSG = (
 def _block_real_gh(request, monkeypatch):
     if request.node.get_closest_marker("allows_real_gh") is not None:
         return
-    _fn = Path(str(getattr(request.node, "path", request.node.fspath))).name
-    if _fn.startswith("test_capability_advisor_") or _fn.startswith("test_advisor_"):
-        return
     real_run, real_popen = subprocess.run, subprocess.Popen
 
     def _cmd(a, k):
