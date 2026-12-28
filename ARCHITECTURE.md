@@ -141,8 +141,13 @@ offload to GitHub when local load would hurt performance. Two rails, no role:
   line prints `local agents 0/0, drainable 0 here` and names the setting, because nothing on that host drains
   it. Unset or unparseable keeps the measured cap of 3. Without it a runner's absent claims file read as
   unknown and failed toward LOCAL mode.
-- **`local_loop.py tick`** (controller pass, ~15 min) — one GraphQL search per tick for open PRs labelled
-  `agents:local-loop`; a PR whose head and check rollup were already acted on costs nothing more. When CI
+- **`local_loop.py tick`** (controller pass, ~15 min) — a paginated GraphQL search for open PRs labelled
+  `agents:local-loop`. The loop reads all check pages for a red head before deciding and defers the PR
+  if a page is unreadable. It judges each check by its newest completed non-cancelled run. A GitHub
+  `FAILURE` with cancelled checks and no failed or running checks triggers one rerun request per
+  affected workflow run, recorded before sending and attempted once per PR head. The loop hands off
+  with the check names if the requests cannot be made or the finished rollup stays red with no real
+  failure. When CI
   reports on the head the last round pushed: red -> re-run the agent on the PR's head branch (lane
   `closer` worktree via `dispatcher.delegate`) with the failing checks and their error lines (job logs,
   REST, max 3, never while the shared REST reset is in the future); green -> the issue's acceptance

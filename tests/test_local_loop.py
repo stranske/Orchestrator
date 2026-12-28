@@ -120,7 +120,7 @@ def pr_node(
     }
 
 
-class FakeGH:
+class FakeGH(ll.GitHub):
     def __init__(self, prs):
         self.prs = prs
         self.calls: list[tuple] = []
@@ -326,6 +326,196 @@ def test_ci_failure_starts_a_round_with_the_failing_lines_and_progress():
     assert (
         len([c for c in gh.calls if c[0] == "log"]) == 2
     )  # no second read of the same failing head
+
+
+def check_run(name, conclusion, *, url="", completed_at=None):
+    return {
+        "__typename": "CheckRun",
+        "name": name,
+        "status": "COMPLETED" if conclusion else "IN_PROGRESS",
+        "conclusion": conclusion,
+        "detailsUrl": url,
+        "completedAt": completed_at,
+    }
+
+
+def check_contexts(pr):
+    return pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]
+
+
+def paged_checks(monkeypatch, *, state="FAILURE", page_error=False):
+    pr = pr_node(state=state)
+    pr["commits"]["nodes"][0]["commit"]["id"] = "commit-h1"
+    checks = [check_run(f"check-{n}", "SUCCESS") for n in range(1, 121)]
+    checks[94]["conclusion"] = "FAILURE"
+    check_contexts(pr).update(
+        nodes=checks[:80], pageInfo={"hasNextPage": True, "endCursor": "after-80"}
+    )
+    calls = []
+
+    def graphql(args, *, rest):
+        assert args[:2] == ["api", "graphql"] and not rest
+        if any(arg.startswith("q=") for arg in args):
+            assert any("contexts(first:80){pageInfo{hasNextPage endCursor}" in arg for arg in args)
+            return json.dumps(
+                {"data": {"search": {"nodes": [pr], "pageInfo": {"hasNextPage": False}}}}
+            )
+        calls.append(args)
+        assert "id=commit-h1" in args and "after=after-80" in args
+        assert any("contexts(first:80,after:$after)" in arg for arg in args)
+        if page_error:
+            raise RuntimeError("HTTP 502")
+        contexts = {"nodes": checks[80:], "pageInfo": {"hasNextPage": False, "endCursor": None}}
+        return json.dumps(
+            {"data": {"node": {"oid": "h1", "statusCheckRollup": {"contexts": contexts}}}}
+        )
+
+    monkeypatch.setattr(ll, "_gh", graphql)
+    gh = FakeGH([])
+    gh.looped_prs = ll.GitHub().looped_prs
+    return gh, calls
+
+
+def test_a_failure_after_the_first_page_is_named(monkeypatch):
+    gh, calls = paged_checks(monkeypatch)
+    tick, launches, _ = make_tick(gh)
+    tick.run()
+    assert tick.items[0]["action"] == "round"
+    assert "check-95" in tick.items[0]["reason"]
+    assert "check-95" in launches[0]["prompt"]
+    assert len(calls) == 1
+
+
+def test_an_unreadable_page_starts_no_round(monkeypatch):
+    gh, calls = paged_checks(monkeypatch, page_error=True)
+    tick, launches, _ = make_tick(gh)
+    tick.run()
+    assert tick.items[0]["action"] == "error"
+    assert "page 2" in tick.items[0]["reason"] and "HTTP 502" in tick.items[0]["reason"]
+    assert len(calls) == 1 and not launches
+
+
+@pytest.mark.parametrize("state", ["SUCCESS", "PENDING"])
+def test_green_and_pending_heads_do_not_read_extra_pages(monkeypatch, state):
+    gh, calls = paged_checks(monkeypatch, state=state)
+    tick, _, _ = make_tick(gh)
+    tick.run()
+    assert not calls
+
+
+def test_a_real_failure_beside_a_cancelled_run_is_named():
+    pr = pr_node()
+    check_contexts(pr)["nodes"] = [
+        check_run("guard", "CANCELLED"),
+        check_run("recovered", "SUCCESS", completed_at="2026-12-27T10:01:00Z"),
+        check_run("recovered", "FAILURE", completed_at="2026-12-27T10:00:00Z"),
+        check_run("real failure", "FAILURE"),
+    ]
+    tick, launches, _ = make_tick(FakeGH([pr]))
+    st = tick.new_state(pr, "o/r#3", {"number": 7}, "o/r")
+    st["failures"] = {"head": "h1", "items": [{"name": "guard", "url": ""}]}
+    tick.save(st)
+    tick.run()
+    assert ll.rollup(pr)["failing"] == [{"name": "real failure", "url": ""}]
+    assert ll.rollup(pr)["cancelled"] == [{"name": "guard", "url": ""}]
+    assert tick.items[0]["reason"] == "CI FAILURE on head h1: real failure"
+    assert len(launches) == 1
+    assert "guard" not in launches[0]["prompt"]
+
+
+def cancelled_pr():
+    pr = pr_node()
+    check_contexts(pr)["nodes"] = [
+        check_run("guard", "CANCELLED", url="https://github.com/o/r/actions/runs/42/job/314")
+    ]
+    return pr
+
+
+def test_only_cancelled_checks_are_repeated_once(monkeypatch):
+    pr = cancelled_pr()
+    check_contexts(pr)["nodes"].extend(
+        [
+            check_run(
+                "other job", "CANCELLED", url="https://github.com/o/r/actions/runs/42/job/315"
+            ),
+            check_run("lint", "CANCELLED", url="https://github.com/o/r/actions/runs/43/job/316"),
+        ]
+    )
+    gh = FakeGH([pr])
+    tick, launches, _ = make_tick(gh)
+    st = tick.new_state(pr, "o/r#3", {"number": 7}, "o/r")
+    st["failures"] = {"head": "h1", "items": [{"name": "guard", "url": ""}]}
+    tick.save(st)
+    calls = []
+
+    def post(args, *, rest):
+        assert rest
+        saved = ll.load_state("o/r#3")
+        assert saved["cancelled_reruns"]["h1"]["run_ids"] == ["42", "43"]
+        assert "failures" not in saved
+        calls.append(args)
+        return ""
+
+    monkeypatch.setattr(ll, "_gh", post)
+    tick.run()
+    assert tick.items[0]["action"] == "wait-ci" and not launches
+    assert calls == [
+        ["api", "-X", "POST", "repos/o/r/actions/runs/42/rerun"],
+        ["api", "-X", "POST", "repos/o/r/actions/runs/43/rerun"],
+    ]
+    next_tick, next_launches, _ = make_tick(gh)
+    next_tick.run()
+    assert len(calls) == 2 and not next_launches
+
+
+@pytest.mark.parametrize(
+    "still_cancelled", [True, False], ids=["cancelled-again", "rollup-still-red"]
+)
+def test_cancelled_twice_is_handed_over(monkeypatch, still_cancelled):
+    pr = cancelled_pr()
+    gh = FakeGH([pr])
+    monkeypatch.setattr(ll, "_gh", lambda args, *, rest: "")
+    tick, _, _ = make_tick(gh)
+    tick.run()
+    assert tick.items[0]["action"] == "wait-ci"
+
+    check_contexts(pr)["nodes"].append(check_run("guard shard", None))
+    tick, launches, _ = make_tick(gh)
+    tick.run()
+    assert tick.items[0]["action"] == "wait-ci" and not launches
+
+    check_contexts(pr)["nodes"][-1].update(
+        status="COMPLETED",
+        conclusion="CANCELLED" if still_cancelled else "SUCCESS",
+        detailsUrl="https://github.com/o/r/actions/runs/42/job/999",
+    )
+    if not still_cancelled:
+        check_contexts(pr)["nodes"][0].update(conclusion="SUCCESS")
+    tick, launches, _ = make_tick(gh)
+    tick.run()
+    assert tick.items[0]["action"] == "handed-off" and not launches
+    names = "guard, guard shard" if still_cancelled else "guard"
+    assert tick.items[0]["reason"] == f"only cancelled checks: {names}"
+    assert ("remove", 3, ll.LABEL) in gh.calls
+
+
+@pytest.mark.parametrize("refused", [False, True], ids=["missing-run-id", "refused"])
+def test_cancelled_checks_that_cannot_be_repeated_are_handed_over(monkeypatch, refused):
+    pr = cancelled_pr()
+    if not refused:
+        check_contexts(pr)["nodes"][0]["detailsUrl"] = "https://example.com/job/314"
+    calls = []
+
+    def post(args, *, rest):
+        calls.append(args)
+        raise RuntimeError("HTTP 403")
+
+    monkeypatch.setattr(ll, "_gh", post)
+    tick, launches, _ = make_tick(FakeGH([pr]))
+    tick.run()
+    assert tick.items[0]["action"] == "handed-off" and not launches
+    assert "only cancelled checks: guard" in tick.items[0]["reason"]
+    assert len(calls) == int(refused)
 
 
 def test_green_with_acceptance_pass_and_claims_ticks_boxes_and_is_done():
