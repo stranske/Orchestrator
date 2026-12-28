@@ -423,6 +423,7 @@ def _hold_read_lock(reader):
 def test_a_start_survives_a_reader_that_holds_the_lock(profile_start, monkeypatch, writer):
     plan, launched = profile_start
     original = getattr(d.feedback, writer)
+    committed = []
     timer = None
 
     with closing(sqlite3.connect(d.feedback.DB_PATH, check_same_thread=False)) as reader:
@@ -431,9 +432,12 @@ def test_a_start_survives_a_reader_that_holds_the_lock(profile_start, monkeypatc
             nonlocal timer
             if timer is None:
                 _hold_read_lock(reader)
-                timer = threading.Timer(5.25, reader.rollback)
+                # Keep the read lock past even a second legacy five-second wait.
+                timer = threading.Timer(10.5, reader.rollback)
                 timer.start()
-            return original(*args, **kwargs)
+            result = original(*args, **kwargs)
+            committed.append(writer)
+            return result
 
         monkeypatch.setattr(d.feedback, writer, write)
         try:
@@ -443,6 +447,7 @@ def test_a_start_survives_a_reader_that_holds_the_lock(profile_start, monkeypatc
                 timer.join()
 
     assert launched == [plan["run_id"]]
+    assert committed == [writer]
     with d.feedback._conn() as c:
         assert c.execute("SELECT run_id FROM runs").fetchall() == [(plan["run_id"],)]
         assert c.execute("SELECT decision_id FROM routing_decisions_v2").fetchall() == [
@@ -453,6 +458,41 @@ def test_a_start_survives_a_reader_that_holds_the_lock(profile_start, monkeypatc
         "saved": 1,
         "by_program": {"cursor": {"refused": 0, "saved": 1}},
     }
+
+
+def test_local_delegate_records_its_run_once_before_launch(profile_start, monkeypatch):
+    plan, launched = profile_start
+    plan.pop("selected_profile_id")
+    plan.pop("profile_decision")
+    monkeypatch.setattr(d, "linked_open_prs", lambda target: [])
+    monkeypatch.setattr(d, "shed_hold", lambda agent: None)
+    monkeypatch.setattr(d, "plan_dispatch", lambda assignment, **kwargs: {**plan, **assignment})
+    monkeypatch.setattr(d, "_delegate_lane_heartbeat", lambda run: None)
+    original = d.feedback.record_run
+    writes = []
+
+    def record_run(run_id, *args, **kwargs):
+        writes.append((run_id, tuple(launched)))
+        return original(run_id, *args, **kwargs)
+
+    monkeypatch.setattr(d.feedback, "record_run", record_run)
+    result = d.delegate(
+        "cursor",
+        plan["target"],
+        "opener",
+        "fixture",
+        mode="high",
+        task_type="repair",
+        rationale="fixture rationale",
+    )
+
+    assert result["pid"] == 42
+    assert launched == [plan["run_id"]]
+    assert writes == [(plan["run_id"], ())]
+    with d.feedback._conn() as c:
+        assert c.execute(
+            "SELECT task_type, mode, reasoning_level, rationale FROM runs"
+        ).fetchall() == [("repair", "local", "high", "fixture rationale")]
 
 
 @pytest.mark.parametrize("writer", ["record_run", "record_profile_decision"])

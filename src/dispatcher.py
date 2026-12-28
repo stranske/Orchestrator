@@ -3631,6 +3631,7 @@ def delegate(
         "task_type": task_type,
         "mode": mode,
         "prompt": prompt,
+        # _spawn records this mode so outcomes.ingest_outcomes(mode="local") finds the run.
         "feedback_mode": "local",
         "branch_prefix": branch_prefix,
         # Named by the caller (`delegate --agent`), not by router.plan / select_agent.
@@ -3683,33 +3684,6 @@ def delegate(
         claims.release_unlaunched(target)
         raise
     _delegate_lane_heartbeat(d)
-    # Close the feedback loop for LOCAL delegations: re-record the decision keyed by mode='local'
-    # (so outcomes.ingest_outcomes(mode='local') discovers it and resolves the resulting PR by the
-    # recorded pushed branch, with deterministic candidates as fallback) with the REAL task_type;
-    # keep the agent-mode in
-    # reasoning_level. INSERT OR REPLACE overwrites the generic row _spawn just wrote. Without this,
-    # local-agent delegations never get a success/failure signal — only remote ones did.
-    if not profile_id:
-        try:
-            feedback.record_run(
-                d["run_id"],
-                target,
-                task_type,
-                agent,
-                mode="local",
-                reasoning_level=mode,
-                rationale=rationale,
-                model=d.get("model"),
-                routing_metadata=d.get("routing_metadata"),
-                influenced_by_role_run_ids=d.get("influenced_by_role_run_ids"),
-                influenced_by_skill_event_ids=d.get("influenced_by_skill_event_ids"),
-                influenced_by_workflow_ids=d.get("influenced_by_workflow_ids"),
-                capability_ids=d.get("capability_ids"),
-                capability_version_ids=d.get("capability_version_ids"),
-                acceptance_gate_ids=d.get("acceptance_gate_ids"),
-            )
-        except Exception:
-            pass
     return {
         "pid": d["pid"],
         "log": str(DISPATCH_LOG_DIR / f"{safe}.{agent}.log"),
