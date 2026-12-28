@@ -789,6 +789,11 @@ def test_a_round_that_turns_red_checks_green_is_productive(isolated_brain: Path)
     assert state["rounds"][0]["productive"] is True
     assert state["rounds"][0]["pushed"] is False
     assert not state["rounds"][0].get("ticked")
+    with feedback._conn() as c:
+        meta = feedback._routing_metadata_dict(
+            c.execute("SELECT routing_metadata FROM runs WHERE run_id=?", (rid,)).fetchone()[0]
+        )
+    assert ll.UNPRODUCTIVE_METADATA_KEY not in meta
 
 
 def test_the_commit_a_round_ended_on_is_stored(isolated_brain: Path):
