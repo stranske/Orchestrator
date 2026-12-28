@@ -325,11 +325,10 @@ FOLLOWUP_2130 = 2130
 REPAIR_2141 = 2141
 
 
-def test_a_repair_named_in_the_real_reply_is_matched():
-    """`gh issue view 2130 --json closedByPullRequestsReferences` names owner/login, not nameWithOwner."""
+def _adversarial_check_from_issue_2130_fixture():
+    """Saved `gh issue view 2130 --json closedByPullRequestsReferences` (owner/login, not nameWithOwner)."""
     body = json.loads(_FIXTURE_2130.read_text())
     repo = REPO
-    merged_ts = MERGED_AT
     review_cache = {
         repo: {
             "complete": True,
@@ -353,10 +352,37 @@ def test_a_repair_named_in_the_real_reply_is_matched():
     def pr_fn(r, num):
         return repair_pr if r == repo and num == REPAIR_2141 else None
 
-    broke, note = ds._adversarial_review_followup_check(
-        repo, MERGE_2020, merged_ts, review_cache, _pr_fn=pr_fn
+    return ds._adversarial_review_followup_check(
+        REPO, MERGE_2020, MERGED_AT, review_cache, _pr_fn=pr_fn
     )
+
+
+def test_a_repair_named_in_the_real_reply_is_matched():
+    """`gh issue view 2130 --json closedByPullRequestsReferences` names owner/login, not nameWithOwner."""
+    broke, note = _adversarial_check_from_issue_2130_fixture()
     assert broke is True and f"#{REPAIR_2141}" in note, (broke, note)
+
+
+def test_deliberate_break_short_name_compare_misses_real_gh_reply(monkeypatch):
+    """Pre-#2173 logic compared bare repository.name; owner/login refs never matched this repo."""
+
+    def legacy_repository_ref(where, *, default_repo):
+        if where is None:
+            return default_repo
+        if isinstance(where, str):
+            return where
+        if not isinstance(where, dict):
+            return default_repo
+        if where.get("nameWithOwner"):
+            return str(where["nameWithOwner"])
+        name = where.get("name")
+        if name:
+            return str(name)
+        return default_repo
+
+    monkeypatch.setattr(ds, "_repository_name_with_owner", legacy_repository_ref)
+    broke, note = _adversarial_check_from_issue_2130_fixture()
+    assert broke is not True, (broke, note)
 
 
 def test_a_repair_in_another_repository_is_not_matched():
