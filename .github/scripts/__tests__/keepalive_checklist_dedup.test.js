@@ -4,6 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 const {
+  buildTaskAppendix,
   buildTaskProgressSnapshot,
   dedupedSectionCounts,
   mergeDedupedActionableItems,
@@ -71,6 +72,31 @@ test('deduped task counts ignore stale unchecked mirrors in Additional PR tasks'
   const taskCounts = dedupedSectionCounts(deduped, 'tasks');
   assert.equal(taskCounts.total, 2);
   assert.equal(taskCounts.unchecked, 0);
+});
+
+test('buildTaskAppendix omits stale Additional PR task mirrors when canonical tasks are checked', () => {
+  const shared = 'Implement hold rotation in local_loop';
+  const body = `
+### Tasks
+- [x] ${shared}
+- [x] Detect capacity_shed hold refusal
+
+### Additional PR tasks
+- [ ] ${shared}
+- [ ] Detect capacity_shed hold refusal
+
+### Acceptance Criteria
+- [x] Named tests pass
+`;
+  const sections = parseKeepaliveChecklistSections(body);
+  const deduped = mergeDedupedActionableItems(sections);
+  const taskCounts = dedupedSectionCounts(deduped, 'tasks');
+  const appendix = buildTaskAppendix(sections, { total: 0, checked: 0, unchecked: 0 }, {}, {
+    taskCounts,
+  });
+  assert.match(appendix, /\*\*Progress:\*\* 2\/2 tasks complete, 0 remaining/);
+  assert.doesNotMatch(appendix, /### Additional PR tasks/);
+  assert.doesNotMatch(appendix, /### Suggested Next Task/);
 });
 
 test('propagateCheckedTaskMirrors checks duplicate task lines', () => {

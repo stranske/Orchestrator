@@ -2056,6 +2056,30 @@ function dedupedSectionCounts(dedupedItems, section) {
   };
 }
 
+/** Checkbox lines for tasks only, one row per normalised text (checked if any copy is). */
+function formatDedupedTasksMarkdown(sections) {
+  const deduped = mergeDedupedActionableItems(sections).filter((entry) => entry.section === 'tasks');
+  if (!deduped.length) {
+    return '';
+  }
+  return deduped
+    .map(({ item }) => `- [${item.checked ? 'x' : ' '}] ${item.text}`)
+    .join('\n');
+}
+
+function dedupedActionableCounts(sections, section = null) {
+  let entries = mergeDedupedActionableItems(sections);
+  if (section) {
+    entries = entries.filter((entry) => entry.section === section);
+  }
+  const checked = entries.filter((entry) => entry.item.checked).length;
+  return {
+    total: entries.length,
+    checked,
+    unchecked: Math.max(0, entries.length - checked),
+  };
+}
+
 /** Check off unchecked mirrors when another copy of the same task is already checked. */
 function propagateCheckedTaskMirrors(body) {
   const allItems = extractChecklistItems(body).filter((item) =>
@@ -2250,22 +2274,29 @@ async function resolveAppendixAcceptanceSections(normalisedSections, determinist
  * Build the task appendix that gets passed to the agent prompt.
  * This provides explicit, structured tasks and acceptance criteria.
  * @param {object} sections - Parsed scope/tasks/acceptance sections
- * @param {object} checkboxCounts - { total, checked, unchecked }
+ * @param {object} checkboxCounts - { total, checked, unchecked } (tasks + acceptance, deduped)
  * @param {object} [state] - Optional keepalive state for reconciliation info
  * @param {object} [options] - Additional options
  * @param {string} [options.prBody] - Full PR body to extract Source section from
+ * @param {object} [options.taskCounts] - { total, checked, unchecked } for tasks only
  */
 function buildTaskAppendix(sections, checkboxCounts, state = {}, options = {}) {
   const lines = [];
+  const taskCounts =
+    options.taskCounts && Number.isFinite(options.taskCounts.total)
+      ? options.taskCounts
+      : dedupedActionableCounts(sections, 'tasks');
 
   lines.push('---');
   lines.push('## PR Tasks and Acceptance Criteria');
   lines.push('');
-  lines.push(`**Progress:** ${checkboxCounts.checked}/${checkboxCounts.total} tasks complete, ${checkboxCounts.unchecked} remaining`);
+  lines.push(
+    `**Progress:** ${taskCounts.checked}/${taskCounts.total} tasks complete, ${taskCounts.unchecked} remaining`,
+  );
   lines.push('');
 
   // Add reconciliation reminder if the previous iteration made changes but didn't check off tasks
-  if (state.needs_task_reconciliation) {
+  if (state.needs_task_reconciliation && taskCounts.unchecked > 0) {
     lines.push('### ⚠️ IMPORTANT: Task Reconciliation Required');
     lines.push('');
     lines.push(`The previous iteration changed **${state.last_files_changed || 'some'} file(s)** but did not update task checkboxes.`);
@@ -2286,11 +2317,12 @@ function buildTaskAppendix(sections, checkboxCounts, state = {}, options = {}) {
     lines.push('');
   }
 
-  if (sections?.tasks) {
+  const dedupedTasksMarkdown = formatDedupedTasksMarkdown(sections);
+  if (dedupedTasksMarkdown) {
     lines.push('### Tasks');
     lines.push('Complete these in order. Mark checkbox done ONLY after implementation is verified:');
     lines.push('');
-    lines.push(sections.tasks);
+    lines.push(dedupedTasksMarkdown);
     lines.push('');
   }
 
@@ -2303,10 +2335,9 @@ function buildTaskAppendix(sections, checkboxCounts, state = {}, options = {}) {
   }
 
   const attemptedTasks = normaliseAttemptedTasks(state?.attempted_tasks);
-  const candidateSource = sections?.tasks || sections?.acceptance || '';
-  const taskItems = extractChecklistItems(candidateSource).filter((item) =>
-    isActionableChecklistItemText(item.text)
-  );
+  const taskItems = mergeDedupedActionableItems(sections)
+    .filter((entry) => entry.section === 'tasks')
+    .map((entry) => entry.item);
   const unchecked = taskItems.filter((item) => !item.checked);
   const attemptedKeys = new Set(attemptedTasks.map((entry) => entry.key));
   const suggested = unchecked.find((item) => !attemptedKeys.has(normaliseTaskKey(item.text))) || unchecked[0];
@@ -3948,7 +3979,10 @@ async function evaluateKeepaliveLoop({ github: rawGithub, context, core, payload
     );
     const taskAppendix = [
       deterministicGatePrompt(deterministicGates),
-      buildTaskAppendix(appendixSections, checkboxCounts, state, { prBody: pr.body }),
+      buildTaskAppendix(appendixSections, checkboxCounts, state, {
+        prBody: pr.body,
+        taskCounts,
+      }),
     ].filter(Boolean).join('\n\n');
 
     // Check for merge conflicts - this takes priority over other work
@@ -4333,6 +4367,8 @@ async function evaluateKeepaliveLoop({ github: rawGithub, context, core, payload
       maxIterations,
       failureThreshold,
       checkboxCounts,
+      taskCounts,
+      acceptanceCounts,
       taskProgressSnapshot,
       hasAgentLabel,
       hasHighPrivilege,
@@ -4681,10 +4717,7 @@ async function updateKeepaliveLoopSummary({ github: rawGithub, context, core, in
     // agent ran and before autoReconcile updated the PR body.  By re-counting
     // here we correctly credit work done this round.
     if (prBody) {
-      const liveCombined = [focusSections.tasks, focusSections.acceptance]
-        .filter(Boolean)
-        .join('\n');
-      const liveCounts = toActionableChecklistCounts(liveCombined);
+      const liveCounts = dedupedActionableCounts(focusSections, 'tasks');
       const staleTotal = tasksTotal;
       const staleUnchecked = tasksUnchecked;
       tasksTotal = liveCounts.total;
@@ -7312,7 +7345,9 @@ module.exports = {
   resolveAppendixAcceptanceSections,
   parseKeepaliveChecklistSections,
   buildTaskProgressSnapshot,
+  dedupedActionableCounts,
   dedupedSectionCounts,
+  formatDedupedTasksMarkdown,
   mergeDedupedActionableItems,
   propagateCheckedTaskMirrors,
   extractSourceSection,

@@ -463,8 +463,10 @@ jobs:
               iteration: String(result.iteration ?? ''),
               max_iterations: String(result.maxIterations ?? ''),
               failure_threshold: String(result.failureThreshold ?? ''),
-              tasks_total: String(result.checkboxCounts?.total ?? ''),
-              tasks_unchecked: String(result.checkboxCounts?.unchecked ?? ''),
+              tasks_total: String(result.taskCounts?.total ?? result.checkboxCounts?.total ?? ''),
+              tasks_unchecked: String(
+                result.taskCounts?.unchecked ?? result.checkboxCounts?.unchecked ?? '',
+              ),
               task_progress_snapshot: result.taskProgressSnapshot
                 ? JSON.stringify(result.taskProgressSnapshot) : '',
               keepalive_enabled: String(result.keepaliveEnabled ?? ''),
