@@ -91,6 +91,14 @@ def test_fleet_six_numbers_and_exclusions(brain):
         s["time_to_merge"]["value"] is None
         and "no merge timestamp" in s["time_to_merge"]["unmeasured"]
     )
+    lines = periodic_report.render_fleet_six(s)
+    assert (
+        lines[1]
+        == "FLEET-6 verifier pass rate: 7d 100.0% (2/2) of 3 merged agent runs, 1 without a result"
+        " | 28d 75.0% (3/4) of 5 merged agent runs, 1 without a result"
+    )
+    assert "without a result" not in lines[4]
+    assert "merged agent runs" not in lines[4]
 
 
 def test_render_and_markdown(brain):
@@ -279,7 +287,19 @@ def test_the_pass_rate_names_the_merges_without_a_result():
                     "merged": 10,
                 },
             },
-            "28": {},
+            "28": {
+                "verifier_pass_rate": {
+                    "value": round(300 / 400, 3),
+                    "passed": 300,
+                    "with_verdict": 400,
+                    "merged_without_verdict": 2100,
+                },
+                "unattributed_share": {
+                    "value": 0.2,
+                    "unresolved": 2,
+                    "merged": 10,
+                },
+            },
         }
     }
     lines = periodic_report.render_fleet_six(section)
@@ -288,6 +308,49 @@ def test_the_pass_rate_names_the_merges_without_a_result():
     assert "of 1,134 merged agent runs, 991 without a result" in pass_line
     assert "1,134" in pass_line
     assert "991" in pass_line
+    assert "28d 75.0% (300/400) of 2,500 merged agent runs, 2,100 without a result" in pass_line
     unattributed_line = lines[4]
     assert "10.0% (1/10)" in unattributed_line
+    assert "20.0% (2/10)" in unattributed_line
     assert "without a result" not in unattributed_line
+    assert "merged agent runs" not in unattributed_line
+
+
+def test_pass_rate_rendering_edge_cases():
+    section = {
+        "windows": {
+            "7": {
+                "verifier_pass_rate": {
+                    "value": 1.0,
+                    "passed": 4,
+                    "with_verdict": 4,
+                    "merged_without_verdict": 0,
+                },
+            },
+            "28": {
+                "verifier_pass_rate": {
+                    "value": None,
+                    "unmeasured": "no verifier verdict on any of 5 merged runs",
+                },
+            },
+        }
+    }
+    pass_line = periodic_report.render_fleet_six(section)[1]
+    assert (
+        pass_line
+        == "FLEET-6 verifier pass rate: 7d 100.0% (4/4) of 4 merged agent runs, 0 without a result"
+        " | 28d unmeasured (no verifier verdict on any of 5 merged runs)"
+    )
+
+    legacy = {
+        "windows": {
+            "7": {
+                "verifier_pass_rate": {"value": 0.5, "passed": 1, "with_verdict": 2},
+            },
+            "28": {},
+        }
+    }
+    assert (
+        periodic_report.render_fleet_six(legacy)[1]
+        == "FLEET-6 verifier pass rate: 7d 50.0% (1/2) | 28d unmeasured"
+    )
