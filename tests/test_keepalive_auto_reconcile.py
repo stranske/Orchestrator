@@ -291,6 +291,44 @@ fs.writeFileSync(outPath, appendix, 'utf8');
     assert progress == "**Progress:** 1/1 tasks complete, 0 remaining"
 
 
+def test_build_task_appendix_hides_checked_additional_pr_task_echoes() -> None:
+    """Agent prompts should not repeat fully checked Additional PR task echoes."""
+    task = "Implement feature X for the local loop"
+    tasks_markdown = "\n".join(
+        [
+            f"- [x] {task}",
+            "",
+            "### Additional PR tasks",
+            f"- [ ] {task}",
+        ]
+    )
+    harness = r"""
+const fs = require('node:fs');
+const path = require('node:path');
+const scriptPath = process.argv[1];
+const payload = JSON.parse(process.argv[2]);
+const outPath = process.argv[3];
+const { buildTaskAppendix } = require(path.resolve(scriptPath));
+const appendix = buildTaskAppendix({ tasks: payload.tasksMarkdown }, { total: 2, checked: 1, unchecked: 1 }, {});
+fs.writeFileSync(outPath, appendix, 'utf8');
+"""
+    script = _keepalive_script()
+    payload = json.dumps({"tasksMarkdown": tasks_markdown})
+    with tempfile.TemporaryDirectory() as tmpdir:
+        out_path = Path(tmpdir) / "appendix.md"
+        proc = subprocess.run(
+            ["node", "-e", harness, str(script), payload, str(out_path)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        appendix = out_path.read_text(encoding="utf-8")
+    assert "### Additional PR tasks" not in appendix
+    assert appendix.count("- [x]") == 1
+
+
 def test_task_progress_skips_unchecked_duplicates_outside_auto_status_summary() -> None:
     """Checked tasks in the auto-status block must not reappear as extra unchecked copies."""
     task = "Implement feature X for the local loop"

@@ -2278,6 +2278,29 @@ async function resolveAppendixAcceptanceSections(normalisedSections, determinist
   return { ...merged, acceptance: patchedSections.acceptance };
 }
 
+/** Drop echoed Additional PR task copies from agent prompts once every item is checked. */
+function omitRedundantAdditionalPrTasksSection(markdown) {
+  const text = String(markdown || '').trim();
+  if (!text) {
+    return text;
+  }
+  const marker = '### Additional PR tasks';
+  const idx = text.indexOf(marker);
+  if (idx < 0) {
+    return text;
+  }
+  const head = text.slice(0, idx).trimEnd();
+  const tail = text.slice(idx + marker.length).trim();
+  if (!tail) {
+    return head;
+  }
+  const items = extractChecklistItems(tail).filter((row) => isActionableChecklistItemText(row.text));
+  if (!items.length || !items.every((item) => item.checked)) {
+    return text;
+  }
+  return head;
+}
+
 /**
  * Build the task appendix that gets passed to the agent prompt.
  * This provides explicit, structured tasks and acceptance criteria.
@@ -2290,7 +2313,8 @@ async function resolveAppendixAcceptanceSections(normalisedSections, determinist
 function buildTaskAppendix(sections, checkboxCounts, state = {}, options = {}) {
   const lines = [];
   const syncedTasks = sections?.tasks ? syncEchoedTaskCheckboxStates(sections.tasks) : '';
-  const taskProgress = actionableChecklistCountsDeduped(syncedTasks || sections?.tasks || '');
+  const displayTasks = syncedTasks ? omitRedundantAdditionalPrTasksSection(syncedTasks) : '';
+  const taskProgress = actionableChecklistCountsDeduped(displayTasks || sections?.tasks || '');
 
   lines.push('---');
   lines.push('## PR Tasks and Acceptance Criteria');
@@ -2322,11 +2346,11 @@ function buildTaskAppendix(sections, checkboxCounts, state = {}, options = {}) {
     lines.push('');
   }
 
-  if (syncedTasks) {
+  if (displayTasks) {
     lines.push('### Tasks');
     lines.push('Complete these in order. Mark checkbox done ONLY after implementation is verified:');
     lines.push('');
-    lines.push(syncedTasks);
+    lines.push(displayTasks);
     lines.push('');
   }
 
@@ -2339,7 +2363,7 @@ function buildTaskAppendix(sections, checkboxCounts, state = {}, options = {}) {
   }
 
   const attemptedTasks = normaliseAttemptedTasks(state?.attempted_tasks);
-  const candidateSource = syncedTasks || sections?.acceptance || '';
+  const candidateSource = displayTasks || sections?.acceptance || '';
   const unchecked = uncheckedDedupedActionableItems(candidateSource);
   const attemptedKeys = new Set(attemptedTasks.map((entry) => entry.key));
   const suggested = unchecked.find((item) => !attemptedKeys.has(normaliseTaskKey(item.text))) || unchecked[0];
