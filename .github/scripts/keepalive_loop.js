@@ -1988,20 +1988,16 @@ function parseKeepaliveChecklistSections(body) {
   const outside = String(body || '').replace(
     /<!-- auto-status-summary:start -->[\s\S]*?<!-- auto-status-summary:end -->/g, '',
   );
-  const itemKey = (item) => `${item.checked}:${normaliseTaskKey(item.text)}`;
   const canonicalItems = extractChecklistItems([sections.tasks, sections.acceptance].join('\n'));
-  const representedByFullKey = new Set(canonicalItems.map(itemKey));
   const representedByTextKey = new Set(canonicalItems.map((item) => normaliseTaskKey(item.text)));
-  const hasAutoStatusSummary = outside !== String(body || '');
   const additional = [];
   let capturing = false;
   for (const line of visibleChecklistContent(outside).split('\n')) {
     const item = extractChecklistItems(line)[0];
     if (item) {
       const taskKey = normaliseTaskKey(item.text);
-      const alreadyRepresented = hasAutoStatusSummary
-        ? representedByTextKey.has(taskKey)
-        : representedByFullKey.has(itemKey(item));
+      // Match by text only: checked canonical tasks and stale unchecked mirrors share a key.
+      const alreadyRepresented = representedByTextKey.has(taskKey);
       capturing = isActionableChecklistItemText(item.text) && !alreadyRepresented;
       if (capturing) additional.push(line);
     } else if (capturing && /^\s+\S/.test(line)) {
@@ -2028,20 +2024,36 @@ function toActionableChecklistCounts(markdown) {
   };
 }
 
+/** One row per normalised task text; checked if any copy is checked; tasks section wins ties. */
+function mergeDedupedActionableItems(sections) {
+  const byKey = new Map();
+  for (const section of ['tasks', 'acceptance']) {
+    const markdown = sections?.[section] || '';
+    for (const item of extractChecklistItems(markdown).filter((entry) =>
+      isActionableChecklistItemText(entry.text),
+    )) {
+      const key = normaliseTaskKey(item.text);
+      const prev = byKey.get(key);
+      if (!prev) {
+        byKey.set(key, { item, section });
+        continue;
+      }
+      const checked = prev.item.checked || item.checked;
+      const preferSection = prev.section === 'tasks' || section === 'tasks' ? 'tasks' : section;
+      byKey.set(key, { item: { ...prev.item, checked }, section: preferSection });
+    }
+  }
+  return [...byKey.values()];
+}
+
 function buildTaskProgressSnapshot(body) {
   const sections = parseKeepaliveChecklistSections(body);
+  const merged = mergeDedupedActionableItems(sections);
   const identities = [];
   let completed = 0;
-  for (const [section, markdown] of [
-    ['tasks', sections.tasks || ''],
-    ['acceptance', sections.acceptance || ''],
-  ]) {
-    const actionable = extractChecklistItems(markdown)
-      .filter((item) => isActionableChecklistItemText(item.text));
-    for (const item of actionable) {
-      identities.push(`${section}:${normaliseTaskKey(item.text)}`);
-      if (item.checked) completed += 1;
-    }
+  for (const { item, section } of merged) {
+    identities.push(`${section}:${normaliseTaskKey(item.text)}`);
+    if (item.checked) completed += 1;
   }
   identities.sort();
   return {
@@ -3468,10 +3480,12 @@ async function evaluateKeepaliveLoop({ github: rawGithub, context, core, payload
 
     const sections = parseScopeTasksAcceptanceSections(pr.body || '');
     const normalisedSections = parseKeepaliveChecklistSections(pr.body || '');
-    const combinedChecklist = [normalisedSections?.tasks, normalisedSections?.acceptance]
-      .filter(Boolean)
-      .join('\n');
-    const checkboxCounts = toActionableChecklistCounts(combinedChecklist);
+    const dedupedItems = mergeDedupedActionableItems(normalisedSections);
+    const checkboxCounts = {
+      total: dedupedItems.length,
+      checked: dedupedItems.filter((entry) => entry.item.checked).length,
+      unchecked: dedupedItems.filter((entry) => !entry.item.checked).length,
+    };
     const taskProgressSnapshot = buildTaskProgressSnapshot(pr.body || '');
     const tasksPresent = checkboxCounts.total > 0;
     const tasksRemaining = checkboxCounts.unchecked > 0;
@@ -3481,7 +3495,12 @@ async function evaluateKeepaliveLoop({ github: rawGithub, context, core, payload
     // Acceptance criteria = what must be independently verified (only verifier or agent).
     // The stop decision requires BOTH to be satisfied.
     const taskCounts = toActionableChecklistCounts(normalisedSections?.tasks || '');
-    const acceptanceCounts = toActionableChecklistCounts(normalisedSections?.acceptance || '');
+    const acceptanceOnly = dedupedItems.filter((entry) => entry.section === 'acceptance');
+    const acceptanceCounts = {
+      total: acceptanceOnly.length,
+      checked: acceptanceOnly.filter((entry) => entry.item.checked).length,
+      unchecked: acceptanceOnly.filter((entry) => !entry.item.checked).length,
+    };
     const allTasksDone = taskCounts.total === 0 || taskCounts.unchecked === 0;
     const allCriteriaMet = acceptanceCounts.total === 0 || acceptanceCounts.unchecked === 0;
     const allComplete = tasksPresent && !tasksRemaining && allTasksDone && allCriteriaMet;
