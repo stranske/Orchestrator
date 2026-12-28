@@ -1243,7 +1243,7 @@ class Tick:
     ) -> dict:
         if sum(1 for round_ in st["rounds"] if not round_.get("never_ran")) >= ROUND_CAP:
             return self.handoff(st, pr, repo, labels, f"round cap {ROUND_CAP} reached")
-        if repeatable_unrunnable(acceptance):
+        if acceptance is not None and repeatable_unrunnable(acceptance):
             prev = next((r for r in reversed(st["rounds"]) if r.get("closed")), None)
             prev_acc = (prev or {}).get("acceptance") if isinstance(prev, dict) else None
             if (
