@@ -3940,7 +3940,7 @@ def selftest() -> int:
                 raise AssertionError("dry_run must not call shutil.rmtree")
 
             g["unseal"] = dry_run_forbids_unseal
-            shutil.rmtree = dry_run_forbids_rmtree
+            shutil.rmtree = dry_run_forbids_rmtree  # type: ignore[assignment]  # deliberate selftest monkeypatch
             try:
                 dry_report = prune_replay_trial(retention_days=30.0, now=now_ts, dry_run=True)
             finally:
