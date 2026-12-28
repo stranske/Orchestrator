@@ -18,6 +18,11 @@ import synthesis_promotion
 ORIGINAL_GH_CALL = producer.gh_call
 
 
+def _assert_red_seatbelt_allows_devnull(profile: str) -> None:
+    """#2171: pytest must write `/dev/null`; the RED profile must allow it literally."""
+    assert '(literal "/dev/null")' in profile
+
+
 @pytest.fixture(autouse=True)
 def isolate(tmp_path, monkeypatch):
     monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path / "state"))
@@ -1663,7 +1668,7 @@ def test_producer_red_runner_and_isolation(tmp_path, monkeypatch):
     assert argv[:2] == [str(sandbox), "-p"]
     assert "(deny network*)" in argv[2] and "(deny file-write*)" in argv[2]
     assert "(deny file-read*" in argv[2]
-    assert '(literal "/dev/null")' in argv[2]
+    _assert_red_seatbelt_allows_devnull(argv[2])
     assert argv[-2:] == ["pytest", "tests/test_x.py"]
 
 
@@ -1694,8 +1699,7 @@ def test_the_real_sandbox_runs_a_failing_test(tmp_path, monkeypatch):
         "--tb=line",
     ]
     argv = producer._red_sandbox(pytest_cmd, wt, canon, tmp_path)
-    profile = argv[2]
-    assert '(literal "/dev/null")' in profile
+    _assert_red_seatbelt_allows_devnull(argv[2])
 
     if sys.platform != "darwin":
         pytest.skip(
@@ -1747,7 +1751,7 @@ def test_red_sandbox_dev_null_deliberate_break_and_restore(tmp_path, monkeypatch
     assert devnull_allow not in broken
     # Profile guard shared with test_the_real_sandbox_runs_a_failing_test.
     with pytest.raises(AssertionError):
-        assert '(literal "/dev/null")' in broken
+        _assert_red_seatbelt_allows_devnull(broken)
 
     monkeypatch.setattr(producer, "_red_sandbox", real_red_sandbox)
     assert devnull_allow in red_profile()
