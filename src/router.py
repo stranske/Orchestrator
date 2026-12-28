@@ -1570,18 +1570,15 @@ def memory_short() -> str | None:
     """macOS's own verdict on memory (free pages alone say little: it compresses and swaps by design)."""
     if sys.platform != "darwin":
         return None
-    try:
-        level = int(
-            subprocess.run(
-                ["/usr/sbin/sysctl", "-n", "kern.memorystatus_vm_pressure_level"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                check=True,
-            ).stdout
-        )
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return None
+    level = int(
+        subprocess.run(
+            ["/usr/sbin/sysctl", "-n", "kern.memorystatus_vm_pressure_level"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
+        ).stdout
+    )
     if level <= 1:
         return None
     return (

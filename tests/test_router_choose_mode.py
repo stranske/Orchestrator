@@ -29,11 +29,16 @@ def test_local_capacity_reports_blocking_and_drainable_together():
     assert drained["ok"] and drained["reason"].startswith("local agents 0/10")
 
 
-def _claims(monkeypatch, *ages):
+def _claims(monkeypatch, *ages, stamped=True):
+    """`started_ts` is stamped once the run has started; until then a claim carries only `age_s`."""
+
+    def row(age):
+        return {"started_ts": time.time() - age} if stamped else {"age_s": age}
+
     monkeypatch.setattr(
         router.claims,
         "active_claims",
-        lambda **_: {f"o/r#{n}": {"started_ts": time.time() - age} for n, age in enumerate(ages)},
+        lambda **_: {f"o/r#{n}": row(age) for n, age in enumerate(ages)},
     )
 
 
@@ -44,15 +49,17 @@ def test_a_quiet_machine_takes_more_than_three_agents(monkeypatch):
     assert got["ok"] and (got["running"], got["held_load"]) == (5, 0)
 
 
-def test_agents_just_started_hold_load_until_theirs_can_show(monkeypatch):
+@pytest.mark.parametrize("stamped", [True, False])
+def test_agents_just_started_hold_load_until_theirs_can_show(monkeypatch, stamped):
     """Load lags a start: without this one pass could start every waiting repair on an idle reading."""
     each, limit = router.LOCAL_START_LOAD, 20
-    _claims(monkeypatch, 5, 10, 900)
+    _claims(monkeypatch, 5, 10, 900, stamped=stamped)
     edge = limit - 2 * each
     assert router.local_capacity(load1=edge - 0.1, cores=10)["ok"]
     got = router.local_capacity(load1=edge, cores=10)
     assert not got["ok"] and "held for 2 agent(s) started in the last 5 min" in got["reason"]
-    _claims(monkeypatch, router.LOCAL_RAMP_S, router.LOCAL_RAMP_S, 900)  # the clock alone clears it
+    ramp = router.LOCAL_RAMP_S
+    _claims(monkeypatch, ramp, ramp, 900, stamped=stamped)  # the clock alone clears it
     assert router.local_capacity(load1=edge, cores=10)["ok"]
 
 
@@ -281,3 +288,19 @@ def test_unset_or_unreadable_setting_keeps_the_measured_cap(monkeypatch, capsys)
     assert router.local_agent_cap() == (router.LOCAL_AGENT_CAP, "")
     assert "is not an integer" in capsys.readouterr().err
     assert router.local_capacity(running=1, load1=0.1, cores=10)["ok"] is True
+
+
+@pytest.mark.parametrize("answer", ["", "not a number", None])
+def test_a_memory_reading_that_fails_says_so(monkeypatch, capsys, answer):
+    """An unreadable reading must not look like a normal one."""
+
+    def run(*_a, **_k):
+        if answer is None:
+            raise subprocess.TimeoutExpired("sysctl", 5)
+        return SimpleNamespace(stdout=answer)
+
+    monkeypatch.setattr(router, "LOCAL_CHECKS", (router.memory_short,))
+    monkeypatch.setattr(router.sys, "platform", "darwin")
+    monkeypatch.setattr(router.subprocess, "run", run)
+    assert router.local_capacity(running=1, load1=1.0, cores=10)["ok"]
+    assert "router.memory_short: unreadable" in capsys.readouterr().err
