@@ -1665,6 +1665,34 @@ def test_g3_dispatch_share_router_replay_at_issue_1045_as_of(tmp_path, monkeypat
         effective_reserve=0.15,
         stale=False,
     )
+    # Derive the warn routing weight through pacing.evaluate() (banked-reset warn where uncapped
+    # target_routing_weight is 1.0) so this end-to-end replay exercises pacing.evaluate() ->
+    # router._pacing_choice() -> feature_goals.py:pacing_share().
+    eval_start = float(as_of - pacing.PERIOD_SECONDS)
+    eval_now = eval_start + 4 * pacing.DAY_SECONDS
+    eval_samples = [
+        {"ts": eval_now - 6 * 3600, "used_fraction": 0.56 - 0.14 / 4, "source": "poll"},
+        {"ts": eval_now - 3 * 3600, "used_fraction": 0.56 - 0.14 / 8, "source": "poll"},
+        {"ts": eval_now, "used_fraction": 0.56, "source": "poll"},
+    ]
+    eval_resets = [{"expires": eval_start + 10 * pacing.DAY_SECONDS}]
+    evaluated_warn_weights = {}
+    for pool in pacing.PACING_POOLS:
+        evaluated = pacing.evaluate(
+            pool,
+            now=eval_now,
+            used_fraction=0.56,
+            period_start=eval_start,
+            period_end=eval_start + pacing.PERIOD_SECONDS,
+            resets=eval_resets,
+            samples=eval_samples,
+            source="poll",
+            source_ts=eval_now,
+        )
+        assert evaluated["state"] == "warn", evaluated["reason"]
+        assert evaluated["target_routing_weight"] == 1.0, evaluated["reason"]
+        evaluated_warn_weights[pool] = evaluated["routing_weight"]
+
     learned = {
         "codex": {"posterior": 0.75, "score": 0.75},
         "claude": {"posterior": 0.75, "score": 0.75},
@@ -1672,8 +1700,8 @@ def test_g3_dispatch_share_router_replay_at_issue_1045_as_of(tmp_path, monkeypat
         "muse": {"posterior": 0.60, "score": 0.60},
     }
     # Hour schedule: (codex_state, claude_state, cursor_state, lp_tilt_winner).
-    # Hours 2-3 stress warn steering: LP tilt favors the warn pool, peer pacing pool is shed,
-    # and hour 3 also sheds cursor so ok late seat muse must join the draw.
+    # Hours 2-5 stress warn steering: LP tilt favors the warn pool, peer pacing pool is shed,
+    # and hours 3-4 also shed cursor so ok late seat muse must join the draw.
     schedule = [
         ("ok", "ok", "ok", "codex"),
         ("ok", "ok", "ok", "claude"),
@@ -1698,15 +1726,18 @@ def test_g3_dispatch_share_router_replay_at_issue_1045_as_of(tmp_path, monkeypat
             encoding="utf-8",
         )
         router._COMPARATIVE_EXPORT_CACHE.clear()
-        weights = {"ok": 1.0, "warn": pacing.WARN_WEIGHT_CAP, "shed": 0.0}
+        codex_weights = {"ok": 1.0, "warn": evaluated_warn_weights["codex"], "shed": 0.0}
+        claude_weights = {"ok": 1.0, "warn": evaluated_warn_weights["claude"], "shed": 0.0}
         snap_agents = {
             "codex": {
                 "state": codex_st,
-                "pacing": dict(base_pace, state=codex_st, routing_weight=weights[codex_st]),
+                "pacing": dict(base_pace, state=codex_st, routing_weight=codex_weights[codex_st]),
             },
             "claude": {
                 "state": claude_st,
-                "pacing": dict(base_pace, state=claude_st, routing_weight=weights[claude_st]),
+                "pacing": dict(
+                    base_pace, state=claude_st, routing_weight=claude_weights[claude_st]
+                ),
             },
             "cursor": {"state": cursor_st},
             "muse": {"state": "ok"},
@@ -1743,7 +1774,37 @@ def test_g3_dispatch_share_router_replay_at_issue_1045_as_of(tmp_path, monkeypat
     assert fg._state(goal, asdict(measured), [], as_of) == "ok"
 
     shares = pass3_pool_shares_from_reason(measured.reason)
-    print(json.dumps({"as_of": as_of, "shares": shares, "reason": measured.reason}, sort_keys=True))
+    # Independently calculate ok/warn/shed dispatch shares from the raw capacity-ledger rows
+    # and confirm they match what feature_goals.py:pacing_share reported.
+    raw_snapshots = [r for r in rows if r["event"] == "pacing_snapshot"]
+    independent: dict[str, dict[str, float]] = {}
+    for pool in pacing.PACING_POOLS:
+        counts = {state: [0, 0] for state in ("ok", "warn", "shed")}
+        for event in (r for r in rows if r["event"] == "start"):
+            snap = max((s for s in raw_snapshots if s["ts"] <= event["ts"]), key=lambda s: s["ts"])
+            st = snap["agents"][pool]["pacing"]["state"]
+            counts[st][0] += int(event["agent"] == pool)
+            counts[st][1] += 1
+        independent[pool] = {st: hits / total for st, (hits, total) in counts.items()}
+        for st in ("ok", "warn", "shed"):
+            assert shares[pool][st] == pytest.approx(independent[pool][st], abs=1e-3), (
+                pool,
+                st,
+                shares[pool],
+                independent[pool],
+            )
+
+    print(
+        json.dumps(
+            {
+                "as_of": as_of,
+                "shares": shares,
+                "independent": independent,
+                "reason": measured.reason,
+            },
+            sort_keys=True,
+        )
+    )
     assert_pass3_warn_and_shed_halved_against_own_ok(tmp_path, as_of)
     for pool in pacing.PACING_POOLS:
         pool_shares = shares[pool]

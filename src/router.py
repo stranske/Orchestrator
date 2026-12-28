@@ -760,11 +760,14 @@ def _pacing_choice(scored, cap, learned, rng, tilt=None):
         if not any(measured(r[0]) for r in eligible):
             return eligible[0][0], None
     else:
-        if non_shed and all(r[0][2] == "warn" for r in paced):
-            # When the top policy tier holds only warn seats (e.g., a lone warn pacing pool while
-            # non-late peers are shed), admit the best ok tier at the same tick-load level so the
-            # warn pool competes at WARN_WEIGHT_CAP instead of taking 100% by default (#1045).
-            ok_peers = [r for r in eligible if r[0][2] == "ok" and r[0][0][0] == best_tier[0]]
+        if non_shed and not any(r[0][2] == "ok" and r[2] > 0 for r in paced):
+            # When the top policy tier holds no positive-weight ok seat (e.g., a lone warn pacing
+            # pool while non-late peers are shed, or an ok peer at zero routing_weight), admit the
+            # best positive-weight ok tier at the same tick-load level so the warn pool competes at
+            # WARN_WEIGHT_CAP instead of taking 100% by default (#1045).
+            ok_peers = [
+                r for r in eligible if r[0][2] == "ok" and r[2] > 0 and r[0][0][0] == best_tier[0]
+            ]
             if ok_peers:
                 best_ok_tier = min(policy_tier(r) for r in ok_peers)
                 paced = paced + [r for r in ok_peers if policy_tier(r) == best_ok_tier]

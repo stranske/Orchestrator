@@ -2027,3 +2027,47 @@ def test_warn_cap_halves_live_shape_own_ok_shares_with_unequal_posteriors(
         own_ok_share,
     )
     assert warn_share > 0.0
+
+
+def test_warn_pool_admits_ok_next_tier_when_same_tier_ok_peer_has_zero_weight():
+    """#1045: a zero-weight ok peer in the top tier must not block admitting a positive-weight ok tier."""
+    learned = {
+        "claude": {"posterior": 0.75, "score": 0.75},
+        "codex": {"posterior": 0.75, "score": 0.75},
+        "muse": {"posterior": 0.60, "score": 0.60},
+    }
+    cap = {
+        "agents": {
+            "claude": {
+                "state": "warn",
+                "pacing": {"state": "warn", "routing_weight": pacing.WARN_WEIGHT_CAP},
+            },
+            "codex": {
+                "state": "ok",
+                "pacing": {"state": "ok", "routing_weight": 0.0},
+            },
+            "cursor": {"state": "shed"},
+            "vibe": {"state": "shed"},
+            "gemini": {"state": "shed"},
+            "muse": {"state": "ok"},
+        }
+    }
+    draws = 1000
+    rng = random.Random(37)
+    picks = [
+        router.select_agent(
+            "implement",
+            cap,
+            only={"claude", "codex", "cursor", "vibe", "gemini", "muse"},
+            learned=learned,
+            exploration_rate=0,
+            rng=rng,
+            simulate=True,
+        )["agent"]
+        for _ in range(draws)
+    ]
+    claude_share = picks.count("claude") / draws
+    muse_share = picks.count("muse") / draws
+    assert 0.02 < claude_share < 0.08, claude_share
+    assert muse_share > 0.90, muse_share
+    assert picks.count("codex") == 0

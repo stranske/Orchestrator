@@ -48,7 +48,7 @@ best-posterior tier. A zero weight does not itself cause shed. A **warn** pool's
 state does not, and at 0.25/0.10 live warn shares still exceeded half of own-ok shares (codex 0.188, claude 0.153) when competing
 against a single lower-posterior ok peer. In `router._pacing_choice`, a measured warn pool also receives no comparative-tilt
 bonus above `COMPARATIVE_TILT_FLOOR` (preventing a 5× 14-day LP tilt from undoing the warn cap), and when the top policy tier
-contains only warn seats, the best ok tier at the same tick load joins the draw so a lone warn pool does not take 100% by
+contains no positive-weight ok seat, the best positive-weight ok tier at the same tick load joins the draw so a warn pool does not take 100% by
 default. The cap clears when the state leaves warn; the weight
 then climbs by `MAX_WEIGHT_CHANGE` a tick, and the reason prints `warn cap 0.04; uncapped <w>` while it binds. Auth, model and
 manual holds retain their gates. Unknown/stale pacing retains native capacity
