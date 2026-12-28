@@ -1997,8 +1997,9 @@ def write_boundary_roots(
     root passes the same broad-workspace backstop as a workspace: a grant of `/`, the home dir or
     the control plane would undo the boundary it belongs to. An empty `protect` is refused, because
     a boundary that protects nothing would read as one that holds. A protected path under a writable
-    grant is refused too: seatbelt applies the last matching rule, so a grant over a subtree undoes
-    a deny on that subtree."""
+    grant is refused too (seatbelt applies the last matching rule, so a grant over a subtree undoes
+    a deny on that subtree), except the writable root's own `.git` when the run receives an
+    enforced profile that denies `.git` there."""
     protected = list(dict.fromkeys(str(Path(p).expanduser().resolve()) for p in protect))
     if not protected:
         raise WorkspaceRefused(f"refusing {agent} a write boundary that protects nothing")

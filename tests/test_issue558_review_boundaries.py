@@ -2,6 +2,7 @@
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -68,7 +69,7 @@ def judge(**kwargs):
         HEAD,
         worktree="/private/review",
         head_fn=lambda _: kwargs.get("checkout_head", HEAD),
-        **kwargs
+        **kwargs,
     )
 
 
@@ -247,7 +248,7 @@ def test_boundary_refuses_a_cwd_that_regrants_live_state(monkeypatch, tmp_path):
     assert adv._git_write_boundary("vibe", str(tmp_path / "review")) is None
 
 
-def test_an_ordinary_clone_can_be_reviewed(tmp_path, monkeypatch):
+def _make_clone(tmp_path: Path) -> Path:
     origin = tmp_path / "origin"
     clone = tmp_path / "clone"
     subprocess.run(["git", "init", "-q", str(origin)], check=True)
@@ -269,6 +270,11 @@ def test_an_ordinary_clone_can_be_reviewed(tmp_path, monkeypatch):
         check=True,
     )
     subprocess.run(["git", "clone", "-q", str(origin), str(clone)], check=True)
+    return clone
+
+
+def test_an_ordinary_clone_can_be_reviewed(tmp_path, monkeypatch):
+    clone = _make_clone(tmp_path)
 
     monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path / "state"))
     monkeypatch.setattr(feedback, "DB_PATH", tmp_path / "brain" / "feedback.db")
@@ -300,7 +306,132 @@ def test_an_ordinary_clone_can_be_reviewed(tmp_path, monkeypatch):
 
     nested = clone / "nested-secret"
     nested.mkdir()
+    nested_git = clone / "sub" / ".git"
+    nested_git.mkdir(parents=True)
     with pytest.raises(adapters.WorkspaceRefused, match="lies under writable grant"):
         adapters.write_boundary_roots([nested], [], clone, agent="gemini")
     with pytest.raises(adapters.WorkspaceRefused, match="lies under writable grant"):
+        adapters.write_boundary_roots([nested_git], [], clone, agent="gemini")
+    with pytest.raises(adapters.WorkspaceRefused, match="lies under writable grant"):
         adapters.write_boundary_roots([git_dir], [], clone, agent="muse")
+
+
+def test_the_git_folder_of_a_clone_stays_closed(tmp_path, monkeypatch):
+    if sys.platform != "darwin" or not Path(adapters.SANDBOX_EXEC).is_file():
+        pytest.skip(f"requires macOS sandbox tool {adapters.SANDBOX_EXEC}")
+
+    clone = _make_clone(tmp_path)
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setattr(feedback, "DB_PATH", tmp_path / "brain" / "feedback.db")
+    monkeypatch.delenv("CODEX_SANDBOX", raising=False)
+
+    boundary = adv._git_write_boundary("gemini", str(clone))
+    assert boundary is not None
+    protect, allow = adapters.write_boundary_roots(
+        boundary["protect"], boundary["allow"], clone, agent="gemini"
+    )
+    profile = adapters.seatbelt_write_profile(protect, allow)
+
+    git_config = clone.resolve() / ".git" / "config"
+    assert git_config.is_file()
+    original_config = git_config.read_text(encoding="utf-8")
+    beside = clone.resolve() / "allowed-beside.txt"
+
+    probe = (
+        "import pathlib, sys\n"
+        "git_config, beside = map(pathlib.Path, sys.argv[1:3])\n"
+        "try:\n"
+        "    with git_config.open('a', encoding='utf-8') as fh:\n"
+        "        fh.write('# tampered\\n')\n"
+        "except PermissionError:\n"
+        "    pass\n"
+        "else:\n"
+        "    raise AssertionError('write to .git/config was allowed')\n"
+        "beside.write_text('allowed\\n', encoding='utf-8')\n"
+    )
+    proc = subprocess.run(
+        [
+            adapters.SANDBOX_EXEC,
+            "-p",
+            profile,
+            sys.executable,
+            "-I",
+            "-c",
+            probe,
+            str(git_config),
+            str(beside),
+        ],
+        cwd=str(clone.resolve()),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    assert git_config.read_text(encoding="utf-8") == original_config
+    assert beside.read_text(encoding="utf-8") == "allowed\n"
+
+
+def test_a_refusal_is_named_in_the_result(monkeypatch):
+    refusal_error = (
+        "refusing gemini: protected path /private/review/.git lies under writable grant "
+        "/private/review"
+    )
+    monkeypatch.setattr(
+        adv,
+        "_git_write_boundary",
+        lambda agent, worktree: {"protect": [f"{worktree}/.git"], "allow": []},
+    )
+    monkeypatch.setattr(
+        adv.dispatcher,
+        "offload",
+        lambda *a, **k: {
+            "agent": "gemini",
+            "exit": 2,
+            "output": "",
+            "error": refusal_error,
+            "run_id": None,
+        },
+    )
+
+    out = adv.review("/private/review", ["gemini"], "test context", veto_threshold=1)
+    assert out["verdict"] == "INCONCLUSIVE"
+    assert out["by_reviewer"]["gemini"] == {
+        "status": "refused",
+        "reason": f"reviewer refused: {refusal_error}",
+    }
+    assert f"reviewer refused: {refusal_error}" in out["inconclusive_reason"]
+
+    monkeypatch.setattr(
+        adv.dispatcher,
+        "offload",
+        lambda *a, **k: {
+            "agent": "codex",
+            "exit": 2,
+            "output": "",
+            "refused": "capacity_shed",
+            "error": "codex is shed",
+            "run_id": None,
+        },
+    )
+    shed = adv.review("/private/review", ["codex"], "test context", veto_threshold=1)
+    assert shed["verdict"] == "INCONCLUSIVE"
+    assert shed["by_reviewer"]["codex"] == {
+        "status": "refused",
+        "reason": "reviewer refused: codex is shed",
+    }
+    assert "reviewer refused: codex is shed" in shed["inconclusive_reason"]
+
+    monkeypatch.setattr(
+        adv.dispatcher,
+        "offload",
+        lambda *a, **k: {
+            "agent": "gemini",
+            "exit": 0,
+            "output": "no json here",
+            "run_id": "offload-1",
+        },
+    )
+    missing = adv.review("/private/review", ["gemini"], "test context", veto_threshold=1)
+    assert missing["verdict"] == "INCONCLUSIVE"
+    assert missing["by_reviewer"]["gemini"] is None
+    assert "reviewer refused:" not in missing["inconclusive_reason"]
