@@ -1516,15 +1516,18 @@ def _conn(*, timeout: float = 5.0, deadline: float | None = None) -> sqlite3.Con
         if short_schema_wait:
             c.execute(f"PRAGMA busy_timeout={SCHEMA_RETRY_BUSY_MS}")
         try:
-            skip_schema = ensured and _read_user_version(c) == BRAIN_SCHEMA_VERSION
-            if not skip_schema:
-                c.executescript(SCHEMA)
-                _migrate_schema(c)
-                # Additive v2 profile tables live in the same durable Brain.  Import lazily
-                # to keep execution_profiles independent from this connection factory.
-                execution_profiles.ensure_schema(c)
-                c.execute(f"PRAGMA user_version = {BRAIN_SCHEMA_VERSION}")
-                c.commit()
+            # A fresh dispatcher can use the schema another process already prepared
+            # and spend its deadline on the start write. Keep the cold-open schema
+            # check for an ordinary caller, including its profile registry refresh.
+            if (ensured or deadline is not None) and _read_user_version(c) == BRAIN_SCHEMA_VERSION:
+                return c
+            c.executescript(SCHEMA)
+            _migrate_schema(c)
+            # Additive v2 profile tables live in the same durable Brain.  Import lazily
+            # to keep execution_profiles independent from this connection factory.
+            execution_profiles.ensure_schema(c)
+            c.execute(f"PRAGMA user_version = {BRAIN_SCHEMA_VERSION}")
+            c.commit()
         except sqlite3.OperationalError as exc:
             if not is_database_locked(exc):
                 raise

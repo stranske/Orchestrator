@@ -575,6 +575,40 @@ def test_a_start_retries_when_the_reader_blocks_a_schema_upgrade(profile_start, 
         assert d.feedback._read_user_version(c) == d.feedback.BRAIN_SCHEMA_VERSION
 
 
+def test_a_cold_start_spends_its_short_wait_on_the_run_write(profile_start, monkeypatch):
+    plan, launched = profile_start
+    monkeypatch.setattr(d.feedback, "_SCHEMA_ENSURED", set())
+    monkeypatch.setattr(d, "START_SHORT_WAIT_S", 0.1)
+    original = d.feedback._record_run_in_conn
+    writes = []
+
+    def observe_write(conn, run_id, *args, **kwargs):
+        original(conn, run_id, *args, **kwargs)
+        writes.append(run_id)
+
+    monkeypatch.setattr(d.feedback, "_record_run_in_conn", observe_write)
+    with closing(sqlite3.connect(d.feedback.DB_PATH)) as reader:
+        _hold_read_lock(reader)
+        record = d.feedback.record_run
+
+        def release_after_busy(*args, **kwargs):
+            try:
+                return record(*args, **kwargs)
+            except sqlite3.OperationalError as exc:
+                if d.feedback.is_database_locked(exc):
+                    reader.rollback()
+                raise
+
+        monkeypatch.setattr(d.feedback, "record_run", release_after_busy)
+        assert d._spawn(plan) == 42
+
+    # The reader blocks commit. Both attempts reach the run write and only one commits.
+    assert writes == [plan["run_id"]] * 2
+    assert launched == [plan["run_id"]]
+    with d.feedback._conn() as c:
+        assert c.execute("SELECT run_id FROM runs").fetchall() == [(plan["run_id"],)]
+
+
 def test_local_delegate_records_its_run_once_before_launch(profile_start, monkeypatch):
     plan, launched = profile_start
     plan.pop("selected_profile_id")
