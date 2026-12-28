@@ -924,6 +924,8 @@ def _run_gate_list_pytest(
         env["PYTEST_ARGS"] = " ".join(shlex.quote(path) for path in paths)
     elif pytest_args is not None:
         env["PYTEST_ARGS"] = pytest_args
+    else:
+        env.pop("PYTEST_ARGS", None)
     cmd = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", *paths]
     return subprocess.run(
         cmd,
