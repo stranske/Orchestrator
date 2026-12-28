@@ -215,6 +215,8 @@ def test_the_report_asks_github_only_through_its_reader(tmp_path, monkeypatch):
     import experiment_producer
 
     monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    monkeypatch.setenv("ORCH_FEEDBACK_DB", str(tmp_path / "brain.db"))
+    monkeypatch.setattr(feedback, "DB_PATH", tmp_path / "brain.db")
     monkeypatch.setattr(exp_abcd, "EXP_DIR", tmp_path)
     monkeypatch.setattr(switch_review, "_gh_call", lambda *a, **kw: (False, "", "offline"))
     # The real program was not asked: producer_summary's default reader
