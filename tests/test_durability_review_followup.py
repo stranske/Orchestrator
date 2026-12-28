@@ -336,6 +336,18 @@ def test_review_followup_backfill_summary_prints_changed_and_unread_counts():
 GH_ISSUE_2130_CLOSING_REFS_CMD = (
     "gh issue view 2130 -R stranske/Orchestrator --json closedByPullRequestsReferences"
 )
+
+# Canonical acceptance prose for issue #2173 / PR deliberate-break gate (check_deliberate_break.py).
+ISSUE_2173_ACCEPTANCE_CRITERIA = f"""
+### Acceptance Criteria
+- Named test: `tests/test_durability_review_followup.py::test_a_repair_named_in_the_real_reply_is_matched` uses a saved reply of the `gh` command above and asserts that the repair is found.
+- Named test: `tests/test_durability_review_followup.py::test_a_repair_in_another_repository_is_not_matched` asserts that a pull request of the same number in another repository is left out.
+- Deliberate break, then revert: compare the short name again and confirm that the first test fails, then restore it.
+
+Refresh the saved reply with: {GH_ISSUE_2130_CLOSING_REFS_CMD}
+
+`src/durability_sweep.py:1812-1818` compares owner/login with the run repository.
+"""
 _FIXTURE_2130 = (
     Path(__file__).resolve().parent
     / "fixtures"

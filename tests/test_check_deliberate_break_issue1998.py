@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from test_durability_review_followup import ISSUE_2173_ACCEPTANCE_CRITERIA
 
 
 def _deliberate_break_base_ref(repo: Path) -> str:
@@ -46,13 +47,7 @@ _ANCHOR_FALLBACK_ACCEPTANCE = """
 - [ ] Deliberate-break → revert: rename one command in the contract to a missing module, confirm that named test FAILS, then revert.
 """
 
-_ISSUE_2173_ACCEPTANCE = """
-### Acceptance Criteria
-- Named test: `tests/test_durability_review_followup.py::test_a_repair_named_in_the_real_reply_is_matched` uses a saved reply.
-- Deliberate break, then revert: compare the short name again and confirm that the first test fails, then restore it.
-
-`src/durability_sweep.py:1812-1818` compares owner/login with the run repository.
-"""
+_ISSUE_2173_ACCEPTANCE = ISSUE_2173_ACCEPTANCE_CRITERIA
 
 
 def test_issue1998_fallback_marker_targets_contract_and_named_test() -> None:
