@@ -7,13 +7,16 @@ import json
 import socket
 import subprocess
 import tempfile
+import time
 from datetime import datetime, timezone
 
 import advisor_hermetic
 import pytest
 
+import adapters
 import ccusage_reconcile as ccusage
 import feedback
+import ledger_reconcile
 
 
 @pytest.fixture(autouse=True)
@@ -307,3 +310,54 @@ def test_ccusage_selftest_runs(monkeypatch, tmp_path):
     monkeypatch.setattr(feedback, "DB_PATH", tmp_path / "fb.db")
     monkeypatch.setattr(ccusage.adapters, "LEDGER", tmp_path / "ledger.ndjson")
     ccusage._selftest()
+
+
+def test_a_repository_run_gets_its_model_from_the_log(tmp_path, monkeypatch):
+    monkeypatch.setenv("ORCH_PUSH_RECORD_DISABLED", "1")
+    workspace = tmp_path / "repo-worktree"
+    workspace.mkdir(parents=True)
+    started = int(time.time())
+    stamp = time.strftime("%Y-%m-%dT%H-%M-%S", time.localtime(started))
+    sessions = tmp_path / "codex-sessions"
+    (sessions / "2026").mkdir(parents=True)
+    (sessions / "2026" / f"rollout-{stamp}-repo.jsonl").write_text(
+        json.dumps({"type": "session_meta", "payload": {"cwd": str(workspace.resolve())}})
+        + "\n"
+        + json.dumps({"type": "turn_context", "payload": {"model": "gpt-5.6-terra"}})
+        + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(adapters, "CODEX_SESSIONS", sessions)
+
+    run_id = "repo-run-model-from-log"
+    profile_id = "codex-5.6-terra-high"
+    feedback.record_run(run_id, "owner/repo#2184", "implement", "codex", ts=started)
+    feedback.record_execution_attempt(
+        run_id,
+        attempt_id=f"attempt:profile:{run_id}",
+        operation_role="worker",
+        profile_id=profile_id,
+        requested_provider="openai",
+        requested_model="gpt-5.6-sol",
+        status="started",
+        source="orchestrator-profile-decision",
+        started_ts=started,
+    )
+    ledger_reconcile.record_completion(
+        run_id,
+        "codex",
+        target="owner/repo#2184",
+        task_type="implement",
+        started_ts=started,
+        selected_profile_id=profile_id,
+        requested_model="gpt-5.6-sol",
+        workspace=str(workspace),
+    )
+
+    with feedback._conn() as conn:
+        row = conn.execute(
+            "SELECT status, resolved_provider, resolved_model, fallback_reason "
+            "FROM execution_attempts WHERE run_id=?",
+            (run_id,),
+        ).fetchone()
+    assert row == ("complete", "openai", "gpt-5.6-terra", None)
