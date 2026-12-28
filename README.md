@@ -353,8 +353,8 @@ capabilities, and default retirements are defined once in
   outcome linkage in the existing `completion_events` plane. Range-lane specs are installed only by
   `runtime_ac_gate.py --materialize-range-spec <artifact> --target owner/repo#N`; cross-target or
   invalid artifacts terminate as non-installed evidence instead of becoming gate inputs.
-  Durability sweep rechecks existing specs on exact merge commits (three per sweep) and
-  reports rechecked/failed/reopened/unrunnable counts. Ingest shadow runs use
+  Durability sweep rechecks existing specs on exact merge commits and
+  reports rechecked/failed/reopened/unrunnable counts. One switch bounds a sweep and an ingest alike:
   `ORCH_RUNTIME_AC_SHADOW_BUDGET` (default `12` in `orchestrate.sh`; three on calls without it).
   FAIL comments its transcript; reopen follows `runtime_ac_gate.reopen_policy`: unset or `auto`
   reopens after ten executed rechecks, `ORCH_RUNTIME_AC_REOPEN=1` forces it, and `=0` stops it

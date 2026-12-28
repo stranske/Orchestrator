@@ -265,7 +265,8 @@ merge still hollow a terminal failure, and a merge whose recheck could not grade
 never a failure. Until then those steps came from two October delivery edges, another consumer.
 
 Durability sweep also rechecks existing issue specs on the exact merge commit, at most
-three disposable executions per sweep. It reuses the runtime runner, compares deliberate
+`ORCH_RUNTIME_AC_SHADOW_BUDGET` disposable executions per sweep (`12` under `orchestrate.sh`, three
+without the switch). It reuses the runtime runner, compares deliberate
 breaks against the merge parent, and records one `post_merge_recheck` completion event per
 source issue and merge SHA, including UNRUNNABLE observations. Its candidates are every merged PR
 the Brain recorded a delivery of (`durability_sweep.post_merge_candidates`: the verifier claims,

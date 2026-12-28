@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from pathlib import Path
 
 import pytest
 
@@ -41,8 +42,10 @@ _WORDS = {3: "three", 10: "ten", 12: "twelve"}
 
 def _documents() -> dict[str, str]:
     """Each document as one line of single-spaced text, so a sentence matches across line breaks."""
-    names = ("ARCHITECTURE.md", "README.md", "CLAUDE.md", "ORCHESTRATOR.md", "src/adapters.py")
-    return {n: " ".join((REPO / n).read_text(encoding="utf-8").split()) for n in names}
+    names = ("ARCHITECTURE.md", "README.md", "CLAUDE.md", "ORCHESTRATOR.md")
+    # The exec mirror is flat, so the module is read from where it was imported.
+    files = {n: REPO / n for n in names} | {"src/adapters.py": Path(adapters.__file__)}
+    return {n: " ".join(p.read_text(encoding="utf-8").split()) for n, p in files.items()}
 
 
 def _required() -> list[tuple[str, str]]:
@@ -62,7 +65,11 @@ def _required() -> list[tuple[str, str]]:
             f"({floor}) rechecks have executed",
         ),
         ("ARCHITECTURE.md", "is the kill switch — there is no calendar expiry"),
-        ("ARCHITECTURE.md", f"at most {sweep} disposable executions per sweep"),
+        (
+            "ARCHITECTURE.md",
+            "at most `ORCH_RUNTIME_AC_SHADOW_BUDGET` disposable executions per sweep "
+            f"(`{shadow}` under `orchestrate.sh`, {sweep} without the switch)",
+        ),
         ("ARCHITECTURE.md", f"(default `{shadow}` in `orchestrate.sh`; {sweep} when the switch"),
         ("README.md", f"unset or `auto` reopens after {floor} executed rechecks"),
         ("README.md", "and `=0` stops it with no end date"),
@@ -76,7 +83,13 @@ def _required() -> list[tuple[str, str]]:
     ]
 
 
-_STALE = ("reopen` defaults OFF", "expires after 2026-10-27", "free/unlimited", "composer, free")
+_STALE = (
+    "(three per sweep)",
+    "reopen` defaults OFF",
+    "expires after 2026-10-27",
+    "free/unlimited",
+    "composer, free",
+)
 
 
 def _faults(documents: dict[str, str], required: list[tuple[str, str]]) -> list[str]:
