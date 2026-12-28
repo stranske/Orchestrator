@@ -2783,7 +2783,7 @@ def _runtime_ac_check_verdicts(evidence: Any) -> set[str]:
 
 
 def _runtime_ac_population(con: sqlite3.Connection, since: int, now: int) -> dict[str, Any]:
-    specs: dict[str, bool] = {}
+    demand: set[str] = set()
     verdicts_by_pr: dict[str, set[str]] = {}
     shadow: list[dict] = []
     for payload, created_ts in con.execute(
@@ -2807,7 +2807,7 @@ def _runtime_ac_population(con: sqlite3.Connection, since: int, now: int) -> dic
         target = str(gate.get("target") or "")
         if not target or gate.get("shadow_only") is not True:
             continue
-        if target not in specs and gate.get("spec_path"):
+        if target not in demand and gate.get("spec_path"):
             try:
                 spec = json.loads(Path(str(gate["spec_path"])).read_text(encoding="utf-8"))
                 checks = [
@@ -2815,7 +2815,8 @@ def _runtime_ac_population(con: sqlite3.Connection, since: int, now: int) -> dic
                     for criterion in spec.get("acceptance_criteria") or []
                     for check in criterion.get("checks") or []
                 ]
-                specs[target] = any(c.get("type") != "manual" for c in checks)
+                if any(c.get("type") != "manual" for c in checks):
+                    demand.add(target)
             except (OSError, ValueError, TypeError, AttributeError):
                 pass  # a spec file gone since: the PR is not counted on either side
         if gate.get("gate_status") == "executed" and re.fullmatch(
@@ -2823,7 +2824,6 @@ def _runtime_ac_population(con: sqlite3.Connection, since: int, now: int) -> dic
         ):
             if verdicts := _runtime_ac_check_verdicts(gate.get("audit_evidence")):
                 verdicts_by_pr.setdefault(target, set()).update(verdicts)
-    demand = {target for target, executable in specs.items() if executable}
     rechecks: list[dict] = []
     unreadable_rechecks = 0
     for payload, created_ts in con.execute(

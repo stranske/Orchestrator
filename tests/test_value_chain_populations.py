@@ -381,7 +381,8 @@ def test_issue_preparer_demand_counts_only_issues_open_when_the_hook_went_live(
 
 def test_runtime_ac_population_is_agent_prs_with_an_executable_spec(tmp_path, monkeypatch):
     """Demand: PRs whose authored spec holds a non-manual check, whether or not it ever ran.
-    Usable: those PRs whose checks returned PASS or FAIL on a head or on the merge commit."""
+    Usable: those PRs whose checks returned PASS or FAIL on a head or on the merge commit.
+    Actionable: those usable PRs with at least one failed check."""
     # The steps past usable read the hollow route's record under the state dir: never the live one.
     monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path / "state"))
     con = sqlite3.connect(tmp_path / "b.db")
@@ -478,8 +479,12 @@ def test_runtime_ac_population_is_agent_prs_with_an_executable_spec(tmp_path, mo
     )  # no tests collected, so no usable verdict
     gate("o/r#12", spec("s12", ["command"], "o/r#22"))
     recheck("FAIL", "o/r#22", pr="o/r#12", evidence=[*ran, legacy_no_tests])
+    gate("o/r#13", spec("s13-manual", ["manual"], "o/r#23"), ts=IN - 1)
+    revised = spec("s13-revised", ["command"], "o/r#23")
+    gate("o/r#13", revised, status="executed", evidence=[failed])
+    recheck("FAIL", "o/r#23", pr="o/r#13", evidence=[failed])
     got = monitor._runtime_ac_population(con, NOW - 90 * 86400, NOW)
-    assert (got["demand"], got["usable"], got["actionable"]) == (9, 5, 3)
+    assert (got["demand"], got["usable"], got["actionable"]) == (10, 6, 4)
     # Nothing routed on this machine: a measured zero past usable, never the generic edges.
     assert got["situation_chain"]["acted_on"] == 0
     ledger = tmp_path / "capabilities.json"
@@ -489,7 +494,7 @@ def test_runtime_ac_population_is_agent_prs_with_an_executable_spec(tmp_path, mo
         path=ledger,
         inputs={"edges": [], "populations": {"runtime-ac-checks": got}},
     )["rows"]
-    assert (row["situation_count"], row["usable"], row["actionable"]) == (9, 5, 3)
+    assert (row["situation_count"], row["usable"], row["actionable"]) == (10, 6, 4)
 
 
 def test_an_unmeasured_row_prints_what_it_would_need():
