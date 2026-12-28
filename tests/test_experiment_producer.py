@@ -1755,15 +1755,39 @@ def test_a_runner_crash_is_not_a_red_proof(tmp_path, monkeypatch):
 
     monkeypatch.setattr(producer.subprocess, "run", crashing_red_run)
 
+    spec = "## Acceptance Criteria\n- [ ] fixed\n"
     with pytest.raises(ValueError, match="test runner crashed") as excinfo:
         producer.freeze_test(
             "a/b",
-            "## Acceptance Criteria\n- [ ] fixed\n",
+            spec,
             "crash-exp",
             "codex",
             base_sha,
             root=root,
             derive_fn=derive,
+        )
+    assert "did not collect and fail by assertion" not in str(excinfo.value)
+    assert "runner exploded" in str(excinfo.value)
+
+    spec_file = tmp_path / "crash-spec.md"
+    spec_file.write_text(spec)
+    git(canon, "update-ref", "refs/remotes/origin/main", base_sha)
+    monkeypatch.setattr(exp_abcd.provision, "base_branch", lambda repo: "main")
+    monkeypatch.setattr(exp_abcd, "exp_paths", lambda exp_id: tmp_path / f"edir-{exp_id}")
+    arms = [{"arm_id": "codex", "agents": ["codex"], "strategy": "single"}]
+    real_freeze = producer.freeze_test
+
+    def freeze_with_derive(*args, derive_fn=None, **kwargs):
+        return real_freeze(*args, derive_fn=derive_fn or derive, **kwargs)
+
+    monkeypatch.setattr(producer, "freeze_test", freeze_with_derive)
+    with pytest.raises(producer.FrozenTestError, match="test runner crashed") as excinfo:
+        exp_abcd.prepare_arms(
+            "a/b",
+            str(spec_file),
+            "crash-prepare",
+            arms,
+            producer_metadata={"producer": "experiment_producer"},
         )
     assert "did not collect and fail by assertion" not in str(excinfo.value)
     assert "runner exploded" in str(excinfo.value)
