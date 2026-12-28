@@ -8,14 +8,24 @@ import subprocess
 import sys
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 import yaml  # type: ignore[import-untyped]
-from scripts import whole_suite_report as wsr
 
 import env_prereq
+import issue_readiness
 import paths
+
+if TYPE_CHECKING:
+    from scripts import whole_suite_report as wsr
+
+
+def _load_wsr() -> Any:
+    """Import scripts.whole_suite_report lazily so base-archive replay fails in test execution."""
+    import importlib
+
+    return importlib.import_module("scripts.whole_suite_report")
 
 
 class FakeBackend:
@@ -39,6 +49,7 @@ class FakeBackend:
         return max(numbers) if numbers else None
 
     def create_issue(self, *, title: str, body: str, labels: Sequence[str]) -> wsr.IssueRecord:
+        wsr = _load_wsr()
         number = self._next_number
         self._next_number += 1
         record = wsr.IssueRecord(
@@ -53,6 +64,7 @@ class FakeBackend:
         return record
 
     def update_issue(self, number: int, *, body: str) -> wsr.IssueRecord:
+        wsr = _load_wsr()
         existing = self.issues[number]
         updated = wsr.IssueRecord(
             number=existing.number,
@@ -66,6 +78,7 @@ class FakeBackend:
         return updated
 
     def close_issue(self, number: int, *, comment: str, body: str) -> wsr.IssueRecord:
+        wsr = _load_wsr()
         existing = self.issues[number]
         self.comments.setdefault(number, []).append(comment)
         closed = wsr.IssueRecord(
@@ -100,6 +113,7 @@ def _red_ctx(
     failed_315: tuple[str, ...] = (),
     run_attempt: int = 1,
 ) -> wsr.RunContext:
+    wsr = _load_wsr()
     res_314 = wsr.VersionResult(
         python_version="3.14",
         exit_code=1 if failed_314 else 0,
@@ -129,6 +143,7 @@ def _green_ctx(
     sha: str,
     run_attempt: int = 1,
 ) -> wsr.RunContext:
+    wsr = _load_wsr()
     return wsr.RunContext(
         repo="stranske/Orchestrator",
         commit_sha=sha,
@@ -146,6 +161,7 @@ def _green_ctx(
 
 def test_red_opens_one_issue_and_updates_it() -> None:
     """Two consecutive red runs open one issue and update it in place."""
+    wsr = _load_wsr()
     backend = FakeBackend()
 
     first = _red_ctx(
@@ -184,6 +200,7 @@ def test_red_opens_one_issue_and_updates_it() -> None:
 def test_the_issue_can_be_picked_up() -> None:
     """Opened issue carries the four format sections, priority:high, and never automated."""
     env_prereq.require(env_prereq.repo_files_absent(".github/scripts"))
+    wsr = _load_wsr()
     backend = FakeBackend()
 
     ctx = _red_ctx(
@@ -208,9 +225,21 @@ def test_the_issue_can_be_picked_up() -> None:
     assert report.ok, report.as_markdown()
     assert not report.problems, report.problems
 
+    readiness = issue_readiness.classify_issue(
+        {
+            "number": issue.number,
+            "title": issue.title,
+            "body": issue.body,
+            "labels": [{"name": lbl} for lbl in issue.labels],
+            "state": issue.state,
+        }
+    )
+    assert readiness["verdict"] == "auto_ready", readiness
+
 
 def test_green_closes_it() -> None:
     """Green closes open issue with commit, no-ops when absent, and blocks older red runs."""
+    wsr = _load_wsr()
     backend = FakeBackend()
 
     red_1 = _red_ctx(
@@ -275,20 +304,22 @@ def test_green_closes_it() -> None:
 
 def test_extract_failures_and_load_results_dir(tmp_path: Path) -> None:
     """`extract` parses pytest and selftest failures into JSON artifacts loaded by `report`."""
+    wsr = _load_wsr()
     log_file = tmp_path / "whole-suite.txt"
     log_file.write_text(
         "\n".join(
             [
                 "  PROBLEMS:",
-                "    - 2 pytest failure(s)/error(s)",
+                "    - 3 pytest failure(s)/error(s)",
                 "    selftest router: assertion failed",
                 "",
-                "  pytest failures (2):",
+                "  pytest failures (3):",
                 "    FAILED tests/test_one.py::test_a - assert 1 == 2",
+                "    FAILED tests/test_one.py::test_param[left - right] - AssertionError: mismatch",
                 "    ERROR tests/test_two.py::test_b - RuntimeError: boom",
                 "",
                 "  pytest tail:",
-                "    2 failed, 10 passed in 5.00s",
+                "    2 failed, 1 error, 10 passed in 5.00s",
             ]
         )
         + "\n",
@@ -326,6 +357,7 @@ def test_extract_failures_and_load_results_dir(tmp_path: Path) -> None:
     assert loaded[0].failed_tests == (
         "src/router.py --selftest",
         "tests/test_one.py::test_a",
+        "tests/test_one.py::test_param[left - right]",
         "tests/test_two.py::test_b",
     )
     assert loaded[1].python_version == "3.15"
@@ -342,8 +374,30 @@ def test_extract_failures_and_load_results_dir(tmp_path: Path) -> None:
     assert ctx.is_red is True
 
 
+def test_missing_leg_artifact_reports_matrix_failure() -> None:
+    """When one leg is green and the other fails before artifact upload, the body explains why."""
+    env_prereq.require(env_prereq.repo_files_absent(".github/scripts"))
+    wsr = _load_wsr()
+    ctx = wsr.RunContext(
+        repo="stranske/Orchestrator",
+        commit_sha="eeee000011111111111111111111111111111111",
+        run_id=56,
+        run_number=56,
+        suite_result="failure",
+        results=(wsr.VersionResult(python_version="3.14", exit_code=0),),
+    )
+    assert ctx.is_red is True
+    body = wsr.render_issue_body(ctx)
+    assert "Python `3.14`: green (exit 0)" in body
+    assert "at least one leg failed before uploading a result artifact" in body
+    guard = _load_issue_format_guard()
+    report = guard.validate(body, repo_root=paths.REPO_ROOT)
+    assert report.ok, report.as_markdown()
+
+
 def test_rerun_of_same_run_number_can_close_when_attempt_increases() -> None:
     """A newer attempt on the same run_number closes an issue opened by attempt 1."""
+    wsr = _load_wsr()
     backend = FakeBackend()
     first = _red_ctx(
         run_number=410,
@@ -398,6 +452,7 @@ def test_gh_cli_backend_filters_prs_and_completed_runs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """GhCliBackend ignores PR entries, excludes the current run, and skips cancelled runs."""
+    wsr = _load_wsr()
     calls: list[tuple[list[str], str | None]] = []
 
     def fake_run(

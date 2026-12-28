@@ -44,10 +44,24 @@ WORKFLOW_FILE = "whole-suite.yml"
 MARKER_PREFIX = "<!-- whole-suite-report:"
 MARKER_SUFFIX = "-->"
 _MARKER_RE = re.compile(r"<!--\s*whole-suite-report:\s*(\{.*?\})\s*-->", re.DOTALL)
-_PYTEST_FAILURE_RE = re.compile(r"^\s*(FAILED|ERROR)\s+(.+?)(?:\s+-\s+.*)?$")
+_PYTEST_FAILURE_RE = re.compile(r"^\s*(FAILED|ERROR)\s+(.+?)\s*$")
 _SELFTEST_FAILURE_RE = re.compile(r"^\s*selftest\s+([^\s:]+)\s*:\s*(.*)$")
 _MAX_TESTS_IN_BODY = 30
 _MAX_TESTS_IN_CMD = 3
+
+
+def _strip_pytest_failure_detail(raw: str) -> str:
+    """Strip trailing `` - <reason>`` without truncating parametrized ``[...]`` node IDs."""
+    text = raw.strip()
+    bracket_start = text.find("[")
+    if bracket_start >= 0:
+        bracket_end = text.rfind("]")
+        if bracket_end > bracket_start:
+            sep = text.find(" - ", bracket_end + 1)
+            return text[:sep].strip() if sep >= 0 else text
+        return text
+    sep = text.find(" - ")
+    return text[:sep].strip() if sep >= 0 else text
 
 
 @dataclass(frozen=True)
@@ -168,7 +182,7 @@ def extract_failures_from_log(log_text: str) -> tuple[tuple[str, ...], tuple[str
         if in_pytest_failures or re.match(r"^    (FAILED|ERROR) ", line):
             match = _PYTEST_FAILURE_RE.match(line)
             if match:
-                node_id = match.group(2).strip()
+                node_id = _strip_pytest_failure_detail(match.group(2))
                 if node_id and node_id not in seen_tests:
                     seen_tests.add(node_id)
                     failed_tests.append(node_id)
@@ -278,6 +292,11 @@ def render_issue_body(ctx: RunContext) -> str:
     if not matrix_lines:
         matrix_lines.append(
             f"- Matrix verdict: `{ctx.suite_result or 'failure'}` (no per-version result artifact uploaded)."
+        )
+    elif ctx.is_red and not any(result.is_red for result in ctx.results):
+        matrix_lines.append(
+            f"- Matrix verdict: `{ctx.suite_result or 'failure'}` "
+            "(at least one leg failed before uploading a result artifact)."
         )
 
     failing_by_name = _collect_failing_tests_by_name(ctx.results)
