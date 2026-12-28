@@ -1155,10 +1155,9 @@ def _closed_issues(pr: dict, repo: str) -> set[int]:
             continue
         # `gh pr view/list --json closingIssuesReferences` names the repository as
         # {name, owner: {login}}; GraphQL proper may give nameWithOwner. No repository: this one.
-        owner = _repository_name_with_owner(node.get("repository"), default_repo=repo)
-        if owner is None:
-            continue
-        if str(owner).lower() == repo.lower():
+        # A name without an owner counts as this one too, as before.
+        owner = _repository_name_with_owner(node.get("repository"), default_repo=repo) or repo
+        if owner.lower() == repo.lower():
             found.add(node["number"])
     return found
 
@@ -4752,7 +4751,7 @@ def _selftest():
                 ]
             },
             "o/r",
-        ) == {1}
+        ) == {1, 2}
 
         repo_full = "stranske/Orchestrator"
         merge_ts = _parse_gh_ts(old)

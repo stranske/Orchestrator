@@ -13,9 +13,6 @@ keeps the row pending; closed without such a repair does not count as a repair.
 
 from __future__ import annotations
 
-import json
-from pathlib import Path
-
 import pytest
 from test_durability_fix_search_coverage import (
     DAY,
@@ -348,11 +345,17 @@ Refresh the saved reply with: {GH_ISSUE_2130_CLOSING_REFS_CMD}
 
 `src/durability_sweep.py:1812-1818` compares owner/login with the run repository.
 """
-_FIXTURE_2130 = (
-    Path(__file__).resolve().parent
-    / "fixtures"
-    / "durability_review_followup_issue_2130_closed_by.json"
-)
+# GitHub's saved answer for issue 2130, kept here so the test also runs against an older checkout.
+_ANSWER_2130 = {
+    "state": "CLOSED",
+    "closedByPullRequestsReferences": [
+        {
+            "number": 2141,
+            "repository": {"name": "Orchestrator", "owner": {"login": "stranske"}},
+            "url": "https://github.com/stranske/Orchestrator/pull/2141",
+        }
+    ],
+}
 MERGE_2020 = 2020
 FOLLOWUP_2130 = 2130
 REPAIR_2141 = 2141
@@ -360,7 +363,7 @@ REPAIR_2141 = 2141
 
 def _adversarial_check_from_issue_2130_fixture():
     """Saved `gh issue view 2130 --json closedByPullRequestsReferences` (owner/login, not nameWithOwner)."""
-    body = json.loads(_FIXTURE_2130.read_text())
+    body = _ANSWER_2130
     repo = REPO
     review_cache = {
         repo: {
@@ -392,7 +395,6 @@ def _adversarial_check_from_issue_2130_fixture():
 
 def test_a_repair_named_in_the_real_reply_is_matched():
     """Saved output of GH_ISSUE_2130_CLOSING_REFS_CMD; owner/login, not nameWithOwner."""
-    assert _FIXTURE_2130.is_file(), f"refresh with: {GH_ISSUE_2130_CLOSING_REFS_CMD}"
     broke, note = _adversarial_check_from_issue_2130_fixture()
     assert broke is True and f"#{REPAIR_2141}" in note, (broke, note)
 

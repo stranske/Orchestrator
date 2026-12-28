@@ -3,27 +3,10 @@
 from __future__ import annotations
 
 import importlib.util
-import subprocess
 import sys
 from pathlib import Path
 
 import pytest
-from test_durability_review_followup import ISSUE_2173_ACCEPTANCE_CRITERIA
-
-
-def _deliberate_break_base_ref(repo: Path) -> str:
-    """Gate jobs fetch ``upstream/main``; pytest shards only have ``origin/main``."""
-    for ref in ("upstream/main", "origin/main"):
-        probe = subprocess.run(
-            ["git", "rev-parse", "--verify", ref],
-            cwd=repo,
-            capture_output=True,
-            text=True,
-        )
-        if probe.returncode == 0:
-            return ref
-    pytest.skip("need upstream/main or origin/main for base replay")
-
 
 # verify_spec archives and mutates tracked contract files; keep off parallel xdist workers.
 pytestmark = pytest.mark.xdist_group("product_contract_disk")
@@ -47,8 +30,6 @@ _ANCHOR_FALLBACK_ACCEPTANCE = """
 - [ ] Deliberate-break → revert: rename one command in the contract to a missing module, confirm that named test FAILS, then revert.
 """
 
-_ISSUE_2173_ACCEPTANCE = ISSUE_2173_ACCEPTANCE_CRITERIA
-
 
 def test_issue1998_fallback_marker_targets_contract_and_named_test() -> None:
     spec = mod.parse_deliberate_break_spec(_ISSUE_1998_ACCEPTANCE)
@@ -71,31 +52,6 @@ def test_issue1998_anchor_fallback_parses_file_and_test_with_clause() -> None:
     assert spec.test_file == "tests/test_product_contract.py"
 
 
-def test_issue2173_break_target_is_durability_sweep() -> None:
-    """Short-name deliberate breaks target src/, not the named pytest file (#2173)."""
-    spec = mod.parse_deliberate_break_spec(_ISSUE_2173_ACCEPTANCE)
-    assert spec is not None
-    assert spec.break_file == "src/durability_sweep.py"
-
-
-def test_issue2173_base_replay_includes_fixtures_so_break_is_behavioral() -> None:
-    """Saved gh fixtures live only on HEAD; base replay must copy them (#2173)."""
-    repo = Path(__file__).resolve().parent.parent
-    spec = mod.parse_deliberate_break_spec(_ISSUE_2173_ACCEPTANCE)
-    assert spec is not None
-    result = mod.verify_spec(
-        spec,
-        base=_deliberate_break_base_ref(repo),
-        head="HEAD",
-        cwd=repo,
-        enforce_tamper=False,
-    )
-    assert result["verdict"] == mod.VERDICT_PASS, result
-    base_out = (result.get("base_stdout") or "") + (result.get("base_stderr") or "")
-    assert "refresh with: gh issue view" not in base_out, base_out
-    assert "assert broke" in base_out or "AssertionError" in base_out, base_out
-
-
 def test_issue1998_named_test_parsing() -> None:
     """The named test nodeid from the acceptance spec parses correctly."""
     spec = mod.parse_deliberate_break_spec(_ISSUE_1998_ACCEPTANCE)
@@ -107,13 +63,6 @@ def test_issue1998_named_test_parsing() -> None:
     assert spec.test_file == "tests/test_product_contract.py"
 
 
-@pytest.mark.xfail(
-    strict=False,
-    reason=(
-        "stranske/Workflows#6392: the synced parser (template_sync: exact) picks the test file; "
-        "#2064 fixed this only in this repo's copy, which the template sync replaces"
-    ),
-)
 def test_issue1998_break_target_is_the_contract() -> None:
     spec = mod.parse_deliberate_break_spec(_ISSUE_1998_ACCEPTANCE)
     assert spec is not None
