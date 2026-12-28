@@ -1180,6 +1180,7 @@ def test_no_other_agent_hands_off_with_the_hold_named():
 
 
 def test_capacity_shed_hold_branch_is_wired_once():
+    """Guard the capacity_shed branch: disabling it makes hold rotation behave like a start error."""
     from paths import MODULE_DIR
 
     squashed = (MODULE_DIR / "local_loop.py").read_text().replace(" ", "").replace("\n", "")
