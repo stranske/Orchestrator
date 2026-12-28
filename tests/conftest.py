@@ -243,6 +243,14 @@ def ledger_summary_line(writers: int, *, not_isolated: str | None = None) -> str
 
 
 @pytest.fixture(autouse=True)
+def _no_live_machine_readings(monkeypatch):
+    """router.local_capacity reads this machine's memory, disk and GitHub ledger; a test states its own."""
+    import router  # noqa: PLC0415
+
+    monkeypatch.setattr(router, "LOCAL_CHECKS", ())
+
+
+@pytest.fixture(autouse=True)
 def isolate_agy_quota_poll(tmp_path, monkeypatch):
     try:
         import agy_fallback

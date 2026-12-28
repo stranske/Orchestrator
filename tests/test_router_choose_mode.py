@@ -1,22 +1,106 @@
-"""Local-first mode choice (owner decision 2026-11-08): the router decides WHERE a start runs. Local while
-fewer than LOCAL_AGENT_CAP local agents run and the machine is not loaded; hosted keepalive otherwise;
+"""Local-first mode choice (owner decision 2026-11-08): the router decides WHERE a start runs. Local while this
+machine has room for one more agent (load, memory, disk, GitHub budget; owner decision 2026-12-28); hosted otherwise;
 work that must run locally waits for a slot. The reason is part of the answer, because every start
 records it next to its mode."""
 
 from __future__ import annotations
 
+import subprocess
+import time
+from types import SimpleNamespace
+
+import pytest
+
+import gh_capacity
 import router
+import storage_lifecycle
+
+REAL_CHECKS = router.LOCAL_CHECKS  # conftest empties the tuple for every test
 
 
 def test_local_capacity_reports_blocking_and_drainable_together():
     free = router.local_capacity(running=1, load1=4.0, cores=10)
-    assert free["ok"] and free["reason"] == "local agents 1/3, load 4.0/20"
-    full = router.local_capacity(running=3, load1=4.0, cores=10)
-    assert not full["ok"] and full["drainable"] == 3 and "3/3 (drainable 3" in full["reason"]
+    assert free["ok"] and free["reason"] == "local agents 1/10, load 4.0/20"
+    full = router.local_capacity(running=10, load1=4.0, cores=10)
+    assert not full["ok"] and full["drainable"] == 10 and "10/10 (drainable 10" in full["reason"]
     hot = router.local_capacity(running=0, load1=25.0, cores=10)
     assert not hot["ok"] and "load 25.0/20" in hot["reason"]
     drained = router.local_capacity(running=0, load1=0.5, cores=10)
-    assert drained["ok"] and drained["reason"].startswith("local agents 0/3")
+    assert drained["ok"] and drained["reason"].startswith("local agents 0/10")
+
+
+def _claims(monkeypatch, *ages):
+    monkeypatch.setattr(
+        router.claims,
+        "active_claims",
+        lambda **_: {f"o/r#{n}": {"started_ts": time.time() - age} for n, age in enumerate(ages)},
+    )
+
+
+def test_a_quiet_machine_takes_more_than_three_agents(monkeypatch):
+    """Until 2026-12-28 three was the limit whatever the machine had left."""
+    _claims(monkeypatch, 900, 900, 900, 900, 900)
+    got = router.local_capacity(load1=5.0, cores=10)
+    assert got["ok"] and (got["running"], got["held_load"]) == (5, 0)
+
+
+def test_agents_just_started_hold_load_until_theirs_can_show(monkeypatch):
+    """Load lags a start: without this one pass could start every waiting repair on an idle reading."""
+    each, limit = router.LOCAL_START_LOAD, 20
+    _claims(monkeypatch, 5, 10, 900)
+    edge = limit - 2 * each
+    assert router.local_capacity(load1=edge - 0.1, cores=10)["ok"]
+    got = router.local_capacity(load1=edge, cores=10)
+    assert not got["ok"] and "held for 2 agent(s) started in the last 5 min" in got["reason"]
+    _claims(monkeypatch, router.LOCAL_RAMP_S, router.LOCAL_RAMP_S, 900)  # the clock alone clears it
+    assert router.local_capacity(load1=edge, cores=10)["ok"]
+
+
+def test_each_short_resource_stops_a_start_and_is_named(monkeypatch):
+    ledger = {"core": gh_capacity.OK, "graphql": gh_capacity.OK}
+    level, free = ["1"], [storage_lifecycle.STRICT_RELEASE_FLOOR]
+    monkeypatch.setattr(router, "LOCAL_CHECKS", REAL_CHECKS)
+    monkeypatch.setattr(router.sys, "platform", "darwin")
+    monkeypatch.setattr(
+        router.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout=level[0] + "\n")
+    )
+    monkeypatch.setattr(storage_lifecycle, "available", lambda _path: free[0])
+    monkeypatch.setattr(
+        gh_capacity,
+        "state",
+        lambda r: (ledger[r], {"reason": "10/5000 remaining; defer ~90s to reset"}),
+    )
+    monkeypatch.setattr(
+        gh_capacity,
+        "GH_LEDGER",
+        SimpleNamespace(stat=lambda: SimpleNamespace(st_mtime_ns=1, st_size=1)),
+    )
+
+    def reading():
+        router._github_short.cache_clear()
+        return router.local_capacity(running=1, load1=1.0, cores=10)
+
+    assert reading()["ok"] and reading()["reason"] == "local agents 1/10, load 1.0/20"  # drained
+    level[0] = "2"
+    assert not reading()["ok"] and "memory pressure warning" in reading()["reason"]
+    level[0], free[0] = "1", free[0] - 1
+    assert not reading()["ok"] and "GB free, floor 27" in reading()["reason"]
+    free[0], ledger["graphql"] = free[0] + 1, gh_capacity.SHED
+    assert not reading()["ok"] and "GitHub graphql 10/5000" in reading()["reason"]
+    ledger["graphql"] = gh_capacity.LOW  # paced by its callers, not a reason to stop
+    assert reading()["ok"]
+
+
+@pytest.mark.parametrize(
+    "error", [OSError("gone"), subprocess.TimeoutExpired("sysctl", 5), ValueError("x")]
+)
+def test_an_unreadable_check_never_closes_the_gate(monkeypatch, capsys, error):
+    def broken():
+        raise error
+
+    monkeypatch.setattr(router, "LOCAL_CHECKS", (broken,))
+    assert router.local_capacity(running=1, load1=1.0, cores=10)["ok"]
+    assert "not enforced this call" in capsys.readouterr().err
 
 
 def test_unknown_inputs_never_close_the_gate(monkeypatch, capsys):
