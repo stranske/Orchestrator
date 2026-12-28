@@ -231,8 +231,10 @@ issue-derived shadow spec per new linked PR, and switch review consumes its exis
 completion events. Authoring extracts named tests, retains uncertain obligations as manual,
 and records per-check confidence. Execution still requires the existing runtime/command
 switches and an exact PR checkout. Ingest shares the panel's exact-commit provisioning rail,
-uses a private disposable checkout, and attempts at most three executions per ingest across
-all repos (failed checkout attempts also consume this bound). Remaining observations are
+uses a private disposable checkout, and attempts at most `ORCH_RUNTIME_AC_SHADOW_BUDGET`
+executions per ingest (default `12` in `orchestrate.sh`; three when the switch is unset on a
+call that does not read it) across all repos (failed checkout attempts also consume this bound).
+Remaining observations are
 `planned/shadow_execution_budget`; checkout/cleanup failures carry per-target reasons in
 `runtime_ac_checkout_errors` and increment `runtime_ac_checkout_failures`. Every disposable
 checkout is removed after observation, including failed verification. Shadow specs never
@@ -276,9 +278,10 @@ spec directory; failed GitHub delivery retries from the event without executing 
 Resource exhaustion before the recheck finishes, including a command launch failure wrapped
 by worktree cleanup, triggers the sweep alarm and leaves the candidate eligible for retry
 on the next sweep. A cleanup failure after a completed observation preserves that observation.
-`ORCH_RUNTIME_AC_REOPEN=1` additionally permits FAIL to reopen and label the source issue
-`runtime-ac:reopened`; it defaults OFF and expires after 2026-10-27. Unset it to roll back;
-comments remain. Existing runtime/command switches still govern execution. Switch review
+`ORCH_RUNTIME_AC_REOPEN=1` forces reopen on FAIL; unset or `auto` allows reopen once at least
+`REOPEN_EXECUTED_FLOOR` (ten) rechecks have executed, and `ORCH_RUNTIME_AC_REOPEN=0` is the kill
+switch — there is no calendar expiry. Comments remain. Existing runtime/command switches still
+govern execution. Switch review
 prints `runtime-AC post-merge: rechecked N, failed F, reopened R, unrunnable U`. This remains
 post-merge observation and adds no merge authority or delivery-outcome verdict.
 

@@ -48,7 +48,7 @@ homebrew/local PATH exported (ccusage, vibe, cursor-agent live outside the defau
 `export PATH="/opt/homebrew/bin:$HOME/.local/bin:$HOME/.cursor/bin:$PATH"`
 
 - **Assess capacity** — `python3 src/capacity.py` → per-agent `{ok|warn|shed}`. Who has headroom right
-  now? (codex/claude default OK + 429-shed; cursor=free/unlimited; vibe=subscription; muse=subscription, late seat.)
+  now? (codex/claude default OK + 429-shed; cursor=metered monthly; vibe=subscription; muse=subscription, late seat.)
   A shed seat's reason says what clears it: the expiry (UTC), incident and category of a cooldown or
   a provider's stated reset, or, for a marker with no readable expiry, that it is manual and the path
   to remove. The weekly `switch_review` names every marker the same way.
@@ -105,8 +105,8 @@ homebrew/local PATH exported (ccusage, vibe, cursor-agent live outside the defau
   but its gh keeps the config the dispatcher's gh reads (`GH_CONFIG_DIR`, `dispatcher.gh_config_dir`), so
   `gh` uses the same credential source when its credential store is accessible. Relative config
   paths are anchored to the dispatcher's cwd, and the prelude exports only that path. Gemini/AGY print mode passes an explicit requested model
-  (`ORCH_GEMINI_MODEL`, default the shared model table's `full` tier, `gemini-4-neon-high`) because Antigravity 1.0.10 can otherwise exit 0 with no
-  stdout and only log "neither PlanModel nor RequestedModel specified". Gemini offloads also fail closed
+  from `adapters.DEFAULT_OFFLOAD_TIER` (`ORCH_OFFLOAD_TIER`, default `mid`) because Antigravity 1.0.10 can otherwise exit 0 with no stdout and only
+  log "neither PlanModel nor RequestedModel specified". Gemini offloads also fail closed
   when stdout is only a progress/deferred-status update (for example, "waiting for pytest; I will inspect
   later" or "waiting for task-85 to finish"); the CLI exits nonzero, records the error in the dispatch
   log/ledger, and the orchestrator must retry or use another lane instead of treating that text as review
@@ -624,7 +624,7 @@ The older high-effort trial IDs remain available explicitly.
 
 | work | lean toward | why |
 |---|---|---|
-| mechanical (format, lint, deps, docstrings, codemods) | cursor(composer, free) → vibe → codex(Terra Medium) | cheap seats first; Codex handles bounded execution with its routine profile |
+| mechanical (format, lint, deps, docstrings, codemods) | cursor(composer, metered) → vibe → codex(Terra Medium) | cheap seats first; Codex handles bounded execution with its routine profile |
 | implement (needs real reasoning) | claude → codex → **gemini** → cursor → vibe | premium reasoning seats first; gemini is a strong reasoning fallback and has a separate windowed-prepaid clock; frontier pool LATE |
 | bounded polish (small follow-ups) | cursor(composer) → vibe → codex(Terra Medium) | cheap seats first, then routine Codex execution |
 | review (advisory, **non-gating**) | cursor(composer) → vibe → **gemini** (Google = 5th family); idle codex/claude only | free cross-family eyes first; gemini adds a distinct family but costs a unit |

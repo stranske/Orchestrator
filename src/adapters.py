@@ -3,9 +3,9 @@
 
 build_command(agent, prompt, mode, cwd=...) -> argv ; dispatch(...) -> result + ledger row.
 Reflects PR #2350 Rev-2b/2c/2d:
-  - cursor has TWO modes: 'composer' (free/unlimited, the default) and
+  - cursor has TWO modes: 'composer' (metered subscription; capacity.py marks cursor NOT free) and
     'frontier:<model>' which draws the metered mid-tier pool (LOCAL_POLICY.md). Per Rev-2d the router
-    sequences free-first then drains the prepaid frontier pool LATER in the cycle
+    sequences composer-first then drains the prepaid frontier pool LATER in the cycle
     (use-it-or-lose-it), so the adapter just executes whichever mode it's handed.
   - gemini via agy (Antigravity) is LANE-READY as of 1.0.8 — headless `-p` print mode
     verified, auth auto-loads from the real macOS keychain/home context while mutable app data is
@@ -2360,7 +2360,7 @@ def build_command(
     exactly these directories, each with `--add-dir`. A run that cannot honour them refuses: the
     seat bypass has no sandbox to bound. Other agents ignore it here (`apply_write_boundary`).
 
-    cursor: mode None/'composer' -> Composer/Auto (free, no --model);
+    cursor: mode None/'composer' -> Composer/Auto (metered, no --model);
             'frontier:<model>'   -> draws the metered mid-tier pool with that frontier model.
 
     commits_in_worktree: the run's job is to commit from `cwd`, a linked worktree. A codex run
