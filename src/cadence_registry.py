@@ -198,6 +198,17 @@ CADENCE_STEPS: tuple[dict[str, Any], ...] = (
         "next_transition": "retry capability outcome propagation after backoff",
     },
     {
+        # Park-triage ``state_json`` wake for Orchestrator#2072: first post-#2069 pin-changing dev-tool
+        # sync merge with CI/Gate + lint-baseline jobs + automated docs PR evidence.
+        "key": "dev-tool-lint-baseline-wake",
+        "success_stamp": ".last-dev-tool-lint-baseline-wake",
+        "cadence_days": 0,
+        "artifact": "park-wake/dev-tool-lint-baseline-2072.json",
+        "log": "dev-tool-lint-baseline-wake.log",
+        "gate": "GitHub core capacity",
+        "next_transition": "retry park wake refresh after gh backoff",
+    },
+    {
         # Pure local (no gh): link applied-redirect outcomes, then the self-gated apply. Exists
         # because redirect_plan.apply_plan had zero callers and the Stage-2 gate can only be fed by
         # applied advice, which made it a structural deadlock (2026-08-21).
