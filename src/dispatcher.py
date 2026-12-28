@@ -49,6 +49,7 @@ import feedback
 import local_loop
 import provision
 import repo_knowledge
+import router
 import worktree_git
 
 # Loaded-source provenance marker, validated against physical signed closure.
@@ -200,11 +201,18 @@ OFFLOAD_DIR = Path(
 AGENT_RUNTIME_DIR = Path(os.environ.get("ORCH_AGENT_RUNTIME_DIR", LOCAL_RUNTIME / "agent-runtime"))
 # Infrastructure delegates must not consume the registry-prefix opener slots.
 INFRA_REPOS = {"stranske/Workflows", "stranske/Orchestrator"}
+INFRA_BRANCH_PREFIX = "orch"
+DISPATCH_BRANCH_PREFIXES: tuple[str, ...] = (
+    INFRA_BRANCH_PREFIX,
+    *sorted(router.agent_names()),
+)
 
 
 def _dispatch_branch(target: str, lane: str, agent: str, prefix: str | None) -> str:
     repo, num = provision.parse_target(target)
-    prefix = prefix if prefix is not None else ("orch" if repo in INFRA_REPOS else agent)
+    prefix = (
+        prefix if prefix is not None else (INFRA_BRANCH_PREFIX if repo in INFRA_REPOS else agent)
+    )
     prefix = prefix.rstrip("/")
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*(?:/[A-Za-z0-9_][A-Za-z0-9_-]*)*", prefix):
         raise ValueError("branch prefix must contain nonempty alphanumeric, '_' or '-' segments")

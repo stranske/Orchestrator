@@ -85,6 +85,7 @@ import time
 from contextlib import closing
 from pathlib import Path
 
+import dispatcher
 import feedback
 import provision
 import pushed_branches
@@ -338,18 +339,41 @@ def _pr_list_by_head(repo: str, branch: str) -> dict | None:
     return arr[0]
 
 
-def _branch_pr_lookup(repo: str, branches: list[str]) -> dict | None:
+def _branch_pr_lookup(
+    repo: str,
+    branches: list[str],
+    *,
+    window_branches: set[str] | frozenset[str] = frozenset(),
+    started_ts: int | None = None,
+) -> dict | None:
     """Ask each candidate branch in order; return the first answer that is not "no PR here".
 
     That answer is a FOUND PR or a lookup that could not answer, and either one ends the walk: a PR
     found after an unanswered branch might not be the preferred branch's PR, and an all-clear after
     it would read the unanswered branch as empty. None means every candidate branch answered "no PR
     here", which is the only result the closed-issue abandonment verdict may be built on.
+
+    For shared branches listed in `window_branches` (such as `orch/issue-N`), when `started_ts` is
+    known, a PR opened before `started_ts` is skipped so an earlier agent's PR on the shared branch
+    is not credited to a later run; a PR missing `headRefName` or `createdAt` is unanswered.
     """
     for branch in branches:
         answer = _pr_list_by_head(repo, branch)
-        if answer is not None:
+        if answer is None:
+            continue
+        if answer.get("lookup_status") != "found":
             return answer
+        if started_ts is not None and branch in window_branches:
+            opened = pushed_branches.pr_opened_in_window(answer, branch, started_ts)
+            if opened is None:
+                return {
+                    "lookup_status": "parse_failed",
+                    "branch": branch,
+                    "error": "the PR on a shared branch has no headRefName or createdAt to check",
+                }
+            if not opened:
+                continue
+        return answer
     return None
 
 
@@ -655,10 +679,7 @@ def _local_candidate_branches(num: int, agent: str | None = None) -> list[str]:
     candidates = [f"orchestrator/issue-{num}"]
     if agent:
         candidates.append(f"{agent}/issue-{num}")
-    candidates.extend(
-        f"{fallback_agent}/issue-{num}"
-        for fallback_agent in ("codex", "cursor", "vibe", "gemini", "claude")
-    )
+    candidates.extend(f"{prefix}/issue-{num}" for prefix in dispatcher.DISPATCH_BRANCH_PREFIXES)
     seen: set[str] = set()
     result: list[str] = []
     for branch in candidates:
@@ -1200,7 +1221,12 @@ def _local_pr_state(
     ]
     asked = pushed + candidates
     extra = {"pushedBranchRejected": rejected} if rejected else {}
-    pr = _branch_pr_lookup(repo, candidates)
+    pr = _branch_pr_lookup(
+        repo,
+        candidates,
+        window_branches={f"{dispatcher.INFRA_BRANCH_PREFIX}/issue-{num}"},
+        started_ts=started_ts,
+    )
     if pr is not None:
         # FOUND: its state decides. Unanswered: it carries no state, so the run is skipped.
         pr["target"] = target
@@ -3121,14 +3147,11 @@ def _selftest():
         and state_to_outcome({"state": "CLOSED"})["durability"] == "abandoned"
     )
     assert state_to_outcome({"state": "OPEN"}) is None and state_to_outcome(None) is None
-    assert _local_candidate_branches(9, "codex") == [
-        "orchestrator/issue-9",
-        "codex/issue-9",
-        "cursor/issue-9",
-        "vibe/issue-9",
-        "gemini/issue-9",
-        "claude/issue-9",
+    expected_candidates = ["orchestrator/issue-9", "codex/issue-9"] + [
+        f"{prefix}/issue-9" for prefix in dispatcher.DISPATCH_BRANCH_PREFIXES if prefix != "codex"
     ]
+    assert _local_candidate_branches(9, "codex") == expected_candidates
+    assert "orch/issue-9" in _local_candidate_branches(9, "codex")
     # end-to-end: two remote runs, one merged one open -> merged recorded, open skipped
     feedback.record_run("remote:o/r#1:cursor", "o/r#1", "implement", "cursor", mode="remote")
     feedback.record_run("remote:o/r#2:codex", "o/r#2", "implement", "codex", mode="remote")
