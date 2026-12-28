@@ -424,6 +424,34 @@ def test_additional_pr_tasks_block_is_not_inferred_as_acceptance() -> None:
     assert snapshot["completed"] == 1
 
 
+def test_issue_2196_seven_tasks_six_acceptance_not_inflated_to_twenty() -> None:
+    """Checked auto-status must not double-count duplicate preamble tasks (#2196 13/20 bug)."""
+    task_line = "In src/local_loop.py rotate after one unproductive round ({n})"
+    tasks_unchecked = "\n".join(f"- [ ] {task_line.format(n=i)}" for i in range(1, 8))
+    tasks_checked = "\n".join(f"- [x] {task_line.format(n=i)}" for i in range(1, 8))
+    acceptance = "\n".join(f"- [x] Named acceptance test {i}" for i in range(1, 7))
+    body = "\n".join(
+        [
+            "### Tasks",
+            tasks_unchecked,
+            "",
+            "### Acceptance Criteria",
+            acceptance,
+            "",
+            "<!-- auto-status-summary:start -->",
+            "### Tasks",
+            tasks_checked,
+            "",
+            "### Acceptance Criteria",
+            acceptance,
+            "<!-- auto-status-summary:end -->",
+        ]
+    )
+    snapshot = _run_task_progress_snapshot(body)
+    assert snapshot["total"] == 13
+    assert snapshot["completed"] == 13
+
+
 def test_parse_keepalive_sections_omit_duplicate_issue_tasks_when_auto_status_checked() -> None:
     """#2196: unchecked issue tasks in the PR preamble must not appear as Additional PR tasks."""
     task = (

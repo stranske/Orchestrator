@@ -1995,6 +1995,19 @@ function dedupeActionableChecklistItems(markdown) {
   return [...byKey.values()];
 }
 
+/** Drop a redundant ``### Additional PR tasks`` block when dedupe shows no unchecked work left. */
+function stripRedundantAdditionalPrTasksSection(markdown) {
+  const text = String(markdown || '');
+  if (!text.includes('### Additional PR tasks')) {
+    return text;
+  }
+  const unchecked = dedupeActionableChecklistItems(text).filter((item) => !item.checked).length;
+  if (unchecked > 0) {
+    return text;
+  }
+  return text.split(/\n+### Additional PR tasks\n+/)[0].trimEnd();
+}
+
 // The source-derived summary remains the canonical section parser input, but
 // visible checkboxes outside it must also reach both dispatch and live reporting.
 function parseKeepaliveChecklistSections(body) {
@@ -2028,13 +2041,8 @@ function parseKeepaliveChecklistSections(body) {
     sections.tasks = [sections.tasks, '### Additional PR tasks', additional.join('\n')]
       .filter(Boolean).join('\n\n');
   }
-  // Deduped counts may already be complete while redundant unchecked copies remain visible.
-  if (sections.tasks && sections.tasks.includes('### Additional PR tasks')) {
-    const unchecked = dedupeActionableChecklistItems(sections.tasks).filter((item) => !item.checked)
-      .length;
-    if (unchecked === 0) {
-      sections.tasks = sections.tasks.split(/\n### Additional PR tasks\n/)[0].trimEnd();
-    }
+  if (sections.tasks) {
+    sections.tasks = stripRedundantAdditionalPrTasksSection(sections.tasks);
   }
   return sections;
 }
@@ -2259,7 +2267,7 @@ function buildTaskAppendix(sections, checkboxCounts, state = {}, options = {}) {
     lines.push('### Tasks');
     lines.push('Complete these in order. Mark checkbox done ONLY after implementation is verified:');
     lines.push('');
-    lines.push(sections.tasks);
+    lines.push(stripRedundantAdditionalPrTasksSection(sections.tasks));
     lines.push('');
   }
 
