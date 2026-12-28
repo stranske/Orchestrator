@@ -921,24 +921,34 @@ def production_read(
     ceiling_n = int(bar.get("ceiling_n", 20))
     ceiling_clean = int(bar.get("ceiling_clean", 18))
     ceiling_checked = False
-    in_order = (
-        True  # no earlier control target is still unread: the verdict is final, so is its sample
-    )
+
+    def _hold_prefix_cleans() -> list[bool] | None:
+        """The first ceiling_n control targets in push order, each with a scored clean flag."""
+        flags: list[bool] = []
+        for unit in hold_units[:ceiling_n]:
+            key = f"{unit['repo']}@{unit['sha']}"
+            got = cache.get(key)
+            if got is None or got.get("clean") is None:
+                return None
+            flags.append(bool(got["clean"]))
+        return flags
+
     for unit in hold_units:
-        judged = _judge("hold", unit)
-        in_order = in_order and judged is not None
-        if judged and in_order and not ceiling_checked and len(ordered["hold"]) == ceiling_n:
-            ceiling_checked = True
-            hold_clean = sum(ordered["hold"][:ceiling_n])
-            if hold_clean >= ceiling_clean:
-                frozen = {
-                    "verdict": "cannot decide",
-                    "reason": "ceiling",
-                    "invoke": [None, 0],
-                    "hold": [hold_clean, ceiling_n],
-                    "decided_at": current,
-                }
-                break
+        _judge("hold", unit)
+        if not ceiling_checked and not isinstance(frozen, dict):
+            prefix = _hold_prefix_cleans()
+            if prefix is not None:
+                ceiling_checked = True
+                hold_clean = sum(prefix)
+                if hold_clean >= ceiling_clean:
+                    frozen = {
+                        "verdict": "cannot decide",
+                        "reason": "ceiling",
+                        "invoke": [None, 0],
+                        "hold": [hold_clean, ceiling_n],
+                        "decided_at": current,
+                    }
+                    break
     if not isinstance(frozen, dict):
         for unit in invoke_units:
             _judge("invoke", unit)

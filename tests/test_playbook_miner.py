@@ -1342,3 +1342,44 @@ def test_the_ceiling_waits_for_the_first_twenty_in_order(tmp_path, monkeypatch):
     unreadable = False
     second = pm.production_read(now=read_now + DAY, con=con)
     assert second["frozen"] is None, "17 of the first 20 are clean: below the ceiling"
+
+
+def test_the_ceiling_waits_for_a_young_first_control_target(tmp_path, monkeypatch):
+    """While hold-0 is inside JUDGE_AFTER_S, later cached scores must not end the test (#2190)."""
+    read_now = pm.PBM_P1["epoch"] + 2 * DAY
+    _write_admitted_rule(tmp_path, monkeypatch, expires_at=read_now + 30 * DAY)
+    outcomes_path = tmp_path / "push-outcomes.json"
+    shas = [f"8{h:039d}" for h in range(22)]
+    first_pushed = read_now - 1000
+    con = _pbm_brain(
+        [
+            (
+                f"o/r#hold-{h}",
+                "hold",
+                first_pushed if h == 0 else first_pushed + 100 + h,
+                sha,
+            )
+            for h, sha in enumerate(shas)
+        ]
+    )
+    cache: dict[str, dict] = {}
+    for sha in shas[1:20]:
+        cache[f"o/r@{sha}"] = {"clean": sha not in {shas[18], shas[19]}}
+    outcomes_path.write_text(json.dumps(cache))
+
+    def score(repo, sha, runner=None):
+        return {"clean": sha not in {shas[0], shas[18], shas[19]}}
+
+    monkeypatch.setattr(pm, "score_push", score)
+    early = pm.production_read(now=read_now, con=con, outcomes_path=outcomes_path)
+    assert early["frozen"] is None
+
+    mature_now = read_now + pm.JUDGE_AFTER_S + 100
+    mid = pm.production_read(now=mature_now, con=con, outcomes_path=outcomes_path)
+    assert mid["frozen"] is None, "17 of the first 20 prefix targets are clean"
+
+    cache[f"o/r@{shas[18]}"] = {"clean": True}
+    outcomes_path.write_text(json.dumps(cache))
+    late = pm.production_read(now=mature_now, con=con, outcomes_path=outcomes_path)
+    assert late["frozen"]["verdict"] == "cannot decide"
+    assert late["frozen"]["hold"] == [18, 20]
