@@ -34,6 +34,7 @@ import json
 import math
 import os
 import random
+import sqlite3
 import sys
 import time
 from pathlib import Path
@@ -1309,15 +1310,22 @@ def replay_profile_choice(assignment: dict) -> dict | None:
     return execution_profiles.replay_decision(envelope) if envelope else None
 
 
-def learned_ranks() -> dict | None:
+def learned_ranks(*, locked_tasks: list[str] | None = None) -> dict | None:
     """Build {task_type: {agent: rank}} from the feedback store's current learned weights (0 = best,
     by descending score). Empty/None until relearn()/relearn_quality() has run — so the live planner
-    applies learning when it exists and falls back to the hand-set prior when it doesn't."""
+    applies learning when it exists and falls back to the hand-set prior when it doesn't.
+    Append any task types whose reads hit a database lock to `locked_tasks`, when supplied."""
     out = {}
     for tt in ROUTE_TABLE:
         try:
             w = feedback.current_weights(tt)
-        except Exception:
+        except Exception as exc:
+            if (
+                locked_tasks is not None
+                and isinstance(exc, sqlite3.OperationalError)
+                and feedback.is_database_locked(exc)
+            ):
+                locked_tasks.append(tt)
             w = []
         if w:
             out[tt] = {

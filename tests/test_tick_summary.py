@@ -37,7 +37,7 @@ def test_summary_prints_one_headline_and_writes_the_plan(monkeypatch, tmp_path, 
     monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
     monkeypatch.setattr(tick.router, "load_capacity", lambda: {})
     monkeypatch.setattr(tick.router, "load_backlog", lambda: [])
-    monkeypatch.setattr(tick.router, "learned_ranks", lambda: {})
+    monkeypatch.setattr(tick.router, "learned_ranks", lambda **kwargs: {})
     monkeypatch.setattr(tick, "remote_tick", lambda *args, **kwargs: plan)
     monkeypatch.setattr(tick.feedback, "DB_PATH", tmp_path / "brain.db")
     tick.feedback.record_start_lock_event("cursor", "refused")
@@ -75,6 +75,38 @@ def test_tick_records_locked_research_step_and_still_ingests(monkeypatch):
     assert plan["ingest"] == {"ingested": 1}
     assert steps == ["research", "ingest"]
     assert "database locked in research" in tick.plan_headline(plan, "PLAN", lane_live=False)
+
+
+def test_summary_records_locked_weight_read_and_still_ingests(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(tick.feedback, "DB_PATH", tmp_path / "brain.db")
+    monkeypatch.setattr(tick.router, "load_capacity", lambda: {})
+    monkeypatch.setattr(tick.router, "load_backlog", lambda: [])
+    monkeypatch.setattr(tick.roles, "activate_tick_triage", lambda *a, **k: {})
+
+    def read_weights(task_type):
+        if task_type == "implement":
+            raise sqlite3.OperationalError("database is locked")
+        if task_type == "review":
+            return [{"agent": "codex"}]
+        return []
+
+    def research(*args, learned, **kwargs):
+        assert set(learned) == {"review"}
+        assert learned["review"]["codex"]["rank"] == 0
+        return {}
+
+    monkeypatch.setattr(tick.feedback, "current_weights", read_weights)
+    monkeypatch.setattr(tick, "research_tick", research)
+    monkeypatch.setattr(tick.outcomes, "ingest_outcomes", lambda **kwargs: {"ingested": 1})
+
+    assert tick.main(["--summary"]) == 0
+    plan = json.loads((tmp_path / "tick-plan.json").read_text())
+    assert plan["step_failures"] == [
+        {"step": "read learned weights for implement", "error": "database is locked"}
+    ]
+    assert plan["ingest"] == {"ingested": 1}
+    assert "database locked in read learned weights for implement" in capsys.readouterr().out
 
 
 def test_tick_propagates_other_operational_errors(monkeypatch):
@@ -133,7 +165,7 @@ def _headline(monkeypatch, tmp_path, capsys, chosen: list[dict]) -> str:
     monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
     monkeypatch.setattr(tick.router, "load_capacity", lambda: {})
     monkeypatch.setattr(tick.router, "load_backlog", lambda: [])
-    monkeypatch.setattr(tick.router, "learned_ranks", lambda: {})
+    monkeypatch.setattr(tick.router, "learned_ranks", lambda **kwargs: {})
     monkeypatch.setattr(tick, "remote_tick", lambda *args, **kwargs: plan)
     monkeypatch.setattr(tick.feedback, "DB_PATH", tmp_path / "brain.db")
     assert tick.main(["--summary"]) == 0

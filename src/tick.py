@@ -995,7 +995,7 @@ def _selftest_dispatch_lane_default_off() -> None:
         globals()["remote_tick"] = fake_tick
         router.load_capacity = lambda: {}
         router.load_backlog = lambda: []
-        router.learned_ranks = lambda: {}
+        router.learned_ranks = lambda **kwargs: {}
         main(["--active"])
         assert calls[-1]["dry_run"] is True and calls[-1]["ingest_dry_run"] is False, (
             "default active tick must ingest live and delegate nothing",
@@ -1560,15 +1560,21 @@ def main(argv):
     )
     cap = router.load_capacity()
     items = router.load_backlog()
+    locked_weight_tasks: list[str] = []
     out = remote_tick(
         items,
         cap,
-        learned=router.learned_ranks(),
+        learned=router.learned_ranks(locked_tasks=locked_weight_tasks),
         dry_run=not lane_live,
         ingest_dry_run=not active,
         research_dry_run=(not (active and producer_enabled) if producer_enabled else not lane_live),
         research_feed=load_research_feed(),
     )
+    if locked_weight_tasks:
+        out["step_failures"] = [
+            {"step": f"read learned weights for {task_type}", "error": "database is locked"}
+            for task_type in locked_weight_tasks
+        ] + out["step_failures"]
     out["backlog"] = backlog_age()
     out["start_locks"] = feedback.start_lock_counts()
     if "--summary" in argv:
