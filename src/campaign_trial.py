@@ -79,11 +79,11 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
 import capabilities
+from claims import CAMPAIGN_TRIAL_AGENT as TRIAL_AGENT
 
 CAPABILITY_ID = "codemod-campaign"
 RANGE_CAPABILITY_ID = "range-lane-rollout"
 OWNER_DECISION_DATE = "2026-12-09"
-TRIAL_AGENT = "campaign-trial"
 ENV_FLAG = "ORCH_CAMPAIGN_TRIAL"
 WINDOW_S = 72 * 3600
 MIN_REPOS = 3
