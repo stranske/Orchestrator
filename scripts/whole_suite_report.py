@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shlex
 import subprocess
 import sys
 from collections.abc import Sequence
@@ -53,15 +54,15 @@ _MAX_TESTS_IN_CMD = 3
 def _strip_pytest_failure_detail(raw: str) -> str:
     """Strip trailing `` - <reason>`` without truncating parametrized ``[...]`` node IDs."""
     text = raw.strip()
-    bracket_start = text.find("[")
-    if bracket_start >= 0:
-        bracket_end = text.rfind("]")
-        if bracket_end > bracket_start:
-            sep = text.find(" - ", bracket_end + 1)
-            return text[:sep].strip() if sep >= 0 else text
-        return text
-    sep = text.find(" - ")
-    return text[:sep].strip() if sep >= 0 else text
+    depth = 0
+    for idx, ch in enumerate(text):
+        if ch == "[":
+            depth += 1
+        elif ch == "]" and depth > 0:
+            depth -= 1
+        elif depth == 0 and text.startswith(" - ", idx):
+            return text[:idx].strip()
+    return text
 
 
 @dataclass(frozen=True)
@@ -327,7 +328,7 @@ def render_issue_body(ctx: RunContext) -> str:
             )
 
     if pytest_targets:
-        named_args = " ".join(pytest_targets[:_MAX_TESTS_IN_CMD])
+        named_args = " ".join(shlex.quote(target) for target in pytest_targets[:_MAX_TESTS_IN_CMD])
         repro_cmd = f"`pytest {named_args}`"
         first_target = f"`{pytest_targets[0]}`"
         task_repro = (
@@ -598,17 +599,32 @@ class GhCliBackend:
 
 def _cmd_extract(args: argparse.Namespace) -> int:
     log_path = Path(args.log)
-    log_text = log_path.read_text(encoding="utf-8", errors="replace") if log_path.is_file() else ""
+    extra_problems: list[str] = []
+    log_text = ""
+    try:
+        if log_path.is_file():
+            log_text = log_path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        msg = f"extract failed to read log {log_path}: {exc}"
+        extra_problems.append(msg)
+        print(f"::warning::whole_suite_report.py {msg}")
+
     failed_tests, problems = extract_failures_from_log(log_text)
     result = VersionResult(
         python_version=args.python_version,
         exit_code=args.exit_code,
         failed_tests=failed_tests,
-        problems=problems,
+        problems=(*problems, *extra_problems),
     )
     out_path = Path(args.output)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n", encoding="utf-8")
+    try:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n", encoding="utf-8")
+    except OSError as exc:
+        print(
+            f"::warning::whole_suite_report.py extract failed to write {out_path}: {exc}; "
+            f"preserving suite exit code {args.exit_code}"
+        )
     return 0
 
 

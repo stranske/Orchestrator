@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 from collections.abc import Sequence
@@ -446,6 +447,161 @@ def test_whole_suite_workflow_report_job_contract() -> None:
     assert any(
         "scripts/whole_suite_report.py" in str(step.get("run", "")) for step in report_job["steps"]
     )
+
+
+def test_strip_pytest_failure_detail_handles_brackets_in_reason() -> None:
+    """Bracket-bearing assertion details do not leak into extracted node IDs or repro commands."""
+    wsr = _load_wsr()
+    log_text = "\n".join(
+        [
+            "  PROBLEMS:",
+            "    - 3 pytest failure(s)/error(s)",
+            "",
+            "  pytest failures (3):",
+            "    FAILED tests/test_one.py::test_list - AssertionError: assert [1] == [2]",
+            "    FAILED tests/test_one.py::test_param[left - right] - AssertionError: assert [1] == [2]",
+            "    FAILED tests/test_one.py::test_nested[[a] - [b]] - AssertionError: [c]",
+            "",
+            "  pytest tail:",
+            "    3 failed in 1.00s",
+        ]
+    )
+    failed_tests, _ = wsr.extract_failures_from_log(log_text)
+    assert failed_tests == (
+        "tests/test_one.py::test_list",
+        "tests/test_one.py::test_param[left - right]",
+        "tests/test_one.py::test_nested[[a] - [b]]",
+    )
+
+    ctx = _red_ctx(
+        run_number=412,
+        run_id=9102,
+        sha="eeee111122223333444455556666777788889999",
+        failed_314=(
+            "tests/test_one.py::test_list",
+            "tests/test_one.py::test_param[left - right]",
+        ),
+    )
+    body = wsr.render_issue_body(ctx)
+    assert (
+        "`pytest tests/test_one.py::test_list 'tests/test_one.py::test_param[left - right]'`"
+        in body
+    )
+
+
+def test_extract_failure_preserves_suite_exit_code_and_summary(tmp_path: Path) -> None:
+    """An extract I/O error warns and still writes the summary, annotations, and real rc."""
+    env_prereq.require(env_prereq.repo_files_absent(".github/workflows"))
+    workflow = yaml.safe_load(
+        (paths.REPO_ROOT / ".github" / "workflows" / "whole-suite.yml").read_text(encoding="utf-8")
+    )
+    suite_steps = workflow["jobs"]["whole-suite"]["steps"]
+    run_step = next(
+        step
+        for step in suite_steps
+        if step.get("name") == "Run the whole suite and name any failing test"
+    )
+    script = str(run_step["run"]).replace("${{ matrix.python-version }}", "3.14")
+
+    workdir = tmp_path / "repo"
+    (workdir / "src").mkdir(parents=True)
+    (workdir / "scripts").mkdir(parents=True)
+    (workdir / "src" / "verify.py").write_text(
+        "\n".join(
+            [
+                "import sys",
+                'print("  PROBLEMS:")',
+                'print("    - 1 pytest failure(s)/error(s)")',
+                'print("")',
+                'print("  pytest failures (1):")',
+                'print("    FAILED tests/test_alpha.py::test_real - assert 1 == 2")',
+                "sys.exit(7)",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    real_report_script = (paths.REPO_ROOT / "scripts" / "whole_suite_report.py").read_text(
+        encoding="utf-8"
+    )
+    (workdir / "scripts" / "whole_suite_report.py").write_text(
+        real_report_script,
+        encoding="utf-8",
+    )
+
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    # Force an OSError (IsADirectoryError) when extract tries to write the result JSON file.
+    (runner_temp / "whole-suite-result-3.14.json").mkdir()
+    summary_file = tmp_path / "summary.md"
+    summary_file.write_text("", encoding="utf-8")
+    env = {
+        "PATH": os.pathsep.join(
+            [str(Path(sys.executable).parent), os.environ.get("PATH", "/usr/bin:/bin")]
+        ),
+        "RUNNER_TEMP": str(runner_temp),
+        "GITHUB_SHA": "abcdef1234567890abcdef1234567890abcdef12",
+        "GITHUB_STEP_SUMMARY": str(summary_file),
+        "ORCH_STATE_DIR": str(tmp_path / "orch-state"),
+        "ORCH_LOCAL_RUNTIME": str(tmp_path / "orch-runtime"),
+    }
+    proc = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", script],
+        cwd=workdir,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 7, proc.stdout + proc.stderr
+    assert "::warning::whole_suite_report.py extract failed to write" in proc.stdout
+    assert (
+        "::error title=whole-suite-only failure::FAILED tests/test_alpha.py::test_real - assert 1 == 2"
+        in proc.stdout
+    )
+    summary_text = summary_file.read_text(encoding="utf-8")
+    assert "Whole suite on abcdef12, Python 3.14: exit 7" in summary_text
+    assert "PROBLEMS:" in summary_text
+    assert "FAILED tests/test_alpha.py::test_real" in summary_text
+
+
+def test_extract_unreadable_log_still_writes_exit_code_artifact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """When reading the verify log fails, extract warns and still writes the exit-code artifact."""
+    wsr = _load_wsr()
+    log_file = tmp_path / "whole-suite.txt"
+    log_file.write_text("placeholder", encoding="utf-8")
+    out_file = tmp_path / "result-3.15.json"
+
+    real_read_text = Path.read_text
+
+    def failing_read_text(self: Path, *args: Any, **kwargs: Any) -> str:
+        if self == log_file:
+            raise PermissionError("log unreadable")
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", failing_read_text)
+    rc = wsr.main(
+        [
+            "extract",
+            "--python-version",
+            "3.15",
+            "--exit-code",
+            "3",
+            "--log",
+            str(log_file),
+            "--output",
+            str(out_file),
+        ]
+    )
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert "::warning::whole_suite_report.py extract failed to read log" in captured.out
+    payload = json.loads(out_file.read_text(encoding="utf-8"))
+    assert payload["python_version"] == "3.15"
+    assert payload["exit_code"] == 3
+    assert any("log unreadable" in item for item in payload["problems"])
 
 
 def test_gh_cli_backend_filters_prs_and_completed_runs(
