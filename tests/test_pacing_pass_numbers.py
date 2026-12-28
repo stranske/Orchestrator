@@ -1618,3 +1618,144 @@ def test_pacer_verdict_grades_the_pacer_not_the_pool():
     under = pacing_usage.pacer_verdict({"u": 0.5, "lo": 0.825, "hi": 0.975}, {"share": 0.1})
     assert not under["passed"]  # the pool ended below its band: the pacer left headroom unused
     assert pacing_usage.pacer_verdict(codex, None) is None
+
+
+ISSUE_1045_AS_OF = 1_798_409_199
+
+
+def test_g3_dispatch_share_router_replay_at_issue_1045_as_of(tmp_path, monkeypatch, capsys):
+    """#1045: end-to-end router-driven G3 dispatch-share check at as_of=1798409199 for codex and claude.
+
+    Exercises real router.select_agent draws across ok, warn (with 14-day comparative LP tilt
+    favoring the warn pool, unequal posteriors, and a warn-only non-late tier backed by ok muse),
+    and shed hours, then grades the resulting usage-store polls and rate-limit ledger via
+    feature_goals.py:pacing_share.
+    """
+    import random
+
+    import feature_goals as fg
+    import router
+
+    as_of = ISSUE_1045_AS_OF
+    polls = tmp_path / "polls"
+    polls.mkdir()
+    monkeypatch.setattr(pacing_usage, "POLL_DIR", polls)
+    monkeypatch.setattr(capacity, "HANDOFF", tmp_path)
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    monkeypatch.delenv("ORCH_LOCAL_COMPARATIVE", raising=False)
+    monkeypatch.delenv("ORCH_COMPARATIVE_TILT_FLOOR", raising=False)
+
+    # Completed 6-hour period ending 1h before as_of: 2 hours each of ok, warn, shed for both pools.
+    span = 6 * 3600
+    start, end = float(as_of - 3600 - span), float(as_of - 3600)
+    for pool in pacing.PACING_POOLS:
+        (polls / f"{pool}-usage.ndjson").write_text(
+            "".join(
+                json.dumps(_poll_row(pool, t, 40, end)) + "\n"
+                for t in range(int(start), int(end), pacing.POLL_TICK_SECONDS)
+            )
+        )
+    (tmp_path / "rate-limit-incidents.ndjson").write_text("")
+
+    lo, hi = pacing.pass_bounds(0.15)
+    base_pace = dict(
+        period_start=start,
+        period_end=end,
+        used_fraction=(lo + hi) / 2,
+        effective_reserve=0.15,
+        stale=False,
+    )
+    learned = {
+        "codex": {"posterior": 0.75, "score": 0.75},
+        "claude": {"posterior": 0.75, "score": 0.75},
+        "cursor": {"posterior": 0.50, "score": 0.50},
+        "muse": {"posterior": 0.60, "score": 0.60},
+    }
+    # Hour schedule: (codex_state, claude_state, cursor_state, lp_tilt_winner).
+    # Hours 2-3 stress warn steering: LP tilt favors the warn pool, peer pacing pool is shed,
+    # and hour 3 also sheds cursor so ok late seat muse must join the draw.
+    schedule = [
+        ("ok", "ok", "ok", "codex"),
+        ("ok", "ok", "ok", "claude"),
+        ("warn", "shed", "ok", "codex"),
+        ("shed", "warn", "shed", "claude"),
+        ("warn", "shed", "shed", "codex"),
+        ("shed", "warn", "ok", "claude"),
+    ]
+    rng = random.Random(1045)
+    rows = []
+    for hour, (codex_st, claude_st, cursor_st, lp_winner) in enumerate(schedule):
+        t = int(start) + hour * pacing.SNAPSHOT_TICK_SECONDS
+        (tmp_path / router.ROUTE_WEIGHTS_EXPORT_NAME).write_text(
+            json.dumps(
+                {
+                    "comparative": {
+                        "route_enabled": True,
+                        "assignment": {"implement": {lp_winner: 200.0}},
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        router._COMPARATIVE_EXPORT_CACHE.clear()
+        weights = {"ok": 1.0, "warn": pacing.WARN_WEIGHT_CAP, "shed": 0.0}
+        snap_agents = {
+            "codex": {
+                "state": codex_st,
+                "pacing": dict(base_pace, state=codex_st, routing_weight=weights[codex_st]),
+            },
+            "claude": {
+                "state": claude_st,
+                "pacing": dict(base_pace, state=claude_st, routing_weight=weights[claude_st]),
+            },
+            "cursor": {"state": cursor_st},
+            "muse": {"state": "ok"},
+        }
+        rows.append({"event": "pacing_snapshot", "ts": t, "agents": snap_agents})
+        cap = {"agents": snap_agents}
+        for n in range(60):
+            picked = router.select_agent(
+                "implement",
+                cap,
+                only={"codex", "claude", "cursor", "muse"},
+                learned=learned,
+                exploration_rate=0.0,
+                rng=rng,
+                simulate=True,
+            )
+            assert picked is not None
+            rows.append(
+                {
+                    "event": "start",
+                    "agent": picked["agent"],
+                    "count": 1,
+                    "ts": t + 50 * 60 + n,
+                }
+            )
+    _write(tmp_path, rows)
+
+    goal = next(g for g in fg.FEATURES if g.feature == "capacity-pacing" and g.goal_id == "G3")
+    measured = fg.pacing_share(as_of)
+    assert measured == fg.measure(goal, as_of)
+    assert measured.as_of == as_of
+    assert measured.evidence_class == pacing_usage.PASS_EVIDENCE
+    assert measured.value == 1.0, measured.reason
+    assert fg._state(goal, asdict(measured), [], as_of) == "ok"
+
+    shares = pass3_pool_shares_from_reason(measured.reason)
+    print(json.dumps({"as_of": as_of, "shares": shares, "reason": measured.reason}, sort_keys=True))
+    assert_pass3_warn_and_shed_halved_against_own_ok(tmp_path, as_of)
+    for pool in pacing.PACING_POOLS:
+        pool_shares = shares[pool]
+        assert pool_shares["ok"] is not None and pool_shares["ok"] > 0.0
+        assert pool_shares["warn"] is not None
+        assert pool_shares["shed"] is not None
+        assert pool_shares["warn"] <= pool_shares["ok"] / pacing.PASS_SHARE_MULTIPLIER, (
+            pool,
+            pool_shares,
+        )
+        assert pool_shares["shed"] <= pool_shares["ok"] / pacing.PASS_SHARE_MULTIPLIER, (
+            pool,
+            pool_shares,
+        )
+    assert "1798409199" in capsys.readouterr().out

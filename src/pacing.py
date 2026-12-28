@@ -20,11 +20,13 @@ PASS_SHARE_MULTIPLIER = 2
 # at most 1/PASS_SHARE_MULTIPLIER of its own-ok share (G3, pass 3). Measured 2026-12-24 (#1045): WARN_WEIGHT_CAP=0.25
 # still left codex at 0.155 warn vs 0.223 ok (and 0.108 vs 0.189 in-progress), because when peer pacing pools
 # (claude) are shed, codex competes mostly against cursor (0.25/(1+0.25)=0.200) and #698 low-usage protection kept
-# w=0.5/0.75 on 164 of 401 warn starts (26/164=0.159). Lowering the cap to 0.10 keeps a warn pool's share against a
-# single equal-posterior peer at 0.10/(1+0.10)=0.091 (under half of ~0.19-0.25 ok share), and applying it whenever
-# state == "warn" aligns pacing.evaluate() with router._pacing_choice(). A capped pool keeps a positive weight, so it
-# still competes (fail toward motion); a zero weight stays zero and keeps the router's second tier.
-WARN_WEIGHT_CAP = 0.10
+# w=0.5/0.75 on 164 of 401 warn starts (26/164=0.159). Measured 2026-12-27 (#1045, PR #2137) after excluding
+# infrastructure-held hours: live own-ok shares were codex 0.188 (limit 0.094) and claude 0.153 (limit 0.0765), so
+# WARN_WEIGHT_CAP=0.10 still exceeded claude's half-ok ceiling against a single equal-posterior peer (0.10/1.10=0.091)
+# and exceeded both pools' ceilings against a lower-posterior peer (e.g. 0.75*0.10/(0.50+0.75*0.10)=0.130). Lowering
+# the cap to 0.04 keeps a warn pool's share against a single peer at 0.038 (equal posteriors) and 0.057-0.074 (up to
+# 2x posterior advantage), while staying strictly positive (fail toward motion; zero weight keeps the second tier).
+WARN_WEIGHT_CAP = 0.04
 # The pools pacing steers between, and therefore the only pools whose quota incidents pass 2 counts (owner decision
 # 2026-11-24, Orchestrator#1045: all 23 incidents of 11-15..22 were vibe's 402 billing outage, none a pacing failure).
 PACING_POOLS = ("codex", "claude")

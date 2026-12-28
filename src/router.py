@@ -716,6 +716,12 @@ def _pacing_choice(scored, cap, learned, rng, tilt=None):
         agent = row[1]["agent"]
         return agent in PACING_POOLS and _measured_pacing(cap.get("agents", {}).get(agent, {}))
 
+    def measured_warn(row) -> bool:
+        if not measured(row):
+            return False
+        pace = cap.get("agents", {}).get(row[1]["agent"], {}).get("pacing") or {}
+        return pace.get("state") == "warn"
+
     if not any(measured(row) for row in scored):
         return scored[0], None
     rows = []
@@ -724,7 +730,7 @@ def _pacing_choice(scored, cap, learned, rng, tilt=None):
         pace = cap.get("agents", {}).get(entry["agent"], {}).get("pacing") or {}
         # Unmetered seats compete neutrally; this does not invent a usage reading.
         weight = float(pace["routing_weight"]) if measured(row) else 1.0
-        if measured(row) and pace.get("state") == "warn" and weight > pacing.WARN_WEIGHT_CAP:
+        if measured_warn(row) and weight > pacing.WARN_WEIGHT_CAP:
             # Enforce WARN_WEIGHT_CAP on every measured warn row (historical or live #1045).
             weight = pacing.WARN_WEIGHT_CAP
         posterior, _, _ = _learned_posterior_score(
@@ -754,6 +760,14 @@ def _pacing_choice(scored, cap, learned, rng, tilt=None):
         if not any(measured(r[0]) for r in eligible):
             return eligible[0][0], None
     else:
+        if non_shed and all(r[0][2] == "warn" for r in paced):
+            # When the top policy tier holds only warn seats (e.g., a lone warn pacing pool while
+            # non-late peers are shed), admit the best ok tier at the same tick-load level so the
+            # warn pool competes at WARN_WEIGHT_CAP instead of taking 100% by default (#1045).
+            ok_peers = [r for r in eligible if r[0][2] == "ok" and r[0][0][0] == best_tier[0]]
+            if ok_peers:
+                best_ok_tier = min(policy_tier(r) for r in ok_peers)
+                paced = paced + [r for r in ok_peers if policy_tier(r) == best_ok_tier]
         eligible = paced
     positive = [r for r in eligible if non_shed and r[2] > 0]
     tier = positive or eligible
@@ -761,10 +775,16 @@ def _pacing_choice(scored, cap, learned, rng, tilt=None):
         "posterior*pacing" if positive else "fallback-warn" if non_shed else "fail-toward-motion"
     )
     floor = _comparative_tilt_floor() if tilt else 0.0
+    # A 14-day comparative LP share must not boost a real-time warn pacing pool above `floor`:
+    # at floor=0.25 an LP share of 1.0 is a 5x multiplier that undoes WARN_WEIGHT_CAP (#1045).
     weights = [
         r[1]
         * (r[2] if positive else 1.0)
-        * ((floor + tilt.get(r[0][1]["agent"], 0.0)) if tilt else 1.0)
+        * (
+            (floor + (0.0 if measured_warn(r[0]) else tilt.get(r[0][1]["agent"], 0.0)))
+            if tilt
+            else 1.0
+        )
         for r in tier
     ]
     # Zero posterior mass is uninformative; it must not stop all-shed motion.

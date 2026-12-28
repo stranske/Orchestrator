@@ -1850,3 +1850,180 @@ def test_warn_steering_halves_codex_share_when_claude_shed_and_cursor_ok():
             ok_share_3way,
         )
         assert warn_share > 0.0, "capped warn pool must remain positive (fail toward motion)"
+
+
+@pytest.mark.parametrize("pool", ["claude", "codex"])
+def test_warn_pool_does_not_receive_comparative_tilt_boost_above_floor(tmp_path, monkeypatch, pool):
+    """#1045: 14-day comparative LP tilt (up to 5x) must not undo WARN_WEIGHT_CAP on a warn pool."""
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    monkeypatch.delenv("ORCH_LOCAL_COMPARATIVE", raising=False)
+    monkeypatch.delenv("ORCH_COMPARATIVE_TILT_FLOOR", raising=False)
+    (tmp_path / router.ROUTE_WEIGHTS_EXPORT_NAME).write_text(
+        json.dumps(
+            {
+                "comparative": {
+                    "route_enabled": True,
+                    "assignment": {"implement": {pool: 200.0}},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    router._COMPARATIVE_EXPORT_CACHE.clear()
+    other = "codex" if pool == "claude" else "claude"
+    learned = {
+        pool: {"posterior": 0.75, "score": 0.75},
+        "cursor": {"posterior": 0.50, "score": 0.50},
+    }
+    cap = {
+        "agents": {
+            pool: {
+                "state": "warn",
+                "pacing": {"state": "warn", "routing_weight": pacing.WARN_WEIGHT_CAP},
+            },
+            other: {"state": "shed", "pacing": {"state": "shed", "routing_weight": 0.0}},
+            "cursor": {"state": "ok"},
+        }
+    }
+    draws = 2000
+    rng = random.Random(19)
+    last = None
+    hits = 0
+    for _ in range(draws):
+        last = router.select_agent(
+            "implement",
+            cap,
+            only={pool, other, "cursor"},
+            learned=learned,
+            exploration_rate=0,
+            rng=rng,
+            simulate=True,
+        )
+        assert last is not None
+        hits += last["agent"] == pool
+    share = hits / draws
+    # Without dropping LP tilt on warn, 0.75 * 0.04 * 1.25 / (0.0375 + 0.50 * 0.25) = 0.231 (and 0.429 at 0.10).
+    # With floor-only tilt on warn, expected share is 0.75 * 0.04 / (0.03 + 0.50) = 0.0566.
+    assert 0.03 < share < 0.08, (pool, share)
+    tilt = last["pacing_decision"]["comparative_tilt"]
+    tier = {row["agent"]: row for row in tilt["tier"]}
+    assert tier[pool]["tilted"] == pytest.approx(tier[pool]["base"] * router.COMPARATIVE_TILT_FLOOR)
+    assert tier["cursor"]["tilted"] == pytest.approx(
+        tier["cursor"]["base"] * router.COMPARATIVE_TILT_FLOOR
+    )
+    assert tier[pool]["base"] > 0 and tier[pool]["tilted"] > 0
+
+
+def test_warn_only_top_tier_admits_ok_next_tier_instead_of_taking_all_dispatches():
+    """#1045: when only warn seats sit in the top policy tier, ok late/reserve seats join the draw."""
+    learned = {
+        "claude": {"posterior": 0.75, "score": 0.75},
+        "muse": {"posterior": 0.60, "score": 0.60},
+        "cursor": {"posterior": 0.50, "score": 0.50},
+    }
+    # Non-late peers (codex, cursor, vibe, gemini) are shed; only claude (warn) and muse (ok, late) remain.
+    cap = {
+        "agents": {
+            "claude": {
+                "state": "warn",
+                "pacing": {"state": "warn", "routing_weight": pacing.WARN_WEIGHT_CAP},
+            },
+            "codex": {"state": "shed", "pacing": {"state": "shed", "routing_weight": 0.0}},
+            "cursor": {"state": "shed"},
+            "vibe": {"state": "shed"},
+            "gemini": {"state": "shed"},
+            "muse": {"state": "ok"},
+        }
+    }
+    draws = 1000
+    rng = random.Random(23)
+    picks = [
+        router.select_agent(
+            "implement",
+            cap,
+            only={"claude", "codex", "cursor", "vibe", "gemini", "muse"},
+            learned=learned,
+            exploration_rate=0,
+            rng=rng,
+            simulate=True,
+        )["agent"]
+        for _ in range(draws)
+    ]
+    claude_share = picks.count("claude") / draws
+    muse_share = picks.count("muse") / draws
+    # Without ok-tier admission claude would take 100%; with muse admitted, claude stays ~0.048.
+    assert 0.02 < claude_share < 0.08, claude_share
+    assert muse_share > 0.90, muse_share
+
+    # Tick-load boundary stays intact: an over-cap ok seat does not jump an under-cap warn seat.
+    over_cap = {
+        "agents": {
+            "claude": {
+                "state": "warn",
+                "pacing": {"state": "warn", "routing_weight": pacing.WARN_WEIGHT_CAP},
+            },
+            "cursor": {"state": "ok"},
+        }
+    }
+    picked = router.select_agent(
+        "implement",
+        over_cap,
+        only={"claude", "cursor"},
+        load={"cursor": 1},
+        per_agent_cap=1,
+        learned=learned,
+        exploration_rate=0,
+        rng=random.Random(23),
+        simulate=True,
+    )
+    assert picked["agent"] == "claude"
+
+
+@pytest.mark.parametrize(
+    "pool,peer_posterior,own_ok_share",
+    [
+        ("claude", 0.50, 0.153),
+        ("codex", 0.50, 0.188),
+        ("claude", 0.45, 0.153),
+    ],
+)
+def test_warn_cap_halves_live_shape_own_ok_shares_with_unequal_posteriors(
+    pool, peer_posterior, own_ok_share
+):
+    """#1045: live own-ok shares (claude 0.153, codex 0.188) must still halve vs a lower-posterior ok peer."""
+    other = "codex" if pool == "claude" else "claude"
+    learned = {
+        pool: {"posterior": 0.75, "score": 0.75},
+        "cursor": {"posterior": peer_posterior, "score": peer_posterior},
+    }
+    cap = {
+        "agents": {
+            pool: {
+                "state": "warn",
+                "pacing": {"state": "warn", "routing_weight": pacing.WARN_WEIGHT_CAP},
+            },
+            other: {"state": "shed", "pacing": {"state": "shed", "routing_weight": 0.0}},
+            "cursor": {"state": "ok"},
+        }
+    }
+    draws = 2000
+    rng = random.Random(31)
+    picks = [
+        router.select_agent(
+            "implement",
+            cap,
+            only={pool, other, "cursor"},
+            learned=learned,
+            exploration_rate=0,
+            rng=rng,
+            simulate=True,
+        )["agent"]
+        for _ in range(draws)
+    ]
+    warn_share = picks.count(pool) / draws
+    assert warn_share <= own_ok_share / pacing.PASS_SHARE_MULTIPLIER, (
+        pool,
+        warn_share,
+        own_ok_share,
+    )
+    assert warn_share > 0.0

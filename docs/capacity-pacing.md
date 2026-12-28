@@ -43,11 +43,14 @@ The reserve formula is `0.15 * max(0, 1 - 0.5*n)`: zero/one/two resets give
 0.15/0.075/0. Positive routing weights are sampled by posterior × weight;
 zero-weight warn pools form a second tier, and pacing-shed pools form the final
 best-posterior tier. A zero weight does not itself cause shed. A **warn** pool's weight is capped at
-`pacing.WARN_WEIGHT_CAP` (0.10) at once, including when #698 low-usage protection floors target weight (owner decision
-2026-12-10, "warn should steer"; tightened 2026-12-24 #1045): the weight's budget counts banked resets while the warn
-state does not, and at 0.25 codex's warn-hour share stayed 0.380 against 0.425 ok when peers were shed. With share s,
-0.10 gives s/11 / (1 - 10s/11) <= s/2 for typical ok shares. The cap clears when the state leaves warn; the weight
-then climbs by `MAX_WEIGHT_CHANGE` a tick, and the reason prints `warn cap 0.10; uncapped <w>` while it binds. Auth, model and
+`pacing.WARN_WEIGHT_CAP` (0.04) at once, including when #698 low-usage protection floors target weight (owner decision
+2026-12-10, "warn should steer"; tightened 2026-12-24 and 2026-12-28 #1045): the weight's budget counts banked resets while the warn
+state does not, and at 0.25/0.10 live warn shares still exceeded half of own-ok shares (codex 0.188, claude 0.153) when competing
+against a single lower-posterior ok peer. In `router._pacing_choice`, a measured warn pool also receives no comparative-tilt
+bonus above `COMPARATIVE_TILT_FLOOR` (preventing a 5× 14-day LP tilt from undoing the warn cap), and when the top policy tier
+contains only warn seats, the best ok tier at the same tick load joins the draw so a lone warn pool does not take 100% by
+default. The cap clears when the state leaves warn; the weight
+then climbs by `MAX_WEIGHT_CHANGE` a tick, and the reason prints `warn cap 0.04; uncapped <w>` while it binds. Auth, model and
 manual holds retain their gates. Unknown/stale pacing retains native capacity
 state; measured pacing can only worsen native state. Sampling remains limited to
 `PACING_POOLS={"codex","claude"}` within identical policy tiers. Exploration,
