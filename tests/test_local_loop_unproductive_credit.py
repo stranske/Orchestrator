@@ -772,6 +772,47 @@ def test_count_scored_unproductive_durable_matches_merged_pass_predicate_only(
     assert outcomes.count_scored_unproductive_durable(collected["run_ids"]) == 0
 
 
+def test_a_round_that_turns_red_checks_green_is_productive(isolated_brain: Path):
+    """Healing CI without a push or ticked box still closes productive (#2186 audit fault)."""
+    now = int(time.time())
+    rid = "o__r_9-gemini-1"
+    feedback.record_run(rid, "o/r#9", "implement", "gemini", mode="local", ts=now - 600)
+    tick = ll.Tick(gh=None, apply=True, now=lambda: float(now), log_reader=lambda _p: "")
+    state = {
+        "target": "o/r#9",
+        "last_ci": "FAILURE",
+        "unproductive": 0,
+        "rounds": [{"n": 1, "head_before": "h1", "run_id": rid, "started": now - 600}],
+    }
+    pr = _pr_node(head="h1", state="SUCCESS")
+    tick.close_round(state, state["rounds"][0], pr, {"number": 7, "body": ""}, "o/r", ll.rollup(pr))
+    assert state["rounds"][0]["productive"] is True
+    assert state["rounds"][0]["pushed"] is False
+    assert not state["rounds"][0].get("ticked")
+
+
+def test_the_commit_a_round_ended_on_is_stored(isolated_brain: Path):
+    """close_round must persist local_loop_head_after on the runs row (#2186 audit fault)."""
+    now = int(time.time())
+    rid = "o__r_10-gemini-1"
+    feedback.record_run(rid, "o/r#10", "implement", "gemini", mode="local", ts=now - 600)
+    tick = ll.Tick(gh=None, apply=True, now=lambda: float(now), log_reader=lambda _p: "")
+    state = {
+        "target": "o/r#10",
+        "last_ci": "FAILURE",
+        "unproductive": 0,
+        "rounds": [{"n": 1, "head_before": "h1", "run_id": rid, "started": now - 600}],
+    }
+    pr = _pr_node(head="h1", state="FAILURE")
+    tick.close_round(state, state["rounds"][0], pr, {"number": 7, "body": ""}, "o/r", ll.rollup(pr))
+    assert state["rounds"][0]["productive"] is False
+    with feedback._conn() as c:
+        meta = feedback._routing_metadata_dict(
+            c.execute("SELECT routing_metadata FROM runs WHERE run_id=?", (rid,)).fetchone()[0]
+        )
+    assert meta.get("local_loop_head_after") == "h1"
+
+
 def test_never_ran_without_push_is_excluded_when_pr_later_merges(
     isolated_brain: Path, monkeypatch: pytest.MonkeyPatch
 ):

@@ -179,6 +179,25 @@ def test_hermetic_sweep_without_review_fn_never_calls_live_followup_search(brain
     )
 
 
+def test_a_sweep_without_injected_readers_reads_follow_ups(brain, monkeypatch):
+    """Production sweeps with no injected _review_fn must wire live follow-up reads, not the hermetic stub."""
+
+    calls: list[str] = []
+
+    def tracking_fetch(repo):
+        calls.append(repo)
+        return [], True
+
+    monkeypatch.setattr(ds, "_fetch_repo_review_followups", tracking_fetch)
+
+    assert ds.sweep_hermetic_mode() is False
+    review_fetch = ds._injected_review_fetch(None, hermetic=ds.sweep_hermetic_mode())
+    assert review_fetch is None, "uninjected sweeps must not use the hermetic empty follow-up stub"
+
+    ds.read_review_followup_issues(REPO, _fetch=review_fetch)
+    assert calls == [REPO]
+
+
 def test_review_followup_backfill_preserves_same_issue_reread_stamp(brain, monkeypatch):
     """Same sweep: same-issue backfill stamps notes; review-followup backfill appends, not replaces."""
     monkeypatch.setenv("ORCH_STATE_DIR", str(brain))
