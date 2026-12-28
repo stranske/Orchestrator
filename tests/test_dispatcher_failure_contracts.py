@@ -251,6 +251,41 @@ def test_offload_process_start_failure_keeps_failure_identity_and_completes_once
     assert Path(result["log"]).is_file()
 
 
+@pytest.mark.parametrize("exit_code", [0, 124, 126])
+def test_offload_counts_a_recovered_write_only_if_the_process_started(
+    fake_offload, monkeypatch, exit_code
+):
+    record_run = d.feedback.record_run
+    failed_once = False
+
+    def write(*args, **kwargs):
+        nonlocal failed_once
+        if not failed_once:
+            failed_once = True
+            raise sqlite3.OperationalError("database is locked")
+        return record_run(*args, **kwargs)
+
+    def launch(*args, **kwargs):
+        if exit_code == 124:
+            raise d.subprocess.TimeoutExpired(args[0], kwargs["timeout"])
+        if exit_code == 126:
+            raise OSError("fixture process start failed")
+        return SimpleNamespace(returncode=0, stdout="fixture result", stderr="")
+
+    monkeypatch.setattr(d.feedback, "record_run", write)
+    monkeypatch.setattr(d.subprocess, "run", launch)
+    result = d.offload("cursor", "inspect", timeout=1, max_network_retries=0)
+
+    assert result["exit"] == exit_code
+    assert sum(kind == "run" for kind, _ in fake_offload) == 1
+    saved = int(exit_code != 126)
+    assert d.feedback.start_lock_counts() == {
+        "refused": 0,
+        "saved": saved,
+        "by_program": {"cursor": {"refused": 0, "saved": 1}} if saved else {},
+    }
+
+
 @pytest.fixture
 def profiled_offload(fake_offload, monkeypatch):
     profile = {

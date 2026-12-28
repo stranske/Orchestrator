@@ -213,6 +213,7 @@ class _StartWrites:
 
     def admitted(self) -> None:
         if self.recovered:
+            self.recovered = False
             feedback.record_start_lock_event(self.agent, "saved")
 
 
@@ -4936,7 +4937,6 @@ def offload(
                 f"note: {agent} offload keeps its profile but records no worker attempt ({no_report_reason}; not bound to a research round)",
                 file=sys.stderr,
             )
-        start_writes.admitted()
 
     if profile:
         try:
@@ -5192,6 +5192,7 @@ def offload(
                     env=None,
                 )
         except ObservedOffloadFailure as exc:
+            start_writes.admitted()
             return {
                 "agent": agent,
                 "exit": 70,
@@ -5214,6 +5215,13 @@ def offload(
                 ),
             }
         except subprocess.TimeoutExpired as timeout_error:
+            # An owned request can expire before either transport creates a child.
+            if getattr(timeout_error, "observation", None) or (
+                process_started_callback is None
+                and attempt_timeout is not None
+                and attempt_timeout > 0
+            ):
+                start_writes.admitted()
             suspicious = _suspicious_net_env()
             hint = f" | ambient net env at dispatch: {'; '.join(suspicious)}" if suspicious else ""
             error = f"timed out after {timeout}s{hint}"
@@ -5323,6 +5331,8 @@ def offload(
                 setattr(interruption, "completion_error", type(completion_error).__name__)
                 raise interruption from completion_error
             raise
+        else:
+            start_writes.admitted()
         finally:
             _cleanup_stream()
         stdout, out_counts = credential_redaction.redact_with_counts(proc.stdout or "")
