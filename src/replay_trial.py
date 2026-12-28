@@ -1368,8 +1368,13 @@ _RATE_CORE_LOCK = threading.Lock()
 _RATE_CORE_CACHE: tuple[float, tuple[int, float] | None, str] | None = None
 
 
-class ApiBudgetExhausted(RuntimeError):
-    """Raised when the core REST budget stays below API_RESERVE after all wait windows."""
+class ApiBudgetExhausted(BaseException):
+    """Raised when the core REST budget stays below API_RESERVE after all wait windows.
+
+    Subclasses BaseException (a trial-stop control signal, like KeyboardInterrupt) so broad
+    `except Exception` handlers that turn per-item failures into infra rows or skipped lookups
+    cannot swallow the stop and let the trial keep running.
+    """
 
     def __init__(self, message: str, *, partial: list[dict] | None = None) -> None:
         super().__init__(message)
@@ -3796,10 +3801,9 @@ def main(argv: list[str] | None = None) -> int:
             closer = select_closer_stalls(Path(a.rounds), a.since, why)
         except ApiBudgetExhausted as exc:
             closer = list(exc.partial or [])
-            attempt = select_attempt_stalls(why)
             old = load_json(_f("stall", "cands"))
             old_closer = [c for c in old if c.get("source") == "closer"]
-            merged = merge_sources(merge_sources(closer, old_closer), merge_sources(attempt, old))
+            merged = merge_sources(merge_sources(closer, old_closer), old)
             _f("stall", "cands").parent.mkdir(parents=True, exist_ok=True)
             if merged != old:
                 _f("stall", "cands").write_text(json.dumps(merged, indent=1))

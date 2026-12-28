@@ -1968,6 +1968,9 @@ def test_await_api_budget_stops_trial_after_third_wait_and_keeps_what_was_read(
 ):
     monkeypatch.setattr(rt, "DATA", tmp_path / "data")
 
+    assert issubclass(rt.ApiBudgetExhausted, BaseException)
+    assert not issubclass(rt.ApiBudgetExhausted, Exception)
+
     waits: list[float] = []
     with pytest.raises(rt.ApiBudgetExhausted, match="stopping trial"):
         rt.await_api_budget(
@@ -1995,6 +1998,20 @@ def test_await_api_budget_stops_trial_after_third_wait_and_keeps_what_was_read(
         rt.fetch_files("o/r", "m1", ["tests/a.py", "tests/b.py"])
     assert rt.blob_cache("o/r", "m1", "tests/a.py").read_bytes() == b"first-blob"
 
+    # Real run_controls propagates ApiBudgetExhausted without writing a bogus infra control row.
+    monkeypatch.setattr(rt, "venv", lambda repo: tmp_path / "venv")
+    monkeypatch.setattr(rt, "venv_id", lambda v: "5")
+    monkeypatch.setattr(
+        rt,
+        "await_api_budget",
+        lambda *a, **k: (_ for _ in ()).throw(rt.ApiBudgetExhausted("exhausted in run_controls")),
+    )
+    with pytest.raises(rt.ApiBudgetExhausted, match="exhausted in run_controls"):
+        rt.run_controls(
+            0, {**issue(1), "pr": 10, "base": "b1", "merge": "m1", "commands": ["pytest t.py"]}
+        )
+    assert rt.load(rt._f("opener", "controls")) == []
+
     # controls stops with a message and keeps previously recorded control rows.
     cands = [
         {**issue(1), "pr": 10, "base": "b1", "merge": "m1", "commands": ["pytest tests/a.py"]},
@@ -2002,7 +2019,6 @@ def test_await_api_budget_stops_trial_after_third_wait_and_keeps_what_was_read(
     ]
     rt._f("opener", "cands").parent.mkdir(parents=True, exist_ok=True)
     rt._f("opener", "cands").write_text(json.dumps(cands))
-    monkeypatch.setattr(rt, "venv", lambda repo: tmp_path / "venv")
 
     def fake_control(idx, c):
         if idx == 0:
@@ -2018,8 +2034,12 @@ def test_await_api_budget_stops_trial_after_third_wait_and_keeps_what_was_read(
     stored_controls = rt.load(rt._f("opener", "controls"))
     assert [r["key"] for r in stored_controls] == ["o/r#1"]
 
-    # select-stalls keeps stalls already read before stopping on budget exhaustion.
-    existing = [{**issue(9), "kind": "stall", "source": "closer"}]
+    # select-stalls saves partial closer stalls without invoking select_attempt_stalls, while
+    # preserving previously stored closer and attempt stalls.
+    existing = [
+        {**issue(9), "kind": "stall", "source": "closer"},
+        {**issue(10), "kind": "stall", "source": "attempt"},
+    ]
     rt._f("stall", "cands").parent.mkdir(parents=True, exist_ok=True)
     rt._f("stall", "cands").write_text(json.dumps(existing))
 
@@ -2033,16 +2053,19 @@ def test_await_api_budget_stops_trial_after_third_wait_and_keeps_what_was_read(
     monkeypatch.setattr(
         rt,
         "select_attempt_stalls",
-        lambda why=None: [{**issue(9), "kind": "stall", "source": "attempt"}],
+        lambda why=None: (_ for _ in ()).throw(
+            AssertionError("select_attempt_stalls must not run after budget stop")
+        ),
     )
     rc_stalls = rt.main(["select-stalls"])
     assert rc_stalls != 0
     assert "select-stalls stopped: exhausted during select-stalls" in capsys.readouterr().err
     kept_rows = rt.load_json(rt._f("stall", "cands"))
     kept_stalls = {c["issue"]: c["source"] for c in kept_rows}
-    assert kept_stalls == {9: "closer", 12: "closer"}
+    assert kept_stalls == {9: "closer", 10: "attempt", 12: "closer"}
 
-    # run stops with a message, records no bogus infra row, and keeps arms already scored.
+    # Real run_arm -> fetch_files -> await_api_budget propagates ApiBudgetExhausted cleanly,
+    # stops `run` with a message, records no bogus infra row, and keeps arms already scored.
     run_cands = [
         {**issue(1), "pr": 10, "base": "b1", "merge": "m1", "commands": ["pytest tests/a.py"]},
         {**issue(2), "pr": 11, "base": "b2", "merge": "m2", "commands": ["pytest tests/b.py"]},
@@ -2059,14 +2082,21 @@ def test_await_api_budget_stops_trial_after_third_wait_and_keeps_what_was_read(
     monkeypatch.setattr(rt, "environment_status", lambda *a, **k: [])
     monkeypatch.setattr(rt, "brief", lambda *a, **k: "brief")
 
-    def fake_arm(idx, c, agent, caps, test_files):
+    real_run_arm = rt.run_arm
+
+    def arm_then_real_exhaust(idx, c, agent, caps, test_files):
         if idx == 0:
             saved = row("o/r#1", agent, list(caps), True)
             rt.append(rt._f("opener", "arms"), saved)
             return saved
-        raise rt.ApiBudgetExhausted("exhausted during run")
+        return real_run_arm(idx, c, agent, caps, test_files)
 
-    monkeypatch.setattr(rt, "run_arm", fake_arm)
+    monkeypatch.setattr(
+        rt,
+        "await_api_budget",
+        lambda *a, **k: (_ for _ in ()).throw(rt.ApiBudgetExhausted("exhausted during run")),
+    )
+    monkeypatch.setattr(rt, "run_arm", arm_then_real_exhaust)
     rc_run = rt.main(["run", "--baseline-only", "--agents", "cursor", "--jobs", "1"])
     assert rc_run != 0
     assert "run stopped: exhausted during run" in capsys.readouterr().err
