@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-
-Nearest: adversarial_sweep.py - that one starts reviews; this one files what a finished, passing review found.
 """Follow-up issues for the medium and high findings of after-merge reviews that PASSED (#2168).
 
 `adversarial.file_followup` files what a BLOCKED review found. What a passing review found beside its
@@ -15,6 +13,8 @@ Latched-gate answers. (1) The daily limit falls with the clock; the brake lifts 
 ten closed issues were repaired. (2) The brake never goes to zero, so new results can always lift it.
 (3) What is counted as waiting is what `step()` files from: one list. (4) Drained it prints `waiting 0,
 can be filed now 0`. A merge not filed within KEEP_S leaves the list as too old, and is counted.
+
+Nearest: adversarial_sweep.py - that one starts reviews; this one files what a finished, passing review found.
 """
 
 from __future__ import annotations
