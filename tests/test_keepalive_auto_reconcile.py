@@ -335,6 +335,47 @@ def _run_parse_keepalive_sections(body: str) -> dict[str, Any]:
         return json.loads(out_path.read_text(encoding="utf-8"))
 
 
+_COUNTS_HARNESS = r"""
+const fs = require('node:fs');
+const path = require('node:path');
+const scriptPath = process.argv[1];
+const payload = JSON.parse(process.argv[2]);
+const { toActionableChecklistCounts } = require(path.resolve(scriptPath));
+const counts = toActionableChecklistCounts(payload.markdown);
+fs.writeFileSync(process.argv[3], JSON.stringify(counts), 'utf8');
+"""
+
+
+def _run_actionable_checklist_counts(markdown: str) -> dict[str, Any]:
+    script = _keepalive_script()
+    payload = json.dumps({"markdown": markdown})
+    with tempfile.TemporaryDirectory() as tmpdir:
+        out_path = Path(tmpdir) / "out.json"
+        proc = subprocess.run(
+            ["node", "-e", _COUNTS_HARNESS, str(script), payload, str(out_path)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        return json.loads(out_path.read_text(encoding="utf-8"))
+
+
+def test_actionable_checklist_counts_dedupe_checked_and_unchecked_copies() -> None:
+    """Embedded duplicate task lines must not inflate Progress as 13/20 (#2196)."""
+    task = "In src/local_loop.py rotate after one unproductive round"
+    markdown = "\n".join(
+        [
+            f"- [x] {task}",
+            "### Additional PR tasks",
+            f"- [ ] {task}",
+        ]
+    )
+    counts = _run_actionable_checklist_counts(markdown)
+    assert counts == {"total": 1, "checked": 1, "unchecked": 0}, counts
+
+
 def test_parse_keepalive_sections_omit_duplicate_issue_tasks_when_auto_status_checked() -> None:
     """#2196: unchecked issue tasks in the PR preamble must not appear as Additional PR tasks."""
     task = (

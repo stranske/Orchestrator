@@ -1977,6 +1977,24 @@ function isActionableChecklistItemText(text) {
   return !isStatusMetricChecklistItem(text) && !isPlaceholderChecklistItem(text);
 }
 
+/** One row per task text; a checked copy wins over an unchecked duplicate in the same section. */
+function dedupeActionableChecklistItems(markdown) {
+  const byKey = new Map();
+  for (const item of extractChecklistItems(markdown)) {
+    if (!isActionableChecklistItemText(item.text)) {
+      continue;
+    }
+    const key = normaliseTaskKey(item.text);
+    const prev = byKey.get(key);
+    if (!prev) {
+      byKey.set(key, item);
+      continue;
+    }
+    byKey.set(key, { ...prev, checked: prev.checked || item.checked });
+  }
+  return [...byKey.values()];
+}
+
 // The source-derived summary remains the canonical section parser input, but
 // visible checkboxes outside it must also reach both dispatch and live reporting.
 function parseKeepaliveChecklistSections(body) {
@@ -2013,7 +2031,7 @@ function parseKeepaliveChecklistSections(body) {
 }
 
 function toActionableChecklistCounts(markdown) {
-  const actionable = extractChecklistItems(markdown).filter((item) => isActionableChecklistItemText(item.text));
+  const actionable = dedupeActionableChecklistItems(markdown);
   const checked = actionable.filter((item) => item.checked).length;
   const total = actionable.length;
   return {
@@ -2031,8 +2049,7 @@ function buildTaskProgressSnapshot(body) {
     ['tasks', sections.tasks || ''],
     ['acceptance', sections.acceptance || ''],
   ]) {
-    const actionable = extractChecklistItems(markdown)
-      .filter((item) => isActionableChecklistItemText(item.text));
+    const actionable = dedupeActionableChecklistItems(markdown);
     for (const item of actionable) {
       identities.push(`${section}:${normaliseTaskKey(item.text)}`);
       if (item.checked) completed += 1;
@@ -2247,9 +2264,7 @@ function buildTaskAppendix(sections, checkboxCounts, state = {}, options = {}) {
 
   const attemptedTasks = normaliseAttemptedTasks(state?.attempted_tasks);
   const candidateSource = sections?.tasks || sections?.acceptance || '';
-  const taskItems = extractChecklistItems(candidateSource).filter((item) =>
-    isActionableChecklistItemText(item.text)
-  );
+  const taskItems = dedupeActionableChecklistItems(candidateSource);
   const unchecked = taskItems.filter((item) => !item.checked);
   const attemptedKeys = new Set(attemptedTasks.map((entry) => entry.key));
   const suggested = unchecked.find((item) => !attemptedKeys.has(normaliseTaskKey(item.text))) || unchecked[0];
@@ -4612,7 +4627,9 @@ async function updateKeepaliveLoopSummary({ github: rawGithub, context, core, in
       }
     }
     const focusSections = prBody ? parseKeepaliveChecklistSections(prBody) : {};
-    const focusItems = extractChecklistItems(focusSections.tasks || focusSections.acceptance || '');
+    const focusItems = dedupeActionableChecklistItems(
+      focusSections.tasks || focusSections.acceptance || '',
+    );
     const focusUnchecked = focusItems.filter((item) => !item.checked);
     const currentFocus = normaliseTaskText(previousState?.current_focus || '');
     const fallbackFocus = focusUnchecked[0]?.text || '';
@@ -6481,7 +6498,9 @@ async function markAgentRunning({ github: rawGithub, context, core, inputs }) {
   }
   const prBody = await fetchPrBody({ github, context, prNumber, core });
   const focusSections = prBody ? parseKeepaliveChecklistSections(prBody) : {};
-  const focusItems = extractChecklistItems(focusSections.tasks || focusSections.acceptance || '');
+  const focusItems = dedupeActionableChecklistItems(
+    focusSections.tasks || focusSections.acceptance || '',
+  );
   const focusUnchecked = focusItems.filter((item) => !item.checked);
   const attemptedTasks = normaliseAttemptedTasks(previousState?.attempted_tasks);
   const attemptedKeys = new Set(attemptedTasks.map((entry) => entry.key));
@@ -7226,6 +7245,7 @@ module.exports = {
   mergeCanonicalAcceptanceSections,
   resolveAppendixAcceptanceSections,
   buildTaskProgressSnapshot,
+  toActionableChecklistCounts,
   parseKeepaliveChecklistSections,
   extractSourceSection,
   resolvePrNumber,
