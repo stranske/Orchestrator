@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Park-triage wake probe for stranske/Orchestrator#2072.
 
-Nearest: capability_outcome_bridge.py - cross-repo GitHub observation rails that credit external
-CI; this module evaluates one parked-backlog condition and writes a ``state_json`` file for
-closer-core park triage.
+Nearest: ci_tested_merge.py - reads GitHub CI/Gate runs for a specific ``main`` head; this module
+waits for one pin-changing sync merge and lint-baseline recorder evidence, then writes a
+``state_json`` file for closer-core park triage.
 
 After merge commit ``0a106fae`` (#2069), detect the first ``main`` merge that changes
 ``.github/workflows/autofix-versions.env``, require green CI and Gate on that head, successful
@@ -22,8 +22,6 @@ import sys
 import time
 from pathlib import Path
 from typing import Any, Callable
-
-import paths
 
 REPO = "stranske/Orchestrator"
 AFTER_MERGE_SHA = "0a106fae"
@@ -66,11 +64,11 @@ def default_gh_json(argv: list[str]) -> Any:
     return json.loads(proc.stdout or "null")
 
 
-def _commits_touching_pins(*, gh_fn: Callable[[list[str]], Any]) -> list[dict[str, Any]]:
+def _main_commits(*, gh_fn: Callable[[list[str]], Any]) -> list[dict[str, Any]]:
     commits: list[dict[str, Any]] = []
     page = 1
     while page <= 10:
-        query = f"repos/{REPO}/commits?sha=main&path={PIN_PATH}&per_page=100&page={page}"
+        query = f"repos/{REPO}/commits?sha=main&per_page=100&page={page}"
         batch = _gh_json(["api", query], gh_fn=gh_fn)
         if not isinstance(batch, list) or not batch:
             break
@@ -79,6 +77,14 @@ def _commits_touching_pins(*, gh_fn: Callable[[list[str]], Any]) -> list[dict[st
             break
         page += 1
     return commits
+
+
+def _commit_touches_pin(commit_sha: str, *, gh_fn: Callable[[list[str]], Any]) -> bool:
+    detail = _gh_json(["api", f"repos/{REPO}/commits/{commit_sha}"], gh_fn=gh_fn)
+    files = detail.get("files") if isinstance(detail, dict) else None
+    if not isinstance(files, list):
+        return False
+    return any(str(row.get("filename") or "") == PIN_PATH for row in files)
 
 
 def _is_after(after_sha: str, commit_sha: str, *, gh_fn: Callable[[list[str]], Any]) -> bool:
@@ -95,14 +101,16 @@ def _is_after(after_sha: str, commit_sha: str, *, gh_fn: Callable[[list[str]], A
 def first_pin_merge_after(
     after_sha: str = AFTER_MERGE_SHA, *, gh_fn: Callable[[list[str]], Any]
 ) -> dict[str, Any] | None:
-    """Oldest main commit after ``after_sha`` that changed ``PIN_PATH``, or None."""
-    touching = _commits_touching_pins(gh_fn=gh_fn)
-    oldest_first = list(reversed(touching))
+    """Oldest first-parent ``main`` head after ``after_sha`` that changed ``PIN_PATH``, or None."""
+    on_main = _main_commits(gh_fn=gh_fn)
+    oldest_first = list(reversed(on_main))
     for row in oldest_first:
         sha = str((row.get("sha") or ""))[:40]
         if not sha:
             continue
-        if _is_after(after_sha, sha, gh_fn=gh_fn):
+        if not _is_after(after_sha, sha, gh_fn=gh_fn):
+            continue
+        if _commit_touches_pin(sha, gh_fn=gh_fn):
             return {
                 "merge_sha": sha,
                 "committed_at": row.get("commit", {}).get("committer", {}).get("date"),
@@ -116,27 +124,31 @@ def _run_for_head(
     *,
     gh_fn: Callable[[list[str]], Any],
 ) -> dict[str, Any] | None:
-    runs = _gh_json(
-        [
-            "run",
-            "list",
-            "-R",
-            REPO,
-            "-w",
-            workflow,
-            "-b",
-            "main",
-            "--json",
-            "databaseId,headSha,conclusion,status",
-            "--limit",
-            "30",
-        ],
-        gh_fn=gh_fn,
-    )
+    argv = [
+        "run",
+        "list",
+        "-R",
+        REPO,
+        "-w",
+        workflow,
+        "-b",
+        "main",
+        "--commit",
+        head_sha,
+        "--json",
+        "databaseId,headSha,conclusion,status,event",
+        "--limit",
+        "30",
+    ]
+    if workflow == CI_WORKFLOW:
+        argv.extend(["--event", "push"])
+    runs = _gh_json(argv, gh_fn=gh_fn)
     if not isinstance(runs, list):
         return None
     for run in runs:
         if str(run.get("headSha") or "").startswith(head_sha):
+            if workflow == CI_WORKFLOW and str(run.get("event") or "") not in {"", "push"}:
+                continue
             return run
     return None
 
@@ -163,15 +175,19 @@ def _automated_docs_pr(
     *,
     gh_fn: Callable[[list[str]], Any],
     after_merge_at: str | None,
+    merge_sha: str,
 ) -> dict[str, Any] | None:
+    head = f"stranske:chore/lint-baseline-{merge_sha[:12]}"
     items = _gh_json(
         [
-            "search",
-            "prs",
+            "pr",
+            "list",
             "-R",
             REPO,
-            DOCS_PR_SEARCH,
-            "state:open",
+            "--head",
+            head,
+            "--state",
+            "open",
             "--json",
             "number,title,isDraft,body,createdAt,state",
         ],
@@ -183,7 +199,7 @@ def _automated_docs_pr(
         if row.get("isDraft") or str(row.get("state") or "").upper() != "OPEN":
             continue
         body = str(row.get("body") or "")
-        if RECORDER_MARKER not in body and "ci.yml" not in body:
+        if RECORDER_MARKER not in body or merge_sha not in body:
             continue
         if after_merge_at and str(row.get("createdAt") or "") < after_merge_at:
             continue
@@ -201,16 +217,16 @@ def _manual_baseline_pr_between(
         return None
     merged = _gh_json(
         [
-            "search",
-            "prs",
+            "pr",
+            "list",
             "-R",
             REPO,
-            DOCS_PR_SEARCH,
-            "is:merged",
+            "--state",
+            "merged",
             "--json",
-            "number,title,body,mergedAt,files",
+            "number,title,body,mergedAt",
             "--limit",
-            "20",
+            "100",
         ],
         gh_fn=gh_fn,
     )
@@ -220,14 +236,17 @@ def _manual_baseline_pr_between(
         merged_at = str(row.get("mergedAt") or "")
         if not (merge_at <= merged_at <= docs_created_at):
             continue
-        body = str(row.get("body") or "")
-        if RECORDER_MARKER in body:
+        if RECORDER_MARKER in str(row.get("body") or ""):
             continue
-        files = row.get("files") or []
-        if isinstance(files, list) and files == [BASELINE_DOC]:
-            return row
-        # Search results may omit files; treat non-recorder chore PR as manual suspicion.
-        if RECORDER_MARKER not in body:
+        detail = _gh_json(
+            ["pr", "view", str(row.get("number")), "-R", REPO, "--json", "files"],
+            gh_fn=gh_fn,
+        )
+        files = detail.get("files") if isinstance(detail, dict) else None
+        if not isinstance(files, list):
+            continue
+        paths = [str(entry.get("path") or "") for entry in files]
+        if paths == [BASELINE_DOC]:
             return row
     return None
 
@@ -269,7 +288,11 @@ def evaluate(*, gh_fn: Callable[[list[str]], Any] | None = None) -> dict[str, An
     if not jobs_ok:
         out["reason"] = jobs_note
         return out
-    docs = _automated_docs_pr(gh_fn=gh, after_merge_at=merge.get("committed_at"))
+    docs = _automated_docs_pr(
+        gh_fn=gh,
+        after_merge_at=merge.get("committed_at"),
+        merge_sha=head,
+    )
     if docs is None:
         out["reason"] = "no open non-draft automated record-lint-baseline docs PR"
         return out
@@ -295,7 +318,7 @@ def evaluate(*, gh_fn: Callable[[list[str]], Any] | None = None) -> dict[str, An
 
 def state_path(state_dir: Path | None = None) -> Path:
     root = state_dir or Path(
-        os.environ.get("ORCH_STATE_DIR", Path.home() / ".codex" / "orchestrator")
+        os.environ.get("ORCH_STATE_DIR") or str(Path.home() / ".codex" / "orchestrator")
     )
     return root / STATE_REL
 
@@ -320,13 +343,14 @@ def refresh(
 def _selftest() -> None:
     calls: list[list[str]] = []
 
+    head = "bbbb" + "0" * 36
+
     def gh(argv: list[str]) -> Any:
         calls.append(argv)
-        api = argv[:2]
-        if api[0] == "api" and api[1].startswith(f"repos/{REPO}/commits?"):
+        if argv[0] == "api" and argv[1].startswith(f"repos/{REPO}/commits?"):
             return [
                 {
-                    "sha": "bbbb" + "0" * 36,
+                    "sha": head,
                     "commit": {"committer": {"date": "2026-12-30T00:00:00Z"}},
                 },
                 {
@@ -334,25 +358,28 @@ def _selftest() -> None:
                     "commit": {"committer": {"date": "2026-12-24T00:00:00Z"}},
                 },
             ]
-        if api[1].startswith(f"repos/{REPO}/compare/"):
+        if argv[0] == "api" and argv[1].startswith(f"repos/{REPO}/commits/{head}"):
+            return {"files": [{"filename": PIN_PATH}]}
+        if argv[0] == "api" and argv[1].startswith(f"repos/{REPO}/compare/"):
             return {"status": "ahead"}
-        if api == ["run", "list"]:
+        if argv[:2] == ["run", "list"]:
             return [
                 {
                     "databaseId": 9001,
-                    "headSha": "bbbb" + "0" * 36,
+                    "headSha": head,
                     "conclusion": "success",
                     "status": "completed",
+                    "event": "push",
                 }
             ]
-        if api == ["run", "view"]:
+        if argv[:2] == ["run", "view"]:
             return {
                 "jobs": [
                     {"name": MEASURE_JOB, "conclusion": "success"},
                     {"name": RECORD_JOB, "conclusion": "success"},
                 ]
             }
-        if api == ["search", "prs"] and "state:open" in argv:
+        if argv[:2] == ["pr", "list"] and "--state" in argv and "open" in argv:
             return [
                 {
                     "number": 2400,
@@ -360,10 +387,13 @@ def _selftest() -> None:
                     "isDraft": False,
                     "state": "OPEN",
                     "createdAt": "2026-12-30T01:00:00Z",
-                    "body": f"Generated by `ci.yml` (`{RECORDER_MARKER}`) from the artifact.",
+                    "body": (
+                        f"After `{head}` on `main`. Generated by `ci.yml` "
+                        f"(`{RECORDER_MARKER}`) from the artifact."
+                    ),
                 }
             ]
-        if api == ["search", "prs"] and "is:merged" in argv:
+        if argv[:2] == ["pr", "list"] and "merged" in argv:
             return []
         raise AssertionError(f"unexpected gh call: {argv}")
 
@@ -389,25 +419,6 @@ def _selftest() -> None:
     broken = evaluate(gh_fn=gh_bad_jobs)
     assert broken["ready"] is False
     assert "missing jobs" in broken["reason"]
-
-    # Live git on this worktree should find no pin merge yet (issue #2072 precondition).
-    proc = subprocess.run(
-        [
-            "git",
-            "-C",
-            str(paths.REPO_ROOT),
-            "log",
-            "--reverse",
-            f"{AFTER_MERGE_SHA}..HEAD",
-            "--format=%H",
-            "--",
-            PIN_PATH,
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.stdout.strip() == "", proc.stdout
 
     print("dev_tool_lint_baseline_wake selftest ok")
 

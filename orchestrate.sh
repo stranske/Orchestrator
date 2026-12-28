@@ -836,10 +836,10 @@ if _cadence_due capability-outcome-bridge && _attempt_ok capability-outcome-brid
   if python3 "$ORCH/capability_outcome_bridge.py" >> "$STAMP_DIR/capability-outcome-bridge.log" 2>&1; then _mark_success capability-outcome-bridge; else _mark_fail capability-outcome-bridge "see $STAMP_DIR/capability-outcome-bridge.log"; fi
 fi
 if _cadence_due dev-tool-lint-baseline-wake && _attempt_ok dev-tool-lint-baseline-wake; then
-  if _gh_gate core; then
+  if _gh_gate search && _gh_gate core; then
     echo "  [cadence] dev-tool lint baseline park wake (#2072 state_json evidence)"
     if python3 "$ORCH/dev_tool_lint_baseline_wake.py" >> "$STAMP_DIR/dev-tool-lint-baseline-wake.log" 2>&1; then _mark_success dev-tool-lint-baseline-wake; else _mark_fail dev-tool-lint-baseline-wake "see $STAMP_DIR/dev-tool-lint-baseline-wake.log"; fi
-  else echo "  [cadence] dev-tool lint baseline park wake SKIPPED — gh core budget shed or gh deferred (stamp untouched; retry next tick)"; fi
+  else echo "  [cadence] dev-tool lint baseline park wake SKIPPED — gh search/core budget shed or gh deferred (stamp untouched; retry next tick)"; fi
 fi
 if _cadence_due redirect-apply-link && _attempt_ok redirect-apply-link; then
   # The consumer redirect_plan.apply_plan never had. TWO parts, and no budget gate, but --apply reaches

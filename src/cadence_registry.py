@@ -205,7 +205,7 @@ CADENCE_STEPS: tuple[dict[str, Any], ...] = (
         "cadence_days": 0,
         "artifact": "park-wake/dev-tool-lint-baseline-2072.json",
         "log": "dev-tool-lint-baseline-wake.log",
-        "gate": "GitHub core capacity",
+        "gate": "GitHub search and core capacity",
         "next_transition": "retry park wake refresh after gh backoff",
     },
     {
