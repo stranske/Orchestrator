@@ -1466,6 +1466,17 @@ def main():
             assert env["HOME"] == str(canon)
             assert env["GIT_CONFIG_VALUE_0"] == "file:///dev/null/orch-no-push"
             assert "GH_TOKEN" not in env and "META_API_KEY" not in env
+            import exp_abcd
+
+            sandbox = canon / "sandbox-exec"
+            sandbox.touch()
+            prior_sandbox = exp_abcd.adapters.SANDBOX_EXEC
+            try:
+                exp_abcd.adapters.SANDBOX_EXEC = str(sandbox)
+                profile = _red_sandbox(["pytest", "tests/x.py"], canon, canon, canon)[2]
+                assert '(literal "/dev/null")' in profile
+            finally:
+                exp_abcd.adapters.SANDBOX_EXEC = prior_sandbox
         print(
             "experiment_producer.py selftest: OK (cap, frozen named test, runner, RED environment)"
         )
