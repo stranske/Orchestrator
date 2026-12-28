@@ -1529,6 +1529,10 @@ def _conn(*, timeout: float = 5.0, deadline: float | None = None) -> sqlite3.Con
             if not is_database_locked(exc):
                 raise
             c.rollback()
+            # A start can retry within its deadline. Falling back to a partly migrated
+            # schema could turn the lock into a missing-table or missing-column error.
+            if deadline is not None:
+                raise
             # Ensured earlier in this process, or by another one: the tables are there, so read
             # them as they are. The step runs again on the next open. Only a file with no schema
             # yet raises (2026-12-13: a sweep's FIRST open died here while the tick held a write).

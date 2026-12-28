@@ -468,6 +468,35 @@ def test_a_start_survives_a_reader_that_holds_the_lock(
     }
 
 
+def test_a_start_retries_when_the_reader_blocks_a_schema_upgrade(profile_start, monkeypatch):
+    plan, launched = profile_start
+    original = d.feedback.record_run
+    failures = []
+    monkeypatch.setattr(d, "START_SHORT_WAIT_S", 0.05)
+
+    with closing(sqlite3.connect(d.feedback.DB_PATH)) as reader:
+        # Model a Brain that still needs a table added by the current schema.
+        reader.executescript("DROP TABLE completion_events; PRAGMA user_version=0;")
+        _hold_read_lock(reader)
+
+        def write(*args, **kwargs):
+            try:
+                return original(*args, **kwargs)
+            except sqlite3.OperationalError as exc:
+                failures.append(exc)
+                reader.rollback()
+                raise
+
+        monkeypatch.setattr(d.feedback, "record_run", write)
+        assert d._spawn(plan) == 42
+
+    assert len(failures) == 1 and d.feedback.is_database_locked(failures[0])
+    assert launched == [plan["run_id"]]
+    with closing(sqlite3.connect(d.feedback.DB_PATH)) as c:
+        assert c.execute("SELECT run_id FROM runs").fetchall() == [(plan["run_id"],)]
+        assert d.feedback._read_user_version(c) == d.feedback.BRAIN_SCHEMA_VERSION
+
+
 def test_local_delegate_records_its_run_once_before_launch(profile_start, monkeypatch):
     plan, launched = profile_start
     plan.pop("selected_profile_id")
