@@ -488,3 +488,36 @@ def test_no_model_in_the_log_stays_unresolved_with_a_reason(tmp_path, monkeypatc
         "resolved_model_not_reported_by_completion:no_codex_rollout_matched_workspace",
     )
     assert missing_row[3] != "resolved_model_not_reported_by_completion"
+
+
+def _rollout(sessions, session, cwd, model, started):
+    stamp = time.strftime("%Y-%m-%dT%H-%M-%S", time.localtime(started))
+    sessions.mkdir(parents=True, exist_ok=True)
+    (sessions / f"rollout-{stamp}-{session}.jsonl").write_text(
+        json.dumps({"type": "session_meta", "payload": {"cwd": str(cwd)}})
+        + "\n"
+        + json.dumps({"type": "turn_context", "payload": {"model": model}})
+        + "\n",
+        encoding="utf-8",
+    )
+
+
+def test_a_neighbouring_run_never_lends_its_model(tmp_path, monkeypatch):
+    """Two sessions in one checkout, and a sibling whose name starts alike (#2184)."""
+    sessions, started = tmp_path / "sessions", int(time.time())
+    monkeypatch.setattr(adapters, "CODEX_SESSIONS", sessions)
+    repo, sibling = (tmp_path / "repo").resolve(), (tmp_path / "repo-2").resolve()
+    first, second = (f"01a2bca4-6f37-7ed0-976c-54601200000{n}" for n in (1, 2))
+    _rollout(sessions, "01a2bca4-6f37-7ed0-976c-546012000003", sibling, "gpt-6-sibling", started)
+    assert adapters.cli_reported_model("codex", repo, started_ts=started)["model"] is None
+
+    _rollout(sessions, first, repo, "gpt-6-first", started)
+    assert adapters.cli_reported_model("codex", repo, started_ts=started)["model"] == "gpt-6-first"
+
+    _rollout(sessions, second, repo, "gpt-6-second", started + 60)
+    assert adapters.cli_reported_model("codex", repo, started_ts=started)["model"] is None
+    log = tmp_path / "run.log"
+    for text in (f"session id: {first}\n", f'{{"type":"thread.started","thread_id":"{first}"}}\n'):
+        log.write_text(text)
+        got = adapters.cli_reported_model("codex", repo, started_ts=started, log_file=log)
+        assert got["model"] == "gpt-6-first"

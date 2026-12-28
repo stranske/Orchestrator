@@ -1464,16 +1464,29 @@ def _claude_models_in_jsonl(path: Path) -> list[str]:
     return re.findall(r'"model"\s*:\s*"([^"]+)"', blob)
 
 
-def _codex_rollout_for(workspace: str | Path, started_ts: int | None, window_s: int) -> Path | None:
-    """The rollout file whose session ran in `workspace`.
+CODEX_LOG_SESSION_RE = re.compile(r'(?:session id: |"thread_id":\s*")([0-9a-f]{8}-[0-9a-f-]{27})')
+
+
+def _codex_rollout_for(
+    workspace: str | Path,
+    started_ts: int | None,
+    window_s: int,
+    log_file: str | Path | None = None,
+) -> Path | None:
+    """The rollout file of THIS run: the session its own log names (150 of the 150 newest dispatch logs
+    did on 2026-12-28), else the only session in the window whose working directory is `workspace`.
+    Two such sessions, or a sibling directory, name nobody (#2184).
 
     Bounded on purpose: `codex doctor` takes 12.2s because it scans every rollout file, and this
     runs inside reconcile. The filename carries a wall-clock stamp, so a run with a known start is
     narrowed to its own window before any file is opened.
     """
+    named = CODEX_LOG_SESSION_RE.search(_read_head(Path(log_file), 20_000)) if log_file else None
+    if named:
+        return next(CODEX_SESSIONS.rglob(f"rollout-*{named.group(1)}.jsonl"), None)
     target = str(Path(workspace).expanduser().resolve())
-    candidates = sorted(CODEX_SESSIONS.rglob("rollout-*.jsonl"), reverse=True)
-    for path in candidates:
+    matches: list[Path] = []
+    for path in sorted(CODEX_SESSIONS.rglob("rollout-*.jsonl"), reverse=True):
         if started_ts is not None:
             match = ROLLOUT_TS_RE.search(path.name)
             if match:
@@ -1488,9 +1501,14 @@ def _codex_rollout_for(workspace: str | Path, started_ts: int | None, window_s: 
                 head = handle.readline()
         except OSError:
             continue
-        if target in head:
-            return path
-    return None
+        try:
+            meta = json.loads(head or "{}")
+        except json.JSONDecodeError:
+            continue
+        payload = meta.get("payload") if isinstance(meta, dict) else None
+        if isinstance(payload, dict) and str(payload.get("cwd") or "") == target:
+            matches.append(path)
+    return matches[0] if len(matches) == 1 else None
 
 
 def _cursor_model_for(workspace: str, started_ts: int | None, window_s: int) -> str | None:
@@ -1652,7 +1670,7 @@ def cli_reported_model(
     if not workspace:
         return {**blank, "reason": "no_workspace_recorded_for_run"}
     if agent == "codex":
-        path = _codex_rollout_for(workspace, started_ts, window_s)
+        path = _codex_rollout_for(workspace, started_ts, window_s, log_file)
         if path is None:
             return {**blank, "reason": "no_codex_rollout_matched_workspace"}
         model = _first_real_model(_models_in_jsonl(path))
