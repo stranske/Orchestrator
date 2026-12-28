@@ -469,8 +469,17 @@ def test_runtime_ac_population_is_agent_prs_with_an_executable_spec(tmp_path, mo
         status="executed",
         evidence=[*ran, {**failed, "type": "non_regression"}],
     )  # passing named check, failed regression check
+    legacy_no_tests = {"command": "python -m pytest", "status": "FAIL", "returncode": 5}
+    gate(
+        "o/r#11",
+        spec("s11", ["command"], "o/r#21"),
+        status="executed",
+        evidence=[legacy_no_tests],
+    )  # no tests collected, so no usable verdict
+    gate("o/r#12", spec("s12", ["command"], "o/r#22"))
+    recheck("FAIL", "o/r#22", pr="o/r#12", evidence=[*ran, legacy_no_tests])
     got = monitor._runtime_ac_population(con, NOW - 90 * 86400, NOW)
-    assert (got["demand"], got["usable"], got["actionable"]) == (7, 4, 3)
+    assert (got["demand"], got["usable"], got["actionable"]) == (9, 5, 3)
     # Nothing routed on this machine: a measured zero past usable, never the generic edges.
     assert got["situation_chain"]["acted_on"] == 0
     ledger = tmp_path / "capabilities.json"
@@ -480,7 +489,7 @@ def test_runtime_ac_population_is_agent_prs_with_an_executable_spec(tmp_path, mo
         path=ledger,
         inputs={"edges": [], "populations": {"runtime-ac-checks": got}},
     )["rows"]
-    assert (row["situation_count"], row["usable"], row["actionable"]) == (7, 4, 3)
+    assert (row["situation_count"], row["usable"], row["actionable"]) == (9, 5, 3)
 
 
 def test_an_unmeasured_row_prints_what_it_would_need():

@@ -2777,6 +2777,8 @@ def _runtime_ac_check_verdicts(evidence: Any) -> set[str]:
             # The older head writer emitted only pytest command rows, without a type.
             or (row.get("type") is None and runtime_ac._invokes_pytest(row.get("command")))
         )
+        # Older records could label a pytest command that never ran its tests as FAIL.
+        and not runtime_ac.pytest_unrunnable_exit(row.get("command"), row["returncode"])
     }
 
 
