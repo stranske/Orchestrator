@@ -223,7 +223,7 @@ def test_the_second_gemini_seat_takes_the_stand_in_score_only_when_it_has_none(m
         "implement",
         cap,
         only={"agy", "codex"},
-        learned={"claude": 0, "codex": 2},
+        learned={"claude": 0, "codex": 1},
         exploration_rate=0,
         simulate=True,
     )
