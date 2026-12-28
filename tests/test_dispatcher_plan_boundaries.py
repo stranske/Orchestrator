@@ -12,6 +12,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import pytest
+
 import claims
 import dispatcher
 import feedback
@@ -387,6 +389,13 @@ def _set_tree_mtime(path: Path, ts: float) -> None:
         os.utime(path, (ts, ts))
 
 
+def _cursor_chat_history_paths() -> list[str]:
+    return [
+        folder_rel.replace("\\", "/")
+        for folder_rel, _is_session in dispatcher.AGENT_HISTORY_FOLDERS["cursor"]
+    ]
+
+
 def test_the_cleanup_covers_the_folder_cursor_is_given():
     """Cursor start env and retention list must agree on config/chats (issue #2181)."""
     prelude = dispatcher._agent_runtime_prelude("cursor")
@@ -395,11 +404,19 @@ def test_the_cleanup_covers_the_folder_cursor_is_given():
     config_dir = Path(shlex.split(match.group(1))[0])
     chat_dir = config_dir / "chats"
     assert chat_dir == config_dir.parent / Path(dispatcher.CURSOR_CHAT_HISTORY_REL)
-    history_paths = [
-        folder_rel.replace("\\", "/")
-        for folder_rel, _is_session in dispatcher.AGENT_HISTORY_FOLDERS["cursor"]
+    assert dispatcher.CURSOR_CHAT_HISTORY_REL in _cursor_chat_history_paths()
+
+
+def test_deliberate_break_config_chats_missing_from_history_list():
+    """Issue #2181: removing config/chats from the prune list breaks the env/list pin."""
+    cursor_specs = [
+        spec
+        for spec in dispatcher.AGENT_HISTORY_FOLDERS["cursor"]
+        if spec[0] != dispatcher.CURSOR_CHAT_HISTORY_REL
     ]
-    assert dispatcher.CURSOR_CHAT_HISTORY_REL in history_paths
+    history_paths = [folder_rel.replace("\\", "/") for folder_rel, _ in cursor_specs]
+    with pytest.raises(AssertionError):
+        assert dispatcher.CURSOR_CHAT_HISTORY_REL in history_paths
 
 
 def test_a_recent_chat_is_kept():
