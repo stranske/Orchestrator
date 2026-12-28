@@ -260,23 +260,25 @@ def _file_passing_followups(
         for repo in fleet_repos():
             closed_issues = _get_closed_passing_followup_issues(gh_json, repo)
             all_closed_issues.extend(closed_issues)
-        
+
         # Sort by closedAt descending and take the first 10
         all_closed_issues.sort(key=lambda x: x.get("closedAt") or "", reverse=True)
         last_10 = all_closed_issues[:10]
-        
+
         if len(last_10) == 0:
             # Cannot read closed issues, use limit of 1
             brake_repaired_count = 0
             max_to_file = 1 - current_count
             brake_active = True
-            print(f"filing slowed: 0 of the last 10 repaired")
+            print("filing slowed: 0 of the last 10 repaired")
         else:
             brake_repaired_count = _count_repaired_closures(last_10)
             if len(last_10) < 10:
                 # Fewer than 10 closed so far, limit is 5
                 max_to_file = adversarial.DAILY_FOLLOWUP_LIMIT - current_count
-                print(f"filing at full speed: {brake_repaired_count} of the first {len(last_10)} repaired")
+                print(
+                    f"filing at full speed: {brake_repaired_count} of the first {len(last_10)} repaired"
+                )
             else:
                 # 10 or more closed, check if fewer than 5 were repaired
                 if brake_repaired_count < 5:

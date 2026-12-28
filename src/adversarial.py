@@ -1924,7 +1924,13 @@ def _find_followup(
 
 
 def followup_body(
-    target: str, head: str, outcome: dict, *, second_reader: bool = False, passing: bool = False, valid_findings: list | None = None
+    target: str,
+    head: str,
+    outcome: dict,
+    *,
+    second_reader: bool = False,
+    passing: bool = False,
+    valid_findings: list | None = None,
 ) -> str:
     result = outcome.get("result") or {}
     reviewer = ", ".join(outcome.get("reviewed_by") or []) or "unrecorded"
@@ -2353,7 +2359,12 @@ def _file_followup_locked(
             title,
             "--body",
             followup_body(
-                target, head, {**outcome, "key": key}, second_reader=second_reader, passing=passing, valid_findings=valid_findings
+                target,
+                head,
+                {**outcome, "key": key},
+                second_reader=second_reader,
+                passing=passing,
+                valid_findings=valid_findings,
             ),
         ]
         if label:
