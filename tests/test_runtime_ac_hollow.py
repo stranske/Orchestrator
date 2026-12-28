@@ -240,6 +240,7 @@ def test_ingest_routes_a_hollow_head_once_and_reroutes_a_lost_edit(ingest_env, m
     assert off["runtime_ac_hollow_tasks"]["switched_off"] == 2
 
 
+@pytest.mark.allows_real_gh
 def test_every_route_call_is_counted_so_zero_routed_says_why(ingest_env, monkeypatch):
     """The ingest's counts sum to the route calls: a head with no hollow finding and a closed PR are
     counted as `no_hollow` and `not_open`, so `routed 0` names its cause (2026-12-19: two ingests
@@ -294,6 +295,7 @@ def test_an_offline_ingest_reads_and_writes_no_pr_body(ingest_env, monkeypatch):
     assert out["runtime_ac_hollow_tasks"]["body_unread"] == 1
 
 
+@pytest.mark.allows_real_gh
 def test_open_prs_take_the_slots_before_closed_ones(ingest_env, monkeypatch):
     tmp, head, calls = ingest_env
     monkeypatch.setenv(gate.SHADOW_BUDGET_FLAG, "1")

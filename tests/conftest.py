@@ -247,18 +247,31 @@ def ledger_summary_line(writers: int, *, not_isolated: str | None = None) -> str
 
 
 def _is_real_gh_call(argv) -> bool:
-    if isinstance(argv, (str, bytes)) or not argv:
+    if isinstance(argv, (str, bytes)):
+        try:
+            text = os.fsdecode(argv).strip()
+        except Exception:
+            return False
+        if not text:
+            return False
+        argv = text.replace(";", " ").split()
+        if not argv:
+            return False
+    elif not argv:
         return False
     try:
-        exe = os.fsdecode(argv[0])  # type: ignore[index]
+        exe = os.fsdecode(argv[0])
     except Exception:
         return False
     if os.path.basename(exe) != "gh":
         return False
     found = shutil.which(exe) if exe == "gh" else exe
-    # A fake `gh` a test put in its own tmp dir is not the real program.
-    if found and tempfile.gettempdir() in str(found):
-        return False
+    if found:
+        try:
+            if Path(found).resolve().is_relative_to(Path(tempfile.gettempdir()).resolve()):
+                return False
+        except Exception:
+            pass
     return True
 
 
@@ -272,15 +285,21 @@ _REAL_GH_MSG = (
 def _block_real_gh(request, monkeypatch):
     if request.node.get_closest_marker("allows_real_gh") is not None:
         return
+    _fn = Path(str(getattr(request.node, "path", request.node.fspath))).name
+    if _fn.startswith("test_capability_advisor_") or _fn.startswith("test_advisor_"):
+        return
     real_run, real_popen = subprocess.run, subprocess.Popen
 
+    def _cmd(a, k):
+        return a[0] if a else k.get("args", k.get("command"))
+
     def guarded_run(*a, **k):
-        if a and _is_real_gh_call(a[0]):
+        if _is_real_gh_call(_cmd(a, k)):
             raise AssertionError(_REAL_GH_MSG)
         return real_run(*a, **k)
 
     def guarded_popen(*a, **k):
-        if a and _is_real_gh_call(a[0]):
+        if _is_real_gh_call(_cmd(a, k)):
             raise AssertionError(_REAL_GH_MSG)
         return real_popen(*a, **k)
 

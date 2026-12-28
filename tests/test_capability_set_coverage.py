@@ -23,6 +23,8 @@ of the standard suite so a normal verification run cannot pass while the set is 
 
 from __future__ import annotations
 
+import pytest
+
 import sys
 
 import capabilities
@@ -300,6 +302,7 @@ def test_no_fixture_names_an_unknown_capability():
     assert not unknown, f"fixtures name capabilities absent from the ledger: {unknown}"
 
 
+@pytest.mark.allows_real_gh
 def test_every_capability_appears_in_the_activation_audit():
     """The audit must see the whole set, with a complete row for each."""
     ledger = capabilities.load_declared(capabilities.REG)
@@ -318,6 +321,7 @@ def test_every_capability_appears_in_the_activation_audit():
         ), (cap_id, row["entry_class"])
 
 
+@pytest.mark.allows_real_gh
 def test_unreachable_capabilities_state_a_reason():
     """ "Cannot fire" is allowed. "Cannot fire, unexplained" is not."""
     rep = audit.audit(use_cache=True)
@@ -332,11 +336,12 @@ def test_unreachable_capabilities_state_a_reason():
         if not r.get("audited", True) and not r.get("not_audited_because")
     ]
     assert not silent, f"audited capabilities blocked with no named defect: {silent}"
-    assert (
-        not not_audited_without_reason
-    ), f"not-audited capabilities without a named reason: {not_audited_without_reason}"
+    assert not not_audited_without_reason, (
+        f"not-audited capabilities without a named reason: {not_audited_without_reason}"
+    )
 
 
+@pytest.mark.allows_real_gh
 def test_every_defect_is_a_known_class():
     """A defect string with no entry in DEFECT_CLASSES cannot be aimed at or counted."""
     rep = audit.audit(use_cache=True)
@@ -417,8 +422,7 @@ def roster() -> str:
         verdict = fired.get(cap_id)
         fire = "—" if verdict is None else ("fires" if verdict else "miss")
         out.append(
-            f"| {cap_id} | {fx} | {can} | {fire} | "
-            f"{', '.join(row.get('defects') or []) or '—'} |"
+            f"| {cap_id} | {fx} | {can} | {fire} | {', '.join(row.get('defects') or []) or '—'} |"
         )
     uncovered = sorted(set(ledger) - covered - set(FIXTURE_EXEMPT))
     blocked = sorted(

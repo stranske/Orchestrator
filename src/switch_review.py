@@ -1587,7 +1587,7 @@ def _maint_82_continuation_hours(*, now: int, gh_fn) -> dict:
             return {
                 "hours_since_dispatch": None,
                 "measurement": (
-                    "unmeasured: maint-82 log fetch deferred " f"(per-run download; {log_reason})"
+                    f"unmeasured: maint-82 log fetch deferred (per-run download; {log_reason})"
                 ),
             }
         if CONTINUATION_LOG_MARKER not in log_out:
@@ -3760,7 +3760,11 @@ def strategy_pair_text(state) -> str:
 def experiment_producer_line(gh_fn=None):
     import experiment_producer
 
-    m = experiment_producer.producer_summary(gh_fn=gh_fn)
+    m = (
+        experiment_producer.producer_summary(gh_fn=gh_fn)
+        if gh_fn is not None
+        else experiment_producer.producer_summary()
+    )
     verdict = experiment_producer.trial_verdict(summary_fn=lambda: m)
     state = experiment_producer.read_state()
     end = state.get("trial_end", "not_started")
@@ -4058,7 +4062,10 @@ def format_report(rep: dict, gh_fn=None) -> str:
             ]
     except (OSError, ValueError, TypeError):
         lines += ["  strategy experiment: UNKNOWN — no completed scored evaluation", ""]
-    lines += [experiment_producer_line(gh_fn=gh_fn), ""]
+    lines += [
+        experiment_producer_line(gh_fn=gh_fn) if gh_fn is not None else experiment_producer_line(),
+        "",
+    ]
     adjudicator = [rep[key] for key in ("adjudicator_shadow", "adjudicator_live") if rep.get(key)]
     if adjudicator:
         lines += ["; ".join(adjudicator), ""]
@@ -4122,8 +4129,7 @@ def format_report(rep: dict, gh_fn=None) -> str:
         lines += [f"  {line}" for line in rep["lane_hooks"].get("lines") or []] + [""]
     if rep["unconditioned"]:
         lines += [
-            "## Held with NO recorded criterion (a documentation gap, fix in "
-            "SWITCH_ON_CRITERIA)",
+            "## Held with NO recorded criterion (a documentation gap, fix in SWITCH_ON_CRITERIA)",
             "",
         ]
         lines += [f"  {f}" for f in rep["unconditioned"]] + [""]
@@ -4134,7 +4140,7 @@ def format_report(rep: dict, gh_fn=None) -> str:
         ]
         for row in rep["stale_runners"]:
             lines.append(
-                f"  pid {row['pid']}  up {row['age_hours']}h  " f"stale by {row['stale_by_hours']}h"
+                f"  pid {row['pid']}  up {row['age_hours']}h  stale by {row['stale_by_hours']}h"
             )
             lines.append(f"      {row['command']}")
             lines.append("")
@@ -4590,9 +4596,9 @@ def _selftest_stale_runners() -> None:
     # forward far enough that every process appears to have started AFTER the mirror was written,
     # and nothing may be reported stale. Without this the check could report every process forever
     # and still look correct.
-    assert (
-        stale_runners(now=time.time() + 20 * 365 * 86400) == []
-    ), "a process started after the mirror was written is not stale"
+    assert stale_runners(now=time.time() + 20 * 365 * 86400) == [], (
+        "a process started after the mirror was written is not stale"
+    )
     for row in live:
         assert row["stale_by_hours"] >= 0 and row["pid"].isdigit(), row
         assert row["reason"], "a stale runner must say why it is stale"
@@ -4743,9 +4749,9 @@ def _selftest_fleet_gates() -> None:
         return False, "", f"unmeasured: unexpected gh call {args!r}"
 
     young = fleet_gates(now=now, gh_fn=young_gh, repos_fn=repos)
-    assert not young[
-        "suspect"
-    ], "SUSPECT must require a canary older than the horizon, not merely an open canary"
+    assert not young["suspect"], (
+        "SUSPECT must require a canary older than the horizon, not merely an open canary"
+    )
 
 
 def _selftest_fleet_delivery_readers() -> None:
@@ -5080,9 +5086,9 @@ def _selftest_review(gh_calls: list) -> None:
         assert "ON but not triggering" in text and "range-lane failure mode" in text
         # The complete report carries the comparative line once (integration, not the helper).
         assert text.count("comparative routing: classes_differing unmeasured") == 1, text
-        assert (
-            "status not_testable_slack — unmeasured; capacity constraints are slack" in text
-        ), text
+        assert "status not_testable_slack — unmeasured; capacity constraints are slack" in text, (
+            text
+        )
         # ...and the three reviews above were REPORTS: none wrote the ledger. It lacks every
         # declared gate row, so the writing loader would have seeded them all into it on the first.
         assert reg.read_bytes() == saved_ledger, "review() wrote the capability ledger it reads"
@@ -5199,9 +5205,9 @@ def _selftest_review(gh_calls: list) -> None:
             calls_before, beats_before = len(gh_calls), len(beats)
             rows = switch_states(now=now, env=both_on, path=reg)
             assert len(gh_calls) == calls_before, "switch_states reached gh: it is not the sweep"
-            assert (
-                len(beats) == beats_before
-            ), "switch_states heartbeated: a consumer's read is not a review"
+            assert len(beats) == beats_before, (
+                "switch_states heartbeated: a consumer's read is not a review"
+            )
         finally:
             globals()["_capability_heartbeat"] = real_beat
             globals()["_redirect_bootstrap_inputs"] = real_inputs

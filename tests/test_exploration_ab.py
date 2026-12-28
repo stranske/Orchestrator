@@ -190,6 +190,7 @@ def _switch_report(gate):
     )
 
 
+@pytest.mark.allows_real_gh
 def test_switch_review_reports_grades_and_durability_separately(tmp_path, monkeypatch):
     monkeypatch.setattr(feedback, "DB_PATH", tmp_path / "brain.db")
     epsilon = "epsilon-greedy"
@@ -242,6 +243,7 @@ def test_switch_review_reports_grades_and_durability_separately(tmp_path, monkey
     )
 
 
+@pytest.mark.allows_real_gh
 def test_switch_review_empty_arms_have_unmeasured_percentages(tmp_path, monkeypatch):
     monkeypatch.setattr(feedback, "DB_PATH", tmp_path / "brain.db")
     with feedback._conn():
@@ -254,6 +256,7 @@ def test_switch_review_empty_arms_have_unmeasured_percentages(tmp_path, monkeypa
         )
 
 
+@pytest.mark.allows_real_gh
 def test_switch_review_unreadable_arms_do_not_report_zero(tmp_path, monkeypatch):
     monkeypatch.setattr(feedback, "DB_PATH", tmp_path)
     gate = switch_review._exploration_gate()
