@@ -1281,9 +1281,10 @@ class Tick:
         stalls = st["agent_stalls"]
         agent = st["agent"]
         tried = list(st.get("tried") or [])
-        if tried and all(stalls.get(a, 0) >= STALL_ROUNDS for a in tried):
+        acceptance_exempt = _cause_acceptance_could_not_run(cause)
+        if not acceptance_exempt and tried and all(stalls.get(a, 0) >= STALL_ROUNDS for a in tried):
             return self.handoff(st, pr, repo, labels, self._rotation_handoff_reason(st))
-        if stalls.get(agent, 0) >= ROTATE_AFTER:
+        if not acceptance_exempt and stalls.get(agent, 0) >= ROTATE_AFTER:
             prev_agent = agent
             nxt = self._pick_next_agent(st)
             if not nxt:

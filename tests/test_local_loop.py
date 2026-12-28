@@ -1109,6 +1109,31 @@ def test_acceptance_exempt_does_not_undo_stalls_after_never_ran():
     assert st["agent_stalls"] == {"codex": 1}
 
 
+def test_acceptance_could_not_run_does_not_rotate_in_next_round_despite_stalls():
+    """#2196: rotation in next_round is skipped when checks could not run (#2192 not on main)."""
+
+    st = {
+        "target": "o/r#3",
+        "agent": "codex",
+        "tried": ["codex", "claude"],
+        "agent_stalls": {"codex": ll.ROTATE_AFTER, "claude": 0},
+        "unproductive": ll.ROTATE_AFTER,
+        "rounds": [{"n": 1, "closed": True}],
+        "status": "active",
+    }
+    pr = {"number": 3, "headRefOid": "abc", "headRefName": "b", "isDraft": False, "body": ""}
+    cause = "CI is green; the acceptance commands could not run (tool missing)."
+    tick = ll.Tick(
+        gh=None,
+        apply=False,
+        now=lambda: 1000.0,
+        capacity=lambda: {"ok": True, "reason": "ok"},
+    )
+    res = tick.next_round(st, pr, None, "o/r", {ll.LABEL}, cause, [], None)
+    assert res["action"] == "would-round"
+    assert st["agent"] == "codex"
+
+
 def test_rounds_that_never_ran_do_not_rotate_or_count(monkeypatch):
     # The initial start plus both failed launches would reach this cap under the old counting rule.
     monkeypatch.setattr(ll, "ROUND_CAP", 3)
