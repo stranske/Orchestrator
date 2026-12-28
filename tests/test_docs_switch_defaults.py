@@ -68,6 +68,8 @@ def test_the_documents_name_the_default_the_code_has() -> None:
     assert phase_match, "orchestrate.sh must declare ORCH_TICK_PHASE_CONSULT default"
     phase_consult = phase_match.group(1)
     reopen_floor = str(runtime_ac_gate.REOPEN_EXECUTED_FLOOR)
+    reopen_default = runtime_ac_gate.reopen_policy({})["mode"]
+    assert reopen_default == "auto"
     offload_tier = adapters.DEFAULT_OFFLOAD_TIER
 
     arch = (REPO / "ARCHITECTURE.md").read_text(encoding="utf-8")
@@ -82,10 +84,12 @@ def test_the_documents_name_the_default_the_code_has() -> None:
     assert "REOPEN_EXECUTED_FLOOR" in reopen_para
     assert "auto" in reopen_para.lower() or "unset" in reopen_para.lower()
     assert "`0`" in reopen_para or "=0" in reopen_para or "kill switch" in reopen_para.lower()
+    assert "no calendar expiry" in reopen_para.lower() or "no end date" in reopen_para.lower()
 
     reopen_readme = _paragraph_containing(readme, "reopen_policy")
     assert "defaults OFF" not in reopen_readme
     assert reopen_floor in reopen_readme or "ten" in reopen_readme
+    assert "no end date" in reopen_readme.lower()
     shadow_readme = _paragraph_containing(readme, "ORCH_RUNTIME_AC_SHADOW_BUDGET")
     assert shadow_budget in shadow_readme
 
