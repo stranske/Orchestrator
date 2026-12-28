@@ -67,6 +67,24 @@ def test_issue2173_break_target_is_durability_sweep() -> None:
     assert spec.break_file == "src/durability_sweep.py"
 
 
+def test_issue2173_base_replay_includes_fixtures_so_break_is_behavioral() -> None:
+    """Saved gh fixtures live only on HEAD; base replay must copy them (#2173)."""
+    repo = Path(__file__).resolve().parent.parent
+    spec = mod.parse_deliberate_break_spec(_ISSUE_2173_ACCEPTANCE)
+    assert spec is not None
+    result = mod.verify_spec(
+        spec,
+        base="upstream/main",
+        head="HEAD",
+        cwd=repo,
+        enforce_tamper=False,
+    )
+    assert result["verdict"] == mod.VERDICT_PASS, result
+    base_out = (result.get("base_stdout") or "") + (result.get("base_stderr") or "")
+    assert "refresh with: gh issue view" not in base_out, base_out
+    assert "assert broke" in base_out or "AssertionError" in base_out, base_out
+
+
 def test_issue1998_named_test_parsing() -> None:
     """The named test nodeid from the acceptance spec parses correctly."""
     spec = mod.parse_deliberate_break_spec(_ISSUE_1998_ACCEPTANCE)

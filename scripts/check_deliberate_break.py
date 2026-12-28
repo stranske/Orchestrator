@@ -1430,6 +1430,13 @@ def _changed_assertions(
     return removed
 
 
+def _copy_head_test_support_files(repo: Path, base_dir: Path) -> None:
+    """Copy HEAD-only inputs (e.g. saved API fixtures) the base ``git archive`` may omit."""
+    fixtures = repo / "tests" / "fixtures"
+    if fixtures.is_dir():
+        shutil.copytree(fixtures, base_dir / "tests" / "fixtures", dirs_exist_ok=True)
+
+
 def _archive_ref(base: str, target: Path, cwd: Path) -> None:
     archive = subprocess.run(
         ["git", "archive", "--format=tar", base],
@@ -1606,6 +1613,7 @@ def verify_spec(
             base_test = base_dir / spec.test_file
             base_test.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(test_path, base_test)
+            _copy_head_test_support_files(repo, base_dir)
             base_run = _run_with_runtime_deps(spec.command, base_dir)
     except subprocess.TimeoutExpired as exc:
         return _json_result(
