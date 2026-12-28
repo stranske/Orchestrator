@@ -1108,6 +1108,7 @@ def test_rounds_that_never_ran_do_not_rotate_or_count(monkeypatch):
         tick = run_round_without_push(gh, launches, clock, rotate=lambda task, tried: "claude")
         state = ll.load_state("o/r#3")
         assert state["unproductive"] == 0
+        assert state.get("agent_stalls", {}) == {}
         assert state["agent"] == "codex" and state["tried"] == ["codex"]
         assert tick.items[0]["action"] == "round"
         assert state["rounds"][-2]["closed"] and state["rounds"][-2]["never_ran"]

@@ -16,7 +16,8 @@ this module a local start was ONE pass. This rail adds the same four features fo
    (keepalive_supervisor._closure_gate) before the loop calls the PR done.
 4. Productivity + rotation: a round is productive if it pushed, ticked a box, or turned CI red -> green;
    one unproductive round rotates to the next agent in tried order (A B C A B C); each agent may stall
-   twice before the PR hands off (``STALL_ROUNDS`` per agent in ``agent_stalls``).
+   twice before the PR hands off (``STALL_ROUNDS`` per agent in ``agent_stalls``). Rounds that
+   ``never_ran`` (provider incident or short exit) do not count toward stalls, rotation, or ``ROUND_CAP``.
 
 ONE owner per PR: the label `agents:local-loop` marks a PR this loop iterates; such a PR never carries
 `agents:keepalive` (hosted keepalive needs `agent:*` AND `agents:keepalive`). Every way out of the loop is
@@ -1147,6 +1148,7 @@ class Tick:
                     last["productive"] = False
                     if self.apply and not self.record_unproductive(run_id, st["target"], last):
                         last["unproductive_annotation_failed"] = True
+                # never_ran rounds do not advance agent_stalls, rotation, or the round cap.
                 return
             if not pushed and short_exit_evidence_pending(run_id, now=now):
                 return
