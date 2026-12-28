@@ -1746,12 +1746,12 @@ def followup_body(target: str, head: str, outcome: dict, *, second_reader: bool 
         "- Re-reviewing the rest of the PR.\n- Unrelated refactors.\n\n"
         "## Tasks\n\n"
         "- [ ] Reproduce the finding against current main (a failing test, or a cited code path).\n"
-        "- [ ] If it reproduces: fix it, with a regression test that fails before the fix.\n"
-        "- [ ] If it does not reproduce or is intended behaviour: close this issue as not planned, "
-        "with the evidence.\n\n"
+        "- [ ] Fix it, with a regression test that fails before the fix; or, if it does not "
+        "reproduce or is intended, write the evidence as a comment on this issue.\n\n"
         "## Acceptance criteria\n\n"
-        "- [ ] Either a merged fix with a regression test that fails on the pre-fix code, or a "
-        "closing comment citing the code or test that shows the finding is not a defect.\n"
+        "- [ ] Either a regression test in this change fails on the code before the fix and passes "
+        "with it, or a comment on this issue cites the code or the test that shows the finding is "
+        "not a defect.\n"
     )
 
 
