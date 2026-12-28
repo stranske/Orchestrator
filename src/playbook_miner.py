@@ -607,8 +607,11 @@ def admitted_rules(
     return rules[:MINED_MAX_RULES]
 
 
-def production_arm(target: str) -> str:
-    """PBM-P1's arm for a target: deterministic, so every attempt on one target lands alike."""
+def production_arm(target: str, *, state_path: Path | None = None) -> str:
+    """PBM-P1's arm for a target: deterministic, so every attempt on one target lands alike.
+    Once a verdict is stored, holdback stops and every target gets 'invoke'."""
+    if _stored_verdict(state_path) is not None:
+        return "invoke"
     digest = hashlib.sha256(f"{_ARM_SALT}{target}".encode()).hexdigest()
     return "hold" if int(digest[:8], 16) / 0xFFFFFFFF < MINED_HOLDBACK else "invoke"
 
@@ -655,18 +658,109 @@ PBM_P1: dict[str, Any] = {
     "epoch": 1797120000,  # 2026-12-13T00:00Z: runs before it carry no mined record anyway
 }
 JUDGE_AFTER_S = 6 * 3600
+PRODUCTION_READ_CADENCE_S = DAY
+PRODUCTION_READ_MAX_NEW = 40
 PUSH_OUTCOMES_PATH = OUT_DIR / "pbm-p1-pushes.json"
 READ_STATE_PATH = OUT_DIR / "pbm-p1-read.json"
 LOCAL_MODES = ("local", "full", "composer")
 
 
+def _load_read_state(path: Path | None = None) -> dict:
+    try:
+        state = json.loads((path or READ_STATE_PATH).read_text())
+    except (OSError, ValueError):
+        return {}
+    return state if isinstance(state, dict) else {}
+
+
+def _verdict_from_state(state: dict) -> dict | None:
+    frozen = state.get("frozen")
+    return frozen if isinstance(frozen, dict) and frozen.get("verdict") else None
+
+
+def _stored_verdict(path: Path | None = None) -> dict | None:
+    """The frozen PBM-P1 verdict on disk, or None when no verdict is stored."""
+    return _verdict_from_state(_load_read_state(path))
+
+
 def _retired_on_evidence(path: Path | None = None) -> bool:
     """A frozen PBM-P1 read with no uplift withdraws every mined rule (retire on evidence)."""
-    try:
-        frozen = json.loads((path or READ_STATE_PATH).read_text()).get("frozen") or {}
-    except (OSError, ValueError, AttributeError):
-        return False
+    frozen = _stored_verdict(path) or {}
     return frozen.get("verdict") in ("PASS", "NOT MET") and float(frozen.get("uplift", 1)) <= 0
+
+
+def _empty_production_tally() -> dict[str, dict[str, int]]:
+    return {
+        s: {"assigned": 0, "judged": 0, "clean": 0, "maturing": 0, "unscored": 0}
+        for s in ("invoke", "hold")
+    }
+
+
+def _targets_still_to_judge(tally: dict) -> int:
+    """Targets assigned to either arm that are neither judged nor permanently unscored."""
+    total = 0
+    for side in ("invoke", "hold"):
+        x = tally.get(side) if isinstance(tally, dict) else None
+        if isinstance(x, dict):
+            total += max(
+                0,
+                int(x.get("assigned") or 0)
+                - int(x.get("judged") or 0)
+                - int(x.get("unscored") or 0),
+            )
+    return total
+
+
+def _reading_from_state(
+    state: dict, *, current: int, path: Path | None = None, stored: bool = True
+) -> dict:
+    raw_last = state.get("last_read")
+    last = raw_last if isinstance(raw_last, dict) else {}
+    stored_tally = last.get("tally")
+    tally = (
+        stored_tally
+        if isinstance(stored_tally, dict) and {"invoke", "hold"} <= set(stored_tally)
+        else _empty_production_tally()
+    )
+    frozen = state.get("frozen")
+    if not (isinstance(frozen, dict) and frozen.get("verdict")):
+        frozen = None
+    return {
+        "bar": PBM_P1,
+        "tally": tally,
+        "frozen": frozen,
+        "units": int(last.get("units") or 0),
+        "errors": int(last.get("errors") or 0),
+        "unjudged": _targets_still_to_judge(tally),
+        "stored": stored,
+        "admission": admission_summary(now=current, path=path),
+    }
+
+
+def stored_production_read(
+    *,
+    now: int | None = None,
+    state_path: Path | None = None,
+    path: Path | None = None,
+) -> dict:
+    """Read the last stored PBM-P1 reading from disk without touching GitHub or the Brain."""
+    current = int(time.time()) if now is None else now
+    state = _load_read_state(state_path)
+    has_reading = bool(
+        (isinstance(state.get("frozen"), dict) and state["frozen"].get("verdict"))
+        or isinstance(state.get("last_read"), dict)
+    )
+    return _reading_from_state(state, current=current, path=path, stored=has_reading)
+
+
+def stored_production_read_line(
+    *,
+    now: int | None = None,
+    state_path: Path | None = None,
+    path: Path | None = None,
+) -> str:
+    """Weekly-page line for PBM-P1 from the stored reading alone (no GitHub requests)."""
+    return format_production_read(stored_production_read(now=now, state_path=state_path, path=path))
 
 
 def production_units(con: Any, *, epoch: int, now: int) -> list[dict]:
@@ -758,42 +852,19 @@ def production_read(
     runner=subprocess.run,
     outcomes_path: Path | None = None,
     state_path: Path | None = None,
+    max_new: int | None = None,
 ) -> dict:
     """PBM-P1's reading. Returns a stored verdict before reading; otherwise scores hold first for
-    the ceiling check, then invoke, and applies the frozen bar."""
+    the ceiling check, then invoke, up to `max_new` uncached GitHub reads, and applies the bar."""
     import sqlite3
 
     current = int(time.time()) if now is None else now
     bar = PBM_P1
-    empty_tally = {
-        s: {"assigned": 0, "judged": 0, "clean": 0, "maturing": 0, "unscored": 0}
-        for s in ("invoke", "hold")
-    }
     state_file = state_path or READ_STATE_PATH
-    try:
-        state = json.loads(state_file.read_text())
-    except (OSError, ValueError):
-        state = {}
-    if not isinstance(state, dict):
-        state = {}
-    frozen = state.get("frozen")
+    state = _load_read_state(state_file)
+    frozen = _verdict_from_state(state)
     if isinstance(frozen, dict):
-        raw_last = state.get("last_read")
-        last = raw_last if isinstance(raw_last, dict) else {}
-        stored_tally = last.get("tally")
-        tally = (
-            stored_tally
-            if isinstance(stored_tally, dict) and {"invoke", "hold"} <= set(stored_tally)
-            else empty_tally
-        )
-        return {
-            "bar": bar,
-            "tally": tally,
-            "frozen": frozen,
-            "units": int(last.get("units") or 0),
-            "errors": int(last.get("errors") or 0),
-            "admission": admission_summary(now=current),
-        }
+        return _reading_from_state(state, current=current, stored=True)
 
     own = con is None
     if own:
@@ -808,22 +879,29 @@ def production_read(
         cache = json.loads(cache_path.read_text())
     except (OSError, ValueError):
         cache = {}
-    tally = empty_tally
+    tally = _empty_production_tally()
     ordered: dict[str, list[bool]] = {"invoke": [], "hold": []}
     hold_units = [u for u in units if u.get("arm") == "hold"]
     invoke_units = [u for u in units if u.get("arm") == "invoke"]
     tally["hold"]["assigned"] = len(hold_units)
     tally["invoke"]["assigned"] = len(invoke_units)
     errors = 0
+    new_reads = 0
+    hold_capped = False
 
     def _judge(side: str, unit: dict) -> bool:
-        nonlocal errors
+        nonlocal errors, new_reads, hold_capped
         key = f"{unit['repo']}@{unit['sha']}"
         got = cache.get(key)
         if got is None:
             if current - unit["pushed_ts"] < JUDGE_AFTER_S:
                 tally[side]["maturing"] += 1
                 return False
+            if max_new is not None and new_reads >= max_new:
+                if side == "hold":
+                    hold_capped = True
+                return False
+            new_reads += 1
             try:
                 got = score_push(unit["repo"], unit["sha"], runner=runner)
             except Exception:  # noqa: BLE001 - unreadable now, retried next read
@@ -848,7 +926,7 @@ def production_read(
     for unit in hold_units:
         if not _judge("hold", unit):
             continue
-        if not ceiling_checked and len(ordered["hold"]) == ceiling_n:
+        if not hold_capped and not ceiling_checked and len(ordered["hold"]) == ceiling_n:
             ceiling_checked = True
             hold_clean = sum(ordered["hold"][:ceiling_n])
             if hold_clean >= ceiling_clean:
@@ -887,9 +965,16 @@ def production_read(
                 "hold": [None, len(ordered["hold"])],
                 "decided_at": current,
             }
+    unjudged = _targets_still_to_judge(tally)
     if isinstance(frozen, dict):
         state["frozen"] = frozen
-    state["last_read"] = {"at": current, "tally": tally, "units": len(units), "errors": errors}
+    state["last_read"] = {
+        "at": current,
+        "tally": tally,
+        "units": len(units),
+        "errors": errors,
+        "unjudged": unjudged,
+    }
     _write_atomic(state_file, state)
     return {
         "bar": bar,
@@ -897,8 +982,60 @@ def production_read(
         "frozen": frozen,
         "units": len(units),
         "errors": errors,
+        "unjudged": unjudged,
+        "stored": True,
         "admission": admission_summary(now=current),
     }
+
+
+def daily_production_read(
+    *,
+    now: int | None = None,
+    fetch: bool = True,
+    con: Any = None,
+    runner=subprocess.run,
+    outcomes_path: Path | None = None,
+    state_path: Path | None = None,
+    max_new: int = PRODUCTION_READ_MAX_NEW,
+) -> dict | None:
+    """Take PBM-P1's reading at most once a day from the hourly `playbook-remine` step: control side
+    first, at most `max_new` new targets per run, none while GitHub reads are put off, and stops on
+    its own once a verdict is stored."""
+    import sqlite3
+
+    if not fetch:
+        return None
+    current = int(time.time()) if now is None else now
+    state_file = state_path or READ_STATE_PATH
+    state = _load_read_state(state_file)
+    if _verdict_from_state(state) is not None:
+        return None
+    last_read = state.get("last_read")
+    if isinstance(last_read, dict) and last_read.get("at") is not None:
+        if current - int(last_read["at"]) < PRODUCTION_READ_CADENCE_S:
+            return None
+    if con is None:
+        if not Path(feedback.DB_PATH).exists():
+            return None
+        try:
+            return production_read(
+                now=current,
+                con=None,
+                runner=runner,
+                outcomes_path=outcomes_path,
+                state_path=state_file,
+                max_new=max_new,
+            )
+        except sqlite3.OperationalError:
+            return None
+    return production_read(
+        now=current,
+        con=con,
+        runner=runner,
+        outcomes_path=outcomes_path,
+        state_path=state_file,
+        max_new=max_new,
+    )
 
 
 def admission_summary(*, now: int | None = None, path: Path | None = None) -> dict:
@@ -952,9 +1089,17 @@ def format_production_read(reading: dict) -> str:
         f"pts), stop {bar['stop']}: "
     )
     if not frozen:
-        return head + (
+        short = (
             f"short ({t['invoke']['judged']} of {bar['invoke_n']} and {t['hold']['judged']} of "
             f"{bar['hold_n']} judged)"
+        )
+        if reading.get("stored") is False:
+            return head + f"{short}; no stored reading yet"
+        remaining = _targets_still_to_judge(t)
+        word = "target" if remaining == 1 else "targets"
+        return (
+            head
+            + f"{short}; {remaining} {word} still to be judged"
             + (f"; {reading['errors']} unreadable this read" if reading.get("errors") else "")
         )
     if frozen["verdict"] == "never_arrived":
@@ -2075,11 +2220,51 @@ def remine(
     state_path: Path | None = None,
     cache: Path | None = None,
     wall_s: float | None = None,
+    con: Any = None,
+    read_state_path: Path | None = None,
+    outcomes_path: Path | None = None,
 ) -> dict:
     """The tick step: check the criterion; when due, read one slice and write what it read.
+    Also takes PBM-P1's daily production reading (at most 40 new targets, control side first).
     `fetch=False` (the gh preflight deferred) skips GitHub reads."""
-    global _SHARED_BUDGET, _FLEET_STOP_MSG, _WALL_DEADLINE
     current = int(time.time()) if now is None else now
+    prod_reading = daily_production_read(
+        now=current,
+        fetch=fetch,
+        con=con,
+        runner=runner,
+        outcomes_path=outcomes_path,
+        state_path=read_state_path,
+    )
+    out = _remine_once(
+        now=now,
+        current=current,
+        fetch=fetch,
+        runner=runner,
+        sleep=sleep,
+        path=path,
+        state_path=state_path,
+        cache=cache,
+        wall_s=wall_s,
+    )
+    if prod_reading is not None:
+        return {**out, "production_read": prod_reading}
+    return out
+
+
+def _remine_once(
+    *,
+    now: int | None,
+    current: int,
+    fetch: bool,
+    runner,
+    sleep: Callable[[float], Any],
+    path: Path | None,
+    state_path: Path | None,
+    cache: Path | None,
+    wall_s: float | None,
+) -> dict:
+    global _SHARED_BUDGET, _FLEET_STOP_MSG, _WALL_DEADLINE
     out_target = _write_target(path)
     spath = state_path or REMINE_STATE_PATH
     status = remine_due(now=current, state_path=spath)
@@ -2331,6 +2516,8 @@ def main(argv: list[str] | None = None) -> int:
                     status.update(due=True, why="discovery")
         else:
             status = remine(fetch=not args.no_fetch)
+            if status.get("production_read") is not None:
+                print(format_production_read(status["production_read"]))
         print(format_remine(status))
         return 0
     if args.cmd == "tombstone":
