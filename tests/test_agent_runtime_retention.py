@@ -521,25 +521,19 @@ def test_prune_replay_trial_holds_the_lock_while_deleting(isolated_replay_state,
     lock_path.write_text("")
 
     real_unseal = replay_trial.unseal
-    lock_taken_during_delete: list[bool] = []
 
-    def unseal_probe(path: Path) -> None:
+    def unseal_while_lock_must_still_be_held(path: Path) -> None:
         with lock_path.open("a") as fh:
-            try:
+            with pytest.raises(BlockingIOError):
                 fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                lock_taken_during_delete.append(True)
-                fcntl.flock(fh, fcntl.LOCK_UN)
-            except OSError:
-                lock_taken_during_delete.append(False)
         real_unseal(path)
 
-    monkeypatch.setattr(replay_trial, "unseal", unseal_probe)
+    monkeypatch.setattr(replay_trial, "unseal", unseal_while_lock_must_still_be_held)
 
     report = replay_trial.prune_replay_trial(retention_days=30.0, now=now, dry_run=False)
 
     assert report["venvs_removed"] == 1
     assert not expired.exists()
-    assert lock_taken_during_delete == [False], "delete must run while the repo lock is held"
     assert lock_path.exists(), "lock file stays on disk after prune releases the flock"
 
 
