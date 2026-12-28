@@ -954,7 +954,6 @@ def test_rotation_round_carries_the_router_decision_once():
     launches: list = []
     tick, _, clock = make_tick(gh, launches=launches)
     tick.run()
-    run_round_without_push(gh, launches, clock)
     decision = {"chosen": "claude", "route_source": "route_weights", "policy": "posterior*pacing"}
 
     def rotate(task, tried):
@@ -964,8 +963,8 @@ def test_rotation_round_carries_the_router_decision_once():
     run_round_without_push(gh, launches, clock, rotate=rotate)
     assert launches[-1]["agent"] == "claude" and launches[-1]["route_decision"] == decision
     run_round_without_push(gh, launches, clock)
-    assert launches[-1]["agent"] == "claude" and launches[-1]["route_decision"] is None
-    assert all(item["route_decision"] is None for item in launches[:-2])
+    assert launches[-1]["agent"] == "codex" and launches[-1]["route_decision"] is None
+    assert all(item["route_decision"] is None for item in launches if item["agent"] == "codex")
 
 
 def test_rotation_ignores_a_decision_for_another_agent():
@@ -973,7 +972,6 @@ def test_rotation_ignores_a_decision_for_another_agent():
     launches: list = []
     tick, _, clock = make_tick(gh, launches=launches)
     tick.run()
-    run_round_without_push(gh, launches, clock)
 
     def rotate(task, tried):
         return "claude"
@@ -983,24 +981,104 @@ def test_rotation_ignores_a_decision_for_another_agent():
     assert launches[-1]["agent"] == "claude" and launches[-1]["route_decision"] is None
 
 
+AGENT_ROTATION = ("codex", "claude", "gemini")
+
+
+def _cyclic_rotate(task, tried):
+    for agent in AGENT_ROTATION:
+        if agent not in tried:
+            return agent
+    return None
+
+
 def test_two_unproductive_rounds_rotate_then_hand_off():
     gh = FakeGH([pr_node(state="FAILURE")])
     launches: list = []
-    tick, _, clock = make_tick(gh, launches=launches)
+    tick, _, clock = make_tick(gh, launches=launches, rotate=_cyclic_rotate)
     tick.run()  # round 2 (round 1 = the start) pushed h1: productive
-    # rounds that push nothing: same head h1, same red CI
-    t = run_round_without_push(gh, launches, clock)  # closes round 2 unproductive -> round 3
-    assert t.items[0]["action"] == "round"
-    t = run_round_without_push(gh, launches, clock, rotate=lambda task, tried: "claude")
+    t = run_round_without_push(gh, launches, clock, rotate=_cyclic_rotate)
     assert t.items[0]["action"] == "round" and launches[-1]["agent"] == "claude"
     assert "rotated" in launches[-1]["prompt"]
-    t = run_round_without_push(gh, launches, clock)
-    t = run_round_without_push(
-        gh, launches, clock
-    )  # claude unproductive twice, no untried agent left
+    for expected in ("gemini", "codex", "claude", "gemini"):
+        t = run_round_without_push(gh, launches, clock, rotate=_cyclic_rotate)
+        assert t.items[0]["action"] == "round" and launches[-1]["agent"] == expected
+    t = run_round_without_push(gh, launches, clock, rotate=_cyclic_rotate)
     assert t.items[0]["action"] == "handed-off"
     assert ("remove", 3, ll.LABEL) in gh.calls
     assert any(c[0] == "add" and "agents:keepalive" in c[2] for c in gh.calls)
+
+
+def test_one_empty_round_brings_the_next_agent_and_a_second_pass_follows():
+    gh = FakeGH([pr_node(state="FAILURE")])
+    launches: list = []
+    tick, _, clock = make_tick(gh, launches=launches, rotate=_cyclic_rotate)
+    tick.run()
+    seen: list[str] = []
+    for expected in ("claude", "gemini", "codex", "claude", "gemini"):
+        t = run_round_without_push(gh, launches, clock, rotate=_cyclic_rotate)
+        assert t.items[0]["action"] == "round"
+        seen.append(launches[-1]["agent"])
+        assert launches[-1]["agent"] == expected
+    t = run_round_without_push(gh, launches, clock, rotate=_cyclic_rotate)
+    assert t.items[0]["action"] == "handed-off"
+    assert seen == ["claude", "gemini", "codex", "claude", "gemini"]
+
+
+def test_same_agent_gets_its_second_try_when_no_other_is_available():
+    gh = FakeGH([pr_node(state="FAILURE", labels=(ll.LABEL,))])
+    launches: list = []
+
+    def only_codex(task, tried):
+        return None
+
+    tick, _, clock = make_tick(gh, launches=launches, rotate=only_codex)
+    tick.run()
+    t = run_round_without_push(gh, launches, clock, rotate=only_codex)
+    assert t.items[0]["action"] == "round" and launches[-1]["agent"] == "codex"
+    assert ll.load_state("o/r#3")["agent_stalls"]["codex"] == 1
+    t = run_round_without_push(gh, launches, clock, rotate=only_codex)
+    assert t.items[0]["action"] == "handed-off"
+    assert ll.load_state("o/r#3")["agent_stalls"]["codex"] == 2
+
+
+def test_state_from_before_the_change_keeps_its_count():
+    ll.STATE_DIR.mkdir(parents=True, exist_ok=True)
+    legacy = {
+        "target": "o/r#9",
+        "agent": "codex",
+        "tried": ["codex"],
+        "unproductive": 1,
+        "status": "active",
+        "rounds": [{"n": 1, "closed": True, "productive": False}],
+    }
+    ll.state_path("o/r#9").write_text(json.dumps(legacy))
+    loaded = ll.load_state("o/r#9")
+    assert loaded is not None
+    assert loaded["agent_stalls"] == {"codex": 1}
+    legacy["unproductive"] = 3
+    ll.state_path("o/r#9").write_text(json.dumps(legacy))
+    loaded = ll.load_state("o/r#9")
+    assert loaded["agent_stalls"] == {"codex": ll.STALL_ROUNDS}
+
+
+def test_a_round_for_checks_that_could_not_run_does_not_change_the_agent_early():
+    gh = FakeGH([pr_node(state="SUCCESS", failing=())])
+    launches: list = []
+    tick, _, clock = make_tick(
+        gh,
+        launches=launches,
+        acceptance=lambda *a: {
+            "result": "UNRUNNABLE",
+            "detail": "acceptance commands could not run: incomplete",
+        },
+    )
+    tick.run()
+    state = ll.load_state("o/r#3")
+    agent_before = state["agent"]
+    t = run_round_without_push(gh, launches, clock)
+    assert t.items[0]["action"] == "round"
+    assert launches[-1]["agent"] == agent_before
+    assert "acceptance commands could not run" in launches[-1]["prompt"].lower()
 
 
 def test_rounds_that_never_ran_do_not_rotate_or_count(monkeypatch):

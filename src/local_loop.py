@@ -15,7 +15,8 @@ this module a local start was ONE pass. This rail adds the same four features fo
 3. Acceptance gate: on a green head the issue's acceptance commands run on that exact head
    (keepalive_supervisor._closure_gate) before the loop calls the PR done.
 4. Productivity + rotation: a round is productive if it pushed, ticked a box, or turned CI red -> green;
-   STALL_ROUNDS unproductive rounds in a row rotate to an untried agent (router.select_agent).
+   one unproductive round rotates to the next agent in tried order (A B C A B C); each agent may stall
+   twice before the PR hands off (``STALL_ROUNDS`` per agent in ``agent_stalls``).
 
 ONE owner per PR: the label `agents:local-loop` marks a PR this loop iterates; such a PR never carries
 `agents:keepalive` (hosted keepalive needs `agent:*` AND `agents:keepalive`). Every way out of the loop is
@@ -74,7 +75,8 @@ def search_scope() -> str:
 
 
 ROUND_CAP = 12  # hosted keepalive's default max_iterations (GoalsAndPlumbing §3)
-STALL_ROUNDS = 2  # unproductive rounds in a row before rotating the agent
+STALL_ROUNDS = 2  # empty rounds per agent in a streak before hand-off is allowed
+ROTATE_AFTER = 1  # empty rounds on the current agent before picking the next one
 MAX_AGENTS = 3  # agents tried on one PR before the loop hands it to hosted keepalive
 CAPACITY_WAIT = 2 * 3600  # a due round waits this long for a local slot, then hands off
 NO_CI_WAIT = 3600  # no check reported on a head this long after its round: hand off
@@ -503,13 +505,32 @@ def state_path(target: str) -> Path:
     return STATE_DIR / (re.sub(r"[^A-Za-z0-9_.-]+", "__", target) + ".json")
 
 
+def _cause_acceptance_could_not_run(cause: str) -> bool:
+    return "acceptance commands could not run" in cause.lower()
+
+
+def normalize_agent_stalls(st: dict) -> None:
+    """Map legacy ``unproductive`` counters into per-agent ``agent_stalls`` when missing."""
+
+    if "agent_stalls" in st:
+        return
+    agent = st.get("agent")
+    up = int(st.get("unproductive", 0))
+    stalls: dict[str, int] = {}
+    if agent and up > 0:
+        stalls[agent] = 1 if up == 1 else STALL_ROUNDS
+    st["agent_stalls"] = stalls
+
+
 def load_state(target: str) -> dict | None:
     if not included_target(target):
         return None
     try:
-        return json.loads(state_path(target).read_text())
+        st = json.loads(state_path(target).read_text())
     except (OSError, ValueError):
         return None
+    normalize_agent_stalls(st)
+    return st
 
 
 def _waiting_since(state: dict | None) -> float | None:
@@ -901,6 +922,7 @@ class Tick:
             "created": self.now(),
             "updated": self.now(),
             "unproductive": 0,
+            "agent_stalls": {},
             "start_errors": 0,
             "rounds": [
                 {
@@ -1032,7 +1054,27 @@ class Tick:
             cause = f"CI {ci['state']} on head {str(ci['head'])[:8]}: " + (
                 ", ".join(f["name"] for f in ci["failing"][:8]) or "no failing check named"
             )
+        self._maybe_exempt_acceptance_stall(st, cause, st["rounds"][-1])
         return self.next_round(st, pr, issue, repo, labels, cause, failures, acceptance, threads)
+
+    def _maybe_exempt_acceptance_stall(self, st: dict, cause: str, last: dict) -> None:
+        """Acceptance 'could not run' rounds do not advance the productivity streak (#2196)."""
+
+        if not _cause_acceptance_could_not_run(cause):
+            return
+        if last.get("pushed") or last.get("productive"):
+            return
+        normalize_agent_stalls(st)
+        stalls = st["agent_stalls"]
+        agent = st["agent"]
+        count = stalls.get(agent, 0)
+        if count <= 0:
+            return
+        if count == 1:
+            stalls.pop(agent, None)
+        else:
+            stalls[agent] = count - 1
+        st["unproductive"] = stalls.get(agent, 0)
 
     def resolve_proven_fix_threads(
         self,
@@ -1125,7 +1167,15 @@ class Tick:
             productive=productive,
         )
         st["last_ci"] = ci["state"]
-        st["unproductive"] = 0 if productive else int(st.get("unproductive", 0)) + 1
+        if productive:
+            st["unproductive"] = 0
+            st["agent_stalls"] = {}
+        else:
+            normalize_agent_stalls(st)
+            stalls = st["agent_stalls"]
+            agent = st["agent"]
+            stalls[agent] = stalls.get(agent, 0) + 1
+            st["unproductive"] = stalls[agent]
         if not productive and run_id and self.apply:
             if not self.record_unproductive(run_id, st["target"], last):
                 last["unproductive_annotation_failed"] = True
@@ -1176,6 +1226,31 @@ class Tick:
             return self.rotate(task_type, tried, simulate=not self.apply)
         return self.rotate(task_type, tried)
 
+    def _pick_next_agent(self, st: dict) -> str | None:
+        """Choose the next agent after an unproductive round (A B C A B C, then hand-off)."""
+
+        normalize_agent_stalls(st)
+        tried = list(st.get("tried") or [])
+        stalls = st["agent_stalls"]
+        current = st["agent"]
+        if len(tried) < MAX_AGENTS:
+            nxt = self._rotate_agent("implement", set(tried))
+            if nxt and nxt not in tried:
+                return nxt
+        for agent in tried:
+            if agent != current and stalls.get(agent, 0) < STALL_ROUNDS:
+                return agent
+        if stalls.get(current, 0) < STALL_ROUNDS:
+            return current
+        return None
+
+    def _rotation_handoff_reason(self, st: dict) -> str:
+        tried = list(st.get("tried") or [])
+        return (
+            f"{STALL_ROUNDS} unproductive rounds per agent"
+            f" ({', '.join(sorted(tried))})"
+        )
+
     def next_round(
         self,
         st: dict,
@@ -1190,22 +1265,31 @@ class Tick:
     ) -> dict:
         if sum(1 for round_ in st["rounds"] if not round_.get("never_ran")) >= ROUND_CAP:
             return self.handoff(st, pr, repo, labels, f"round cap {ROUND_CAP} reached")
-        if int(st.get("unproductive", 0)) >= STALL_ROUNDS:
-            tried = set(st["tried"])
-            nxt = self._rotate_agent("implement", tried) if len(tried) < MAX_AGENTS else None
+        normalize_agent_stalls(st)
+        stalls = st["agent_stalls"]
+        agent = st["agent"]
+        tried = list(st.get("tried") or [])
+        if tried and all(stalls.get(a, 0) >= STALL_ROUNDS for a in tried):
+            return self.handoff(st, pr, repo, labels, self._rotation_handoff_reason(st))
+        if stalls.get(agent, 0) >= ROTATE_AFTER:
+            prev_agent = agent
+            nxt = self._pick_next_agent(st)
             if not nxt:
-                return self.handoff(
-                    st,
-                    pr,
-                    repo,
-                    labels,
-                    f"{STALL_ROUNDS} unproductive rounds and no untried local agent ({', '.join(sorted(tried))})",
+                return self.handoff(st, pr, repo, labels, self._rotation_handoff_reason(st))
+            if nxt != agent:
+                tried_set = set(tried)
+                st.update(
+                    agent=nxt,
+                    tried=[*tried, nxt] if nxt not in tried_set else tried,
+                    unproductive=stalls.get(nxt, 0),
                 )
-            st.update(agent=nxt, tried=sorted(tried | {nxt}), unproductive=0)
-            decision = getattr(self.rotate, "last_decision", None)
-            if isinstance(decision, dict) and decision.get("chosen") == nxt:
-                st["route_decision"] = decision
-            cause = f"agent rotated after {STALL_ROUNDS} unproductive rounds. " + cause
+                decision = getattr(self.rotate, "last_decision", None)
+                if isinstance(decision, dict) and decision.get("chosen") == nxt:
+                    st["route_decision"] = decision
+                cause = (
+                    f"agent rotated after {stalls.get(prev_agent, 0)} unproductive round(s). "
+                    + cause
+                )
         cap = self.cap()
         if not cap["ok"]:
             since = _waiting_since(st)

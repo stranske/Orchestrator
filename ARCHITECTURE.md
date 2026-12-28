@@ -150,7 +150,8 @@ offload to GitHub when local load would hurt performance. Two rails, no role:
   unchecked or acceptance fails. Every prompt injects Scope/Tasks/Acceptance from the source issue and
   `Progress: k/n`. Boxes in the source issue are ticked from evidence: the agent's `LOOP-TASKS-DONE:`
   claim against a green head, acceptance boxes on an acceptance PASS. A round is productive if it pushed,
-  ticked or turned red -> green; 2 unproductive rounds rotate to an untried agent. A recorded provider
+  ticked or turned red -> green; 1 unproductive round rotates through tried agents (A B C A B C) before
+  each has stalled twice and the PR hands off. A recorded provider
   refusal or a nonzero exit within 120 seconds, classified from its done marker after a 120-second
   ledger grace period, closes the round without changing the stall count or using the round cap.
   A tick that sees a short failed exit during the grace period leaves the round open until a later
