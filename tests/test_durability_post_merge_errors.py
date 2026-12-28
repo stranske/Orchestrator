@@ -93,10 +93,14 @@ def test_emfile_in_the_recheck_is_printed_and_fails_the_run(recheck, monkeypatch
     post = res["runtime_ac_post_merge"]
     assert post["error_classes"] == {"OSError/EMFILE": CANDIDATES}
     assert post["errors"][0] == "owner/repo#1: [Errno 24] Too many open files"
+    drained = (
+        "; review-followup backfill fully drained, re-read 0 "
+        "(broke_later 0, confirmed 0, closed 0, waiting 0, unread 0, role runs 0)"
+    )
     segment = (
         "; post-merge rechecked 0 of budget 0, deferred 0, errors 5 of 5 attempted "
         "(OSError/EMFILE 5), FAILING: post-merge recheck hit resource exhaustion "
-        "(OSError/EMFILE 5); review-followup backfill fully drained; pending 0, fully drained"
+        f"(OSError/EMFILE 5){drained}; pending 0, fully drained"
     )
     assert res["line"].endswith(segment), res["line"]
 
@@ -261,11 +265,15 @@ def test_a_drained_recheck_prints_errors_zero_and_exits_zero(recheck, monkeypatc
     res = _sweep(recheck, lambda args, **_kw: _merged(int(args[3])))
     post = res["runtime_ac_post_merge"]
     assert (post["attempted"], post["deferred"], len(post["errors"])) == (5, 5, 0)
+    drained = (
+        "; review-followup backfill fully drained, re-read 0 "
+        "(broke_later 0, confirmed 0, closed 0, waiting 0, unread 0, role runs 0)"
+    )
     assert res["line"].endswith(
         # The fixture's budget is 0, so the five owed rechecks have no drain, and since
         # 2026-12-14 the line says so beside `deferred` instead of leaving a bare 5.
         "; post-merge rechecked 0 of budget 0, deferred 5 (drainable 0: budget 0 runs no recheck)"
-        ", errors 0 of 5 attempted; review-followup backfill fully drained; pending 0, fully drained"
+        f", errors 0 of 5 attempted{drained}; pending 0, fully drained"
     ), res["line"]
     assert durability_sweep.post_merge_alarm(post) is None
     monkeypatch.setattr(durability_sweep, "sweep_durability", lambda **_kw: res)
@@ -294,10 +302,13 @@ def test_a_pr_that_does_not_close_its_source_issue_is_unbound_not_an_error(reche
     assert post["errors"] == [] and post["error_classes"] == {}
     assert sorted(post["unbound"]) == [durability_sweep.UNBOUND_NOT_CLOSED]
     assert len(post["unbound"][durability_sweep.UNBOUND_NOT_CLOSED]) == CANDIDATES
+    drained = (
+        "; review-followup backfill fully drained, re-read 0 "
+        "(broke_later 0, confirmed 0, closed 0, waiting 0, unread 0, role runs 0)"
+    )
     assert res["line"].endswith(
         "; post-merge rechecked 0 of budget 0, deferred 0, errors 0 of 5 attempted, "
-        "unbound 5 (pr does not close its source issue 5); review-followup backfill fully drained; "
-        "pending 0, fully drained"
+        f"unbound 5 (pr does not close its source issue 5){drained}; pending 0, fully drained"
     ), res["line"]
     assert durability_sweep.post_merge_alarm(post) is None
     monkeypatch.setattr(durability_sweep, "_gh_answer", gh)
