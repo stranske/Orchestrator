@@ -120,6 +120,20 @@ def test_actionable_rows_need_at_least_ten_requests():
     assert [c["key"] for c in ci.monitor_candidates(rows)] == ["ten-requests", "legacy-row"]
 
 
+def test_question_order_compares_conversion_over_the_results_that_needed_action():
+    rows = [
+        vc("runtime-ac-checks", usable=347, actionable=25, acted_on=1),
+        vc("legacy-row", usable=100, acted_on=3),
+    ]
+    sec, recorded = run({"value_chain": {"rows": rows}})
+    # 3/100 ranks before 1/25. Using 1/347 for runtime AC would reverse the order.
+    assert [question["target"] for question in recorded] == [
+        "capability-improve:legacy-row",
+        "capability-improve:runtime-ac-checks",
+    ]
+    assert [item["ratio"] for item in sec["raised"]] == [3 / 100, 1 / 25]
+
+
 def test_a_hook_flags_only_when_both_arms_are_past_the_minimum_and_invoking_does_not_help():
     rows = [
         hook_row("dbv", "closer:repair", inv=(15, 9), hold=(15, 10)),  # 60% vs 67%: flagged
