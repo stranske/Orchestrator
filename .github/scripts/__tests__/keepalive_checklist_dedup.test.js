@@ -10,6 +10,7 @@ const {
   mergeDedupedActionableItems,
   parseKeepaliveChecklistSections,
   propagateCheckedTaskMirrors,
+  maybeSyncCheckedTaskMirrorsToPr,
 } = require('../keepalive_loop.js');
 
 test('unchecked tasks outside auto-status-summary do not duplicate canonical tasks', () => {
@@ -127,6 +128,30 @@ test('issue #2180 verbatim Additional PR mirrors do not block completion', () =>
   assert.match(appendix, /\*\*Progress:\*\* 2\/2 tasks complete, 0 remaining/);
   assert.doesNotMatch(appendix, /### Additional PR tasks/);
   assert.doesNotMatch(appendix, /### Suggested Next Task/);
+});
+
+test('maybeSyncCheckedTaskMirrorsToPr writes mirror checkboxes before agent prompt', async () => {
+  const task = 'Implement hold rotation in local_loop';
+  const body = `### Tasks\n- [x] ${task}\n\n### Additional PR tasks\n- [ ] ${task}\n`;
+  let saved = body;
+  const result = await maybeSyncCheckedTaskMirrorsToPr({
+    github: {
+      rest: {
+        pulls: {
+          update: async ({ body: next }) => {
+            saved = next;
+            return { data: {} };
+          },
+        },
+      },
+    },
+    context: { repo: { owner: 'o', repo: 'r' } },
+    prNumber: 1,
+    pr: { body },
+    core: null,
+  });
+  assert.equal(result.updated, true);
+  assert.match(saved, /Additional PR tasks[\s\S]*\[x\]/);
 });
 
 test('propagateCheckedTaskMirrors checks duplicate task lines', () => {

@@ -2110,6 +2110,38 @@ function propagateCheckedTaskMirrors(body) {
   return { body: out.join('\n'), updated };
 }
 
+/** Push checked canonical tasks onto stale unchecked mirrors in the PR body. */
+async function maybeSyncCheckedTaskMirrorsToPr({ github, context, prNumber, pr, core }) {
+  const current = pr && typeof pr.body === 'string' ? pr : { ...(pr || {}), body: '' };
+  const mirrorSync = propagateCheckedTaskMirrors(current.body || '');
+  if (mirrorSync.updated <= 0) {
+    return { pr: current, updated: false };
+  }
+  const log = (msg) => core?.info?.(msg) || console.log(msg);
+  log(`Propagated checked state to ${mirrorSync.updated} duplicate task mirror(s)`);
+  const nextPr = { ...current, body: mirrorSync.body };
+  if (
+    !github?.rest?.pulls?.update
+    || !context?.repo?.owner
+    || !context?.repo?.repo
+    || !prNumber
+  ) {
+    return { pr: nextPr, updated: false };
+  }
+  try {
+    await github.rest.pulls.update({
+      owner: context.repo.owner,
+      repo: context.repo.repo,
+      pull_number: prNumber,
+      body: mirrorSync.body,
+    });
+    return { pr: nextPr, updated: true };
+  } catch (error) {
+    log(`Failed to sync duplicate task mirrors: ${error.message}`);
+    return { pr: nextPr, updated: false };
+  }
+}
+
 function buildTaskProgressSnapshot(body) {
   const sections = parseKeepaliveChecklistSections(body);
   const merged = mergeDedupedActionableItems(sections);
@@ -3401,10 +3433,18 @@ async function evaluateKeepaliveLoop({ github: rawGithub, context, core, payload
       };
     }
 
-    const pr = await fetchPullRequestCached({ github, context, prNumber, core });
+    let pr = await fetchPullRequestCached({ github, context, prNumber, core });
     if (!pr) {
       throw new Error(`Failed to fetch PR #${prNumber} for keepalive loop`);
     }
+    const mirrorAtEvaluate = await maybeSyncCheckedTaskMirrorsToPr({
+      github,
+      context,
+      prNumber,
+      pr,
+      core,
+    });
+    pr = mirrorAtEvaluate.pr;
     if (pr.state !== 'open') {
       core?.info?.(`Keepalive skipped for PR #${prNumber}: pr-not-open`);
       // No active PR for the finish job to update.
@@ -7034,23 +7074,15 @@ async function autoReconcileTasks({ github: rawGithub, context, prNumber, baseSh
     return { updated: false, tasksChecked: 0, details: `Failed to get PR: ${error.message}` };
   }
 
+  const mirrorAtReconcile = await maybeSyncCheckedTaskMirrorsToPr({
+    github,
+    context,
+    prNumber,
+    pr,
+    core,
+  });
+  pr = mirrorAtReconcile.pr;
   let updatedBody = pr.body || '';
-  const mirrorSync = propagateCheckedTaskMirrors(updatedBody);
-  if (mirrorSync.updated > 0) {
-    updatedBody = mirrorSync.body;
-    log(`Propagated checked state to ${mirrorSync.updated} duplicate task mirror(s)`);
-    try {
-      await github.rest.pulls.update({
-        owner: context.repo.owner,
-        repo: context.repo.repo,
-        pull_number: prNumber,
-        body: updatedBody,
-      });
-      pr.body = updatedBody;
-    } catch (error) {
-      log(`Failed to sync duplicate task mirrors: ${error.message}`);
-    }
-  }
 
   const sections = parseScopeTasksAcceptanceSections(updatedBody);
   // Only auto-reconcile TASK checkboxes, never acceptance criteria.
@@ -7350,6 +7382,7 @@ module.exports = {
   formatDedupedTasksMarkdown,
   mergeDedupedActionableItems,
   propagateCheckedTaskMirrors,
+  maybeSyncCheckedTaskMirrorsToPr,
   extractSourceSection,
   resolvePrNumber,
   resolveGateRun,
