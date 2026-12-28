@@ -1799,14 +1799,17 @@ def _ensure_agent_runtime(agent: str) -> Path:
         cursor_home = base / ".cursor"
         for sub in ("projects", "chats", "ai-tracking"):
             (cursor_home / sub).mkdir(parents=True, exist_ok=True)
-        (base / "config").mkdir(parents=True, exist_ok=True)
+        (base / CURSOR_CONFIG_DIR_REL).mkdir(parents=True, exist_ok=True)
+        (base / CURSOR_CHAT_HISTORY_REL).mkdir(parents=True, exist_ok=True)
         (base / "node-compile-cache").mkdir(parents=True, exist_ok=True)
         _runtime_link(REAL_HOME / ".cursor" / "cursor-agent.env", cursor_home / "cursor-agent.env")
         _runtime_link(
-            REAL_HOME / ".cursor" / "cli-config.json", base / "config" / "cli-config.json"
+            REAL_HOME / ".cursor" / "cli-config.json",
+            base / CURSOR_CONFIG_DIR_REL / "cli-config.json",
         )
         _runtime_link(
-            REAL_HOME / ".cursor" / "agent-cli-state.json", base / "config" / "agent-cli-state.json"
+            REAL_HOME / ".cursor" / "agent-cli-state.json",
+            base / CURSOR_CONFIG_DIR_REL / "agent-cli-state.json",
         )
     elif agent == "vibe":
         vibe_home = base / ".vibe"
