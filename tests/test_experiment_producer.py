@@ -1804,10 +1804,11 @@ def test_a_runner_crash_is_not_a_red_proof(tmp_path, monkeypatch):
         (wt / "test-command.txt").write_text("pytest tests/test_feature.py")
 
     real_run = producer.subprocess.run
+    long_stdout = "\n".join(f"line-{i}" for i in range(30))
 
     def crashing_red_run(argv, **kwargs):
         if any(isinstance(part, str) and part.startswith("--junitxml=") for part in argv):
-            return producer.subprocess.CompletedProcess(argv, 1, "runner exploded", "")
+            return producer.subprocess.CompletedProcess(argv, 1, long_stdout, "")
         return real_run(argv, **kwargs)
 
     monkeypatch.setattr(producer.subprocess, "run", crashing_red_run)
@@ -1825,9 +1826,10 @@ def test_a_runner_crash_is_not_a_red_proof(tmp_path, monkeypatch):
         )
     assert "did not collect and fail by assertion" not in str(excinfo.value)
     red_log = (root / "test-spec-red.log").read_text()
-    assert red_log == "runner exploded"
-    assert red_log in str(excinfo.value)
-    assert "runner exploded" in str(excinfo.value)
+    assert red_log == long_stdout
+    crash_reason = str(excinfo.value)
+    assert "line-9" not in crash_reason
+    assert "line-10" in crash_reason and "line-29" in crash_reason
 
     spec_file = tmp_path / "crash-spec.md"
     spec_file.write_text(spec)
@@ -1850,7 +1852,7 @@ def test_a_runner_crash_is_not_a_red_proof(tmp_path, monkeypatch):
             producer_metadata={"producer": "experiment_producer"},
         )
     assert "did not collect and fail by assertion" not in str(excinfo.value)
-    assert "runner exploded" in str(excinfo.value)
+    assert "line-29" in str(excinfo.value)
 
 
 def test_generation_bump_starts_a_fresh_trial_once(tmp_path, monkeypatch, capsys):
