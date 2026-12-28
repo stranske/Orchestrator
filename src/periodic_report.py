@@ -552,6 +552,17 @@ def render_fleet_six(section: dict) -> list[str]:
             return f"unmeasured ({d.get('unmeasured', 'no data')})" if d else "unmeasured"
         return f"{d['value']:.1%} ({d.get('passed', d.get('unresolved', '?'))}/{d.get('with_verdict', d.get('merged', '?'))})"
 
+    def verifier_rate(d: dict) -> str:
+        base = rate(d)
+        if not d or d.get("value") is None:
+            return base
+        with_verdict = d.get("with_verdict")
+        without = d.get("merged_without_verdict")
+        if with_verdict is None or without is None:
+            return base
+        total = int(with_verdict) + int(without)
+        return f"{base} of {total:,} merged agent runs, {int(without):,} without a result"
+
     def broke(d: dict) -> str:
         if "unmeasured" in d:
             return f"unmeasured ({d['unmeasured']})"
@@ -617,7 +628,7 @@ def render_fleet_six(section: dict) -> list[str]:
     )
     return [
         f"FLEET-6 merged/day: {m7.get('value')} over 7d ({m7.get('merged')} merged; {m7.get('merged_including_bots_and_owner')} incl. bots+owner) | 28d {m28.get('value')}",
-        f"FLEET-6 verifier pass rate: 7d {rate(w7.get('verifier_pass_rate', {}))} | 28d {rate(w28.get('verifier_pass_rate', {}))}",
+        f"FLEET-6 verifier pass rate: 7d {verifier_rate(w7.get('verifier_pass_rate', {}))} | 28d {verifier_rate(w28.get('verifier_pass_rate', {}))}",
         f"FLEET-6 broke-later by agent (merges >=7d old, 28d): {broke(w28.get('broke_later_by_agent', {}))}",
         f"FLEET-6 cost per merged PR by agent (28d): {cost(w28.get('cost_per_merged_by_agent', {}))}",
         f"FLEET-6 unattributed share of merged agent work: 7d {rate(w7.get('unattributed_share', {}))} | 28d {rate(w28.get('unattributed_share', {}))}",

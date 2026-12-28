@@ -261,3 +261,33 @@ def test_cost_per_merged_excludes_invalid_prices_and_unmerged_runs(brain):
     assert cell["usd"] == 1.0, cell
     assert cell["usd_per_merged"] == 1.0, cell
     assert "unmeasured" not in cell, cell
+
+
+def test_the_pass_rate_names_the_merges_without_a_result():
+    section = {
+        "windows": {
+            "7": {
+                "verifier_pass_rate": {
+                    "value": round(78 / 143, 3),
+                    "passed": 78,
+                    "with_verdict": 143,
+                    "merged_without_verdict": 991,
+                },
+                "unattributed_share": {
+                    "value": 0.1,
+                    "unresolved": 1,
+                    "merged": 10,
+                },
+            },
+            "28": {},
+        }
+    }
+    lines = periodic_report.render_fleet_six(section)
+    pass_line = lines[1]
+    assert "54.5% (78/143)" in pass_line
+    assert "of 1,134 merged agent runs, 991 without a result" in pass_line
+    assert "1,134" in pass_line
+    assert "991" in pass_line
+    unattributed_line = lines[4]
+    assert "10.0% (1/10)" in unattributed_line
+    assert "without a result" not in unattributed_line
