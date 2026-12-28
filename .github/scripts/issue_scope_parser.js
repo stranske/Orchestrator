@@ -190,6 +190,12 @@ const PR_META_FALLBACK_PLACEHOLDERS = {
 
 const CHECKBOX_SECTIONS = new Set(['tasks', 'acceptance']);
 const ACCEPTANCE_CUE_REGEX = /(acceptance|definition of done|done criteria)/i;
+// Keepalive may append duplicate preamble checkboxes here; they are still tasks.
+const SUPPLEMENTAL_TASK_HEADING_RE = /^additional\s+pr\s+tasks$/i;
+
+function isSupplementalTaskHeading(label) {
+  return SUPPLEMENTAL_TASK_HEADING_RE.test(String(label || '').trim());
+}
 
 function normaliseSectionContent(sectionKey, content) {
   const cleaned = stripDetailsTags(content);
@@ -734,13 +740,21 @@ function collectSections(source) {
     //    (e.g., ### Phase 1 inside #### Tasks) to remain as content.
     // 2. OR next recognized section heading (even if it's a subsection level)
     //    Example: ## Scope followed by ### Tasks should stop at ### Tasks
+    const headingLineAt = (entry) => segment.slice(entry.index, entry.index + entry.length);
+    const isTasksSupplementalBoundary = (entry) =>
+      section.key === 'tasks' && isSupplementalTaskHeading(extractHeadingLabel(headingLineAt(entry)));
     const nextSameLevel = allHeadings
-      .filter((entry) => entry.index > header.index && entry.level === header.level)
+      .filter(
+        (entry) =>
+          entry.index > header.index &&
+          entry.level === header.level &&
+          !isTasksSupplementalBoundary(entry),
+      )
       .sort((a, b) => a.index - b.index)[0];
     const nextRecognizedSection = headings
       .filter((entry) => entry.index > header.index && entry.title !== header.title)
       .sort((a, b) => a.index - b.index)[0];
-    
+
     // Use whichever boundary comes first
     const boundaries = [nextSameLevel, nextRecognizedSection].filter(Boolean);
     const nextHeader = boundaries.length > 0 

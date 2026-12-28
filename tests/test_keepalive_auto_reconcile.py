@@ -404,6 +404,26 @@ def test_parse_keepalive_sections_drop_redundant_additional_when_deduped_complet
     assert counts == {"total": 1, "checked": 1, "unchecked": 0}, counts
 
 
+def test_additional_pr_tasks_block_is_not_inferred_as_acceptance() -> None:
+    """Duplicate task lines under Additional PR tasks must not become acceptance (#2196)."""
+    task = "In src/local_loop.py rotate after one unproductive round"
+    body = "\n".join(
+        [
+            "### Tasks",
+            f"- [x] {task}",
+            "",
+            "### Additional PR tasks",
+            f"- [ ] {task}",
+        ]
+    )
+    sections = _run_parse_keepalive_sections(body)
+    assert not (sections.get("acceptance") or "").strip(), sections
+    snapshot = _run_task_progress_snapshot(body)
+    assert snapshot["schema"] == 1
+    assert snapshot["total"] == 1
+    assert snapshot["completed"] == 1
+
+
 def test_parse_keepalive_sections_omit_duplicate_issue_tasks_when_auto_status_checked() -> None:
     """#2196: unchecked issue tasks in the PR preamble must not appear as Additional PR tasks."""
     task = (
