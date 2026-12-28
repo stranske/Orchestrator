@@ -43,6 +43,9 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
+# campaign_trial's lease keeps an issue out of the opener's reach. It names no process and starts no agent, so it
+# is a claim on the target but never a used agent slot (router.local_capacity).
+CAMPAIGN_TRIAL_AGENT = "campaign-trial"
 CLAIM_TTL_DEFAULT = 1800  # seconds; matches the legacy LANE_MUTEX_MAX self-heal window
 # item 13 (2026-07-08 audit): claims hardening against the two verified races.
 # REAP_GRACE_SECONDS covers the router→dispatcher handoff window — the planner stamps its OWN pid,

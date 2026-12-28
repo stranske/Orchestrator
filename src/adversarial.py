@@ -512,6 +512,35 @@ def aggregate_veto(
     return out
 
 
+def _offload_refusal_text(out: Mapping | None) -> str | None:
+    """Return refusal text when dispatcher.offload refused to run the reviewer, else None."""
+    if not isinstance(out, Mapping):
+        return None
+    refused = bool(
+        out.get("refused")
+        or out.get("disabled")
+        or out.get("storage_context_refused")
+        or out.get("prompt_transport_refused")
+        or out.get("process_started") is False
+        or (out.get("run_id") is None and out.get("exit") in (None, 2))
+    )
+    if not refused:
+        return None
+    error_text = str(out.get("error") or "").strip()
+    if error_text:
+        return error_text
+    refused_val = out.get("refused")
+    if isinstance(refused_val, str) and refused_val.strip():
+        return refused_val.strip()
+    if out.get("disabled"):
+        return "offload disabled"
+    if out.get("storage_context_refused"):
+        return "storage context refused"
+    if out.get("prompt_transport_refused"):
+        return "prompt transport refused"
+    return None
+
+
 def review(
     worktree: str,
     reviewers: list[str],
@@ -536,6 +565,7 @@ def review(
     prompt = refute_prompt(context)
     verdicts: list[dict] = []
     raw: dict[str, dict | None] = {}
+    refusals: list[str] = []
     for r in reviewers:
         boundary = _git_write_boundary(r, worktree)
         if boundary is None:
@@ -550,10 +580,18 @@ def review(
             timeout=timeout,
             write_boundary=boundary,
         )
-        v = _first_json(out.get("output", ""))
-        raw[r] = v
+        v = _first_json(out.get("output") or "")
         if v:
+            raw[r] = v
             verdicts.append(v)
+            continue
+        refusal = _offload_refusal_text(out)
+        if refusal is not None:
+            reason = f"reviewer refused: {refusal}"
+            raw[r] = {"status": "refused", "reason": reason}
+            refusals.append(reason)
+        else:
+            raw[r] = None
     # reviewers_requested is the drainable population: without it the aggregate cannot tell a
     # 1-of-1 panel from a 1-of-3 panel, which is how the shortfall used to read as PASS.
     agg = aggregate_veto(
@@ -562,6 +600,16 @@ def review(
         reviewers_requested=len(reviewers),
         findings_submitted=findings_submitted,
     )
+    if refusals and agg.get("verdict") == INCONCLUSIVE:
+        suffix = " — this is NOT a pass; re-run the missing coverage"
+        base_reason = str(agg.get("inconclusive_reason") or "")
+        refusal_text = "; ".join(refusals)
+        if base_reason.endswith(suffix):
+            agg["inconclusive_reason"] = f"{base_reason[: -len(suffix)]}; {refusal_text}{suffix}"
+        elif base_reason:
+            agg["inconclusive_reason"] = f"{base_reason}; {refusal_text}"
+        else:
+            agg["inconclusive_reason"] = refusal_text
     agg["by_reviewer"] = raw
     return agg
 
@@ -1570,7 +1618,17 @@ def review_at_head(
             )
         verdict = str(outcome.get("verdict") or "").upper()
         if auto and verdict not in CONCLUSIVE_VERDICTS:
-            attempts.append({"agent": seat[0], "outcome": "no_verdict"})
+            entry = (outcome.get("by_reviewer") or {}).get(seat[0])
+            if isinstance(entry, Mapping) and entry.get("status") == "refused":
+                attempts.append(
+                    {
+                        "agent": seat[0],
+                        "outcome": "refused",
+                        "reason": entry.get("reason"),
+                    }
+                )
+            else:
+                attempts.append({"agent": seat[0], "outcome": "no_verdict"})
             continue
         attempts.append({"agent": ",".join(seat), "outcome": verdict.lower()})
         result, used = outcome, seat
@@ -1579,7 +1637,11 @@ def review_at_head(
         result = _shortfall(
             "no reviewer returned a verdict on an unchanged tree "
             f"({len(attempts)} attempt(s): "
-            + "; ".join(f"{a['agent']} {a['outcome']}" for a in attempts)
+            + "; ".join(
+                f"{a['agent']} {a['outcome']}"
+                + (f" ({a['reason']})" if a.get("outcome") == "refused" and a.get("reason") else "")
+                for a in attempts
+            )
             + ")",
             attempts,
             reviewers_requested=1 if auto else len(requested_reviewers),
@@ -1630,227 +1692,27 @@ def review_at_head(
 # closed at that time rather than left hanging (the owner's condition). Idempotent per panel key:
 # a locked local record first, then a search. A pending create is reconciled, never repeated:
 # GitHub may have accepted the request even when its response was lost or search still lags.
-
-# For filing follow-ups from passing reviews with medium/high findings (issue #2168)
-DAILY_FOLLOWUP_LIMIT = 5
-PASSING_FOLLOWUP_STATE_FILE = "adversarial-passing-followups.json"
-
-
-def _passing_followup_record_path(key: str) -> Path:
-    """Path to the follow-up record for a passing review."""
-    return _panel_artifact_path(key).with_suffix(".passing_followup.json")
-
-
-def _has_medium_or_high_findings(result: dict) -> bool:
-    """Check if a panel result has medium or high severity findings in by_reviewer."""
-    by_reviewer = result.get("by_reviewer") or {}
-    for reviewer_name, reviewer_data in by_reviewer.items():
-        if isinstance(reviewer_data, dict):
-            findings_list = reviewer_data.get("findings", [])
-            for finding in findings_list:
-                if isinstance(finding, dict):
-                    severity = str(finding.get("severity") or "").strip().lower()
-                    if severity in ("medium", "high"):
-                        return True
-    return False
-
-
-def _get_passing_findings_from_result(result: dict) -> list[dict]:
-    """Extract medium and high severity findings from by_reviewer in a passing review result."""
-    by_reviewer = result.get("by_reviewer") or {}
-    all_findings = []
-    for reviewer_name, reviewer_data in by_reviewer.items():
-        if isinstance(reviewer_data, dict):
-            findings_list = reviewer_data.get("findings", [])
-            for finding in findings_list:
-                if isinstance(finding, dict):
-                    severity = str(finding.get("severity") or "").strip().lower()
-                    if severity in ("medium", "high"):
-                        all_findings.append(finding)
-    return all_findings
-
-
-def _check_code_still_on_main(finding: dict, repo: str, run) -> bool:
-    """Check if the code referenced in a finding is still on main.
-
-    Returns True if code is still there, False if it's gone or check fails.
-    The `run` argument can be either:
-    - A function returning CompletedProcess (with .returncode, .stdout, .stderr)
-    - A function returning parsed JSON or raising an exception
-    """
-    file_path = finding.get("file") or finding.get("path")
-    if not file_path or not isinstance(file_path, str):
-        # Can't check without a file, assume it's still there
-        return True
-
-    # Normalize file path
-    file_path = file_path.strip().lstrip("./")
-
-    try:
-        # Check if file exists on main
-        result = run(
-            [
-                "gh",
-                "api",
-                f"repos/{repo}/contents/{file_path}",
-                "-h",
-                "Accept: application/vnd.github.raw",
-            ]
-        )
-        # Handle both CompletedProcess (from subprocess.run) and parsed JSON (from gh_json)
-        if isinstance(result, (dict, list, str, type(None))):
-            # gh_json style: returns parsed JSON or None
-            # If we got a result (not None), the file exists
-            return result is not None
-        elif hasattr(result, "returncode"):
-            # subprocess.run style: check returncode
-            if result.returncode == 0:
-                return True
-            # File not found on main
-            return False
-        else:
-            # Unexpected type, assume it's still there (safe default)
-            return True
-    except Exception:
-        # If check fails, assume it's still there (safe default)
-        return True
-
-
-def _check_no_open_issue_for_file_and_line(finding: dict, repo: str, run, key: str) -> bool:
-    """Check if there's already an open issue for the same file and line.
-
-    Returns True if no such issue exists, False if one does.
-    The `run` argument can be either:
-    - A function returning CompletedProcess (with .returncode, .stdout, .stderr)
-    - A function returning parsed JSON or raising an exception
-    """
-    file_path = finding.get("file") or finding.get("path")
-    if not file_path or not isinstance(file_path, str):
-        # Can't check without a file
-        return True
-
-    file_path = file_path.strip().lstrip("./")
-
-    # Extract line number from finding if present
-    line_num = None
-    finding_text = str(finding.get("finding") or "")
-    # Look for line references like "file.py:10" or "file.py:10:20"
-    match = re.search(rf"{re.escape(file_path)}:(\d+)(?::\d+)?", finding_text)
-    if match:
-        line_num = int(match.group(1))
-
-    try:
-        # Search for open issues mentioning this file
-        # Note: GitHub search doesn't support line: qualifier, so we search by file only
-        # and check the body text for line numbers manually
-        search_query = f"is:issue is:open repo:{repo} {file_path}"
-
-        result = run(
-            [
-                "gh",
-                "api",
-                "graphql",
-                "-f",
-                f'query=query {{ search(query: "{search_query}", type: ISSUE, first: 10) {{ issueCount nodes {{ ... on Issue {{ number title body state }} }} }} }}',
-            ]
-        )
-
-        # Handle both CompletedProcess and parsed JSON results
-        if isinstance(result, (dict, list, str, type(None))):
-            # gh_json style: already parsed
-            data = result
-            if not isinstance(data, dict):
-                return True
-        elif hasattr(result, "returncode"):
-            # subprocess.run style
-            if result.returncode != 0:
-                # Search failed, assume no duplicate
-                return True
-            try:
-                data = json.loads(result.stdout)
-            except (ValueError, TypeError):
-                return True
-        else:
-            return True
-
-        nodes = data.get("data", {}).get("search", {}).get("nodes", [])
-
-        # Check if any open issue has our marker
-        for node in nodes:
-            if isinstance(node, dict):
-                body = node.get("body", "")
-                # Check for our marker
-                if f"{PASSING_FOLLOWUP_MARKER_PREFIX}:{key}" in body:
-                    return False
-                # Check if it mentions the same file and line (manually check body for line numbers)
-                if line_num and file_path in body:
-                    # Look for line references in the body
-                    # Match patterns like "line:10", "line 10", "L10", "src/file.py:10", etc.
-                    line_patterns = [
-                        rf"line:\d{1,5}",  # line:10
-                        rf"line\s+{line_num}\b",  # line 10
-                        rf"L{line_num}\b",  # L10
-                        rf"{re.escape(file_path)}:{line_num}(?::\d+)?",  # src/file.py:10 or src/file.py:10:20
-                    ]
-                    for pattern in line_patterns:
-                        if re.search(pattern, body):
-                            return False
-
-        return True
-    except Exception:
-        # If check fails, assume no duplicate (safe default)
-        return True
-
-
-def _get_daily_followup_count(run) -> int:
-    """Get the number of passing follow-ups filed today."""
-    # This is a simplified approach - in production, we'd track this in a state file
-    # For now, return 0 to indicate we can file more
-    return 0
-
-
-def _load_passing_followup_state(state_dir: Path | None = None) -> dict:
-    """Load the state for passing follow-ups."""
-    base = state_dir or Path(
-        os.environ.get("ORCH_STATE_DIR", Path.home() / ".codex" / "orchestrator")
-    )
-    state_file = base / PASSING_FOLLOWUP_STATE_FILE
-    try:
-        if state_file.exists():
-            return json.loads(state_file.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        pass
-    return {}
-
-
-def _save_passing_followup_state(state: dict, state_dir: Path | None = None) -> None:
-    """Save the state for passing follow-ups."""
-    base = state_dir or Path(
-        os.environ.get("ORCH_STATE_DIR", Path.home() / ".codex" / "orchestrator")
-    )
-    state_file = base / PASSING_FOLLOWUP_STATE_FILE
-    try:
-        base.mkdir(parents=True, exist_ok=True)
-        state_file.write_text(json.dumps(state, indent=1, sort_keys=True), encoding="utf-8")
-    except OSError:
-        pass
-
-
 FOLLOWUP_TITLE = "Adversarial review follow-up: {target} @ {short}"
 SECOND_READER_FOLLOWUP_TITLE = "Adversarial second-reader follow-up: {target} @ {short}"
-PASSING_FOLLOWUP_TITLE = "Adversarial review follow-up for passing verdict: {target} @ {short}"
+PASSED_FOLLOWUP_TITLE = "Adversarial review follow-up (review passed): {target} @ {short}"
+PASSED_FOLLOWUP_MARKER = "adversarial-panel-passed"
+# Apart from the BLOCKED records: the value-chain monitor counts those as "a blocked review was acted on".
+PASSED_FOLLOWUP_DIR = "adversarial-pass-followups"
 FOLLOWUP_PRIORITY = {
     "critical": "priority:high",
     "fatal": "priority:high",
     "high": "priority:normal",
     "medium": "priority:normal",
 }
-# Marker for passing review follow-ups
-PASSING_FOLLOWUP_MARKER_PREFIX = "adversarial-panel-passing"
 
 
 def _followup_record_path(key: str) -> Path:
     return _panel_artifact_path(key).with_suffix(".followup.json")
+
+
+def _passed_followup_record_path(key: str) -> Path:
+    record = _followup_record_path(key)
+    return record.parent.parent / PASSED_FOLLOWUP_DIR / record.name
 
 
 def _write_followup_record(path: Path, value: dict) -> None:
@@ -1894,15 +1756,9 @@ def _find_followup(
             "number,title,body",
         ]
     )
-    # Handle both CompletedProcess and parsed JSON
-    if isinstance(found, (dict, list)):
-        rows = found
-    elif hasattr(found, "returncode"):
-        if found.returncode != 0:
-            raise RuntimeError("follow-up search failed; no create permitted")
-        rows = json.loads(found.stdout)
-    else:
+    if found.returncode != 0:
         raise RuntimeError("follow-up search failed; no create permitted")
+    rows = json.loads(found.stdout)
     if not isinstance(rows, list) or any(
         not isinstance(row, dict)
         or type(row.get("number")) is not int
@@ -1923,62 +1779,56 @@ def _find_followup(
     return None
 
 
+FOLLOWUP_TASKS = (
+    "- [ ] Reproduce the finding against current main (a failing test, or a cited code path).\n"
+    "- [ ] Fix it, with a regression test that fails before the fix; or, if it does not "
+    "reproduce or is intended, write the evidence as a comment on this issue.\n"
+)
+FOLLOWUP_ACCEPTANCE = (
+    "- [ ] Either a regression test in this change fails on the code before the fix and passes "
+    "with it, or a comment on this issue cites the code or the test that shows the finding is "
+    "not a defect.\n"
+)
+# One finding often names several faults. On 2026-12-27 three of four agents given the text above
+# repaired only a part, with a green test (#2168).
+PASSED_FOLLOWUP_TASKS = (
+    "- [ ] List every separate fault the finding names, one box for each, in the pull request.\n"
+    "- [ ] For each box: repaired, with a test of its own that fails before the repair; or shown not "
+    "to be a defect, with the code or the test that proves it.\n"
+)
+PASSED_FOLLOWUP_ACCEPTANCE = (
+    "- [ ] Every fault on the list has one or the other. A repair of only some of them does not "
+    "close this issue.\n"
+)
+
+
 def followup_body(
     target: str,
     head: str,
     outcome: dict,
     *,
     second_reader: bool = False,
-    passing: bool = False,
-    valid_findings: list | None = None,
+    passed_findings: list[dict] | None = None,
 ) -> str:
     result = outcome.get("result") or {}
+    blockers = (result.get("blockers") or []) if passed_findings is None else passed_findings
     reviewer = ", ".join(outcome.get("reviewed_by") or []) or "unrecorded"
+    findings = (
+        "\n".join(
+            f"- **{b.get('severity')}** (confidence {b.get('confidence')}): {b.get('finding')}"
+            for b in blockers
+        )
+        or "- (the verdict carried no finding text)"
+    )
     repo, num = target.split("#")
-
-    # For passing reviews, get findings from by_reviewer; for blocked, use blockers
-    if passing:
-        # If valid_findings is provided, use that (filtered list from file_followup)
-        if valid_findings is not None:
-            all_findings = valid_findings
-        else:
-            by_reviewer = result.get("by_reviewer") or {}
-            # Collect all findings from by_reviewer that are medium or high severity
-            all_findings = []
-            for reviewer_name, reviewer_data in by_reviewer.items():
-                if isinstance(reviewer_data, dict):
-                    findings_list = reviewer_data.get("findings", [])
-                    for finding in findings_list:
-                        if isinstance(finding, dict):
-                            severity = str(finding.get("severity") or "").strip().lower()
-                            # Only include medium or high findings for passing reviews
-                            if severity in ("medium", "high"):
-                                all_findings.append(finding)
-        findings = (
-            "\n".join(
-                f"- **{f.get('severity')}** (confidence {f.get('confidence')}): {f.get('finding')}"
-                for f in all_findings
-            )
-            or "- (the verdict carried no medium or high finding text)"
-        )
-        # Use special marker for passing reviews
-        marker = f"<!-- {PASSING_FOLLOWUP_MARKER_PREFIX}:{outcome.get('key')} -->"
-        evaluated = result.get("evaluated_head") or head
+    tasks, acceptance = FOLLOWUP_TASKS, FOLLOWUP_ACCEPTANCE
+    if passed_findings is not None:
+        tasks, acceptance = PASSED_FOLLOWUP_TASKS, PASSED_FOLLOWUP_ACCEPTANCE
+        marker = f"<!-- {PASSED_FOLLOWUP_MARKER}:{outcome.get('key')} -->"
         why = (
-            f"The adversarial review panel judged merged PR {repo}#{num} at head `{evaluated}` and "
-            f"returned PASS (reviewer: {reviewer}). However, medium or high severity findings were "
-            "identified during review. The merge was not held: the panel is advisory. These findings "
-            "are claims to verify, not confirmed defects."
-        )
-        tasks = (
-            "## Tasks\n\n"
-            "- [ ] List every separate fault the finding names, one box for each, in the pull request.\n"
-            "- [ ] For each fault: repaired, with a test of its own that fails before the repair, "
-            "or shown not to be a defect, with the code or the test that proves it.\n\n"
-        )
-        acceptance = (
-            "## Acceptance criteria\n\n"
-            "- [ ] Every fault on the list has one or the other. A repair of only some of them does not close this issue.\n"
+            f"The adversarial review panel judged merged PR {repo}#{num} at head `{head}`. The review "
+            f"passed, and beside the verdict it names the following (reviewer: {reviewer}). The code "
+            "it names is still on main. It is a claim to verify, not a confirmed defect."
         )
     elif second_reader:
         marker = f"<!-- adversarial-second-reader:{outcome.get('key')} -->"
@@ -1989,26 +1839,6 @@ def followup_body(
             "was not held and the primary panel verdict was not changed: the second reader is "
             "advisory (20-merge trial). Its finding is a claim to verify, not a confirmed defect."
         )
-        blockers = result.get("blockers") or []
-        findings = (
-            "\n".join(
-                f"- **{b.get('severity')}** (confidence {b.get('confidence')}): {b.get('finding')}"
-                for b in blockers
-            )
-            or "- (the verdict carried no finding text)"
-        )
-        tasks = (
-            "## Tasks\n\n"
-            "- [ ] Reproduce the finding against current main (a failing test, or a cited code path).\n"
-            "- [ ] If it reproduces: fix it, with a regression test that fails before the fix.\n"
-            "- [ ] If it does not reproduce or is intended behaviour: close this issue as not planned, "
-            "with the evidence.\n\n"
-        )
-        acceptance = (
-            "## Acceptance criteria\n\n"
-            "- [ ] Either a merged fix with a regression test that fails on the pre-fix code, or a "
-            "closing comment citing the code or test that shows the finding is not a defect.\n"
-        )
     else:
         marker = f"<!-- adversarial-panel:{outcome.get('key')} -->"
         why = (
@@ -2016,27 +1846,6 @@ def followup_body(
             f"returned BLOCKED (reviewer: {reviewer}). The merge was not held: the panel is "
             "advisory. Its finding is a claim to verify, not a confirmed defect."
         )
-        blockers = result.get("blockers") or []
-        findings = (
-            "\n".join(
-                f"- **{b.get('severity')}** (confidence {b.get('confidence')}): {b.get('finding')}"
-                for b in blockers
-            )
-            or "- (the verdict carried no finding text)"
-        )
-        tasks = (
-            "## Tasks\n\n"
-            "- [ ] Reproduce the finding against current main (a failing test, or a cited code path).\n"
-            "- [ ] If it reproduces: fix it, with a regression test that fails before the fix.\n"
-            "- [ ] If it does not reproduce or is intended behaviour: close this issue as not planned, "
-            "with the evidence.\n\n"
-        )
-        acceptance = (
-            "## Acceptance criteria\n\n"
-            "- [ ] Either a merged fix with a regression test that fails on the pre-fix code, or a "
-            "closing comment citing the code or test that shows the finding is not a defect.\n"
-        )
-
     return (
         f"{marker}\n"
         "## Why\n\n"
@@ -2046,7 +1855,9 @@ def followup_body(
         f"Only the finding above, in the code {repo}#{num} merged.\n\n"
         "## Non-Goals\n\n"
         "- Re-reviewing the rest of the PR.\n- Unrelated refactors.\n\n"
-        f"{tasks}"
+        "## Tasks\n\n"
+        f"{tasks}\n"
+        "## Acceptance criteria\n\n"
         f"{acceptance}"
     )
 
@@ -2059,115 +1870,31 @@ def file_followup(
     gh=None,
     close_sources: bool = True,
     second_reader: bool = False,
-    passing: bool = False,
+    passed_findings: list[dict] | None = None,
 ) -> dict:
-    """File the follow-up for a BLOCKED panel (or second-reader high-severity finding,
-    or a PASS with medium/high findings) and close the PR's still-open source issues,
-    unless the merging lane still owns them (`close_sources=False`, `adversarial_sweep`,
-    or second-reader follow-ups).
+    """File the follow-up for a BLOCKED panel (or second-reader high-severity finding) and close
+    the PR's still-open source issues, unless the merging lane still owns them
+    (`close_sources=False`, `adversarial_sweep`, or second-reader follow-ups).
+    `passed_findings` are the checked findings of a PASSING review (`pass_followups`); such a review
+    never closes a source issue.
     Never raises: the merge it follows has already happened."""
     import subprocess
 
     run = gh or (
         lambda cmd: subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=60)
     )
-    verdict = str(outcome.get("verdict") or "").upper()
-
-    # Handle passing reviews with medium/high findings
-    if passing:
-        if verdict != "PASS":
-            return {"filed": False, "reason": f"verdict {verdict}, not PASS for passing follow-up"}
-        result = outcome.get("result") or {}
-        if not _has_medium_or_high_findings(result):
-            return {"filed": False, "reason": "no medium or high findings in passing review"}
-
-        # Check daily limit
-        state = _load_passing_followup_state()
-        today = time.strftime("%Y-%m-%d", time.gmtime())
-        daily_key = f"daily_count_{today}"
-        current_count = state.get(daily_key, 0)
-        if current_count >= DAILY_FOLLOWUP_LIMIT:
-            return {
-                "filed": False,
-                "reason": f"daily limit of {DAILY_FOLLOWUP_LIMIT} reached",
-                "key": str(outcome.get("key")),
-            }
-
-        key = str(outcome.get("key") or panel_key(target, head, outcome.get("reviewers") or []))
-
-        # Check if code is still on main and no duplicate issue exists
-        findings = _get_passing_findings_from_result(result)
-        valid_findings = []
-        for finding in findings:
-            repo = target.split("#")[0]
-            if _check_code_still_on_main(finding, repo, run):
-                if _check_no_open_issue_for_file_and_line(finding, repo, run, key):
-                    valid_findings.append(finding)
-
-        if not valid_findings:
-            return {
-                "filed": False,
-                "reason": "all findings invalid (code gone or duplicate)",
-                "key": key,
-            }
-
-        try:
-            import fcntl
-
-            record = _followup_record_path(key)
-            record.parent.mkdir(parents=True, exist_ok=True)
-            # Never unlink this inode: another process may already have opened it. A nonblocking
-            # loser reports a retry instead of holding a detached worker behind a stalled gh call.
-            with record.with_suffix(".lock").open("a") as lock:
-                try:
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    return {"filed": False, "reason": "follow-up locked; retry", "key": key}
-
-                # Store the reason for any skipped findings - pass to _file_followup_locked
-                # which will handle writing the record with proper state
-                skipped_count = len(findings) - len(valid_findings)
-                skipped_info = None
-                if skipped_count > 0:
-                    skipped_info = {
-                        "skipped_findings": skipped_count,
-                        "reason": "some findings skipped (code gone or duplicate)",
-                    }
-
-                result_out = _file_followup_locked(
-                    target,
-                    head,
-                    {**outcome, "passing": True},
-                    key,
-                    record,
-                    run,
-                    close_sources=close_sources,
-                    second_reader=second_reader,
-                    passing=True,
-                    skipped_info=skipped_info,
-                    valid_findings=valid_findings,
-                )
-
-                # Update daily count if successful
-                if result_out.get("filed"):
-                    state[daily_key] = current_count + 1
-                    _save_passing_followup_state(state)
-
-                return result_out
-        except Exception as exc:
-            return {"filed": False, "error": str(exc)[:300], "key": key}
-    elif str(outcome.get("verdict") or "").upper() != "BLOCKED":
-        return {"filed": False, "reason": f"verdict {verdict}, nothing to follow up"}
-
+    if str(outcome.get("verdict") or "").upper() != ("PASS" if passed_findings else "BLOCKED"):
+        return {"filed": False, "reason": f"verdict {outcome.get('verdict')}, nothing to follow up"}
     key = str(outcome.get("key") or panel_key(target, head, outcome.get("reviewers") or []))
     try:
         import fcntl
 
-        record = (
-            _second_reader_followup_record_path(key)
-            if second_reader
-            else _followup_record_path(key)
-        )
+        if passed_findings:
+            record, close_sources = _passed_followup_record_path(key), False
+        elif second_reader:
+            record = _second_reader_followup_record_path(key)
+        else:
+            record = _followup_record_path(key)
         record.parent.mkdir(parents=True, exist_ok=True)
         # Never unlink this inode: another process may already have opened it. A nonblocking
         # loser reports a retry instead of holding a detached worker behind a stalled gh call.
@@ -2185,7 +1912,7 @@ def file_followup(
                 run,
                 close_sources=close_sources,
                 second_reader=second_reader,
-                passing=False,
+                passed_findings=passed_findings,
             )
     except Exception as exc:
         return {"filed": False, "error": str(exc)[:300], "key": key}
@@ -2266,9 +1993,7 @@ def _file_followup_locked(
     *,
     close_sources: bool = True,
     second_reader: bool = False,
-    passing: bool = False,
-    skipped_info: dict | None = None,
-    valid_findings: list | None = None,
+    passed_findings: list[dict] | None = None,
 ) -> dict:
     try:
         prior = json.loads(record.read_text(encoding="utf-8"))
@@ -2288,18 +2013,11 @@ def _file_followup_locked(
         if prior.get("state") != "create_pending":
             raise RuntimeError("invalid follow-up state; no create permitted")
     repo, num = target.split("#")
-
-    # Determine title template and marker prefix based on type
-    if passing:
-        title_template = PASSING_FOLLOWUP_TITLE
-        marker_prefix = PASSING_FOLLOWUP_MARKER_PREFIX
+    title_template, marker_prefix = FOLLOWUP_TITLE, "adversarial-panel"
+    if passed_findings:
+        title_template, marker_prefix = PASSED_FOLLOWUP_TITLE, PASSED_FOLLOWUP_MARKER
     elif second_reader:
-        title_template = SECOND_READER_FOLLOWUP_TITLE
-        marker_prefix = "adversarial-second-reader"
-    else:
-        title_template = FOLLOWUP_TITLE
-        marker_prefix = "adversarial-panel"
-
+        title_template, marker_prefix = SECOND_READER_FOLLOWUP_TITLE, "adversarial-second-reader"
     title = title_template.format(target=target, short=head[:7])
     existing = _find_followup(run, repo, title, key, marker_prefix=marker_prefix)
     if existing is None and prior is not None:
@@ -2311,41 +2029,20 @@ def _file_followup_locked(
         }
     label = None
     if existing is None:
-        if passing:
-            # For passing reviews, get severities from by_reviewer
-            findings = _get_passing_findings_from_result(outcome.get("result") or {})
-            severities = [str(f.get("severity", "")).lower() for f in findings]
-        else:
-            severities = [
-                str(b.get("severity", "")).lower()
-                for b in (outcome.get("result") or {}).get("blockers") or []
-            ]
-        wanted = next(
-            (
-                FOLLOWUP_PRIORITY[s]
-                for s in ("critical", "fatal", "high", "medium")
-                if s in severities
-            ),
-            None,
-        )
+        severities = [
+            str(b.get("severity", "")).lower()
+            for b in passed_findings or (outcome.get("result") or {}).get("blockers") or []
+        ]
+        wanted = next((FOLLOWUP_PRIORITY[s] for s in FOLLOWUP_PRIORITY if s in severities), None)
         labels_out = run(
             ["gh", "label", "list", "-R", repo, "--search", "priority", "--json", "name"]
         )
         try:
-            # Handle both CompletedProcess and parsed JSON results
-            if isinstance(labels_out, (dict, list, str, type(None))):
-                # gh_json style: already parsed
-                rows = labels_out if isinstance(labels_out, list) else []
-                have = {row.get("name") for row in rows if isinstance(row, dict)} if rows else set()
-            elif hasattr(labels_out, "returncode"):
-                # subprocess.run style
-                have = (
-                    {row.get("name") for row in json.loads(labels_out.stdout or "[]")}
-                    if labels_out.returncode == 0
-                    else set()
-                )
-            else:
-                have = set()
+            have = (
+                {row.get("name") for row in json.loads(labels_out.stdout or "[]")}
+                if labels_out.returncode == 0
+                else set()
+            )
         except (ValueError, TypeError, AttributeError):
             have = set()
         label = wanted if wanted in have else None
@@ -2363,42 +2060,19 @@ def _file_followup_locked(
                 head,
                 {**outcome, "key": key},
                 second_reader=second_reader,
-                passing=passing,
-                valid_findings=valid_findings,
+                passed_findings=passed_findings,
             ),
         ]
         if label:
             cmd += ["--label", label]
         # A crash, timeout, nonzero exit or malformed success response after this point is
         # ambiguous. Search may recover the issue, but absence cannot authorize another POST.
-        # Include skipped_info in create_pending record if provided
-        create_pending_data = {"key": key, "repo": repo, "state": "create_pending"}
-        if skipped_info:
-            create_pending_data.update(skipped_info)
-        _write_followup_record(record, create_pending_data)
+        _write_followup_record(record, {"key": key, "repo": repo, "state": "create_pending"})
         made = run(cmd)
-        # Handle both CompletedProcess and parsed JSON/string results
-        if isinstance(made, (dict, list, str, type(None))):
-            # gh_json style: if it's a string, it might be the URL
-            if isinstance(made, str):
-                stdout = made
-                returncode = 0
-            else:
-                # Non-string result from gh_json, treat as success but no URL
-                stdout = ""
-                returncode = 0
-        elif hasattr(made, "returncode"):
-            # subprocess.run style
-            stdout = made.stdout
-            returncode = made.returncode
-        else:
-            stdout = ""
-            returncode = 1
-
-        if returncode != 0:
+        if made.returncode != 0:
             raise RuntimeError("follow-up create response failed; reconciliation required")
         match = re.fullmatch(
-            rf"https://github\.com/{re.escape(repo)}/issues/([1-9]\d*)", stdout.strip()
+            rf"https://github\.com/{re.escape(repo)}/issues/([1-9]\d*)", made.stdout.strip()
         )
         if not match:
             raise RuntimeError("invalid follow-up create response; reconciliation required")
@@ -2406,9 +2080,6 @@ def _file_followup_locked(
     else:
         issue = existing
     out = {"issue": issue, "repo": repo, "label": label, "closed_source": [], "key": key}
-    # Include skipped_info in the final record if provided
-    if skipped_info:
-        out.update(skipped_info)
     # Filing must survive a failed source-issue lookup/close or a crash during disposition.
     _write_followup_record(record, out)
     return _close_followup_sources(
@@ -2428,35 +2099,18 @@ def _close_followup_sources(target, out, run, record, *, filed, close_sources=Tr
     closed = list(out.get("closed_source") or [])
     try:
         pr = run(["gh", "pr", "view", num, "-R", repo, "--json", "closingIssuesReferences,state"])
-        # Handle both CompletedProcess and parsed JSON
-        if isinstance(pr, (dict, list)):
-            metadata = pr
-        elif hasattr(pr, "returncode"):
-            if pr.returncode != 0:
-                raise RuntimeError("source lookup failed")
-            metadata = json.loads(pr.stdout)
-        else:
+        if pr.returncode != 0:
             raise RuntimeError("source lookup failed")
-
+        metadata = json.loads(pr.stdout)
         refs = metadata["closingIssuesReferences"]
         if refs and metadata.get("state") != "MERGED":
             raise RuntimeError("source closure requires a merged PR")
         for ref in refs:
             src = f"{ref['repository']['owner']['login']}/{ref['repository']['name']}"
             state = run(["gh", "issue", "view", str(ref["number"]), "-R", src, "--json", "state"])
-            # Handle both CompletedProcess and parsed JSON
-            if isinstance(state, dict):
-                state_returncode = 0
-                state_json = state
-            elif hasattr(state, "returncode"):
-                state_returncode = state.returncode
-                if state_returncode != 0:
-                    raise RuntimeError("source state lookup failed")
-                state_json = json.loads(state.stdout)
-            else:
+            if state.returncode != 0:
                 raise RuntimeError("source state lookup failed")
-
-            if state_json["state"] == "OPEN":
+            if json.loads(state.stdout)["state"] == "OPEN":
                 done = run(
                     [
                         "gh",
@@ -2469,15 +2123,7 @@ def _close_followup_sources(target, out, run, record, *, filed, close_sources=Tr
                         f"Delivered by {target}. The adversarial panel's open finding on that merge continues in {repo}#{issue}.",
                     ]
                 )
-                # Handle both CompletedProcess and parsed JSON/string
-                if isinstance(done, str):
-                    done_returncode = 0
-                elif hasattr(done, "returncode"):
-                    done_returncode = done.returncode
-                else:
-                    done_returncode = 0
-
-                if done_returncode != 0:
+                if done.returncode != 0:
                     raise RuntimeError("source closure failed; retry remains required")
                 closed.append(f"{src}#{ref['number']}")
         out.update(closed_source=closed, closure_complete=True)
@@ -2903,7 +2549,7 @@ def _selftest_followup() -> None:
         try:
             assert file_followup(target, head, outcome, gh=failed_search).get("error")
             assert not calls, calls
-            globals()["_find_followup"] = lambda *args, **kwargs: None
+            globals()["_find_followup"] = lambda *args: None
             file_followup(target, head, outcome, gh=failed_search)
             assert any(cmd[1:3] == ["issue", "create"] for cmd in calls), "vacuous break"
             globals()["_find_followup"] = saved_find
@@ -3168,6 +2814,35 @@ def _selftest():
         is None
     )
     assert high_stakes_label_reason({"labels": ["risk:major"]})
+    # Refusal propagation: offload refusals carry `reviewer refused: <text>`, distinct from a
+    # reviewer that ran and returned unparseable output.
+    assert _offload_refusal_text({"refused": True}) is None
+    assert _offload_refusal_text({"disabled": True}) == "offload disabled"
+    assert _offload_refusal_text({"exit": 0, "output": "x", "run_id": "r1"}) is None
+    _saved_offload = dispatcher.offload
+    _saved_gwb = _git_write_boundary
+    try:
+        globals()["_git_write_boundary"] = lambda _agent, wt: {"protect": [wt], "allow": []}
+        dispatcher.offload = lambda *_a, **_k: {
+            "agent": "gemini",
+            "exit": 2,
+            "output": "",
+            "error": "refusing gemini: boundary check",
+            "run_id": None,
+        }
+        _refused_out = review("/private/selftest", ["gemini"], "ctx", veto_threshold=1)
+        assert _refused_out["verdict"] == INCONCLUSIVE, _refused_out
+        assert _refused_out["by_reviewer"]["gemini"] == {
+            "status": "refused",
+            "reason": "reviewer refused: refusing gemini: boundary check",
+        }, _refused_out
+        assert (
+            "reviewer refused: refusing gemini: boundary check"
+            in _refused_out["inconclusive_reason"]
+        ), _refused_out
+    finally:
+        dispatcher.offload = _saved_offload
+        globals()["_git_write_boundary"] = _saved_gwb
 
     print(
         "adversarial.py selftest: OK (refute prompt, minority-veto aggregation, reviewer-shortfall "

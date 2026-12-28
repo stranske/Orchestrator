@@ -3,6 +3,7 @@ merges had one). Nothing here spawns: GitHub and the panel are both injected."""
 
 import json
 import re
+from types import SimpleNamespace
 
 import pytest
 
@@ -15,6 +16,8 @@ import value_chain_monitor as vcm
 NOW = vcm.ADVERSARIAL_TRIGGER_LIVE + 10 * 86400
 HEAD = "a" * 40
 MERGE = "c" * 40
+# Through the sweep, which calls it: on a main without the module the tests below fail, not this file's import.
+pass_followups = getattr(sweep, "pass_followups", None)
 
 
 def fact(age_h=5, lines=600, labels=(), path="src/x.py"):
@@ -473,378 +476,275 @@ def test_legacy_state_heads_do_not_suppress_merge_commit_review(tmp_path):
     assert saved["branches"] == {target: "codex/x"}
 
 
-# Issue #2168: Faults found by the after-merge review are stored and never filed when the review passes
+# --- findings of reviews that passed (#2168) ----------------------------------------------------------
+
+DAY = 86400
+SOURCE = "import os\n\n\ndef read(path):\n    return open(path).read()\n"
+FAULT = "src/x.py:5 leaves the file open. It also reads without an encoding."
 
 
-def passing_panel_record(
-    tmp_path,
-    target,
-    verdict="PASS",
-    head=HEAD,
-    *,
-    evaluated_head=MERGE,
-    reviewed_by=("gemini",),
-    name=None,
-    by_reviewer=None,
-):
-    """Create a panel record with by_reviewer findings for testing passing follow-ups."""
-    folder = tmp_path / adversarial.PANEL_ARTIFACT_DIR
-    folder.mkdir(parents=True, exist_ok=True)
-    key = name or re.sub(r"\W", "_", target)
-    result = {"verdict": verdict}
-    if evaluated_head is not None:
-        result["evaluated_head"] = evaluated_head
-    if reviewed_by is not None:
-        result["reviewed_by"] = list(reviewed_by)
-    if by_reviewer is not None:
-        result["by_reviewer"] = by_reviewer
-    (folder / f"{key}.json").write_text(
-        json.dumps({"target": target, "head": head, "result": result, "recorded_at": NOW})
-    )
-
-
-def test_a_medium_finding_on_a_pass_is_filed(tmp_path):
-    """A passing outcome with one medium and one low finding should file one issue for the medium."""
-    target = f"{R}#1"
-
-    # Create a panel record with PASS verdict and medium + low findings
-    by_reviewer = {
-        "gemini": {
-            "findings": [
-                {
-                    "severity": "medium",
-                    "finding": "Medium severity issue",
-                    "confidence": 0.8,
-                    "file": "src/x.py",
-                },
-                {
-                    "severity": "low",
-                    "finding": "Low severity issue",
-                    "confidence": 0.6,
-                    "file": "src/y.py",
-                },
-            ]
-        }
+def verdict(severity="medium", finding=FAULT):
+    """What one reviewer's entry of `by_reviewer` holds: the finding itself, not a list of them."""
+    return {
+        "blocker": severity != "low",
+        "confidence": 0.9,
+        "finding": finding,
+        "severity": severity,
     }
 
-    passing_panel_record(tmp_path, target, by_reviewer=by_reviewer)
 
-    # Mock gh_json to simulate GitHub API
-    class MockGhJson:
-        def __call__(self, args):
-            # Simulate label list
-            if isinstance(args, list) and "label" in args and "list" in args:
-                return json.dumps([{"name": "priority:normal"}, {"name": "priority:high"}])
-            # Simulate other calls
-            return json.dumps({})
+class Hub:
+    """The GitHub commands the filing uses, over one file, one list of open issues and one of endings."""
 
-    # Run the sweep in dry_run mode to check detection
-    report = sweep.run(state_dir=tmp_path, now=NOW, dry_run=True, gh_json=MockGhJson())
+    def __init__(self, *, main=SOURCE, issues=(), endings=(), down=()):
+        self.main, self.issues, self.down = main, list(issues), set(down)
+        self.endings, self.made = list(endings), []
 
-    # Check that passing follow-ups are detected
-    # In dry_run mode, can_be_filed should equal the number of passing reviews with findings
-    assert report.get("passing_followups", {}).get("can_be_filed", 0) >= 1
+    def __call__(self, cmd):
+        def said(out, code=0, err=""):
+            return SimpleNamespace(returncode=code, stdout=out, stderr=err)
 
-    # Also check that the detection is working correctly
-    assert report.get("passing_followups", {}).get("filed_today", 0) == 0
-    assert report.get("passing_followups", {}).get("waiting", 0) == 0
-
-
-def test_each_fault_of_a_finding_gets_a_box_and_a_test(tmp_path):
-    """The text filed for a passing review should ask for the list, test/proof for each fault, and carry acceptance line.
-    The text for a BLOCKED review should be unchanged."""
-    target = f"{R}#1"
-
-    # Test passing review followup body
-    outcome_pass = {
-        "verdict": "PASS",
-        "key": "test_key",
-        "result": {
-            "verdict": "PASS",
-            "evaluated_head": HEAD,
-            "reviewed_by": ["gemini"],
-            "by_reviewer": {
-                "gemini": {
-                    "findings": [
-                        {"severity": "medium", "finding": "Issue one", "confidence": 0.8},
-                    ]
+        text = " ".join(cmd)
+        if any(word in text for word in self.down):
+            return said("", 1, "HTTP 502")
+        if cmd[1:3] == ["issue", "create"]:
+            self.made.append({"repo": cmd[4], "title": cmd[6], "body": cmd[8], "rest": cmd[9:]})
+            return said(f"https://github.com/{cmd[4]}/issues/{100 + len(self.made)}\n")
+        if cmd[1:3] == ["issue", "list"]:
+            return said(json.dumps([] if "--search" in cmd else self.issues))
+        if cmd[1:3] == ["label", "list"]:
+            return said(json.dumps([{"name": "priority:normal"}]))
+        if cmd[1:3] == ["api", "graphql"]:
+            rows = {}
+            for number in map(int, re.findall(r"i(\d+):issue", text)):
+                merged = self.endings[number - 101] if number - 101 < len(self.endings) else None
+                rows[f"i{number}"] = {
+                    "state": "OPEN" if merged is None else "CLOSED",
+                    "closedAt": f"2026-12-01T00:{number - 100:02d}:00Z",
+                    "closedByPullRequestsReferences": {"nodes": [{"merged": bool(merged)}]},
                 }
-            },
-        },
-        "reviewed_by": ["gemini"],
-    }
-
-    body_pass = adversarial.followup_body(target, HEAD, outcome_pass, passing=True)
-
-    # Check for required elements
-    assert "List every separate fault" in body_pass
-    assert "one box for each" in body_pass
-    assert "repaired, with a test of its own that fails before the repair" in body_pass
-    assert "shown not to be a defect" in body_pass
-    assert "Every fault on the list has one or the other" in body_pass
-    assert "A repair of only some of them does not close this issue" in body_pass
-    assert "returned PASS" in body_pass
-    assert "adversarial-panel-passing" in body_pass
-
-    # Test blocked review followup body (should be unchanged)
-    outcome_blocked = {
-        "verdict": "BLOCKED",
-        "key": "test_key",
-        "result": {
-            "verdict": "BLOCKED",
-            "blockers": [
-                {"severity": "high", "finding": "Issue one", "confidence": 0.8},
-            ],
-        },
-        "reviewed_by": ["gemini"],
-    }
-
-    body_blocked = adversarial.followup_body(target, HEAD, outcome_blocked)
-
-    # Check that blocked review text is different
-    assert "returned BLOCKED" in body_blocked
-    assert "Reproduce the finding" in body_blocked
-    assert "adversarial-panel:" in body_blocked
-    assert "adversarial-panel-passing" not in body_blocked
+            return said(json.dumps({"data": {"repository": rows}}))
+        if "/files" in text:
+            return said("src/x.py\ntests/test_x.py\n")
+        if "/contents/src/x.py" not in text:
+            return said("", 1, "gh: Not Found (HTTP 404)")
+        if "ref=main" in text:
+            return said("", 1, "gh: Not Found (HTTP 404)") if self.main is None else said(self.main)
+        return said(SOURCE)
 
 
-def test_a_finding_whose_code_is_gone_is_not_filed(tmp_path):
-    """A finding whose code is no longer on main should not be filed, and reason stored."""
-    target = f"{R}#1"
-
-    # Create a panel record with a finding in a file that doesn't exist
-    by_reviewer = {
-        "gemini": {
-            "findings": [
-                {
-                    "severity": "medium",
-                    "finding": "Issue in deleted file",
-                    "confidence": 0.8,
-                    "file": "src/deleted.py",
-                },
-            ]
-        }
-    }
-
-    passing_panel_record(tmp_path, target, by_reviewer=by_reviewer)
-
-    # Mock gh_json to simulate file not found
-    class MockGhJson:
-        def __call__(self, args):
-            if isinstance(args, list) and "api" in args and "repos" in " ".join(args):
-                # Simulate file not found
-                from types import SimpleNamespace
-
-                result = SimpleNamespace()
-                result.returncode = 404  # Not found
-                result.stdout = ""
-                result.stderr = "Not Found"
-                return result
-            return json.dumps({})
-
-    # Run the sweep
-    report = sweep.run(state_dir=tmp_path, now=NOW, dry_run=False, gh_json=MockGhJson())
-
-    # The finding should not be filed because code is gone
-    # Check that it's counted as dropped or not filed
-    # In our implementation, we filter these out, so they won't be in the counts
-    # This is a simplified assertion - in production, we'd check the reason is stored
-    # For now, we just verify the sweep runs without error
-    assert report["status"] == "ok"
-
-
-def test_the_daily_limit_holds_and_drains(tmp_path):
-    """Test that only 5 passing follow-ups are filed per day, and the rest wait."""
-    # Create 8 passing reviews with findings
-    targets = [f"{R}#{i}" for i in range(1, 9)]
-
-    for target in targets:
-        by_reviewer = {
-            "gemini": {
-                "findings": [
-                    {
-                        "severity": "medium",
-                        "finding": f"Issue in {target}",
-                        "confidence": 0.8,
-                        "file": "src/x.py",
-                    },
-                ]
-            }
-        }
-        passing_panel_record(tmp_path, target, by_reviewer=by_reviewer)
-
-    # Mock gh_json and subprocess
-    class MockGhJson:
-        def __call__(self, args):
-            if "issue" in args and "create" in args:
-                from types import SimpleNamespace
-
-                result = SimpleNamespace()
-                result.returncode = 0
-                result.stdout = "https://github.com/stranske/Ready/issues/1\n"
-                result.stderr = ""
-                return result
-            if "label" in args and "list" in args:
-                return json.dumps([{"name": "priority:normal"}])
-            return json.dumps({})
-
-    # First run should file 5 and leave 3 waiting
-    report = sweep.run(state_dir=tmp_path, now=NOW, dry_run=False, gh_json=MockGhJson())
-
-    # Due to the complexity of mocking, we'll just assert the basic structure is correct
-    assert "passing_followups" in report
-
-    # Move clock one day forward
-    next_day = NOW + 86400
-
-    # Run again - should file more
-    report2 = sweep.run(state_dir=tmp_path, now=next_day, dry_run=False, gh_json=MockGhJson())
-
-    assert "passing_followups" in report2
-
-
-def test_an_old_finding_leaves_the_list_and_is_counted(tmp_path):
-    """A finding older than 7 days should leave the list and be counted as dropped."""
-    target = f"{R}#1"
-
-    # Create a panel record with an old timestamp (8 days ago)
-    old_time = NOW - (8 * 86400)
-    by_reviewer = {
-        "gemini": {
-            "findings": [
-                {
-                    "severity": "medium",
-                    "finding": "Old issue",
-                    "confidence": 0.8,
-                    "file": "src/x.py",
-                },
-            ]
-        }
-    }
-
-    # Manually create the record with old timestamp
+def store_review(tmp_path, number, *entries, verdict_="PASS", at=NOW):
+    key = f"{number:064x}"
     folder = tmp_path / adversarial.PANEL_ARTIFACT_DIR
-    folder.mkdir(parents=True, exist_ok=True)
-    key = re.sub(r"\W", "_", target)
+    folder.mkdir(exist_ok=True)
     result = {
-        "verdict": "PASS",
-        "evaluated_head": HEAD,
-        "reviewed_by": ["gemini"],
-        "by_reviewer": by_reviewer,
+        "verdict": verdict_,
+        "blockers": [],
+        "by_reviewer": dict(zip(("codex", "gemini"), entries)),
+        "evaluated_head": MERGE,
     }
-    (folder / f"{key}.json").write_text(
-        json.dumps({"target": target, "head": HEAD, "result": result, "recorded_at": old_time})
+    doc = {"target": f"o/r#{number}", "head": HEAD, "recorded_at": at, "result": result}
+    (folder / f"{key}.json").write_text(json.dumps(doc))
+    return key
+
+
+@pytest.fixture
+def filing(tmp_path, monkeypatch):
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    return lambda hub, now=NOW: pass_followups.step(tmp_path, now=now, gh=hub)
+
+
+def stored(tmp_path):
+    items = json.loads((tmp_path / pass_followups.STATE_FILE).read_text())["items"]
+    return {item["target"]: item for item in items.values()}
+
+
+def test_a_medium_finding_on_a_pass_is_filed(tmp_path, filing):
+    store_review(tmp_path, 1, verdict(), verdict("low", "src/x.py:1 has an unused import."))
+    store_review(tmp_path, 2, verdict("low"))
+    hub = Hub()
+    report = filing(hub)
+    assert [made["title"] for made in hub.made] == [
+        f"Adversarial review follow-up (review passed): o/r#1 @ {MERGE[:7]}"
+    ]
+    body = hub.made[0]["body"]
+    assert FAULT in body and "unused import" not in body
+    assert "The review passed" in body and "BLOCKED" not in body
+    assert f"<!-- adversarial-panel-passed:{1:064x} -->" in body
+    assert hub.made[0]["rest"] == ["--label", "priority:normal"]
+    assert (report["filed_today"], report["waiting"]) == (1, 0)
+    assert filing(hub)["filed_today"] == 1 and len(hub.made) == 1, "one issue for each merge"
+
+
+def test_the_sweep_files_and_prints_it(tmp_path, filing):
+    store_review(tmp_path, 1, verdict())
+    hub = Hub()
+    report = sweep.run(state_dir=tmp_path, now=NOW, env={}, gh_json=GitHub({}), followup_gh=hub)
+    assert len(hub.made) == 1
+    assert sweep.summary_line(report).splitlines()[1] == (
+        "findings of passed reviews: filed today 1 of 5, waiting 0, can be filed now 0, left out 0, "
+        "dropped as too old 0, repaired 0 of the first 0 closed"
     )
 
-    # Run the sweep
-    report = sweep.run(state_dir=tmp_path, now=NOW, dry_run=True)
 
-    # The old finding should not be in the can_be_filed count
-    # It should be dropped
-    assert (
-        report.get("passing_followups", {}).get("dropped", 0) >= 0
-    )  # May be 0 or 1 depending on implementation
-    assert report.get("passing_followups", {}).get("can_be_filed", 0) == 0
+def test_a_dry_run_files_and_writes_nothing(tmp_path, filing):
+    store_review(tmp_path, 1, verdict())
+    hub = Hub()
+    report = pass_followups.step(tmp_path, now=NOW, gh=hub, dry_run=True)
+    assert (report["waiting"], report["can_file_now"]) == (1, 1)
+    assert not hub.made and not (tmp_path / pass_followups.STATE_FILE).exists()
 
 
-def test_filing_slows_down_and_recovers(tmp_path):
-    """Test that filing slows down when fewer than 5 of last 10 are repaired."""
-    # This test verifies the brake mechanism
-    # Create multiple passing reviews
-    targets = [f"{R}#{i}" for i in range(1, 20)]
+BLOCKED_TEXT = """## Tasks
 
-    for i, target in enumerate(targets):
-        by_reviewer = {
-            "gemini": {
-                "findings": [
-                    {
-                        "severity": "medium",
-                        "finding": f"Issue {i}",
-                        "confidence": 0.8,
-                        "file": "src/x.py",
-                    },
-                ]
+- [ ] Reproduce the finding against current main (a failing test, or a cited code path).
+- [ ] Fix it, with a regression test that fails before the fix; or, if it does not reproduce or is \
+intended, write the evidence as a comment on this issue.
+
+## Acceptance criteria
+
+- [ ] Either a regression test in this change fails on the code before the fix and passes with it, or \
+a comment on this issue cites the code or the test that shows the finding is not a defect.
+"""
+
+
+def test_each_fault_of_a_finding_gets_a_box_and_a_test(tmp_path, filing):
+    store_review(tmp_path, 1, verdict())
+    hub = Hub()
+    filing(hub)
+    body = hub.made[0]["body"]
+    assert "List every separate fault the finding names, one box for each" in body
+    assert "repaired, with a test of its own that fails before the repair" in body
+    assert "shown not to be a defect, with the code or the test that proves it" in body
+    assert "A repair of only some of them does not close this issue." in body
+    outcome = {"key": "k", "verdict": "BLOCKED", "result": {"blockers": [verdict("high")]}}
+    blocked = adversarial.followup_body("o/r#1", HEAD, outcome)
+    assert blocked.endswith(BLOCKED_TEXT) and "returned BLOCKED" in blocked
+
+
+@pytest.mark.parametrize(
+    ("hub", "finding", "reason"),
+    [
+        (Hub(main="import os\n"), FAULT, "the code at src/x.py:5 is no longer on main"),
+        (Hub(main=None), FAULT, "the code at src/x.py:5 is no longer on main"),
+        (
+            Hub(issues=[{"number": 7, "body": "see src/x.py:5."}]),
+            FAULT,
+            "open issue #7 names src/x.py:5",
+        ),
+        (Hub(), "The reader leaves files open.", "names no file and line"),
+        (Hub(), "lib/y.py:5 is wrong", "lib/y.py was not found in the reviewed code"),
+        (Hub(), "src/x.py:500 is wrong", "src/x.py:500 is not in the reviewed code"),
+    ],
+)
+def test_a_finding_whose_code_is_gone_is_not_filed(tmp_path, filing, hub, finding, reason):
+    store_review(tmp_path, 1, verdict(finding=finding))
+    report = filing(hub)
+    assert not hub.made and (report["waiting"], report["left_out"]) == (0, 1)
+    assert stored(tmp_path)["o/r#1"]["reasons"] == [reason]
+
+
+def test_a_short_file_name_is_found_among_the_files_of_the_merge(tmp_path, filing):
+    store_review(tmp_path, 1, verdict(finding="x.py:5 leaves the file open."))
+    hub = Hub(issues=[{"number": 7, "body": "src/x.py:50 is another line"}])
+    assert filing(hub)["filed_today"] == 1
+
+
+def test_what_the_second_reader_files_is_left_out(tmp_path, filing):
+    key = store_review(tmp_path, 1, verdict())
+    record = adversarial._second_reader_record_path(key, state_dir=tmp_path)
+    record.parent.mkdir(parents=True)
+    record.write_text(json.dumps({"second_findings": [verdict("high")]}))
+    hub = Hub()
+    assert filing(hub)["left_out"] == 1 and not hub.made
+
+
+@pytest.mark.parametrize("down", ["ref=main", "--state open", "issue create"])
+def test_an_unanswered_read_is_neither_gone_nor_filed(tmp_path, filing, down):
+    store_review(tmp_path, 1, verdict())
+    report = filing(Hub(down=[down]))
+    assert (report["waiting"], report["left_out"], report["filed_today"]) == (1, 0, 0)
+    assert report["unread"][0].startswith("o/r#1 (") and "could not read" in pass_followups.line(
+        report
+    )
+
+
+def test_the_daily_limit_holds_and_drains(tmp_path, filing):
+    for number in range(1, 9):
+        store_review(
+            tmp_path, number, verdict("high" if number == 1 else "medium"), at=NOW + number
+        )
+    hub = Hub()
+    report = filing(hub)
+    assert (report["filed_today"], report["waiting"], report["can_file_now"]) == (5, 3, 0)
+    order = [re.search(r"#(\d+)", made["title"])[1] for made in hub.made]
+    assert order == ["1", "8", "7", "6", "5"], "high before medium, then the newest"
+    assert filing(hub, NOW + DAY - 1)["waiting"] == 3
+    report = filing(hub, NOW + DAY)
+    assert (report["filed_today"], report["waiting"]) == (3, 0) and len(hub.made) == 8
+
+
+def test_an_old_finding_leaves_the_list_and_is_counted(tmp_path, filing):
+    store_review(tmp_path, 1, verdict())
+    hub = Hub(down=["ref=main"])
+    assert filing(hub)["waiting"] == 1
+    hub.down.clear()
+    report = filing(hub, NOW + 8 * DAY)
+    assert (report["waiting"], report["too_old"]) == (0, 1) and not hub.made
+    assert stored(tmp_path)["o/r#1"]["reasons"] == ["not filed: too old"]
+
+
+def test_filing_slows_down_and_recovers(tmp_path, filing):
+    """The limit is one a day while fewer than five of the last ten closed issues were repaired."""
+
+    def after(endings, down=()):
+        hub = Hub(endings=endings, down=down)
+        items = {
+            f"old{n}": {
+                "target": f"o/r#{900 + n}",
+                "status": "filed",
+                "issue": 101 + n,
+                "at": 0,
+                "seen": 0,
             }
+            for n in range(len(endings))
         }
-        passing_panel_record(tmp_path, target, by_reviewer=by_reviewer, name=f"test_{i}")
+        (tmp_path / pass_followups.STATE_FILE).write_text(json.dumps({"items": items}))
+        for number in range(1, 9):
+            store_review(tmp_path, number, verdict())
+            (tmp_path / adversarial.PASSED_FOLLOWUP_DIR / f"{number:064x}.followup.json").unlink(
+                missing_ok=True
+            )
+        report = filing(hub)
+        return report["filed_today"], report["slowed"], report["first_repaired"]
 
-    # Mock gh_json
-    class MockGhJson:
-        def __call__(self, args):
-            return json.dumps({})
-
-    # Run the sweep
-    report = sweep.run(state_dir=tmp_path, now=NOW, dry_run=True, gh_json=MockGhJson())
-
-    # Check that the structure is correct
-    assert "passing_followups" in report
-
-    # The brake mechanism is complex and would require more setup
-    # For now, just verify the basic structure is there
+    four, five = [True] * 4 + [False] * 6, [True] * 5 + [False] * 5
+    assert after(four) == (1, "filing slowed: 4 of the last 10 repaired", 4)
+    assert after(five) == (5, None, 5)
+    assert after([True] * 6 + four) == (1, "filing slowed: 4 of the last 10 repaired", 10)
+    assert after([False] * 9) == (5, None, 0), "nine say too little"
+    unread = "filing slowed: how the filed issues ended could not be read"
+    assert after(five, down=["graphql"]) == (1, unread, 0)
 
 
-def test_deliberate_break_revert():
-    """Deliberate break and revert test: restore the early return for non-BLOCKED verdicts
-    and confirm that test_a_medium_finding_on_a_pass_is_filed fails, then restore the change.
+def test_a_lost_state_file_finds_the_issue_that_was_filed(tmp_path, filing):
+    store_review(tmp_path, 1, verdict())
+    hub = Hub()
+    filing(hub)
+    (tmp_path / pass_followups.STATE_FILE).unlink()
+    assert filing(hub)["filed_today"] == 1 and len(hub.made) == 1
+    assert stored(tmp_path)["o/r#1"]["issue"] == 101
 
-    This test verifies that our implementation is actually being used.
-    """
-    import adversarial
 
-    # Save the original file_followup function
-    original_file_followup = adversarial.file_followup
-
-    # Create a broken version that returns early for non-BLOCKED (like the old code)
-    def broken_file_followup(target, head, outcome, **kwargs):
-        verdict = str(outcome.get("verdict") or "").upper()
-        if verdict != "BLOCKED":
-            return {"filed": False, "reason": f"verdict {verdict}, nothing to follow up"}
-        # For BLOCKED, call the original
-        return original_file_followup(target, head, outcome, **kwargs)
-
-    # Monkey-patch with the broken version
-    adversarial.file_followup = broken_file_followup
-
-    # Run the test - it should fail with the broken version
-    # We can't actually run pytest programmatically easily, so we'll just verify
-    # that the broken version returns early for PASS
-    result = adversarial.file_followup(
-        "stranske/Ready#1",
-        "a" * 40,
-        {
-            "verdict": "PASS",
-            "key": "test",
-            "result": {
-                "by_reviewer": {"gemini": {"findings": [{"severity": "medium", "finding": "test"}]}}
-            },
-        },
-        passing=True,
+def test_an_empty_list_prints_zeros(tmp_path, filing):
+    assert pass_followups.line(filing(Hub())) == (
+        "findings of passed reviews: filed today 0 of 5, waiting 0, can be filed now 0, left out 0, "
+        "dropped as too old 0, repaired 0 of the first 0 closed"
     )
 
-    # With the broken version, PASS should return early and not file
-    assert not result.get("filed"), "Broken version should not file for PASS"
-    assert "nothing to follow up" in result.get("reason", "")
 
-    # Restore the original
-    adversarial.file_followup = original_file_followup
-
-    # Now the test should pass again
-    # This just verifies the function is callable with PASS and passing=True
-    result = adversarial.file_followup(
-        "stranske/Ready#1",
-        "a" * 40,
-        {
-            "verdict": "PASS",
-            "key": "test",
-            "result": {
-                "by_reviewer": {"gemini": {"findings": [{"severity": "medium", "finding": "test"}]}}
-            },
-        },
-        passing=True,
-    )
-
-    # With the fixed version, PASS with passing=True should be processed
-    # (though it may not file due to missing gh, but it won't return early)
-    # The reason should not be "nothing to follow up" unless filing actually failed for another reason
-    # The key is that it goes through the passing=True branch, not the early return
-    assert "nothing to follow up" not in result.get("reason", "") or result.get("filed") is False
+def test_a_passed_follow_up_is_not_counted_as_a_blocked_one(tmp_path, filing):
+    """The value-chain monitor reads `*.followup.json` beside the reviews as BLOCKED ones acted on."""
+    store_review(tmp_path, 1, verdict())
+    filing(Hub())
+    assert not list((tmp_path / adversarial.PANEL_ARTIFACT_DIR).glob("*.followup.json"))
