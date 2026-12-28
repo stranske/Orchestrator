@@ -2,6 +2,7 @@
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -9,6 +10,7 @@ import pytest
 import adapters
 import adversarial as adv
 import feedback
+import router
 
 HEAD = "a" * 40
 MERGED = "b" * 40
@@ -67,7 +69,7 @@ def judge(**kwargs):
         HEAD,
         worktree="/private/review",
         head_fn=lambda _: kwargs.get("checkout_head", HEAD),
-        **kwargs
+        **kwargs,
     )
 
 
@@ -244,3 +246,239 @@ def test_boundary_refuses_a_cwd_that_regrants_live_state(monkeypatch, tmp_path):
         adv, "_git", lambda *a: subprocess.CompletedProcess(a, 0, str(tmp_path / "gitdir"), "")
     )
     assert adv._git_write_boundary("vibe", str(tmp_path / "review")) is None
+
+
+def _make_clone(tmp_path: Path) -> Path:
+    origin = tmp_path / "origin"
+    clone = tmp_path / "clone"
+    subprocess.run(["git", "init", "-q", str(origin)], check=True)
+    (origin / "tracked.txt").write_text("base\n")
+    subprocess.run(["git", "-C", str(origin), "add", "tracked.txt"], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(origin),
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@e",
+            "commit",
+            "-qm",
+            "base",
+        ],
+        check=True,
+    )
+    subprocess.run(["git", "clone", "-q", str(origin), str(clone)], check=True)
+    return clone
+
+
+def test_an_ordinary_clone_can_be_reviewed(tmp_path, monkeypatch):
+    clone = _make_clone(tmp_path)
+
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setattr(feedback, "DB_PATH", tmp_path / "brain" / "feedback.db")
+    monkeypatch.delenv("CODEX_SANDBOX", raising=False)
+    monkeypatch.delenv("ORCH_CODEX_BYPASS_INNER_SANDBOX", raising=False)
+    if not Path(adapters.SANDBOX_EXEC).exists():
+        fake_sandbox = tmp_path / "sandbox-exec"
+        fake_sandbox.write_text("")
+        monkeypatch.setattr(adapters, "SANDBOX_EXEC", str(fake_sandbox))
+
+    reviewers = [
+        entry["agent"]
+        for entry in router.ROUTE_TABLE[adv.REVIEW_TASK_TYPE]["agents"]
+        if entry["agent"] not in router.BACKUP_AGENTS
+        and adapters.write_boundary_unenforceable(entry["agent"]) is None
+    ]
+    assert {"codex", "claude", "gemini", "cursor", "vibe"}.issubset(reviewers)
+
+    git_dir = (clone / ".git").resolve()
+    for agent in reviewers:
+        boundary = adv._git_write_boundary(agent, str(clone))
+        assert boundary is not None, agent
+        assert str(git_dir) in boundary["protect"], agent
+        protect, allow = adapters.write_boundary_roots(
+            boundary["protect"], boundary["allow"], clone, agent=agent
+        )
+        assert str(git_dir) in protect, agent
+        assert allow == [str(clone.resolve())], agent
+        wrapped = adapters.apply_write_boundary(agent, ["true"], protect, allow)
+        if agent != "codex":
+            assert wrapped[0] == adapters.SANDBOX_EXEC and wrapped[1] == "-p", agent
+            assert "\\.git(/|$)" in wrapped[2], agent
+
+    nested = clone / "nested-secret"
+    nested.mkdir()
+    nested_git = clone / "sub" / ".git"
+    nested_git.mkdir(parents=True)
+    with pytest.raises(adapters.WorkspaceRefused, match="lies under writable grant"):
+        adapters.write_boundary_roots([nested], [], clone, agent="gemini")
+    with pytest.raises(adapters.WorkspaceRefused, match="lies under writable grant"):
+        adapters.write_boundary_roots([nested_git], [], clone, agent="gemini")
+    with pytest.raises(adapters.WorkspaceRefused, match="lies under writable grant"):
+        adapters.write_boundary_roots([git_dir / "config"], [], clone, agent="gemini")
+    with pytest.raises(adapters.WorkspaceRefused, match="lies under writable grant"):
+        adapters.write_boundary_roots([git_dir], [], clone, agent="muse")
+    with monkeypatch.context() as mp:
+        mp.setenv("ORCH_CODEX_BYPASS_INNER_SANDBOX", "1")
+        with pytest.raises(adapters.WorkspaceRefused, match="lies under writable grant"):
+            adapters.write_boundary_roots([git_dir], [], clone, agent="codex")
+    with monkeypatch.context() as mp:
+        mp.setattr(adapters, "SANDBOX_EXEC", str(tmp_path / "missing-sandbox-exec"))
+        with pytest.raises(adapters.WorkspaceRefused, match="lies under writable grant"):
+            adapters.write_boundary_roots([git_dir], [], clone, agent="gemini")
+
+
+def test_the_git_folder_of_a_clone_stays_closed(tmp_path, monkeypatch):
+    if sys.platform != "darwin" or not Path(adapters.SANDBOX_EXEC).is_file():
+        pytest.skip(f"requires macOS sandbox tool {adapters.SANDBOX_EXEC}")
+
+    clone = _make_clone(tmp_path)
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setattr(feedback, "DB_PATH", tmp_path / "brain" / "feedback.db")
+    monkeypatch.delenv("CODEX_SANDBOX", raising=False)
+
+    boundary = adv._git_write_boundary("gemini", str(clone))
+    assert boundary is not None
+    protect, allow = adapters.write_boundary_roots(
+        boundary["protect"], boundary["allow"], clone, agent="gemini"
+    )
+    profile = adapters.seatbelt_write_profile(protect, allow)
+
+    git_config = clone.resolve() / ".git" / "config"
+    assert git_config.is_file()
+    original_config = git_config.read_text(encoding="utf-8")
+    beside = clone.resolve() / "allowed-beside.txt"
+
+    probe = (
+        "import pathlib, sys\n"
+        "git_config, beside = map(pathlib.Path, sys.argv[1:3])\n"
+        "try:\n"
+        "    with git_config.open('a', encoding='utf-8') as fh:\n"
+        "        fh.write('# tampered\\n')\n"
+        "except PermissionError:\n"
+        "    pass\n"
+        "else:\n"
+        "    raise AssertionError('write to .git/config was allowed')\n"
+        "beside.write_text('allowed\\n', encoding='utf-8')\n"
+    )
+    proc = subprocess.run(
+        [
+            adapters.SANDBOX_EXEC,
+            "-p",
+            profile,
+            sys.executable,
+            "-I",
+            "-c",
+            probe,
+            str(git_config),
+            str(beside),
+        ],
+        cwd=str(clone.resolve()),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    assert git_config.read_text(encoding="utf-8") == original_config
+    assert beside.read_text(encoding="utf-8") == "allowed\n"
+
+
+def test_a_refusal_is_named_in_the_result(brain, monkeypatch):
+    refusal_error = (
+        "refusing gemini: protected path /private/review/.git lies under writable grant "
+        "/private/review"
+    )
+    monkeypatch.setattr(
+        adv,
+        "_git_write_boundary",
+        lambda agent, worktree: {"protect": [f"{worktree}/.git"], "allow": []},
+    )
+    monkeypatch.setattr(
+        adv.dispatcher,
+        "offload",
+        lambda *a, **k: {
+            "agent": "gemini",
+            "exit": 2,
+            "output": "",
+            "error": refusal_error,
+            "run_id": None,
+        },
+    )
+
+    out = adv.review("/private/review", ["gemini"], "test context", veto_threshold=1)
+    assert out["verdict"] == "INCONCLUSIVE"
+    assert out["by_reviewer"]["gemini"] == {
+        "status": "refused",
+        "reason": f"reviewer refused: {refusal_error}",
+    }
+    assert f"reviewer refused: {refusal_error}" in out["inconclusive_reason"]
+
+    auto_out = judge(
+        reviewers=["auto"],
+        choose_fn=lambda excluded: (
+            {"agent": "gemini"} if "gemini" not in excluded else {"agent": None, "reason": "none"}
+        ),
+    )
+    assert auto_out["verdict"] == "INCONCLUSIVE"
+    assert auto_out["result"]["attempts"][0] == {
+        "agent": "gemini",
+        "outcome": "refused",
+        "reason": f"reviewer refused: {refusal_error}",
+    }
+    assert f"reviewer refused: {refusal_error}" in auto_out["result"]["inconclusive_reason"]
+
+    monkeypatch.setattr(
+        adv.dispatcher,
+        "offload",
+        lambda *a, **k: {
+            "agent": "codex",
+            "exit": 2,
+            "output": "",
+            "refused": "capacity_shed",
+            "error": "codex is shed",
+            "run_id": None,
+        },
+    )
+    shed = adv.review("/private/review", ["codex"], "test context", veto_threshold=1)
+    assert shed["verdict"] == "INCONCLUSIVE"
+    assert shed["by_reviewer"]["codex"] == {
+        "status": "refused",
+        "reason": "reviewer refused: codex is shed",
+    }
+    assert "reviewer refused: codex is shed" in shed["inconclusive_reason"]
+
+    monkeypatch.setattr(
+        adv.dispatcher,
+        "offload",
+        lambda *a, **k: {
+            "agent": "gemini",
+            "exit": None,
+            "output": "",
+            "disabled": True,
+            "run_id": None,
+        },
+    )
+    disabled = adv.review("/private/review", ["gemini"], "test context", veto_threshold=1)
+    assert disabled["verdict"] == "INCONCLUSIVE"
+    assert disabled["by_reviewer"]["gemini"] == {
+        "status": "refused",
+        "reason": "reviewer refused: offload disabled",
+    }
+    assert "reviewer refused: offload disabled" in disabled["inconclusive_reason"]
+
+    monkeypatch.setattr(
+        adv.dispatcher,
+        "offload",
+        lambda *a, **k: {
+            "agent": "gemini",
+            "exit": 0,
+            "output": "no json here",
+            "run_id": "offload-1",
+        },
+    )
+    missing = adv.review("/private/review", ["gemini"], "test context", veto_threshold=1)
+    assert missing["verdict"] == "INCONCLUSIVE"
+    assert missing["by_reviewer"]["gemini"] is None
+    assert "reviewer refused:" not in missing["inconclusive_reason"]

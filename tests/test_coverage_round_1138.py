@@ -643,7 +643,7 @@ def test_remote_tick_passes_triage_influence_when_agreed(monkeypatch):
 def test_main_summary_cleans_temp_plan_on_replace_failure(monkeypatch, isolated_runtime):
     monkeypatch.setattr(tick.router, "load_capacity", lambda: {})
     monkeypatch.setattr(tick.router, "load_backlog", lambda: [])
-    monkeypatch.setattr(tick.router, "learned_ranks", lambda: {})
+    monkeypatch.setattr(tick.router, "learned_ranks", lambda **kwargs: {})
     monkeypatch.setattr(tick, "load_research_feed", lambda: {})
     monkeypatch.setattr(tick, "backlog_age", lambda: {})
     monkeypatch.setattr(tick, "remote_tick", lambda *_a, **_k: {"chosen": []})
