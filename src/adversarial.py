@@ -512,6 +512,35 @@ def aggregate_veto(
     return out
 
 
+def _offload_refusal_text(out: Mapping | None) -> str | None:
+    """Return refusal text when dispatcher.offload refused to run the reviewer, else None."""
+    if not isinstance(out, Mapping):
+        return None
+    refused = bool(
+        out.get("refused")
+        or out.get("disabled")
+        or out.get("storage_context_refused")
+        or out.get("prompt_transport_refused")
+        or out.get("process_started") is False
+        or (out.get("run_id") is None and out.get("exit") in (None, 2))
+    )
+    if not refused:
+        return None
+    error_text = str(out.get("error") or "").strip()
+    if error_text:
+        return error_text
+    refused_val = out.get("refused")
+    if isinstance(refused_val, str) and refused_val.strip():
+        return refused_val.strip()
+    if out.get("disabled"):
+        return "offload disabled"
+    if out.get("storage_context_refused"):
+        return "storage context refused"
+    if out.get("prompt_transport_refused"):
+        return "prompt transport refused"
+    return None
+
+
 def review(
     worktree: str,
     reviewers: list[str],
@@ -536,6 +565,7 @@ def review(
     prompt = refute_prompt(context)
     verdicts: list[dict] = []
     raw: dict[str, dict | None] = {}
+    refusals: list[str] = []
     for r in reviewers:
         boundary = _git_write_boundary(r, worktree)
         if boundary is None:
@@ -550,10 +580,18 @@ def review(
             timeout=timeout,
             write_boundary=boundary,
         )
-        v = _first_json(out.get("output", ""))
-        raw[r] = v
+        v = _first_json(out.get("output") or "")
         if v:
+            raw[r] = v
             verdicts.append(v)
+            continue
+        refusal = _offload_refusal_text(out)
+        if refusal is not None:
+            reason = f"reviewer refused: {refusal}"
+            raw[r] = {"status": "refused", "reason": reason}
+            refusals.append(reason)
+        else:
+            raw[r] = None
     # reviewers_requested is the drainable population: without it the aggregate cannot tell a
     # 1-of-1 panel from a 1-of-3 panel, which is how the shortfall used to read as PASS.
     agg = aggregate_veto(
@@ -562,6 +600,16 @@ def review(
         reviewers_requested=len(reviewers),
         findings_submitted=findings_submitted,
     )
+    if refusals and agg.get("verdict") == INCONCLUSIVE:
+        suffix = " — this is NOT a pass; re-run the missing coverage"
+        base_reason = str(agg.get("inconclusive_reason") or "")
+        refusal_text = "; ".join(refusals)
+        if base_reason.endswith(suffix):
+            agg["inconclusive_reason"] = f"{base_reason[: -len(suffix)]}; {refusal_text}{suffix}"
+        elif base_reason:
+            agg["inconclusive_reason"] = f"{base_reason}; {refusal_text}"
+        else:
+            agg["inconclusive_reason"] = refusal_text
     agg["by_reviewer"] = raw
     return agg
 
@@ -1570,7 +1618,17 @@ def review_at_head(
             )
         verdict = str(outcome.get("verdict") or "").upper()
         if auto and verdict not in CONCLUSIVE_VERDICTS:
-            attempts.append({"agent": seat[0], "outcome": "no_verdict"})
+            entry = (outcome.get("by_reviewer") or {}).get(seat[0])
+            if isinstance(entry, Mapping) and entry.get("status") == "refused":
+                attempts.append(
+                    {
+                        "agent": seat[0],
+                        "outcome": "refused",
+                        "reason": entry.get("reason"),
+                    }
+                )
+            else:
+                attempts.append({"agent": seat[0], "outcome": "no_verdict"})
             continue
         attempts.append({"agent": ",".join(seat), "outcome": verdict.lower()})
         result, used = outcome, seat
@@ -1579,7 +1637,11 @@ def review_at_head(
         result = _shortfall(
             "no reviewer returned a verdict on an unchanged tree "
             f"({len(attempts)} attempt(s): "
-            + "; ".join(f"{a['agent']} {a['outcome']}" for a in attempts)
+            + "; ".join(
+                f"{a['agent']} {a['outcome']}"
+                + (f" ({a['reason']})" if a.get("outcome") == "refused" and a.get("reason") else "")
+                for a in attempts
+            )
             + ")",
             attempts,
             reviewers_requested=1 if auto else len(requested_reviewers),
@@ -2697,6 +2759,35 @@ def _selftest():
         is None
     )
     assert high_stakes_label_reason({"labels": ["risk:major"]})
+    # Refusal propagation: offload refusals carry `reviewer refused: <text>`, distinct from a
+    # reviewer that ran and returned unparseable output.
+    assert _offload_refusal_text({"refused": True}) is None
+    assert _offload_refusal_text({"disabled": True}) == "offload disabled"
+    assert _offload_refusal_text({"exit": 0, "output": "x", "run_id": "r1"}) is None
+    _saved_offload = dispatcher.offload
+    _saved_gwb = _git_write_boundary
+    try:
+        globals()["_git_write_boundary"] = lambda _agent, wt: {"protect": [wt], "allow": []}
+        dispatcher.offload = lambda *_a, **_k: {
+            "agent": "gemini",
+            "exit": 2,
+            "output": "",
+            "error": "refusing gemini: boundary check",
+            "run_id": None,
+        }
+        _refused_out = review("/private/selftest", ["gemini"], "ctx", veto_threshold=1)
+        assert _refused_out["verdict"] == INCONCLUSIVE, _refused_out
+        assert _refused_out["by_reviewer"]["gemini"] == {
+            "status": "refused",
+            "reason": "reviewer refused: refusing gemini: boundary check",
+        }, _refused_out
+        assert (
+            "reviewer refused: refusing gemini: boundary check"
+            in _refused_out["inconclusive_reason"]
+        ), _refused_out
+    finally:
+        dispatcher.offload = _saved_offload
+        globals()["_git_write_boundary"] = _saved_gwb
 
     print(
         "adversarial.py selftest: OK (refute prompt, minority-veto aggregation, reviewer-shortfall "
