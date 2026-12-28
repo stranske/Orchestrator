@@ -71,33 +71,33 @@ ASK_WINDOW_DAYS = 7.0
 MAX_NEW_PER_WINDOW = 2
 REASK_GROWTH = 2.0
 HOOK_MIN_JUDGED = 15  # per arm; half of lane_hooks.MIN_PER_ARM: preliminary, not a verdict
+MIN_ACTIONABLE = 10
 KILL_SWITCH = "ORCH_CAPABILITY_IMPROVE"
 
 # (break, evidence field, minimum evidence, test, reason). Evaluated in order; the first that holds
 # names the item's break. Evidence is the count that must be large enough before a zero downstream
 # means anything.
-MONITOR_RULES: tuple[tuple[str, str, int, Callable[[dict], bool], str], ...] = (
+MONITOR_RULES: tuple[tuple[str, str, int, Callable[[dict, int], bool], str], ...] = (
     (
         "not_acted_on",
-        "usable",
-        10,
-        lambda r: (r.get("acted_on") or 0) <= 0.05 * r["usable"],
-        "at least 10 usable results, of which 5% or fewer were acted on",
+        "actionable",
+        MIN_ACTIONABLE,
+        lambda r, n: (r.get("acted_on") or 0) <= 0.05 * n,
+        "at least 10 {results} results, of which 5% or fewer were acted on",
     ),
     (
         "no_outcome",
         "acted_on",
         10,
-        lambda r: (r.get("outcome") or 0) == 0
-        and (r.get("outcome_open") or 0) + (r.get("outcome_awaiting_sweep") or 0)
-        < r["acted_on"] / 2,
+        lambda r, n: (r.get("outcome") or 0) == 0
+        and (r.get("outcome_open") or 0) + (r.get("outcome_awaiting_sweep") or 0) < n / 2,
         "at least 10 acted on, no terminal outcome, and fewer than half still able to resolve",
     ),
     (
         "no_success",
         "outcome",
         3,
-        lambda r: (r.get("outcome_success") or 0) == 0,
+        lambda r, n: (r.get("outcome_success") or 0) == 0,
         "at least 3 terminal outcomes and none a success",
     ),
 )
@@ -115,6 +115,11 @@ def chain_line(row: dict) -> str:
         f"demand {'unmeasured' if demand is None else demand}",
         f"invocation {row.get('invocation_count')}",
         f"usable {'unmeasured' if row.get('usable') is None else row.get('usable')}",
+    ]
+    if "actionable" in row:
+        actionable = row["actionable"]
+        parts.append(f"actionable {'unmeasured' if actionable is None else actionable}")
+    parts += [
         f"acted_on {row.get('acted_on')}",
         f"outcome {row.get('outcome')}",
         f"success {row.get('outcome_success')}",
@@ -133,26 +138,31 @@ def chain_line(row: dict) -> str:
 #   ratio means nothing) is never asked: it is `held_for_instrument`, and the value-chain
 #   monitor's instrument findings file an agent issue for the reader, as for every inconsistent row
 #   (`instrument_findings.py`, instrument `value-chain-monitor`). The cap stays 2 a week.
-RULE_RATIO: dict[str, Callable[[dict], float]] = {
-    "not_acted_on": lambda r: (r.get("acted_on") or 0) / r["usable"],
-    "no_outcome": lambda r: (
+RULE_RATIO: dict[str, Callable[[dict, int], float]] = {
+    "not_acted_on": lambda r, n: (r.get("acted_on") or 0) / n,
+    "no_outcome": lambda r, n: (
         (r.get("outcome") or 0)
         + (r.get("outcome_open") or 0)
         + (r.get("outcome_awaiting_sweep") or 0)
     )
-    / r["acted_on"],
-    "no_success": lambda r: (r.get("outcome_success") or 0) / r["outcome"],
+    / n,
+    "no_success": lambda r, n: (r.get("outcome_success") or 0) / n,
 }
 
 
 def monitor_candidates(rows: list[dict]) -> list[dict]:
     out = []
     for row in rows or []:
+        has_actionable = "actionable" in row
+        actionable = row.get("actionable", row.get("usable"))
+        if has_actionable and (not isinstance(actionable, int) or actionable < MIN_ACTIONABLE):
+            continue
         for brk, field, minimum, test, reason in MONITOR_RULES:
-            n = row.get(field)
+            n = actionable if field == "actionable" else row.get(field)
             if not isinstance(n, int) or n < minimum:
                 continue
-            if test(row):
+            if test(row, n):
+                reason = reason.format(results="actionable" if has_actionable else "usable")
                 out.append(
                     {
                         "key": row["capability"],
@@ -160,7 +170,7 @@ def monitor_candidates(rows: list[dict]) -> list[dict]:
                         "hook": None,
                         "break": brk,
                         "n": n,
-                        "ratio": RULE_RATIO[brk](row),
+                        "ratio": RULE_RATIO[brk](row, n),
                         "integrity": row.get("integrity"),
                         "evidence": f"{chain_line(row)} (rule: {reason})",
                     }

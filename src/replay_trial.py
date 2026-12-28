@@ -210,9 +210,22 @@ def _replay_tree_size(path: Path) -> int:
     return total
 
 
+def repo_lock_path(repo: str) -> Path:
+    """The flock file `repo_lock` and `prune_replay_trial` share (beside the venv, never inside it)."""
+    return VENVS / f"{slug(repo)}.lock"
+
+
+def _venv_lock_path(venv_dir: Path) -> Path:
+    return repo_lock_path_from_slug(venv_dir.name)
+
+
+def repo_lock_path_from_slug(repo_slug: str) -> Path:
+    return VENVS / f"{repo_slug}.lock"
+
+
 def _venv_lock_held(venv_dir: Path) -> bool:
-    """True if `VENVS / f'{venv_dir.name}.lock'` is currently flocked (or unreadable)."""
-    lock_path = VENVS / f"{venv_dir.name}.lock"
+    """True if the repo's lock file is currently flocked by another process (or unreadable)."""
+    lock_path = _venv_lock_path(venv_dir)
     if not os.path.lexists(lock_path):
         return False
     if lock_path.is_symlink():
@@ -326,7 +339,10 @@ def prune_replay_trial(
 
     Only removes virtual environments (venvs) that are older than the retention period,
     not locked, not referenced by current/active trials or stored evidence, and not
-    symlinks outside `VENVS`. Calls `unseal()` before removal.
+    symlinks outside `VENVS`. Takes each environment's repo lock without waiting before removal
+    and holds it through `unseal()` and the delete; the lock file stays on disk after release.
+    When `dry_run` is true, only measures and reports removable venvs — no repo lock for delete,
+    no `unseal()`, and no `shutil.rmtree()`.
 
     The report carries: `bytes_found` (total size of venvs), `bytes_removable` (size of expired venvs),
     `bytes_removed`, `venvs_removed`, `venvs_protected`, and `dry_run` status."""
@@ -392,45 +408,72 @@ def prune_replay_trial(
         report["venvs_found"] += 1
         report["bytes_found"] += venv_size
 
-        # Protect locked venvs, current/active trials, and stored evidence
+        # Protect current/active trials and stored evidence; take the repo lock before delete.
         vid = venv_id(venv_dir)
-        if (
-            _venv_lock_held(venv_dir)
-            or venv_dir.name in protected_repos
-            or (vid is not None and vid in protected_venv_ids)
-        ):
+        if venv_dir.name in protected_repos or (vid is not None and vid in protected_venv_ids):
             report["venvs_protected"] += 1
             continue
 
-        # Get age from recursive max mtime
-        max_mtime = _replay_tree_max_mtime(venv_dir)
-        if max_mtime is None:
+        lock_path = _venv_lock_path(venv_dir)
+        if lock_path.is_symlink():
+            report["venvs_protected"] += 1
             continue
-        age_days = (now - max_mtime) / 86400.0
-        if age_days < retention_days:
-            continue
-
-        # This venv is old enough and unreferenced; eligible to remove
-        report["venvs_removable"] += 1
-        report["bytes_removable"] += venv_size
 
         if dry_run:
+            if _venv_lock_held(venv_dir):
+                report["venvs_protected"] += 1
+                continue
+            max_mtime = _replay_tree_max_mtime(venv_dir)
+            if max_mtime is None:
+                continue
+            age_days = (now - max_mtime) / 86400.0
+            if age_days < retention_days:
+                continue
+            report["venvs_removable"] += 1
+            report["bytes_removable"] += venv_size
             continue
 
-        # Unseal read-only lib/ and bin/ before removing the venv
-        errors: list[str] = []
+        lock_fh = None
         try:
-            unseal(venv_dir)
-            shutil.rmtree(venv_dir, onexc=lambda _fn, p, exc: errors.append(f"{p}: {exc}"))
-        except Exception as exc:
-            errors.append(str(exc))
+            lock_fh = lock_path.open("a")
+            fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            if lock_fh is not None:
+                with contextlib.suppress(OSError):
+                    lock_fh.close()
+            report["venvs_protected"] += 1
+            continue
 
-        if os.path.lexists(venv_dir):
-            report["failed"] += 1
-            report["failures"].append(f"{venv_dir.name}: {'; '.join(errors[:2])}")
-        else:
-            report["venvs_removed"] += 1
-            report["bytes_removed"] += venv_size
+        try:
+            max_mtime = _replay_tree_max_mtime(venv_dir)
+            if max_mtime is None:
+                continue
+            age_days = (now - max_mtime) / 86400.0
+            if age_days < retention_days:
+                continue
+
+            report["venvs_removable"] += 1
+            report["bytes_removable"] += venv_size
+
+            errors: list[str] = []
+            try:
+                unseal(venv_dir)
+                shutil.rmtree(venv_dir, onexc=lambda _fn, p, exc: errors.append(f"{p}: {exc}"))
+            except Exception as exc:
+                errors.append(str(exc))
+
+            if os.path.lexists(venv_dir):
+                report["failed"] += 1
+                report["failures"].append(f"{venv_dir.name}: {'; '.join(errors[:2])}")
+            else:
+                report["venvs_removed"] += 1
+                report["bytes_removed"] += venv_size
+        finally:
+            if lock_fh is not None:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(lock_fh, fcntl.LOCK_UN)
+                with contextlib.suppress(OSError):
+                    lock_fh.close()
 
     return report
 
@@ -1031,7 +1074,7 @@ def repo_lock(repo: str):
         tlock = _THREAD_LOCKS.setdefault(repo, threading.Lock())
     with tlock:
         VENVS.mkdir(parents=True, exist_ok=True)
-        with open(VENVS / f"{slug(repo)}.lock", "a") as fh:
+        with open(repo_lock_path(repo), "a") as fh:
             fcntl.flock(fh, fcntl.LOCK_EX)
             try:
                 yield
@@ -3855,6 +3898,67 @@ def selftest() -> int:
         }
 
     ok(abs((sign_p(18, 21) or 0) - 0.000745) < 1e-6, "sign test")
+    ok(
+        _venv_lock_path(Path("owner__repo")) == repo_lock_path_from_slug("owner__repo"),
+        "prune resolves the flock file from the venv slug beside VENVS",
+    )
+    ok(
+        repo_lock_path("owner/repo") == repo_lock_path_from_slug(slug("owner/repo")),
+        "prune and repo_lock share one lock path per repo",
+    )
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as prune_tmp:
+        global DATA, VENVS
+        prune_data = Path(prune_tmp)
+        prune_venvs = prune_data / "venvs"
+        prune_venvs.mkdir(parents=True)
+        old_data, old_venvs = DATA, VENVS
+        DATA, VENVS = prune_data, prune_venvs
+        try:
+            now_ts = 1_700_000_000.0
+            old_ts = now_ts - 45 * 86400
+            v = prune_venvs / slug("owner/dry-selftest")
+            (v / "bin").mkdir(parents=True)
+            (v / "lib" / "python3.13" / "site-packages").mkdir(parents=True)
+            (v / "bin" / "python").write_text("#!/bin/sh\n")
+            (v / ".replay-ready").write_text("pytest\n")
+            for root, dirs, files in os.walk(v, topdown=False):
+                for name in dirs + files:
+                    path = Path(root) / name
+                    if not path.is_symlink():
+                        os.utime(path, (old_ts, old_ts))
+            os.utime(v, (old_ts, old_ts))
+            seal(v)
+            g = globals()
+            saved_unseal, saved_rmtree = g["unseal"], shutil.rmtree
+
+            def dry_run_forbids_unseal(_path: Path) -> None:
+                raise AssertionError("dry_run must not call unseal")
+
+            def dry_run_forbids_rmtree(_path, *_args, **_kwargs):
+                raise AssertionError("dry_run must not call shutil.rmtree")
+
+            g["unseal"] = dry_run_forbids_unseal
+            shutil.rmtree = dry_run_forbids_rmtree  # type: ignore[assignment]  # deliberate selftest monkeypatch
+            try:
+                dry_report = prune_replay_trial(retention_days=30.0, now=now_ts, dry_run=True)
+            finally:
+                g["unseal"] = saved_unseal
+                shutil.rmtree = saved_rmtree
+            ok(dry_report.get("dry_run") is True, "prune dry_run sets dry_run on the report")
+            ok(dry_report["venvs_removable"] == 1, "prune dry_run counts removable venvs")
+            ok(
+                dry_report["venvs_removed"] == 0 and dry_report["bytes_removed"] == 0,
+                "prune dry_run removes nothing",
+            )
+            ok(v.exists(), "prune dry_run leaves expired venv on disk")
+            ok(
+                not repo_lock_path("owner/dry-selftest").exists(),
+                "prune dry_run does not create the repo lock file",
+            )
+        finally:
+            DATA, VENVS = old_data, old_venvs
     net = {"infra_error": "['git', 'fetch', '-q'] rc=128: error: RPC failed; curl 56 reset"}
     local = {"infra_error": "['git', 'fetch', '-q'] rc=128: fatal: unpack-objects failed"}
     ok(transport_failure(net) and not transport_failure(local), "only a network failure is exempt")
