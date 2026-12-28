@@ -266,6 +266,24 @@ def test_review_followup_backfill_kill_switch_selects_nothing(brain, monkeypatch
     assert ds._review_followup_backfill_runs() == ([], None)
 
 
+def test_review_followup_rewind_strips_false_backfill_stamp(brain, monkeypatch):
+    """One-time rewind drops REVIEW_FOLLOWUP_REREAD so short-name false confirms are re-read."""
+    monkeypatch.setenv("ORCH_STATE_DIR", str(brain))
+    stamped = (
+        "durability_sweep: held 20d; "
+        f"{ds.REVIEW_FOLLOWUP_REREAD} 2026-12-24 up to this verdict; no later fix PR"
+    )
+    _durable_backfill_row("rew", BEFORE_RULE, notes=stamped)
+    stamp_path = brain / ds.REVIEW_FOLLOWUP_REPO_COMPARE_REWIND
+    assert not stamp_path.exists()
+    assert ds._rewind_review_followup_false_confirms() == 1
+    assert stamp_path.exists()
+    with feedback._conn() as c:
+        notes = c.execute("SELECT notes FROM outcomes WHERE run_id='rew'").fetchone()[0]
+    assert ds.REVIEW_FOLLOWUP_REREAD not in notes
+    assert ds._rewind_review_followup_false_confirms() == 0
+
+
 def _summary_line(review: dict) -> str:
     base = {
         "checked": 0,
