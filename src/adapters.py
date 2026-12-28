@@ -3851,6 +3851,48 @@ def _selftest_inner(*, gaps: list[str] | None = None):
     _mm = build_command("muse", "x", requested_model="muse-wonder-1.0")
     assert _mm[_mm.index("--model") + 1] == "muse-wonder-1.0", _mm
     assert "nested" in (write_boundary_unenforceable("muse") or ""), "muse refuses a write boundary"
+    with tempfile.TemporaryDirectory(prefix="write-boundary-git-selftest-") as _wb_dir:
+        _wb_root = Path(_wb_dir).resolve()
+        _wb_clone = _wb_root / "clone"
+        _wb_git = _wb_clone / ".git"
+        _wb_nested = _wb_clone / "nested"
+        _wb_sub_git = _wb_clone / "sub" / ".git"
+        _wb_git.mkdir(parents=True)
+        (_wb_git / "config").write_text("[core]\n")
+        _wb_nested.mkdir()
+        _wb_sub_git.mkdir(parents=True)
+        _saved_sb = SANDBOX_EXEC
+        _saved_cs = os.environ.pop("CODEX_SANDBOX", None)
+        _saved_bypass = os.environ.pop("ORCH_CODEX_BYPASS_INNER_SANDBOX", None)
+        try:
+            _fake_sb = _wb_root / "sandbox-exec"
+            _fake_sb.write_text("")
+            globals()["SANDBOX_EXEC"] = str(_fake_sb)
+            for _wb_agent in ("codex", "gemini"):
+                _p, _a = write_boundary_roots([_wb_git], [], _wb_clone, agent=_wb_agent)
+                assert str(_wb_git) in _p and _a == [str(_wb_clone)], (_wb_agent, _p, _a)
+                _wrapped = apply_write_boundary(_wb_agent, ["true"], _p, _a)
+                if _wb_agent != "codex":
+                    assert "\\.git(/|$)" in _wrapped[2], _wrapped
+            for _bad_path, _bad_agent in (
+                (_wb_nested, "gemini"),
+                (_wb_sub_git, "gemini"),
+                (_wb_git / "config", "gemini"),
+                (_wb_git, "muse"),
+            ):
+                try:
+                    write_boundary_roots([_bad_path], [], _wb_clone, agent=_bad_agent)
+                    raise AssertionError(
+                        f"expected WorkspaceRefused for {_bad_agent} protecting {_bad_path}"
+                    )
+                except WorkspaceRefused:
+                    pass
+        finally:
+            globals()["SANDBOX_EXEC"] = _saved_sb
+            if _saved_cs is not None:
+                os.environ["CODEX_SANDBOX"] = _saved_cs
+            if _saved_bypass is not None:
+                os.environ["ORCH_CODEX_BYPASS_INNER_SANDBOX"] = _saved_bypass
     _saved_muse_home, _saved_muse_runtime = HOME, AGENT_RUNTIME
     try:
         with tempfile.TemporaryDirectory(prefix="muse-env-selftest-") as _fixture:

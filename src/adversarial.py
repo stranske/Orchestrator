@@ -526,8 +526,19 @@ def _offload_refusal_text(out: Mapping | None) -> str | None:
     )
     if not refused:
         return None
-    text = str(out.get("error") or "").strip() or str(out.get("refused") or "").strip()
-    return text or None
+    error_text = str(out.get("error") or "").strip()
+    if error_text:
+        return error_text
+    refused_val = out.get("refused")
+    if isinstance(refused_val, str) and refused_val.strip():
+        return refused_val.strip()
+    if out.get("disabled"):
+        return "offload disabled"
+    if out.get("storage_context_refused"):
+        return "storage context refused"
+    if out.get("prompt_transport_refused"):
+        return "prompt transport refused"
+    return None
 
 
 def review(
@@ -2748,6 +2759,35 @@ def _selftest():
         is None
     )
     assert high_stakes_label_reason({"labels": ["risk:major"]})
+    # Refusal propagation: offload refusals carry `reviewer refused: <text>`, distinct from a
+    # reviewer that ran and returned unparseable output.
+    assert _offload_refusal_text({"refused": True}) is None
+    assert _offload_refusal_text({"disabled": True}) == "offload disabled"
+    assert _offload_refusal_text({"exit": 0, "output": "x", "run_id": "r1"}) is None
+    _saved_offload = dispatcher.offload
+    _saved_gwb = _git_write_boundary
+    try:
+        globals()["_git_write_boundary"] = lambda _agent, wt: {"protect": [wt], "allow": []}
+        dispatcher.offload = lambda *_a, **_k: {
+            "agent": "gemini",
+            "exit": 2,
+            "output": "",
+            "error": "refusing gemini: boundary check",
+            "run_id": None,
+        }
+        _refused_out = review("/private/selftest", ["gemini"], "ctx", veto_threshold=1)
+        assert _refused_out["verdict"] == INCONCLUSIVE, _refused_out
+        assert _refused_out["by_reviewer"]["gemini"] == {
+            "status": "refused",
+            "reason": "reviewer refused: refusing gemini: boundary check",
+        }, _refused_out
+        assert (
+            "reviewer refused: refusing gemini: boundary check"
+            in _refused_out["inconclusive_reason"]
+        ), _refused_out
+    finally:
+        dispatcher.offload = _saved_offload
+        globals()["_git_write_boundary"] = _saved_gwb
 
     print(
         "adversarial.py selftest: OK (refute prompt, minority-veto aggregation, reviewer-shortfall "

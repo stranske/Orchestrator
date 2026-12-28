@@ -303,6 +303,10 @@ def test_an_ordinary_clone_can_be_reviewed(tmp_path, monkeypatch):
         )
         assert str(git_dir) in protect, agent
         assert allow == [str(clone.resolve())], agent
+        wrapped = adapters.apply_write_boundary(agent, ["true"], protect, allow)
+        if agent != "codex":
+            assert wrapped[0] == adapters.SANDBOX_EXEC and wrapped[1] == "-p", agent
+            assert "\\.git(/|$)" in wrapped[2], agent
 
     nested = clone / "nested-secret"
     nested.mkdir()
@@ -313,7 +317,17 @@ def test_an_ordinary_clone_can_be_reviewed(tmp_path, monkeypatch):
     with pytest.raises(adapters.WorkspaceRefused, match="lies under writable grant"):
         adapters.write_boundary_roots([nested_git], [], clone, agent="gemini")
     with pytest.raises(adapters.WorkspaceRefused, match="lies under writable grant"):
+        adapters.write_boundary_roots([git_dir / "config"], [], clone, agent="gemini")
+    with pytest.raises(adapters.WorkspaceRefused, match="lies under writable grant"):
         adapters.write_boundary_roots([git_dir], [], clone, agent="muse")
+    with monkeypatch.context() as mp:
+        mp.setenv("ORCH_CODEX_BYPASS_INNER_SANDBOX", "1")
+        with pytest.raises(adapters.WorkspaceRefused, match="lies under writable grant"):
+            adapters.write_boundary_roots([git_dir], [], clone, agent="codex")
+    with monkeypatch.context() as mp:
+        mp.setattr(adapters, "SANDBOX_EXEC", str(tmp_path / "missing-sandbox-exec"))
+        with pytest.raises(adapters.WorkspaceRefused, match="lies under writable grant"):
+            adapters.write_boundary_roots([git_dir], [], clone, agent="gemini")
 
 
 def test_the_git_folder_of_a_clone_stays_closed(tmp_path, monkeypatch):
@@ -371,7 +385,7 @@ def test_the_git_folder_of_a_clone_stays_closed(tmp_path, monkeypatch):
     assert beside.read_text(encoding="utf-8") == "allowed\n"
 
 
-def test_a_refusal_is_named_in_the_result(monkeypatch):
+def test_a_refusal_is_named_in_the_result(brain, monkeypatch):
     refusal_error = (
         "refusing gemini: protected path /private/review/.git lies under writable grant "
         "/private/review"
@@ -401,6 +415,20 @@ def test_a_refusal_is_named_in_the_result(monkeypatch):
     }
     assert f"reviewer refused: {refusal_error}" in out["inconclusive_reason"]
 
+    auto_out = judge(
+        reviewers=["auto"],
+        choose_fn=lambda excluded: (
+            {"agent": "gemini"} if "gemini" not in excluded else {"agent": None, "reason": "none"}
+        ),
+    )
+    assert auto_out["verdict"] == "INCONCLUSIVE"
+    assert auto_out["result"]["attempts"][0] == {
+        "agent": "gemini",
+        "outcome": "refused",
+        "reason": f"reviewer refused: {refusal_error}",
+    }
+    assert f"reviewer refused: {refusal_error}" in auto_out["result"]["inconclusive_reason"]
+
     monkeypatch.setattr(
         adv.dispatcher,
         "offload",
@@ -420,6 +448,25 @@ def test_a_refusal_is_named_in_the_result(monkeypatch):
         "reason": "reviewer refused: codex is shed",
     }
     assert "reviewer refused: codex is shed" in shed["inconclusive_reason"]
+
+    monkeypatch.setattr(
+        adv.dispatcher,
+        "offload",
+        lambda *a, **k: {
+            "agent": "gemini",
+            "exit": None,
+            "output": "",
+            "disabled": True,
+            "run_id": None,
+        },
+    )
+    disabled = adv.review("/private/review", ["gemini"], "test context", veto_threshold=1)
+    assert disabled["verdict"] == "INCONCLUSIVE"
+    assert disabled["by_reviewer"]["gemini"] == {
+        "status": "refused",
+        "reason": "reviewer refused: offload disabled",
+    }
+    assert "reviewer refused: offload disabled" in disabled["inconclusive_reason"]
 
     monkeypatch.setattr(
         adv.dispatcher,
