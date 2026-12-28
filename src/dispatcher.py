@@ -4999,7 +4999,7 @@ def offload(
             started_ts=started_ts,
             exit=exit_code,
             error=error,
-            selected_profile_id=profile_id,
+            selected_profile_id=effective_profile_id,
             requested_model=profile.get("requested_model") if profile else None,
             policy_version=execution_profiles.PROFILE_POLICY_VERSION if profile else None,
             propensity=1.0 if profile else None,
