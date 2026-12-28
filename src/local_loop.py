@@ -425,7 +425,7 @@ def rollup(pr: dict, contexts: list[dict] | None = None) -> dict:
     failing = []
     cancelled = []
     running = False
-    latest = {}
+    latest: dict[str | None, tuple[tuple[str, str], dict]] = {}
     for check in contexts:
         if not isinstance(check, dict):
             continue
@@ -1115,7 +1115,7 @@ class Tick:
     def read_check_contexts(self, commit: dict, page: dict) -> list[dict]:
         """Read the remaining pages for a red head before allowing any CI disposition."""
         contexts = list(page["nodes"])
-        seen = set()
+        seen: set[str] = set()
         while page["pageInfo"]["hasNextPage"]:
             number = len(seen) + 2
             try:
@@ -1159,7 +1159,7 @@ class Tick:
         if head in reruns:
             return self.handoff(st, pr, repo, labels, reason)
 
-        runs = {}
+        runs: dict[str, None] = {}
         for check in ci["cancelled"]:
             path = check["url"].split("?", 1)[0].split("#", 1)[0]
             match = re.search(r"/actions/runs/([0-9]+)(?=/|$)", path)
