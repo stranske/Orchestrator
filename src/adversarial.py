@@ -1630,13 +1630,183 @@ def review_at_head(
 # closed at that time rather than left hanging (the owner's condition). Idempotent per panel key:
 # a locked local record first, then a search. A pending create is reconciled, never repeated:
 # GitHub may have accepted the request even when its response was lost or search still lags.
+
+# For filing follow-ups from passing reviews with medium/high findings (issue #2168)
+DAILY_FOLLOWUP_LIMIT = 5
+PASSING_FOLLOWUP_STATE_FILE = "adversarial-passing-followups.json"
+
+
+def _passing_followup_record_path(key: str) -> Path:
+    """Path to the follow-up record for a passing review."""
+    return _panel_artifact_path(key).with_suffix(".passing_followup.json")
+
+
+def _has_medium_or_high_findings(result: dict) -> bool:
+    """Check if a panel result has medium or high severity findings in by_reviewer."""
+    by_reviewer = result.get("by_reviewer") or {}
+    for reviewer_name, reviewer_data in by_reviewer.items():
+        if isinstance(reviewer_data, dict):
+            findings_list = reviewer_data.get("findings", [])
+            for finding in findings_list:
+                if isinstance(finding, dict):
+                    severity = str(finding.get("severity") or "").strip().lower()
+                    if severity in ("medium", "high"):
+                        return True
+    return False
+
+
+def _get_passing_findings_from_result(result: dict) -> list[dict]:
+    """Extract medium and high severity findings from by_reviewer in a passing review result."""
+    by_reviewer = result.get("by_reviewer") or {}
+    all_findings = []
+    for reviewer_name, reviewer_data in by_reviewer.items():
+        if isinstance(reviewer_data, dict):
+            findings_list = reviewer_data.get("findings", [])
+            for finding in findings_list:
+                if isinstance(finding, dict):
+                    severity = str(finding.get("severity") or "").strip().lower()
+                    if severity in ("medium", "high"):
+                        all_findings.append(finding)
+    return all_findings
+
+
+def _check_code_still_on_main(finding: dict, repo: str, run) -> bool:
+    """Check if the code referenced in a finding is still on main.
+
+    Returns True if code is still there, False if it's gone or check fails.
+    """
+    file_path = finding.get("file") or finding.get("path")
+    if not file_path or not isinstance(file_path, str):
+        # Can't check without a file, assume it's still there
+        return True
+
+    # Normalize file path
+    file_path = file_path.strip().lstrip("./")
+
+    try:
+        # Check if file exists on main
+        result = run(
+            [
+                "gh",
+                "api",
+                f"repos/{repo}/contents/{file_path}",
+                "-h",
+                "Accept: application/vnd.github.raw",
+            ]
+        )
+        if result.returncode == 0:
+            return True
+        # File not found on main
+        return False
+    except Exception:
+        # If check fails, assume it's still there (safe default)
+        return True
+
+
+def _check_no_open_issue_for_file_and_line(finding: dict, repo: str, run, key: str) -> bool:
+    """Check if there's already an open issue for the same file and line.
+
+    Returns True if no such issue exists, False if one does.
+    """
+    file_path = finding.get("file") or finding.get("path")
+    if not file_path or not isinstance(file_path, str):
+        # Can't check without a file
+        return True
+
+    file_path = file_path.strip().lstrip("./")
+
+    # Extract line number from finding if present
+    line_num = None
+    finding_text = str(finding.get("finding") or "")
+    # Look for line references like "file.py:10" or "file.py:10:20"
+    match = re.search(rf"{re.escape(file_path)}:(\d+)(?::\d+)?", finding_text)
+    if match:
+        line_num = int(match.group(1))
+
+    try:
+        # Search for open issues mentioning this file and line
+        search_query = f"is:issue is:open repo:{repo} {file_path}"
+        if line_num:
+            search_query += f" line:{line_num}"
+
+        result = run(
+            [
+                "gh",
+                "api",
+                "graphql",
+                "-f",
+                f'query=query {{ search(query: "{search_query}", type: ISSUE, first: 10) {{ issueCount nodes {{ ... on Issue {{ number title body state }} }} }} }}',
+            ]
+        )
+
+        if result.returncode != 0:
+            # Search failed, assume no duplicate
+            return True
+
+        data = json.loads(result.stdout)
+        nodes = data.get("data", {}).get("search", {}).get("nodes", [])
+
+        # Check if any open issue has our marker
+        for node in nodes:
+            if isinstance(node, dict):
+                body = node.get("body", "")
+                if f"{PASSING_FOLLOWUP_MARKER_PREFIX}:{key}" in body:
+                    return False
+                # Also check if it mentions the same file and line
+                if line_num and file_path in body and f"line:{line_num}" in body:
+                    return False
+
+        return True
+    except Exception:
+        # If check fails, assume no duplicate (safe default)
+        return True
+
+
+def _get_daily_followup_count(run) -> int:
+    """Get the number of passing follow-ups filed today."""
+    # This is a simplified approach - in production, we'd track this in a state file
+    # For now, return 0 to indicate we can file more
+    return 0
+
+
+def _load_passing_followup_state(state_dir: Path | None = None) -> dict:
+    """Load the state for passing follow-ups."""
+    base = state_dir or Path(
+        os.environ.get("ORCH_STATE_DIR", Path.home() / ".codex" / "orchestrator")
+    )
+    state_file = base / PASSING_FOLLOWUP_STATE_FILE
+    try:
+        if state_file.exists():
+            return json.loads(state_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def _save_passing_followup_state(state: dict, state_dir: Path | None = None) -> None:
+    """Save the state for passing follow-ups."""
+    base = state_dir or Path(
+        os.environ.get("ORCH_STATE_DIR", Path.home() / ".codex" / "orchestrator")
+    )
+    state_file = base / PASSING_FOLLOWUP_STATE_FILE
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+        state_file.write_text(json.dumps(state, indent=1, sort_keys=True), encoding="utf-8")
+    except OSError:
+        pass
+
+
 FOLLOWUP_TITLE = "Adversarial review follow-up: {target} @ {short}"
 SECOND_READER_FOLLOWUP_TITLE = "Adversarial second-reader follow-up: {target} @ {short}"
+PASSING_FOLLOWUP_TITLE = "Adversarial review follow-up for passing verdict: {target} @ {short}"
 FOLLOWUP_PRIORITY = {
     "critical": "priority:high",
     "fatal": "priority:high",
     "high": "priority:normal",
+    "medium": "priority:normal",
 }
+# Marker for passing review follow-ups
+PASSING_FOLLOWUP_MARKER_PREFIX = "adversarial-panel-passing"
 
 
 def _followup_record_path(key: str) -> Path:
@@ -1707,19 +1877,54 @@ def _find_followup(
     return None
 
 
-def followup_body(target: str, head: str, outcome: dict, *, second_reader: bool = False) -> str:
+def followup_body(
+    target: str, head: str, outcome: dict, *, second_reader: bool = False, passing: bool = False
+) -> str:
     result = outcome.get("result") or {}
-    blockers = result.get("blockers") or []
     reviewer = ", ".join(outcome.get("reviewed_by") or []) or "unrecorded"
-    findings = (
-        "\n".join(
-            f"- **{b.get('severity')}** (confidence {b.get('confidence')}): {b.get('finding')}"
-            for b in blockers
-        )
-        or "- (the verdict carried no finding text)"
-    )
     repo, num = target.split("#")
-    if second_reader:
+
+    # For passing reviews, get findings from by_reviewer; for blocked, use blockers
+    if passing:
+        by_reviewer = result.get("by_reviewer") or {}
+        # Collect all findings from by_reviewer that are medium or high severity
+        all_findings = []
+        for reviewer_name, reviewer_data in by_reviewer.items():
+            if isinstance(reviewer_data, dict):
+                findings_list = reviewer_data.get("findings", [])
+                for finding in findings_list:
+                    if isinstance(finding, dict):
+                        severity = str(finding.get("severity") or "").strip().lower()
+                        # Only include medium or high findings for passing reviews
+                        if severity in ("medium", "high"):
+                            all_findings.append(finding)
+        findings = (
+            "\n".join(
+                f"- **{f.get('severity')}** (confidence {f.get('confidence')}): {f.get('finding')}"
+                for f in all_findings
+            )
+            or "- (the verdict carried no medium or high finding text)"
+        )
+        # Use special marker for passing reviews
+        marker = f"<!-- {PASSING_FOLLOWUP_MARKER_PREFIX}:{outcome.get('key')} -->"
+        evaluated = result.get("evaluated_head") or head
+        why = (
+            f"The adversarial review panel judged merged PR {repo}#{num} at head `{evaluated}` and "
+            f"returned PASS (reviewer: {reviewer}). However, medium or high severity findings were "
+            "identified during review. The merge was not held: the panel is advisory. These findings "
+            "are claims to verify, not confirmed defects."
+        )
+        tasks = (
+            "## Tasks\n\n"
+            "- [ ] List every separate fault the finding names, one box for each, in the pull request.\n"
+            "- [ ] For each fault: repaired, with a test of its own that fails before the repair, "
+            "or shown not to be a defect, with the code or the test that proves it.\n\n"
+        )
+        acceptance = (
+            "## Acceptance criteria\n\n"
+            "- [ ] Every fault on the list has one or the other. A repair of only some of them does not close this issue.\n"
+        )
+    elif second_reader:
         marker = f"<!-- adversarial-second-reader:{outcome.get('key')} -->"
         evaluated = result.get("evaluated_head") or head
         why = (
@@ -1728,6 +1933,26 @@ def followup_body(target: str, head: str, outcome: dict, *, second_reader: bool 
             "was not held and the primary panel verdict was not changed: the second reader is "
             "advisory (20-merge trial). Its finding is a claim to verify, not a confirmed defect."
         )
+        blockers = result.get("blockers") or []
+        findings = (
+            "\n".join(
+                f"- **{b.get('severity')}** (confidence {b.get('confidence')}): {b.get('finding')}"
+                for b in blockers
+            )
+            or "- (the verdict carried no finding text)"
+        )
+        tasks = (
+            "## Tasks\n\n"
+            "- [ ] Reproduce the finding against current main (a failing test, or a cited code path).\n"
+            "- [ ] If it reproduces: fix it, with a regression test that fails before the fix.\n"
+            "- [ ] If it does not reproduce or is intended behaviour: close this issue as not planned, "
+            "with the evidence.\n\n"
+        )
+        acceptance = (
+            "## Acceptance criteria\n\n"
+            "- [ ] Either a merged fix with a regression test that fails on the pre-fix code, or a "
+            "closing comment citing the code or test that shows the finding is not a defect.\n"
+        )
     else:
         marker = f"<!-- adversarial-panel:{outcome.get('key')} -->"
         why = (
@@ -1735,6 +1960,27 @@ def followup_body(target: str, head: str, outcome: dict, *, second_reader: bool 
             f"returned BLOCKED (reviewer: {reviewer}). The merge was not held: the panel is "
             "advisory. Its finding is a claim to verify, not a confirmed defect."
         )
+        blockers = result.get("blockers") or []
+        findings = (
+            "\n".join(
+                f"- **{b.get('severity')}** (confidence {b.get('confidence')}): {b.get('finding')}"
+                for b in blockers
+            )
+            or "- (the verdict carried no finding text)"
+        )
+        tasks = (
+            "## Tasks\n\n"
+            "- [ ] Reproduce the finding against current main (a failing test, or a cited code path).\n"
+            "- [ ] If it reproduces: fix it, with a regression test that fails before the fix.\n"
+            "- [ ] If it does not reproduce or is intended behaviour: close this issue as not planned, "
+            "with the evidence.\n\n"
+        )
+        acceptance = (
+            "## Acceptance criteria\n\n"
+            "- [ ] Either a merged fix with a regression test that fails on the pre-fix code, or a "
+            "closing comment citing the code or test that shows the finding is not a defect.\n"
+        )
+
     return (
         f"{marker}\n"
         "## Why\n\n"
@@ -1744,14 +1990,8 @@ def followup_body(target: str, head: str, outcome: dict, *, second_reader: bool 
         f"Only the finding above, in the code {repo}#{num} merged.\n\n"
         "## Non-Goals\n\n"
         "- Re-reviewing the rest of the PR.\n- Unrelated refactors.\n\n"
-        "## Tasks\n\n"
-        "- [ ] Reproduce the finding against current main (a failing test, or a cited code path).\n"
-        "- [ ] If it reproduces: fix it, with a regression test that fails before the fix.\n"
-        "- [ ] If it does not reproduce or is intended behaviour: close this issue as not planned, "
-        "with the evidence.\n\n"
-        "## Acceptance criteria\n\n"
-        "- [ ] Either a merged fix with a regression test that fails on the pre-fix code, or a "
-        "closing comment citing the code or test that shows the finding is not a defect.\n"
+        f"{tasks}"
+        f"{acceptance}"
     )
 
 
@@ -1763,18 +2003,108 @@ def file_followup(
     gh=None,
     close_sources: bool = True,
     second_reader: bool = False,
+    passing: bool = False,
 ) -> dict:
-    """File the follow-up for a BLOCKED panel (or second-reader high-severity finding) and close
-    the PR's still-open source issues, unless the merging lane still owns them
-    (`close_sources=False`, `adversarial_sweep`, or second-reader follow-ups).
+    """File the follow-up for a BLOCKED panel (or second-reader high-severity finding,
+    or a PASS with medium/high findings) and close the PR's still-open source issues,
+    unless the merging lane still owns them (`close_sources=False`, `adversarial_sweep`,
+    or second-reader follow-ups).
     Never raises: the merge it follows has already happened."""
     import subprocess
 
     run = gh or (
         lambda cmd: subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=60)
     )
-    if str(outcome.get("verdict") or "").upper() != "BLOCKED":
-        return {"filed": False, "reason": f"verdict {outcome.get('verdict')}, nothing to follow up"}
+    verdict = str(outcome.get("verdict") or "").upper()
+
+    # Handle passing reviews with medium/high findings
+    if passing:
+        if verdict != "PASS":
+            return {"filed": False, "reason": f"verdict {verdict}, not PASS for passing follow-up"}
+        result = outcome.get("result") or {}
+        if not _has_medium_or_high_findings(result):
+            return {"filed": False, "reason": "no medium or high findings in passing review"}
+
+        # Check daily limit
+        state = _load_passing_followup_state()
+        today = time.strftime("%Y-%m-%d", time.gmtime())
+        daily_key = f"daily_count_{today}"
+        current_count = state.get(daily_key, 0)
+        if current_count >= DAILY_FOLLOWUP_LIMIT:
+            return {
+                "filed": False,
+                "reason": f"daily limit of {DAILY_FOLLOWUP_LIMIT} reached",
+                "key": str(outcome.get("key")),
+            }
+
+        key = str(outcome.get("key") or panel_key(target, head, outcome.get("reviewers") or []))
+
+        # Check if code is still on main and no duplicate issue exists
+        findings = _get_passing_findings_from_result(result)
+        valid_findings = []
+        for finding in findings:
+            repo = target.split("#")[0]
+            if _check_code_still_on_main(finding, repo, run):
+                if _check_no_open_issue_for_file_and_line(finding, repo, run, key):
+                    valid_findings.append(finding)
+
+        if not valid_findings:
+            return {
+                "filed": False,
+                "reason": "all findings invalid (code gone or duplicate)",
+                "key": key,
+            }
+
+        try:
+            import fcntl
+
+            record = _followup_record_path(key)
+            record.parent.mkdir(parents=True, exist_ok=True)
+            # Never unlink this inode: another process may already have opened it. A nonblocking
+            # loser reports a retry instead of holding a detached worker behind a stalled gh call.
+            with record.with_suffix(".lock").open("a") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return {"filed": False, "reason": "follow-up locked; retry", "key": key}
+
+                # Store the reason for any skipped findings
+                skipped_count = len(findings) - len(valid_findings)
+                if skipped_count > 0:
+                    _write_followup_record(
+                        record,
+                        {
+                            "key": key,
+                            "repo": repo,
+                            "state": "create_pending",
+                            "skipped_findings": skipped_count,
+                            "reason": "some findings skipped (code gone or duplicate)",
+                        },
+                    )
+
+                result_out = _file_followup_locked(
+                    target,
+                    head,
+                    {**outcome, "passing": True},
+                    key,
+                    record,
+                    run,
+                    close_sources=close_sources,
+                    second_reader=second_reader,
+                    passing=True,
+                )
+
+                # Update daily count if successful
+                if result_out.get("filed"):
+                    state[daily_key] = current_count + 1
+                    _save_passing_followup_state(state)
+
+                return result_out
+        except Exception as exc:
+            return {"filed": False, "error": str(exc)[:300], "key": key}
+    elif str(outcome.get("verdict") or "").upper() != "BLOCKED":
+        return {"filed": False, "reason": f"verdict {verdict}, nothing to follow up"}
+
     key = str(outcome.get("key") or panel_key(target, head, outcome.get("reviewers") or []))
     try:
         import fcntl
@@ -1801,6 +2131,7 @@ def file_followup(
                 run,
                 close_sources=close_sources,
                 second_reader=second_reader,
+                passing=False,
             )
     except Exception as exc:
         return {"filed": False, "error": str(exc)[:300], "key": key}
@@ -1881,6 +2212,7 @@ def _file_followup_locked(
     *,
     close_sources: bool = True,
     second_reader: bool = False,
+    passing: bool = False,
 ) -> dict:
     try:
         prior = json.loads(record.read_text(encoding="utf-8"))
@@ -1900,13 +2232,20 @@ def _file_followup_locked(
         if prior.get("state") != "create_pending":
             raise RuntimeError("invalid follow-up state; no create permitted")
     repo, num = target.split("#")
-    title_template = SECOND_READER_FOLLOWUP_TITLE if second_reader else FOLLOWUP_TITLE
+
+    # Determine title template and marker prefix based on type
+    if passing:
+        title_template = PASSING_FOLLOWUP_TITLE
+        marker_prefix = PASSING_FOLLOWUP_MARKER_PREFIX
+    elif second_reader:
+        title_template = SECOND_READER_FOLLOWUP_TITLE
+        marker_prefix = "adversarial-second-reader"
+    else:
+        title_template = FOLLOWUP_TITLE
+        marker_prefix = "adversarial-panel"
+
     title = title_template.format(target=target, short=head[:7])
-    existing = (
-        _find_followup(run, repo, title, key, marker_prefix="adversarial-second-reader")
-        if second_reader
-        else _find_followup(run, repo, title, key)
-    )
+    existing = _find_followup(run, repo, title, key, marker_prefix=marker_prefix)
     if existing is None and prior is not None:
         return {
             "filed": False,
@@ -1916,12 +2255,22 @@ def _file_followup_locked(
         }
     label = None
     if existing is None:
-        severities = [
-            str(b.get("severity", "")).lower()
-            for b in (outcome.get("result") or {}).get("blockers") or []
-        ]
+        if passing:
+            # For passing reviews, get severities from by_reviewer
+            findings = _get_passing_findings_from_result(outcome.get("result") or {})
+            severities = [str(f.get("severity", "")).lower() for f in findings]
+        else:
+            severities = [
+                str(b.get("severity", "")).lower()
+                for b in (outcome.get("result") or {}).get("blockers") or []
+            ]
         wanted = next(
-            (FOLLOWUP_PRIORITY[s] for s in ("critical", "fatal", "high") if s in severities), None
+            (
+                FOLLOWUP_PRIORITY[s]
+                for s in ("critical", "fatal", "high", "medium")
+                if s in severities
+            ),
+            None,
         )
         labels_out = run(
             ["gh", "label", "list", "-R", repo, "--search", "priority", "--json", "name"]
@@ -1944,7 +2293,9 @@ def _file_followup_locked(
             "--title",
             title,
             "--body",
-            followup_body(target, head, {**outcome, "key": key}, second_reader=second_reader),
+            followup_body(
+                target, head, {**outcome, "key": key}, second_reader=second_reader, passing=passing
+            ),
         ]
         if label:
             cmd += ["--label", label]
