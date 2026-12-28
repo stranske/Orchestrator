@@ -3930,7 +3930,22 @@ def selftest() -> int:
                         os.utime(path, (old_ts, old_ts))
             os.utime(v, (old_ts, old_ts))
             seal(v)
-            dry_report = prune_replay_trial(retention_days=30.0, now=now_ts, dry_run=True)
+            g = globals()
+            saved_unseal, saved_rmtree = g["unseal"], shutil.rmtree
+
+            def dry_run_forbids_unseal(_path: Path) -> None:
+                raise AssertionError("dry_run must not call unseal")
+
+            def dry_run_forbids_rmtree(_path, *_args, **_kwargs):
+                raise AssertionError("dry_run must not call shutil.rmtree")
+
+            g["unseal"] = dry_run_forbids_unseal
+            shutil.rmtree = dry_run_forbids_rmtree
+            try:
+                dry_report = prune_replay_trial(retention_days=30.0, now=now_ts, dry_run=True)
+            finally:
+                g["unseal"] = saved_unseal
+                shutil.rmtree = saved_rmtree
             ok(dry_report.get("dry_run") is True, "prune dry_run sets dry_run on the report")
             ok(dry_report["venvs_removable"] == 1, "prune dry_run counts removable venvs")
             ok(
