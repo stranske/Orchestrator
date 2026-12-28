@@ -1417,7 +1417,10 @@ def _read_rate_core_with_source(
                     else ts + gh_capacity.SECONDARY_WAIT_S
                 )
                 reading = (0, reset)
-                source = RATE_CORE_REFUSAL_SOURCE
+                detail = str(measured.get("detail") or "")
+                source = (
+                    RATE_CORE_SOURCE if detail.startswith("HTTP 200") else RATE_CORE_REFUSAL_SOURCE
+                )
             elif verdict == "ok" and row is not None and row.get("remaining") is not None:
                 reset_raw = row.get("reset")
                 reset = (
@@ -3794,9 +3797,9 @@ def main(argv: list[str] | None = None) -> int:
         except ApiBudgetExhausted as exc:
             closer = list(exc.partial or [])
             attempt = select_attempt_stalls(why)
-            found = merge_sources(closer, attempt)
             old = load_json(_f("stall", "cands"))
-            merged = merge_sources(found, old)
+            old_closer = [c for c in old if c.get("source") == "closer"]
+            merged = merge_sources(merge_sources(closer, old_closer), merge_sources(attempt, old))
             _f("stall", "cands").parent.mkdir(parents=True, exist_ok=True)
             if merged != old:
                 _f("stall", "cands").write_text(json.dumps(merged, indent=1))

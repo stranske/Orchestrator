@@ -1857,7 +1857,62 @@ def test_the_budget_comes_from_the_headers_of_a_real_request(monkeypatch, tmp_pa
     assert waits == [125.0]
     assert remaining == 4999
     assert calls and all("rate_limit" not in call for call in calls)
-    assert 'gh_capacity.measure("core")' in err
+    assert 'gh_capacity.measure("core") real-call headers' in err
+
+
+def test_rate_core_counts_http_refusal_as_zero_until_lift_time(monkeypatch, tmp_path, capsys):
+    import gh_capacity
+
+    monkeypatch.setattr(subprocess, "run", _REAL_RUN)
+    monkeypatch.setattr(subprocess, "Popen", _REAL_POPEN)
+    monkeypatch.setattr(rt, "_rate_core", _REAL_RATE_CORE)
+    monkeypatch.setattr(gh_capacity, "HANDOFF", tmp_path)
+    monkeypatch.setattr(gh_capacity, "GH_LEDGER", tmp_path / "gh-rate-ledger.ndjson")
+    rt._reset_rate_core_cache()
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    count_file = tmp_path / "refusal-count"
+    fake_gh = bin_dir / "gh"
+    fake_gh.write_text(
+        f"#!{sys.executable}\n"
+        "import pathlib, sys\n"
+        f"counter = pathlib.Path({str(count_file)!r})\n"
+        "n = int(counter.read_text()) + 1 if counter.exists() else 1\n"
+        "counter.write_text(str(n))\n"
+        "if n == 1:\n"
+        "    print('HTTP/2 403\\n'\n"
+        "          'x-ratelimit-limit: 5000\\n'\n"
+        "          'x-ratelimit-remaining: 4800\\n'\n"
+        "          'x-ratelimit-reset: 4600\\n'\n"
+        "          'retry-after: 90\\n'\n"
+        "          'x-ratelimit-resource: core\\n\\n'\n"
+        '          \'{"message": "You have exceeded a secondary rate limit."}\')\n'
+        "    sys.exit(1)\n"
+        "print('HTTP/2 200\\n'\n"
+        "      'x-ratelimit-limit: 5000\\n'\n"
+        "      'x-ratelimit-remaining: 4999\\n'\n"
+        "      'x-ratelimit-reset: 4600\\n'\n"
+        "      'x-ratelimit-resource: core\\n\\n'\n"
+        '      \'{"login": "tester"}\')\n',
+        encoding="utf-8",
+    )
+    fake_gh.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ.get('PATH', '')}")
+
+    clock = [1000.0]
+    waits: list[float] = []
+
+    def snooze(seconds: float) -> None:
+        waits.append(seconds)
+        clock[0] += seconds
+
+    remaining = rt.await_api_budget(sleep=snooze, now=lambda: clock[0])
+    err = capsys.readouterr().err
+
+    assert waits == [95.0]
+    assert remaining == 4999
+    assert 'gh_capacity.measure("core") real-call refusal' in err
 
 
 def test_rate_core_throttles_measure_to_once_a_minute_and_counts_refusal_as_zero(
@@ -1975,12 +2030,17 @@ def test_await_api_budget_stops_trial_after_third_wait_and_keeps_what_was_read(
         )
 
     monkeypatch.setattr(rt, "select_closer_stalls", partial_stalls)
-    monkeypatch.setattr(rt, "select_attempt_stalls", lambda why=None: [])
+    monkeypatch.setattr(
+        rt,
+        "select_attempt_stalls",
+        lambda why=None: [{**issue(9), "kind": "stall", "source": "attempt"}],
+    )
     rc_stalls = rt.main(["select-stalls"])
     assert rc_stalls != 0
     assert "select-stalls stopped: exhausted during select-stalls" in capsys.readouterr().err
-    kept_stalls = {c["issue"] for c in rt.load_json(rt._f("stall", "cands"))}
-    assert kept_stalls == {9, 12}
+    kept_rows = rt.load_json(rt._f("stall", "cands"))
+    kept_stalls = {c["issue"]: c["source"] for c in kept_rows}
+    assert kept_stalls == {9: "closer", 12: "closer"}
 
     # run stops with a message, records no bogus infra row, and keeps arms already scored.
     run_cands = [
