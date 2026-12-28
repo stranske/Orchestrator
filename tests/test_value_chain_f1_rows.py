@@ -9,6 +9,7 @@ import pytest
 
 import adapters
 import capabilities
+import capability_improvement
 import feedback
 import provision
 import value_chain_monitor as monitor
@@ -465,7 +466,8 @@ def test_the_test_check_row_is_unmeasured_without_its_records(tmp_path, monkeypa
 def test_deliberate_break_actionable_counts_distinct_prs_with_findings_in_window(
     tmp_path, monkeypatch
 ):
-    items = [{"target": "o/r#1", "pr": n, "action": "merge"} for n in range(11, 15)]
+    passing = range(15, 25)
+    items = [{"target": "o/r#1", "pr": n, "action": "merge"} for n in range(11, 25)]
     checks = [
         _check("o/r#11", "FAIL_HOLLOW"),
         _check("o/r#11", "FAIL_BROKEN", ts=IN + 120),
@@ -474,10 +476,19 @@ def test_deliberate_break_actionable_counts_distinct_prs_with_findings_in_window
         _check("o/r#14", "FAIL_HOLLOW", ts=IN - 120),
         _check("o/r#14", "PASS"),
         _check("o/r#99", "FAIL_BROKEN"),  # no matching lane PR
+        *(_check(f"o/r#{n}", "PASS") for n in passing),
     ]
     _lane_state(tmp_path, monkeypatch, checks, items)
     got = monitor._deliberate_break_population(NOW, {}, since=IN)
-    assert (got["usable"], got["actionable"]) == (4, 3)
+    assert (got["usable"], got["actionable"]) == (14, 3)
+
+    cap = monitor.DELIBERATE_BREAK_CAPABILITY
+    ledger = tmp_path / "capabilities.json"
+    capabilities.register(cap, {"status": "canary"}, path=ledger)
+    report = monitor.report(now=NOW, path=ledger, inputs={"edges": [], "populations": {cap: got}})
+    (row,) = report["rows"]
+    assert (row["usable"], row["actionable"], row["acted_on"]) == (14, 3, 0)
+    assert capability_improvement.monitor_candidates(report["rows"]) == []
 
 
 def test_agy_acted_on_index_matches_chain_row_not_influence_edges(stores, tmp_path, monkeypatch):
