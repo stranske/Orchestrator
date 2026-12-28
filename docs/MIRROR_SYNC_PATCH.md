@@ -221,7 +221,7 @@ beside it as `orch-sync-mirror.sh.bak-2026-10-01`.
 
 Under `tests/`, the sync ships exactly two things: the top-level `tests/*.py`, copied from the
 working tree, and `tests/rail_exercises/`, from `git archive HEAD`. PR #349 added a third kind of
-file, `tests/fixtures/ux_review_adversarial_2026_09_22.txt`, which
+file, tests/fixtures/ux_review_adversarial_2026_09_22.txt (no longer in the tree; inlined below), which
 `tests/test_ux_review_adversary.py` read through `Path(__file__).parent / "fixtures"`. The sync
 never carried it, so a mirror `verify.py` of main `db0a9be` was red on that one test
 (`FileNotFoundError`: 866 passed, 1 failed, 40/40 mirror skips) while it passed in every checkout
