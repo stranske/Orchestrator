@@ -3,10 +3,25 @@
 from __future__ import annotations
 
 import importlib.util
+import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+
+
+def _deliberate_break_base_ref(repo: Path) -> str:
+    """Gate jobs fetch ``upstream/main``; pytest shards only have ``origin/main``."""
+    for ref in ("upstream/main", "origin/main"):
+        probe = subprocess.run(
+            ["git", "rev-parse", "--verify", ref],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+        )
+        if probe.returncode == 0:
+            return ref
+    pytest.skip("need upstream/main or origin/main for base replay")
 
 # verify_spec archives and mutates tracked contract files; keep off parallel xdist workers.
 pytestmark = pytest.mark.xdist_group("product_contract_disk")
@@ -74,7 +89,7 @@ def test_issue2173_base_replay_includes_fixtures_so_break_is_behavioral() -> Non
     assert spec is not None
     result = mod.verify_spec(
         spec,
-        base="upstream/main",
+        base=_deliberate_break_base_ref(repo),
         head="HEAD",
         cwd=repo,
         enforce_tamper=False,
