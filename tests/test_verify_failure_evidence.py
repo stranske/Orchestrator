@@ -162,7 +162,6 @@ def test_verify_writes_failure_evidence_before_its_temporary_directory_exits(
     )
     monkeypatch.setattr(verify, "run_gates", lambda **kw: {})
     monkeypatch.setattr(verify, "absent_entrypoint_line", lambda _: None)
-    monkeypatch.setattr(verify, "core_sibling_skips", lambda _: 0)
     monkeypatch.setattr(verify, "mypy_exempt_modules", lambda: {})
     destination = tmp_path / "pytest-failure-evidence.json"
     code, text = verify.verify(failure_evidence_out=destination)
@@ -200,7 +199,6 @@ def test_verify_success_leaves_no_failure_evidence(
     )
     monkeypatch.setattr(verify, "run_gates", lambda **kw: {})
     monkeypatch.setattr(verify, "absent_entrypoint_line", lambda _: None)
-    monkeypatch.setattr(verify, "core_sibling_skips", lambda _: 0)
     monkeypatch.setattr(verify, "mypy_exempt_modules", lambda: {})
     destination = tmp_path / "pytest-failure-evidence.json"
     code, _ = verify.verify(failure_evidence_out=destination)

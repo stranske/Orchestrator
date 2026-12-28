@@ -104,14 +104,6 @@ def test_env_prerequisites_name_the_specific_missing_state(tmp_path, monkeypatch
     )
     assert "retired by expiry" in env_prereq.ledger_rows_not_live("declared")
 
-    core = tmp_path / "core"
-    monkeypatch.setenv("CLOSER_CORE_SOURCE", str(core))
-    assert env_prereq.CORE_SIBLING_ABSENT_MARK in env_prereq.core_sibling_absent()
-    runtime = core / "scripts" / "closer_runtime.py"
-    runtime.parent.mkdir(parents=True)
-    runtime.write_text("# present\n")
-    assert env_prereq.core_sibling_absent() is None
-
 
 def test_environment_file_and_binary_prerequisites_name_each_failure(monkeypatch, tmp_path):
     """Missing tools and paths are named, while an available prerequisite stays runnable."""
