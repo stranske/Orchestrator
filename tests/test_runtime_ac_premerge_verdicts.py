@@ -13,6 +13,7 @@ SQLite write lock held by a second connection."""
 from __future__ import annotations
 
 import contextlib
+import copy
 import json
 import sqlite3
 import subprocess
@@ -326,6 +327,39 @@ def test_a_failed_gate_verdict_names_its_unproven_checks_too():
     assert got["reason"] == (
         "verdict FAIL: AC9-BREAK (status FAIL; deliberate break: its unchanged run failed)"
     )
+
+
+def test_recheck_merged_unrunnable_includes_unproven_commands(monkeypatch, tmp_path):
+    """Local-loop instructions name checks; recheck_merged must carry command text on each unproven row."""
+    skipped = {**_green("ac1"), "stdout_tail": "1 passed, 2 skipped in 0.1s"}
+    run = {"gate": {"verdict": "NEEDS_REVIEW"}, "check_results": [skipped, MANUAL]}
+    monkeypatch.setattr(runtime_ac, "run_verification", lambda *a, **k: copy.deepcopy(run))
+    monkeypatch.setattr(g, "_worktree_interpreter", lambda _wt: sys.executable)
+    monkeypatch.setattr(g, "pin_break_base", lambda *a, **k: None)
+    spec = {
+        "acceptance_criteria": [{"id": "AC1", "checks": [{"id": "ac1", "type": "command"}]}],
+        "verification": {},
+    }
+    got = g.recheck_merged(spec, tmp_path, allow_command_checks=True)
+    assert got["result"] == "UNRUNNABLE" and got["reason"] == "tests_skipped"
+    assert got["unproven"] == [
+        {"id": "ac1", "cause": "skipped tests", "command": skipped["command"]}
+    ]
+
+
+def test_recheck_merged_tool_error_carries_message_tail(monkeypatch, tmp_path):
+    long_msg = "x" * 600 + "tail-marker"
+    monkeypatch.setattr(
+        runtime_ac,
+        "run_verification",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError(long_msg)),
+    )
+    monkeypatch.setattr(g, "_worktree_interpreter", lambda _wt: sys.executable)
+    spec = {"acceptance_criteria": [], "verification": {}}
+    got = g.recheck_merged(spec, tmp_path, allow_command_checks=True)
+    assert got["result"] == "UNRUNNABLE" and got["reason"] == "tool_error"
+    assert got["tool_error_tail"] == long_msg[-500:]
+    assert got["unproven"] is None
 
 
 @contextlib.contextmanager

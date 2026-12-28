@@ -2426,9 +2426,22 @@ def recheck_merged(
                 reason = "environment_mismatch"
             else:
                 reason = "incomplete"
+        unproven = None
+        if result == "UNRUNNABLE" and isinstance(run, dict):
+            by_id = {str(row.get("id")): row for row in checks if isinstance(row, dict)}
+            unproven = []
+            for row in unproven_checks(run):
+                match = by_id.get(str(row.get("id"))) or {}
+                unproven.append(
+                    {
+                        **row,
+                        "command": match.get("command"),
+                    }
+                )
         return {
             "result": result,
             "reason": reason,
+            "unproven": unproven,
             "failed_checks": (
                 [
                     {
@@ -2451,11 +2464,14 @@ def recheck_merged(
     except Exception as exc:
         if isinstance(exc, OSError) and exc.errno in propagate_errnos:
             raise
+        message = str(exc)
         return {
             "result": "UNRUNNABLE",
             "reason": "tool_error",
             "interpreter": interpreter,
-            "transcript": str(exc),
+            "transcript": message,
+            "tool_error_tail": message[-500:],
+            "unproven": None,
         }
 
 

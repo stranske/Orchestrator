@@ -76,6 +76,7 @@ def pr_node(
     labels=("agent:codex", ll.LABEL),
     body=ISSUE_BODY,
     number=7,
+    pr_number=3,
     author="stranske",
     review_threads=(),
 ):
@@ -90,7 +91,7 @@ def pr_node(
         for i, n in enumerate(failing)
     ]
     return {
-        "number": 3,
+        "number": pr_number,
         "state": "OPEN",
         "isDraft": False,
         "headRefName": "codex/issue-7",
@@ -130,6 +131,7 @@ class FakeGH:
         self.head_oid = "headsha"
         self.resolve_raises_for: set[str] = set()
         self.compare_status_by_head: dict[str, str] = {}
+        self.pr_outcomes: dict[str, str] = {}
 
     def looped_prs(self):
         return self.prs
@@ -172,6 +174,9 @@ class FakeGH:
 
     def comment(self, repo, n, body):
         self.calls.append(("comment", n, body))
+
+    def pr_outcomes_for_targets(self, targets):
+        return {t: self.pr_outcomes.get(t, "OPEN") for t in targets}
 
 
 @pytest.fixture(autouse=True)
@@ -954,7 +959,6 @@ def test_rotation_round_carries_the_router_decision_once():
     launches: list = []
     tick, _, clock = make_tick(gh, launches=launches)
     tick.run()
-    run_round_without_push(gh, launches, clock)
     decision = {"chosen": "claude", "route_source": "route_weights", "policy": "posterior*pacing"}
 
     def rotate(task, tried):
@@ -964,8 +968,8 @@ def test_rotation_round_carries_the_router_decision_once():
     run_round_without_push(gh, launches, clock, rotate=rotate)
     assert launches[-1]["agent"] == "claude" and launches[-1]["route_decision"] == decision
     run_round_without_push(gh, launches, clock)
-    assert launches[-1]["agent"] == "claude" and launches[-1]["route_decision"] is None
-    assert all(item["route_decision"] is None for item in launches[:-2])
+    assert launches[-1]["agent"] == "codex" and launches[-1]["route_decision"] is None
+    assert all(item["route_decision"] is None for item in launches if item["agent"] == "codex")
 
 
 def test_rotation_ignores_a_decision_for_another_agent():
@@ -973,7 +977,6 @@ def test_rotation_ignores_a_decision_for_another_agent():
     launches: list = []
     tick, _, clock = make_tick(gh, launches=launches)
     tick.run()
-    run_round_without_push(gh, launches, clock)
 
     def rotate(task, tried):
         return "claude"
@@ -983,24 +986,170 @@ def test_rotation_ignores_a_decision_for_another_agent():
     assert launches[-1]["agent"] == "claude" and launches[-1]["route_decision"] is None
 
 
+AGENT_ROTATION = ("codex", "claude", "gemini")
+
+
+def _cyclic_rotate(task, tried):
+    for agent in AGENT_ROTATION:
+        if agent not in tried:
+            return agent
+    return None
+
+
 def test_two_unproductive_rounds_rotate_then_hand_off():
     gh = FakeGH([pr_node(state="FAILURE")])
     launches: list = []
-    tick, _, clock = make_tick(gh, launches=launches)
+    tick, _, clock = make_tick(gh, launches=launches, rotate=_cyclic_rotate)
     tick.run()  # round 2 (round 1 = the start) pushed h1: productive
-    # rounds that push nothing: same head h1, same red CI
-    t = run_round_without_push(gh, launches, clock)  # closes round 2 unproductive -> round 3
-    assert t.items[0]["action"] == "round"
-    t = run_round_without_push(gh, launches, clock, rotate=lambda task, tried: "claude")
+    t = run_round_without_push(gh, launches, clock, rotate=_cyclic_rotate)
     assert t.items[0]["action"] == "round" and launches[-1]["agent"] == "claude"
     assert "rotated" in launches[-1]["prompt"]
-    t = run_round_without_push(gh, launches, clock)
-    t = run_round_without_push(
-        gh, launches, clock
-    )  # claude unproductive twice, no untried agent left
+    for expected in ("gemini", "codex", "claude", "gemini"):
+        t = run_round_without_push(gh, launches, clock, rotate=_cyclic_rotate)
+        assert t.items[0]["action"] == "round" and launches[-1]["agent"] == expected
+    t = run_round_without_push(gh, launches, clock, rotate=_cyclic_rotate)
     assert t.items[0]["action"] == "handed-off"
     assert ("remove", 3, ll.LABEL) in gh.calls
     assert any(c[0] == "add" and "agents:keepalive" in c[2] for c in gh.calls)
+
+
+def test_one_empty_round_brings_the_next_agent_and_a_second_pass_follows():
+    gh = FakeGH([pr_node(state="FAILURE")])
+    launches: list = []
+    tick, _, clock = make_tick(gh, launches=launches, rotate=_cyclic_rotate)
+    tick.run()
+    seen: list[str] = []
+    for expected in ("claude", "gemini", "codex", "claude", "gemini"):
+        t = run_round_without_push(gh, launches, clock, rotate=_cyclic_rotate)
+        assert t.items[0]["action"] == "round"
+        seen.append(launches[-1]["agent"])
+        assert launches[-1]["agent"] == expected
+    t = run_round_without_push(gh, launches, clock, rotate=_cyclic_rotate)
+    assert t.items[0]["action"] == "handed-off"
+    assert seen == ["claude", "gemini", "codex", "claude", "gemini"]
+
+
+def test_same_agent_gets_its_second_try_when_no_other_is_available():
+    gh = FakeGH([pr_node(state="FAILURE", labels=(ll.LABEL,))])
+    launches: list = []
+
+    def only_codex(task, tried):
+        return None
+
+    tick, _, clock = make_tick(gh, launches=launches, rotate=only_codex)
+    tick.run()
+    t = run_round_without_push(gh, launches, clock, rotate=only_codex)
+    assert t.items[0]["action"] == "round" and launches[-1]["agent"] == "codex"
+    assert ll.load_state("o/r#3")["agent_stalls"]["codex"] == 1
+    t = run_round_without_push(gh, launches, clock, rotate=only_codex)
+    assert t.items[0]["action"] == "handed-off"
+    assert ll.load_state("o/r#3")["agent_stalls"]["codex"] == 2
+
+
+def test_state_from_before_the_change_keeps_its_count():
+    legacy = {"agent": "codex", "tried": ["codex"], "unproductive": 1}
+    assert ll.agent_stalls(legacy) == {"codex": 1}
+    assert ll.agent_stalls({**legacy, "unproductive": 3, "agent_stalls": None}) == {
+        "codex": ll.STALL_ROUNDS
+    }
+    assert ll.agent_stalls({**legacy, "unproductive": 0, "agent_stalls": None}) == {}
+
+
+def _checks_cannot_run(detail):
+    return lambda *_a: {"result": "UNRUNNABLE", "detail": detail}
+
+
+def test_a_round_for_checks_that_could_not_run_does_not_change_the_agent_early():
+    """The reason differs each time, so #2192 does not hand over; nobody is counted or replaced."""
+    gh = FakeGH([pr_node(state="SUCCESS", failing=())])
+    launches: list = []
+    first = _checks_cannot_run("incomplete: 0")
+    tick, _, clock = make_tick(gh, launches=launches, acceptance=first)
+    tick.run()
+    for n in range(1, 4):
+        st = ll.load_state("o/r#3")
+        st["evidence"] = {}
+        ll.state_path("o/r#3").write_text(json.dumps(st))
+        t = run_round_without_push(
+            gh, launches, clock, acceptance=_checks_cannot_run(f"incomplete: {n}")
+        )
+        assert t.items[0]["action"] == "round" and launches[-1]["agent"] == "codex"
+    assert ll.load_state("o/r#3")["agent_stalls"] == {}
+
+
+def _state(rounds, **kw):
+    return {
+        "target": "o/r#3",
+        "agent": "codex",
+        "tried": ["codex"],
+        "agent_stalls": {},
+        "unproductive": 0,
+        "status": "active",
+        "rounds": rounds,
+        **kw,
+    }
+
+
+def _next(st, rotate=lambda *_a: None, *, room=True, acceptance=None):
+    pr = {"number": 3, "headRefOid": "abc", "headRefName": "b", "isDraft": False, "body": ""}
+    tick = ll.Tick(
+        gh=FakeGH([]),
+        apply=False,
+        now=lambda: 1000.0,
+        capacity=lambda: {"ok": room, "reason": "test"},
+        rotate=rotate,
+    )
+    return tick.next_round(st, pr, None, "o/r", {ll.LABEL}, "why", [], acceptance)
+
+
+EMPTY = {"closed": True, "productive": False, "agent": "codex"}
+
+
+def test_an_empty_round_counts_although_the_checks_cannot_run_afterwards():
+    st = _state([EMPTY], agent_stalls={"codex": 1})
+    res = _next(st, lambda *_a: "claude", acceptance=_checks_cannot_run("incomplete")())
+    assert res["action"] == "would-round" and st["agent"] == "claude"
+    assert st["agent_stalls"] == {"codex": 1}
+
+
+def test_an_agent_that_never_ran_keeps_its_turn():
+    st = _state(
+        [EMPTY, {"closed": True, "productive": False, "never_ran": "exit 1", "agent": "claude"}],
+        agent="claude",
+        tried=["codex", "claude"],
+        agent_stalls={"codex": 1, "claude": 1},
+    )
+    assert _next(st)["action"] == "would-round" and st["agent"] == "claude"
+
+
+def test_a_rotated_agent_waiting_for_a_place_is_not_replaced():
+    st = _state([EMPTY], agent_stalls={"codex": 1})
+    asked: list = []
+
+    def rotate(_task, tried):
+        asked.append(set(tried))
+        return "claude" if "claude" not in tried else "gemini"
+
+    assert _next(st, rotate, room=False)["action"] == "wait-capacity" and st["agent"] == "claude"
+    assert _next(st, rotate)["action"] == "would-round" and st["agent"] == "claude"
+    assert asked == [{"codex"}]
+
+
+def test_an_untried_agent_is_asked_for_before_the_hand_over():
+    st = _state([EMPTY, EMPTY], agent_stalls={"codex": 2})
+    assert _next(st, lambda *_a: "claude")["action"] == "would-round" and st["agent"] == "claude"
+    st = _state([EMPTY, EMPTY], agent_stalls={"codex": 2})
+    assert _next(st)["action"] == "handed-off"
+
+
+def test_a_tried_agent_takes_no_router_decision_of_another_pr():
+    def rotate(*_a):
+        raise AssertionError("three agents were tried: the router is not asked")
+
+    rotate.last_decision = {"chosen": "claude", "route_source": "another PR"}
+    st = _state([EMPTY], tried=["codex", "claude", "gemini"], agent_stalls={"codex": 1})
+    assert _next(st, rotate)["action"] == "would-round" and st["agent"] == "claude"
+    assert "route_decision" not in st
 
 
 def test_rounds_that_never_ran_do_not_rotate_or_count(monkeypatch):
@@ -1030,6 +1179,7 @@ def test_rounds_that_never_ran_do_not_rotate_or_count(monkeypatch):
         tick = run_round_without_push(gh, launches, clock, rotate=lambda task, tried: "claude")
         state = ll.load_state("o/r#3")
         assert state["unproductive"] == 0
+        assert state.get("agent_stalls", {}) == {}
         assert state["agent"] == "codex" and state["tried"] == ["codex"]
         assert tick.items[0]["action"] == "round"
         assert state["rounds"][-2]["closed"] and state["rounds"][-2]["never_ran"]
@@ -1175,23 +1325,60 @@ def test_no_other_agent_hands_off_with_the_hold_named():
     tick.launch = lambda *a, **_k: {**_HOLD_REFUSAL, "error": _HOLD_MSG}
     tick.run()
     assert tick.items[0]["action"] == "handed-off"
-    assert "on hold" in tick.items[0]["reason"]
+    assert "codex, claude, gemini on hold" in tick.items[0]["reason"]
     assert _HOLD_MSG in tick.items[0]["reason"]
 
 
-def test_treating_capacity_shed_like_start_error_fails_hold_rotation(monkeypatch):
-    """Deliberate-break guard: hold rotation requires _launch_result_is_capacity_hold."""
-    monkeypatch.setattr(ll, "_launch_result_is_capacity_hold", lambda _res: False)
+def _hold_pass(held, *, agents=_HOLD_AGENTS, **state):
+    """One pass over a PR whose agents in `held` refuse: (item, agents asked)."""
     gh = FakeGH([pr_node(labels=("agent:codex", ll.LABEL))])
-    tick, _launches, _clock = make_tick(
-        gh,
-        rotate=lambda _task, tried: next((a for a in _HOLD_AGENTS if a not in tried), None),
+    asked: list = []
+    tick, _, _ = make_tick(
+        gh, rotate=lambda _task, tried: next((a for a in agents if a not in tried), None)
     )
-    tick.launch = lambda *a, **_k: {**_HOLD_REFUSAL, "error": _HOLD_MSG}
+
+    def launch(agent, *_a, **_k):
+        asked.append(agent)
+        if agent in held:
+            return {**_HOLD_REFUSAL, "error": f"{agent} is held"}
+        return {"pid": 1, "log": "/tmp/round.log", "run_id": f"o__r_3-{agent}-hold"}
+
+    tick.launch = launch
+    if state:
+        first = tick.new_state(gh.prs[0], "o/r#3", {"number": 7, "body": ""}, "o/r")
+        ll.STATE_DIR.mkdir(parents=True, exist_ok=True)
+        ll.state_path("o/r#3").write_text(
+            json.dumps({**first, "rounds": [{**EMPTY, "n": 1}], **state})
+        )
     tick.run()
-    assert tick.items[0]["action"] == "start-error"
-    state = ll.load_state("o/r#3")
-    assert state["start_errors"] == 1
+    return tick.items[0], asked
+
+
+def test_no_more_than_max_agents_are_asked_on_hold():
+    five = ("codex", "claude", "gemini", "cursor", "vibe")
+    item, asked = _hold_pass(set(five), agents=five)
+    assert item["action"] == "handed-off" and len(asked) == ll.MAX_AGENTS
+
+
+def test_only_the_agents_on_hold_are_called_on_hold():
+    item, asked = _hold_pass(
+        {"gemini"},
+        agent="gemini",
+        tried=["codex", "claude", "gemini"],
+        agent_stalls={"codex": 2, "claude": 2},
+    )
+    assert asked == ["gemini"] and item["action"] == "handed-off"
+    assert "gemini on hold (gemini is held); codex, claude had 2 unproductive" in item["reason"]
+
+
+def test_a_tried_agent_with_a_try_left_steps_in_for_one_on_hold():
+    item, asked = _hold_pass(
+        {"gemini"},
+        agent="gemini",
+        tried=["codex", "claude", "gemini"],
+        agent_stalls={"codex": 2, "claude": 1},
+    )
+    assert item["action"] == "round" and asked == ["gemini", "claude"]
 
 
 def test_hand_off_adds_the_hosted_owner_before_removing_the_local_one(monkeypatch):
@@ -1393,6 +1580,283 @@ def test_ended_prs_reads_every_page(monkeypatch):
     monkeypatch.setattr(ll, "_gh", gh)
     assert len(ll.GitHub().merged_prs()) == 101
     assert afters == [None, "after=c1"]
+
+
+UNRUNNABLE_DETAIL = (
+    "tests_skipped\n" "check ac1 (skipped tests); command: pytest tests/test_widget.py -q"
+)
+
+
+def test_format_gate_detail_and_repeatable_unrunnable():
+    gate = {
+        "reason": "tests_skipped",
+        "unproven": [
+            {"id": "ac1", "cause": "skipped tests", "command": "pytest tests/test_widget.py -q"}
+        ],
+    }
+    assert ll.format_gate_detail(gate) == UNRUNNABLE_DETAIL
+    tool = {"reason": "tool_error", "tool_error_tail": "tail-bits"}
+    assert ll.format_gate_detail(tool) == "tool_error\ntail-bits"
+    acc = {"result": "UNRUNNABLE", "detail": UNRUNNABLE_DETAIL}
+    assert ll.repeatable_unrunnable(acc)
+    assert not ll.repeatable_unrunnable({"result": "UNRUNNABLE", "detail": "gate error: down"})
+    assert not ll.repeatable_unrunnable(
+        {"result": "UNRUNNABLE", "detail": "no gate commands in issue body"}
+    )
+
+
+def unrunnable_acceptance(*_a):
+    return {"result": "UNRUNNABLE", "detail": UNRUNNABLE_DETAIL}
+
+
+def test_the_agent_is_told_which_check_could_not_run():
+    gh = FakeGH([pr_node(state="SUCCESS", failing=())])
+    tick, launches, _ = make_tick(gh, acceptance=unrunnable_acceptance)
+    tick.run()
+    assert tick.items[0]["action"] == "round"
+    prompt = launches[0]["prompt"]
+    assert "check ac1" in prompt and "pytest tests/test_widget.py" in prompt
+    assert "Acceptance commands could not run" in prompt
+
+
+def test_a_second_round_for_an_unrunnable_check_is_not_sent():
+    gh = FakeGH([pr_node(state="SUCCESS", failing=())])
+    launches: list = []
+    tick, _, clock = make_tick(gh, launches=launches, acceptance=unrunnable_acceptance)
+    tick.run()
+    assert tick.items[0]["action"] == "round"
+    t = run_round_without_push(gh, launches, clock, acceptance=unrunnable_acceptance)
+    assert t.items[0]["action"] == "handed-off"
+    assert "check ac1" in t.items[0]["reason"]
+    assert len(launches) == 1
+
+
+def test_a_push_or_another_reason_allows_another_round(monkeypatch):
+    gh = FakeGH([pr_node(state="SUCCESS", failing=(), head="h1")])
+    launches: list = []
+    tick, _, clock = make_tick(gh, launches=launches, acceptance=unrunnable_acceptance)
+    tick.run()
+    set_pr_head(gh, "h2", state="SUCCESS")
+    t = run_round_without_push(gh, launches, clock, acceptance=unrunnable_acceptance)
+    assert t.items[0]["action"] == "round"
+    assert len(launches) == 2
+    t2 = run_round_without_push(gh, launches, clock, acceptance=unrunnable_acceptance)
+    assert t2.items[0]["action"] == "handed-off"
+
+    gh2 = FakeGH([pr_node(state="SUCCESS", failing=(), pr_number=55)])
+    launches2: list = []
+    seen = {"n": 0}
+
+    def shifting(*_a):
+        seen["n"] += 1
+        if seen["n"] == 1:
+            return {"result": "UNRUNNABLE", "detail": UNRUNNABLE_DETAIL}
+        return {"result": "FAIL", "detail": "named test failed on head"}
+
+    tick3, _, clock3 = make_tick(gh2, launches=launches2, acceptance=shifting)
+    tick3.run()
+    monkeypatch.setattr(ll, "gate_version_digest", lambda: "v2")
+    t2 = run_round_without_push(gh2, launches2, clock3, acceptance=shifting)
+    assert t2.items[0]["action"] == "round"
+    assert len(launches2) == 2
+
+
+def test_a_repaired_gate_clears_the_stop(monkeypatch):
+    gh = FakeGH([pr_node(state="SUCCESS", failing=())])
+    gh.head_oid = "h1"
+    launches: list = []
+    monkeypatch.setattr(ll, "gate_version_digest", lambda: "broken")
+    tick, _, clock = make_tick(gh, launches=launches, acceptance=unrunnable_acceptance)
+    tick.run()
+    run_round_without_push(gh, launches, clock, acceptance=unrunnable_acceptance)
+    gh.prs = []
+    recheck_calls: list = []
+
+    def pass_now(*_a):
+        recheck_calls.append(1)
+        return {"result": "PASS", "detail": "ok"}
+
+    calls_before = len(gh.calls)
+    monkeypatch.setattr(ll, "gate_version_digest", lambda: "fixed")
+    tick2, tick2_launches, _ = make_tick(gh, acceptance=pass_now)
+    tick2.run()
+    assert len(recheck_calls) == 1
+    repaired = [c for c in gh.calls if c[0] == "comment" and "repaired" in c[2].lower()]
+    assert len(repaired) == 1
+    assert "`h1`" in repaired[0][2]
+    new_calls = gh.calls[calls_before:]
+    assert not [c for c in new_calls if c[0] in ("add", "remove")]
+    assert not tick2_launches
+    assert launches and len(launches) == 1
+
+
+@pytest.mark.parametrize("detail", [UNRUNNABLE_DETAIL, "gate error: fetch failed"])
+def test_a_changed_gate_is_probed_once_whatever_it_answers(monkeypatch, detail):
+    gh = FakeGH([pr_node(state="SUCCESS", failing=())])
+    gh.head_oid = "h1"
+    launches: list = []
+    monkeypatch.setattr(ll, "gate_version_digest", lambda: "broken")
+    tick, _, clock = make_tick(gh, launches=launches, acceptance=unrunnable_acceptance)
+    tick.run()
+    run_round_without_push(gh, launches, clock, acceptance=unrunnable_acceptance)
+    gh.prs = []
+    probes: list = []
+
+    def still_unrunnable(*_a):
+        probes.append(1)
+        return {"result": "UNRUNNABLE", "detail": detail}
+
+    for version, expected in (("edited", 1), ("edited", 1), ("edited again", 2)):
+        monkeypatch.setattr(ll, "gate_version_digest", lambda version=version: version)
+        make_tick(gh, acceptance=still_unrunnable)[0].run()
+        assert len(probes) == expected
+
+
+def test_deliberate_break_inverted_gate_version_guard_blocks_repaired_gate(monkeypatch):
+    """Acceptance deliberate break: without the version guard, repaired-gate recovery does not run."""
+    gh = FakeGH([pr_node(state="SUCCESS", failing=())])
+    gh.head_oid = "h1"
+    launches: list = []
+    monkeypatch.setattr(ll, "gate_version_digest", lambda: "broken")
+    tick, _, clock = make_tick(gh, launches=launches, acceptance=unrunnable_acceptance)
+    tick.run()
+    run_round_without_push(gh, launches, clock, acceptance=unrunnable_acceptance)
+    gh.prs = []
+    recheck_calls: list = []
+
+    def pass_now(*_a):
+        recheck_calls.append(1)
+        return {"result": "PASS", "detail": "ok"}
+
+    monkeypatch.setattr(
+        ll,
+        "unrunnable_recheck_skip_unchanged_gate",
+        lambda stored, current: stored != current,
+    )
+    monkeypatch.setattr(ll, "gate_version_digest", lambda: "fixed")
+    tick2, _, _ = make_tick(gh, acceptance=pass_now)
+    tick2.run()
+    assert len(recheck_calls) == 0
+
+
+def test_a_repaired_gate_does_not_recheck_when_version_unchanged(monkeypatch):
+    """Gate digest must change before `recheck_unrunnable_handoffs` runs acceptance again."""
+    gh = FakeGH([pr_node(state="SUCCESS", failing=())])
+    launches: list = []
+    monkeypatch.setattr(ll, "gate_version_digest", lambda: "same")
+    tick, _, clock = make_tick(gh, launches=launches, acceptance=unrunnable_acceptance)
+    tick.run()
+    run_round_without_push(gh, launches, clock, acceptance=unrunnable_acceptance)
+    gh.prs = []
+    recheck_calls: list = []
+
+    def pass_now(*_a):
+        recheck_calls.append(1)
+        return {"result": "PASS", "detail": "ok"}
+
+    tick2, _, _ = make_tick(gh, acceptance=pass_now)
+    tick2.run()
+    assert len(recheck_calls) == 0
+
+
+def _handoff_then_probe(monkeypatch, result):
+    gh = FakeGH([pr_node(state="SUCCESS", failing=())])
+    gh.head_oid = "h1"
+    launches: list = []
+    monkeypatch.setattr(ll, "gate_version_digest", lambda: "broken")
+    tick, _, clock = make_tick(gh, launches=launches, acceptance=unrunnable_acceptance)
+    tick.run()
+    run_round_without_push(gh, launches, clock, acceptance=unrunnable_acceptance)
+    gh.prs = []
+    probes: list = []
+
+    def probe(*_a):
+        probes.append(1)
+        return {"result": result, "detail": "still bad" if result != "PASS" else "ok"}
+
+    return gh, launches, probes, probe
+
+
+@pytest.mark.parametrize("result", ["FAIL", "UNRUNNABLE"])
+def test_non_pass_probe_digest_is_persisted_until_gate_changes(monkeypatch, result):
+    gh, launches, probes, probe = _handoff_then_probe(monkeypatch, result)
+    monkeypatch.setattr(ll, "gate_version_digest", lambda: "v2")
+    tick2, tick2_launches, _ = make_tick(gh, acceptance=probe)
+    tick2.run()
+    assert len(probes) == 1
+    calls_after_probe = len(gh.calls)
+    tick3, tick3_launches, _ = make_tick(gh, acceptance=probe)
+    tick3.run()
+    assert len(probes) == 1
+    assert len(gh.calls) == calls_after_probe
+    assert not tick3_launches
+    passes: list = []
+
+    def pass_now(*_a):
+        passes.append(1)
+        return {"result": "PASS", "detail": "ok"}
+
+    monkeypatch.setattr(ll, "gate_version_digest", lambda: "v3")
+    tick4, tick4_launches, _ = make_tick(gh, acceptance=pass_now)
+    tick4.run()
+    assert len(passes) == 1
+    assert not tick4_launches
+    assert len([c for c in gh.calls if c[0] == "comment" and "repaired" in c[2].lower()]) == 1
+
+
+def test_excluded_handoff_is_never_read(monkeypatch):
+    st = {
+        "target": "stranske/collab-admin#9",
+        "status": "handed-off",
+        "unrunnable_handoff": True,
+        "unrunnable_handoff_at": 1000.0,
+        "unrunnable_head": "h1",
+        "unrunnable_gate_version": "old",
+        "rounds": [],
+    }
+    ll.STATE_DIR.mkdir(parents=True, exist_ok=True)
+    ll.state_path(st["target"]).write_text(json.dumps(st))
+    gh = FakeGH([])
+    reads: list = []
+    gh.pr_outcomes_for_targets = lambda targets: reads.append(1) or {t: "open" for t in targets}  # type: ignore[method-assign]
+    probes: list = []
+    tick, _, _ = make_tick(
+        gh, acceptance=lambda *_a: probes.append(1) or {"result": "PASS", "detail": "ok"}
+    )
+    tick.recheck_unrunnable_handoffs()
+    assert not reads and not probes and not gh.calls
+
+
+def test_the_same_gate_reads_a_commit_once():
+    gh = FakeGH([pr_node(state="SUCCESS", failing=())])
+    seen: list = []
+
+    def gate(*_a):
+        seen.append(1)
+        return {"result": "UNRUNNABLE", "detail": UNRUNNABLE_DETAIL}
+
+    tick, _, clock = make_tick(gh, running=False, acceptance=gate)
+    tick.run()
+    assert len(seen) == 1
+    tick2, _, _ = make_tick(gh, running=True, acceptance=gate, now=clock["t"] + 600)
+    tick2.run()
+    assert len(seen) == 1
+
+    gh2 = FakeGH([pr_node(state="SUCCESS", failing=(), pr_number=56)])
+    seen2: list = []
+
+    def gate_error_a(*_a):
+        seen2.append(1)
+        return {"result": "UNRUNNABLE", "detail": "gate error: down"}
+
+    def gate_error_b(*_a):
+        seen2.append(1)
+        return {"result": "UNRUNNABLE", "detail": "gate error: still down"}
+
+    tick3, launches3, clock3 = make_tick(gh2, running=False, acceptance=gate_error_a)
+    tick3.run()
+    run_round_without_push(gh2, launches3, clock3, running=False, acceptance=gate_error_b)
+    assert len(seen2) == 2
 
 
 def test_default_launch_passes_route_decision_on_the_command_line(monkeypatch, tmp_path):
