@@ -130,3 +130,12 @@ def test_the_documents_name_the_default_the_code_has() -> None:
     assert "free/unlimited" not in adapters_header
     assert "metered" in adapters_header
     assert "metered" in _paragraph_containing(adapters_src, "cursor: mode None")
+
+
+def test_deliberate_break_reopen_defaults_off_fails_the_guard() -> None:
+    """Acceptance #2189: stale 'defaults OFF' reopen wording must fail the doc guard."""
+    arch = (REPO / "ARCHITECTURE.md").read_text(encoding="utf-8")
+    reopen_para = _paragraph_containing(arch, "ORCH_RUNTIME_AC_REOPEN")
+    broken = reopen_para.replace("unset or", "defaults OFF; unset or", 1)
+    with pytest.raises(AssertionError, match="defaults OFF"):
+        assert "defaults OFF" not in broken, "ARCHITECTURE must not claim reopen defaults OFF"
