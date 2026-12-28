@@ -1204,7 +1204,15 @@ def bounded_deliberate_break_result(payload: Any) -> dict[str, Any] | None:
     nodes = payload.get("hollow_nodes")
     if isinstance(nodes, list) and all(isinstance(n, str) for n in nodes):
         bounded["hollow_nodes"] = [n[:300] for n in nodes[:MAX_HOLLOW_NODES]]
-        bounded["hollow_nodes_total"] = len(nodes)
+        if "hollow_nodes_total" in payload:
+            total = payload["hollow_nodes_total"]
+            if type(total) is not int or not (
+                total == len(nodes) or (len(nodes) == MAX_HOLLOW_NODES and total > len(nodes))
+            ):
+                return None
+            bounded["hollow_nodes_total"] = total
+        else:
+            bounded["hollow_nodes_total"] = len(nodes)
     if isinstance(payload.get("node_verdict"), str):
         bounded["node_verdict"] = payload["node_verdict"][:40]
     return bounded

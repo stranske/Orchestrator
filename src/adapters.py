@@ -1997,8 +1997,9 @@ def write_boundary_roots(
     root passes the same broad-workspace backstop as a workspace: a grant of `/`, the home dir or
     the control plane would undo the boundary it belongs to. An empty `protect` is refused, because
     a boundary that protects nothing would read as one that holds. A protected path under a writable
-    grant is refused too: seatbelt applies the last matching rule, so a grant over a subtree undoes
-    a deny on that subtree."""
+    grant is refused too (seatbelt applies the last matching rule, so a grant over a subtree undoes
+    a deny on that subtree), except the writable root's own `.git` when the run receives an
+    enforced profile that denies `.git` there."""
     protected = list(dict.fromkeys(str(Path(p).expanduser().resolve()) for p in protect))
     if not protected:
         raise WorkspaceRefused(f"refusing {agent} a write boundary that protects nothing")
@@ -2020,6 +2021,8 @@ def write_boundary_roots(
                     f"refusing {agent}: protected path {path} equals writable grant {grant}"
                 )
             if root in protected_path.parents:
+                if protected_path == root / ".git" and write_boundary_unenforceable(agent) is None:
+                    continue
                 raise WorkspaceRefused(
                     f"refusing {agent}: protected path {path} lies under writable grant {grant}"
                 )
@@ -3848,6 +3851,48 @@ def _selftest_inner(*, gaps: list[str] | None = None):
     _mm = build_command("muse", "x", requested_model="muse-wonder-1.0")
     assert _mm[_mm.index("--model") + 1] == "muse-wonder-1.0", _mm
     assert "nested" in (write_boundary_unenforceable("muse") or ""), "muse refuses a write boundary"
+    with tempfile.TemporaryDirectory(prefix="write-boundary-git-selftest-") as _wb_dir:
+        _wb_root = Path(_wb_dir).resolve()
+        _wb_clone = _wb_root / "clone"
+        _wb_git = _wb_clone / ".git"
+        _wb_nested = _wb_clone / "nested"
+        _wb_sub_git = _wb_clone / "sub" / ".git"
+        _wb_git.mkdir(parents=True)
+        (_wb_git / "config").write_text("[core]\n")
+        _wb_nested.mkdir()
+        _wb_sub_git.mkdir(parents=True)
+        _saved_sb = SANDBOX_EXEC
+        _saved_cs = os.environ.pop("CODEX_SANDBOX", None)
+        _saved_bypass = os.environ.pop("ORCH_CODEX_BYPASS_INNER_SANDBOX", None)
+        try:
+            _fake_sb = _wb_root / "sandbox-exec"
+            _fake_sb.write_text("")
+            globals()["SANDBOX_EXEC"] = str(_fake_sb)
+            for _wb_agent in ("codex", "gemini"):
+                _p, _a = write_boundary_roots([_wb_git], [], _wb_clone, agent=_wb_agent)
+                assert str(_wb_git) in _p and _a == [str(_wb_clone)], (_wb_agent, _p, _a)
+                _wrapped = apply_write_boundary(_wb_agent, ["true"], _p, _a)
+                if _wb_agent != "codex":
+                    assert "\\.git(/|$)" in _wrapped[2], _wrapped
+            for _bad_path, _bad_agent in (
+                (_wb_nested, "gemini"),
+                (_wb_sub_git, "gemini"),
+                (_wb_git / "config", "gemini"),
+                (_wb_git, "muse"),
+            ):
+                try:
+                    write_boundary_roots([_bad_path], [], _wb_clone, agent=_bad_agent)
+                    raise AssertionError(
+                        f"expected WorkspaceRefused for {_bad_agent} protecting {_bad_path}"
+                    )
+                except WorkspaceRefused:
+                    pass
+        finally:
+            globals()["SANDBOX_EXEC"] = _saved_sb
+            if _saved_cs is not None:
+                os.environ["CODEX_SANDBOX"] = _saved_cs
+            if _saved_bypass is not None:
+                os.environ["ORCH_CODEX_BYPASS_INNER_SANDBOX"] = _saved_bypass
     _saved_muse_home, _saved_muse_runtime = HOME, AGENT_RUNTIME
     try:
         with tempfile.TemporaryDirectory(prefix="muse-env-selftest-") as _fixture:

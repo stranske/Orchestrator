@@ -34,6 +34,7 @@ import json
 import math
 import os
 import random
+import sqlite3
 import sys
 import time
 from pathlib import Path
@@ -1309,15 +1310,22 @@ def replay_profile_choice(assignment: dict) -> dict | None:
     return execution_profiles.replay_decision(envelope) if envelope else None
 
 
-def learned_ranks() -> dict | None:
+def learned_ranks(*, locked_tasks: list[str] | None = None) -> dict | None:
     """Build {task_type: {agent: rank}} from the feedback store's current learned weights (0 = best,
     by descending score). Empty/None until relearn()/relearn_quality() has run — so the live planner
-    applies learning when it exists and falls back to the hand-set prior when it doesn't."""
+    applies learning when it exists and falls back to the hand-set prior when it doesn't.
+    Append any task types whose reads hit a database lock to `locked_tasks`, when supplied."""
     out = {}
     for tt in ROUTE_TABLE:
         try:
             w = feedback.current_weights(tt)
-        except Exception:
+        except Exception as exc:
+            if (
+                locked_tasks is not None
+                and isinstance(exc, sqlite3.OperationalError)
+                and feedback.is_database_locked(exc)
+            ):
+                locked_tasks.append(tt)
             w = []
         if w:
             out[tt] = {
@@ -1559,6 +1567,7 @@ def local_capacity(
     `running` = live local delegate claims (claims.active_claims: an agent's claim is released by its
     wrapper when it exits and a dead holder's claim is reaped). Only runs within the wall-clock
     limit count as drainable. Unknown inputs never close the gate (fail toward motion).
+    A campaign trial's lease is not counted: it reserves an issue and starts no agent.
     Returns {ok, running, cap, drainable, load1, load_limit, reason}.
 
     A host configured with no local agents (ORCH_LOCAL_AGENT_CAP=0, the hosted seat) is closed by
@@ -1583,6 +1592,14 @@ def local_capacity(
     if running is None:
         try:
             active = claims.active_claims(include_meta=True)
+            # A campaign trial's lease is renewed every opener round for up to 48 h and runs nothing. Counted as an
+            # agent, five of them held 5/3 slots all of 2026-12-28 while 57 repairs waited for an exit that no
+            # process could make.
+            active = {
+                target: meta
+                for target, meta in active.items()
+                if meta.get("agent") != claims.CAMPAIGN_TRIAL_AGENT
+            }
             now = time.time()
             for target, meta in active.items():
                 started = meta.get("started_ts")

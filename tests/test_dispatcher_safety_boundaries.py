@@ -603,7 +603,9 @@ def test_delegate_preserves_explicit_profile_and_ownership_lineage(
         dispatcher, "_delegate_lane_heartbeat", lambda d: calls.append(("heartbeat", d["run_id"]))
     )
     monkeypatch.setattr(
-        dispatcher.feedback, "record_run", lambda *a, **kw: calls.append(("record", a, kw))
+        dispatcher.feedback,
+        "record_run",
+        lambda *a, **kw: pytest.fail("the spawn path owns the start write"),
     )
     result = dispatcher.delegate(
         agent,
@@ -642,14 +644,12 @@ def test_delegate_preserves_explicit_profile_and_ownership_lineage(
     if override:
         assert assignment["reasoning_effort"] == "medium"
         assert "selected_profile_id" not in assignment
-        record = next(c for c in calls if isinstance(c, tuple) and c[0] == "record")
-        assert record[2]["mode"] == "local"
-        assert record[2]["reasoning_level"] == "mid"
+        assert spawned["feedback_mode"] == "local"
+        assert spawned["mode"] == "mid"
     else:
         assert assignment["selected_profile_id"] == "profile-1"
         assert assignment["transport"] == "local"
         assert assignment["profile_assignment_probability"] == 1.0
-        assert not any(isinstance(c, tuple) and c[0] == "record" for c in calls)
 
 
 @pytest.mark.parametrize(
