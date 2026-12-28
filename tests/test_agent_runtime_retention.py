@@ -603,6 +603,7 @@ def test_prune_replay_trial_dry_run_does_not_unseal_or_delete(
 
     report = replay_trial.prune_replay_trial(retention_days=30.0, now=now, dry_run=True)
 
+    assert report["dry_run"] is True
     assert report["venvs_removable"] == 1
     assert report["venvs_removed"] == 0
     assert report["bytes_removed"] == 0
