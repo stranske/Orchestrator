@@ -1240,7 +1240,7 @@ class Tick:
         while res.get("error"):
             if res.get("refused") == "capacity_shed":
                 hold_reason = str(res.get("error") or "capacity hold")
-                tried = set(st["tried"])
+                tried = set(st["tried"]) | {st["agent"]}
                 nxt = self._rotate_agent("implement", tried) if len(tried) < MAX_AGENTS else None
                 if not nxt:
                     return self.handoff(
