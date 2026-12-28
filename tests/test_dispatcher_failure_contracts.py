@@ -461,6 +461,7 @@ def test_a_start_survives_a_reader_that_holds_the_lock(
     plan, launched = profile_start
     original = getattr(d.feedback, writer)
     committed = []
+    failures = []
     timer = None
     journal = tmp_path / "feedback.jsonl"
     monkeypatch.setenv(d.feedback.JOURNAL_ENV, str(journal))
@@ -469,12 +470,18 @@ def test_a_start_survives_a_reader_that_holds_the_lock(
 
         def write(*args, **kwargs):
             nonlocal timer
-            if timer is None:
+            if not failures:
                 _hold_read_lock(reader)
+            else:
+                assert reader.in_transaction
                 # Keep the read lock past even a second legacy five-second wait.
-                timer = threading.Timer(10.5, reader.rollback)
+                timer = threading.Timer(5.5, reader.rollback)
                 timer.start()
-            result = original(*args, **kwargs)
+            try:
+                result = original(*args, **kwargs)
+            except sqlite3.OperationalError as exc:
+                failures.append(exc)
+                raise
             committed.append(writer)
             return result
 
@@ -483,8 +490,10 @@ def test_a_start_survives_a_reader_that_holds_the_lock(
             assert d._spawn(plan) == 42
         finally:
             if timer is not None:
+                timer.cancel()
                 timer.join()
 
+    assert len(failures) == 1 and d.feedback.is_database_locked(failures[0])
     assert launched == [plan["run_id"]]
     assert committed == [writer]
     entries = [json.loads(line) for line in journal.read_text().splitlines()]
