@@ -893,10 +893,10 @@ def _fleet_pr_measures(gh, now: int, repos: list[str], *, flow: bool) -> dict:
                     continue
                 if merged_at is None:
                     continue
-                if issue["state"] == "open":
+                if issue.get("state") == "open":
                     pending += 1
-                elif issue["state"] == "closed":
-                    closed = _fleet_stamp(issue["closed_at"])
+                elif issue.get("state") == "closed":
+                    closed = _fleet_stamp(issue.get("closed_at"))
                     if closed < merged_at:
                         preclosed += 1
                     elif closed <= now:

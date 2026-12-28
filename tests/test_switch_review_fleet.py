@@ -869,6 +869,21 @@ class FleetDeliveryTests(unittest.TestCase):
             self.assertEqual(failed_rows[key]["evidence_class"], "unmeasured")
             self.assertIn("gh HTTP 403", failed_rows[key]["reason"])
 
+        self.failed.clear()
+        gh = self.gh
+
+        def broken_issue_json(args, **kwargs):
+            if args[1].endswith("/issues/99"):
+                return True, "{broken", ""
+            return gh(args, **kwargs)
+
+        with patch.object(self, "gh", side_effect=broken_issue_json):
+            malformed_rows = self.measure()["rows"]
+        for key in ("merge_to_close", "released_flow"):
+            self.assertIsNone(malformed_rows[key]["value"])
+            self.assertEqual(malformed_rows[key]["evidence_class"], "unmeasured")
+            self.assertEqual(malformed_rows[key]["reason"], "gh invalid JSON response")
+
     def test_no_usable_reference_reads_unmeasured(self):
         self.data["prs"] = self.data["prs"][:2]
         self.data["prs"][0]["body"] = "Closes #99"
