@@ -260,3 +260,49 @@ def test_auto_reconcile_tasks_checks_every_task_copy_but_never_an_acceptance_cri
     assert echo_lines[5] == f"- [ ] {task} without regressions", "acceptance stays unchecked"
     assert echo_lines[6] == f"- [ ] {task}", "an acceptance line with the same text stays unchecked"
     assert echo_lines[9] == f"- [x] {task}", "an echoed copy outside acceptance is checked"
+
+
+_PROGRESS_HARNESS = r"""
+const fs = require('node:fs');
+const path = require('node:path');
+const scriptPath = process.argv[1];
+const payload = JSON.parse(process.argv[2]);
+const { buildTaskProgressSnapshot } = require(path.resolve(scriptPath));
+const snapshot = buildTaskProgressSnapshot(payload.body);
+fs.writeFileSync(process.argv[3], JSON.stringify(snapshot), 'utf8');
+"""
+
+
+def _run_task_progress_snapshot(body: str) -> dict[str, Any]:
+    script = _keepalive_script()
+    payload = json.dumps({"body": body})
+    with tempfile.TemporaryDirectory() as tmpdir:
+        out_path = Path(tmpdir) / "out.json"
+        proc = subprocess.run(
+            ["node", "-e", _PROGRESS_HARNESS, str(script), payload, str(out_path)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        return json.loads(out_path.read_text(encoding="utf-8"))
+
+
+def test_task_progress_ignores_duplicate_unchecked_tasks_outside_auto_status() -> None:
+    """Checked tasks in auto-status must not double-count unchecked copies in the PR preamble."""
+    task = "In src/local_loop.py choose the next agent after one unproductive round"
+    body = "\n".join(
+        [
+            "### Tasks",
+            f"- [ ] {task}",
+            "",
+            "<!-- auto-status-summary:start -->",
+            "### Tasks",
+            f"- [x] {task}",
+            "<!-- auto-status-summary:end -->",
+        ]
+    )
+    snapshot = _run_task_progress_snapshot(body)
+    assert snapshot["total"] == 1
+    assert snapshot["completed"] == 1
