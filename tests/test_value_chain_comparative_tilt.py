@@ -452,9 +452,8 @@ def test_local_loop_preview_suppresses_tilt_heartbeat_while_live_records_it(monk
         "target": "o/r#3",
         "agent": "codex",
         "tried": ["codex"],
-        "unproductive": local_loop.ROTATE_AFTER,
-        "agent_stalls": {"codex": local_loop.ROTATE_AFTER},
-        "rounds": [{"n": 1}, {"n": 2}],
+        "unproductive": 1,
+        "rounds": [{"n": 1}, {"n": 2, "productive": False}],
     }
     launches: list[dict] = []
 

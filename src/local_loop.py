@@ -15,9 +15,9 @@ this module a local start was ONE pass. This rail adds the same four features fo
 3. Acceptance gate: on a green head the issue's acceptance commands run on that exact head
    (keepalive_supervisor._closure_gate) before the loop calls the PR done.
 4. Productivity + rotation: a round is productive if it pushed, ticked a box, or turned CI red -> green;
-   one unproductive round rotates to the next agent in tried order (A B C A B C); each agent may stall
-   twice before the PR hands off (``STALL_ROUNDS`` per agent in ``agent_stalls``). Rounds that
-   ``never_ran`` (provider incident or short exit) do not count toward stalls, rotation, or ``ROUND_CAP``.
+   one unproductive round brings the next agent, untried ones first (router.select_agent), then the
+   tried ones in order (A B C A B C); after STALL_ROUNDS each the PR is handed off. A round that never
+   ran, or was sent because the acceptance checks could not run, changes neither count nor agent.
 
 ONE owner per PR: the label `agents:local-loop` marks a PR this loop iterates; such a PR never carries
 `agents:keepalive` (hosted keepalive needs `agent:*` AND `agents:keepalive`). Every way out of the loop is
@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
 import inspect
 import json
 import math
@@ -76,8 +77,7 @@ def search_scope() -> str:
 
 
 ROUND_CAP = 12  # hosted keepalive's default max_iterations (GoalsAndPlumbing §3)
-STALL_ROUNDS = 2  # empty rounds per agent in a streak before hand-off is allowed
-ROTATE_AFTER = 1  # empty rounds on the current agent before picking the next one
+STALL_ROUNDS = 2  # unproductive rounds each agent gets in one streak before the hand-off
 MAX_AGENTS = 3  # agents tried on one PR before the loop hands it to hosted keepalive
 CAPACITY_WAIT = 2 * 3600  # a due round waits this long for a local slot, then hands off
 NO_CI_WAIT = 3600  # no check reported on a head this long after its round: hand off
@@ -85,6 +85,7 @@ FRESH = 2 * 3600  # closer-core honours the loop's ownership only while its stat
 MAX_FAIL_JOBS = 3
 LOG_LINES = 40
 START_ERRORS = 3  # consecutive failed round starts before hand-off
+UNRUNNABLE_HANDOFF_RECHECK_S = 14 * 24 * 3600  # re-probe handed-off PRs after a gate repair
 PR_OUTCOME_CHUNK = 25  # batched direct PR reads in local_loop status (stranske/Orchestrator#1976)
 PENDING = {None, "PENDING", "EXPECTED"}
 FAILED_CONCLUSIONS = {"FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED", "CANCELLED"}
@@ -506,38 +507,22 @@ def state_path(target: str) -> Path:
     return STATE_DIR / (re.sub(r"[^A-Za-z0-9_.-]+", "__", target) + ".json")
 
 
-def _cause_acceptance_could_not_run(cause: str) -> bool:
-    return "acceptance commands could not run" in cause.lower()
-
-
-def normalize_agent_stalls(st: dict) -> None:
-    """Map legacy ``unproductive`` counters into per-agent ``agent_stalls`` when missing."""
-
-    if "agent_stalls" in st:
-        return
-    agent = st.get("agent")
-    up = int(st.get("unproductive", 0))
-    stalls: dict[str, int] = {}
-    if agent and up > 0:
-        stalls[agent] = 1 if up == 1 else STALL_ROUNDS
-    st["agent_stalls"] = stalls
-
-
-def counted_rounds(st: dict) -> int:
-    """Rounds that count toward ``ROUND_CAP`` hand-off (``never_ran`` rounds are excluded)."""
-
-    return sum(1 for round_ in st.get("rounds") or [] if not round_.get("never_ran"))
+def agent_stalls(st: dict) -> dict[str, int]:
+    """Unproductive rounds of each agent since the last productive one. State from before #2196 has
+    only the total: one means one for the present agent, more means its two."""
+    if not isinstance(st.get("agent_stalls"), dict):
+        before = min(int(st.get("unproductive", 0)), STALL_ROUNDS)
+        st["agent_stalls"] = {st["agent"]: before} if before and st.get("agent") else {}
+    return st["agent_stalls"]
 
 
 def load_state(target: str) -> dict | None:
     if not included_target(target):
         return None
     try:
-        st = json.loads(state_path(target).read_text())
+        return json.loads(state_path(target).read_text())
     except (OSError, ValueError):
         return None
-    normalize_agent_stalls(st)
-    return st
 
 
 def _waiting_since(state: dict | None) -> float | None:
@@ -613,6 +598,14 @@ def build_prompt(
         lines += [
             "",
             "## Acceptance commands failed on the current head",
+            "```",
+            str(acceptance.get("detail") or "")[-3000:],
+            "```",
+        ]
+    if acceptance and repeatable_unrunnable(acceptance):
+        lines += [
+            "",
+            "## Acceptance commands could not run on the current head",
             "```",
             str(acceptance.get("detail") or "")[-3000:],
             "```",
@@ -721,6 +714,46 @@ def default_hosted_agent(task_type: str, current: str) -> str | None:
     return (pick or {}).get("agent")
 
 
+def gate_version_digest() -> str:
+    from paths import MODULE_DIR
+
+    digest = hashlib.sha256()
+    for name in ("runtime_ac.py", "runtime_ac_gate.py"):
+        digest.update((MODULE_DIR / name).read_bytes())
+    return digest.hexdigest()[:16]
+
+
+def format_gate_detail(gate: dict) -> str:
+    lines = [str(gate.get("reason") or gate.get("summary") or "unknown")]
+    for row in gate.get("unproven") or []:
+        if not isinstance(row, dict):
+            continue
+        cid = row.get("id") or "?"
+        cause = row.get("cause") or ""
+        command = row.get("command") or ""
+        lines.append(f"check {cid} ({cause}); command: {command}")
+    tail = gate.get("tool_error_tail")
+    if tail:
+        lines.append(str(tail))
+    return "\n".join(lines)[:3000]
+
+
+def repeatable_unrunnable(acceptance: dict | None) -> bool:
+    if not acceptance or acceptance.get("result") != "UNRUNNABLE":
+        return False
+    detail = str(acceptance.get("detail") or "")
+    if "no gate commands" in detail:
+        return False
+    return not detail.startswith("gate error")
+
+
+def unrunnable_recheck_skip_unchanged_gate(
+    stored_version: str | None, current_version: str
+) -> bool:
+    """True when a handed-off PR should not be acceptance-rechecked (gate digest unchanged)."""
+    return stored_version == current_version
+
+
 def default_acceptance(pr_target: str, issue_target: str | None, body: str, head: str) -> dict:
     import keepalive_supervisor  # noqa: PLC0415
 
@@ -731,10 +764,12 @@ def default_acceptance(pr_target: str, issue_target: str | None, body: str, head
     except Exception as exc:  # noqa: BLE001 — an unrunnable gate is reported, never a pass
         return {"result": "UNRUNNABLE", "detail": f"gate error: {str(exc)[:300]}"}
     result = str(gate.get("result") or "UNRUNNABLE").upper()
-    return {
-        "result": result if result in {"PASS", "FAIL"} else "UNRUNNABLE",
-        "detail": str(gate.get("reason") or gate.get("summary") or gate)[:3000],
-    }
+    normalized = result if result in {"PASS", "FAIL"} else "UNRUNNABLE"
+    if normalized == "UNRUNNABLE":
+        detail = format_gate_detail(gate)
+    else:
+        detail = str(gate.get("reason") or gate.get("summary") or gate)[:3000]
+    return {"result": normalized, "detail": detail}
 
 
 def default_launch(
@@ -1061,31 +1096,7 @@ class Tick:
             cause = f"CI {ci['state']} on head {str(ci['head'])[:8]}: " + (
                 ", ".join(f["name"] for f in ci["failing"][:8]) or "no failing check named"
             )
-        self._maybe_exempt_acceptance_stall(st, cause, st["rounds"][-1])
         return self.next_round(st, pr, issue, repo, labels, cause, failures, acceptance, threads)
-
-    def _maybe_exempt_acceptance_stall(self, st: dict, cause: str, last: dict) -> None:
-        """Acceptance 'could not run' rounds do not advance the productivity streak (#2196)."""
-
-        if not _cause_acceptance_could_not_run(cause):
-            return
-        if last.get("never_ran"):
-            return
-        if last.get("pushed") or last.get("productive"):
-            return
-        normalize_agent_stalls(st)
-        agent = st.get("agent")
-        if not agent:
-            return
-        stalls = st["agent_stalls"]
-        count = stalls.get(agent, 0)
-        if count <= 0:
-            return
-        if count == 1:
-            stalls.pop(agent, None)
-        else:
-            stalls[agent] = count - 1
-        st["unproductive"] = stalls.get(agent, 0)
 
     def resolve_proven_fix_threads(
         self,
@@ -1156,7 +1167,6 @@ class Tick:
                     last["productive"] = False
                     if self.apply and not self.record_unproductive(run_id, st["target"], last):
                         last["unproductive_annotation_failed"] = True
-                # never_ran rounds do not advance agent_stalls, rotation, or the round cap.
                 return
             if not pushed and short_exit_evidence_pending(run_id, now=now):
                 return
@@ -1178,19 +1188,17 @@ class Tick:
             ticked=ticked,
             productive=productive,
         )
+        evidence = st.get("evidence")
+        if isinstance(evidence, dict) and evidence.get("head") == ci["head"]:
+            last["acceptance"] = dict(evidence)
         st["last_ci"] = ci["state"]
+        stalls = agent_stalls(st)
         if productive:
-            st["unproductive"] = 0
-            st["agent_stalls"] = {}
-        else:
-            normalize_agent_stalls(st)
-            agent = st.get("agent")
-            if agent:
-                stalls = st["agent_stalls"]
-                stalls[agent] = stalls.get(agent, 0) + 1
-                st["unproductive"] = stalls[agent]
-            else:
-                st["unproductive"] = int(st.get("unproductive", 0)) + 1
+            st.update(unproductive=0, agent_stalls={})
+        elif not last.get("checks_could_not_run"):
+            ran = last.get("agent") or st["agent"]
+            stalls[ran] = stalls.get(ran, 0) + 1
+            st["unproductive"] = int(st.get("unproductive", 0)) + 1
         if not productive and run_id and self.apply:
             if not self.record_unproductive(run_id, st["target"], last):
                 last["unproductive_annotation_failed"] = True
@@ -1207,9 +1215,14 @@ class Tick:
 
     def evidence(self, st: dict, target: str, body: str, head: str) -> dict:
         ev = st.get("evidence") or {}
-        if ev.get("head") == head:
+        version = gate_version_digest()
+        if ev.get("head") == head and ev.get("gate_version") == version:
             return ev
-        ev = {"head": head, **self.acceptance(target, st.get("issue"), body, head)}
+        ev = {
+            "head": head,
+            "gate_version": version,
+            **self.acceptance(target, st.get("issue"), body, head),
+        }
         if "gate error" not in str(ev.get("detail")):  # a transient gate error is retried next tick
             st["evidence"] = ev
         return ev
@@ -1241,27 +1254,19 @@ class Tick:
             return self.rotate(task_type, tried, simulate=not self.apply)
         return self.rotate(task_type, tried)
 
-    def _pick_next_agent(self, st: dict) -> str | None:
-        """Choose the next agent after an unproductive round (A B C A B C, then hand-off)."""
-
-        normalize_agent_stalls(st)
-        tried = list(st.get("tried") or [])
-        stalls = st["agent_stalls"]
-        current = st["agent"]
+    def next_agent(self, st: dict) -> tuple[str | None, dict | None]:
+        """(agent, router decision) after an unproductive round: an untried agent of the router's
+        choice, then the tried ones in order, then the same one again; None once each had its two.
+        """
+        tried, stalls = list(st["tried"]), agent_stalls(st)
         if len(tried) < MAX_AGENTS:
             nxt = self._rotate_agent("implement", set(tried))
             if nxt and nxt not in tried:
-                return nxt
-        for agent in tried:
-            if agent != current and stalls.get(agent, 0) < STALL_ROUNDS:
-                return agent
-        if stalls.get(current, 0) < STALL_ROUNDS:
-            return current
-        return None
-
-    def _rotation_handoff_reason(self, st: dict) -> str:
-        tried = list(st.get("tried") or [])
-        return f"{STALL_ROUNDS} unproductive rounds per agent" f" ({', '.join(sorted(tried))})"
+                decision = getattr(self.rotate, "last_decision", None)
+                chosen = isinstance(decision, dict) and decision.get("chosen") == nxt
+                return nxt, decision if chosen else None
+        order = [a for a in tried if a != st["agent"]] + [st["agent"]]
+        return next((a for a in order if stalls.get(a, 0) < STALL_ROUNDS), None), None
 
     def next_round(
         self,
@@ -1275,34 +1280,44 @@ class Tick:
         acceptance: dict | None,
         review_threads: list[dict] | None = None,
     ) -> dict:
-        if counted_rounds(st) >= ROUND_CAP:
+        if sum(1 for round_ in st["rounds"] if not round_.get("never_ran")) >= ROUND_CAP:
             return self.handoff(st, pr, repo, labels, f"round cap {ROUND_CAP} reached")
-        normalize_agent_stalls(st)
-        stalls = st["agent_stalls"]
-        agent = st["agent"]
-        tried = list(st.get("tried") or [])
-        acceptance_exempt = _cause_acceptance_could_not_run(cause)
-        if not acceptance_exempt and tried and all(stalls.get(a, 0) >= STALL_ROUNDS for a in tried):
-            return self.handoff(st, pr, repo, labels, self._rotation_handoff_reason(st))
-        if not acceptance_exempt and stalls.get(agent, 0) >= ROTATE_AFTER:
-            prev_agent = agent
-            nxt = self._pick_next_agent(st)
+        if acceptance is not None and repeatable_unrunnable(acceptance):
+            prev = next((r for r in reversed(st["rounds"]) if r.get("closed")), None)
+            prev_acc = (prev or {}).get("acceptance") if isinstance(prev, dict) else None
+            if (
+                prev
+                and prev.get("pushed") is False
+                and isinstance(prev_acc, dict)
+                and prev_acc.get("head") == pr["headRefOid"]
+                and prev_acc.get("detail") == acceptance.get("detail")
+                and prev_acc.get("gate_version") == acceptance.get("gate_version")
+            ):
+                return self.handoff_unrunnable(st, pr, repo, labels, acceptance)
+        last = st["rounds"][-1] if st["rounds"] else {}
+        if (
+            last.get("productive") is False
+            and not last.get("never_ran")
+            and not last.get("checks_could_not_run")
+            and (last.get("agent") or st["agent"]) == st["agent"]  # else: rotated, still to start
+        ):
+            nxt, decision = self.next_agent(st)
             if not nxt:
-                return self.handoff(st, pr, repo, labels, self._rotation_handoff_reason(st))
-            if nxt != agent:
-                tried_set = set(tried)
-                st.update(
-                    agent=nxt,
-                    tried=[*tried, nxt] if nxt not in tried_set else tried,
-                    unproductive=stalls.get(nxt, 0),
+                return self.handoff(
+                    st,
+                    pr,
+                    repo,
+                    labels,
+                    f"{STALL_ROUNDS} unproductive rounds each and no untried local agent "
+                    f"({', '.join(st['tried'])})",
                 )
-                decision = getattr(self.rotate, "last_decision", None)
-                if isinstance(decision, dict) and decision.get("chosen") == nxt:
+            if nxt != st["agent"]:
+                tried = st["tried"] if nxt in st["tried"] else [*st["tried"], nxt]
+                st.update(agent=nxt, tried=tried)
+                st.pop("route_decision", None)
+                if decision:
                     st["route_decision"] = decision
-                cause = (
-                    f"agent rotated after {stalls.get(prev_agent, 0)} unproductive round(s). "
-                    + cause
-                )
+                cause = "agent rotated after an unproductive round. " + cause
         cap = self.cap()
         if not cap["ok"]:
             since = _waiting_since(st)
@@ -1360,6 +1375,7 @@ class Tick:
                 "started": self.now(),
                 "log": res.get("log"),
                 "run_id": res.get("run_id"),
+                "checks_could_not_run": repeatable_unrunnable(acceptance),
             }
         )
         return {"action": "round", "round": n, "reason": cause[:200]}
@@ -1382,6 +1398,22 @@ class Tick:
         st["status"] = "done"  # only after the writes: a failed write is retried next tick
         st["waiting_since"] = None
         return {"action": "done", "reason": f"{rounds} rounds"}
+
+    def handoff_unrunnable(
+        self, st: dict, pr: dict, repo: str, labels: set[str], acceptance: dict
+    ) -> dict:
+        st["unrunnable_handoff"] = True
+        st["unrunnable_gate_version"] = acceptance.get("gate_version")
+        st["unrunnable_head"] = pr["headRefOid"]
+        st["unrunnable_handoff_at"] = self.now()
+        detail = str(acceptance.get("detail") or "")[:200]
+        return self.handoff(
+            st,
+            pr,
+            repo,
+            labels,
+            f"acceptance commands could not run twice on the same head ({detail})",
+        )
 
     def handoff(self, st: dict, pr: dict, repo: str, labels: set[str], reason: str) -> dict:
         """Hosted keepalive takes the PR: one owner. Hosted labels go on first, then agents:local-loop
@@ -1425,8 +1457,83 @@ class Tick:
             state["waiting_since"] = None
             self.save(state)
 
+    def recheck_unrunnable_handoffs(self) -> None:
+        version = gate_version_digest()
+        lookup = getattr(self.gh, "pr_outcomes_for_targets", None)
+        for path in STATE_DIR.glob("*.json"):
+            try:
+                st = json.loads(path.read_text())
+            except (OSError, ValueError):
+                continue
+            if st.get("status") != "handed-off" or not st.get("unrunnable_handoff"):
+                continue
+            handed_at = float(st.get("unrunnable_handoff_at") or 0)
+            if self.now() - handed_at > UNRUNNABLE_HANDOFF_RECHECK_S:
+                continue
+            if st.get("unrunnable_recheck_pass"):
+                continue
+            target = st.get("target")
+            if not isinstance(target, str) or "#" not in target or not included_target(target):
+                continue
+            repo, number_s = target.split("#", 1)
+            if not number_s.isdigit():
+                continue
+            number = int(number_s)
+            if unrunnable_recheck_skip_unchanged_gate(st.get("unrunnable_gate_version"), version):
+                continue
+            if not callable(lookup):
+                continue
+            outcome = lookup([target]).get(target)
+            if not isinstance(outcome, str) or outcome.casefold() != "open":
+                continue
+            try:
+                head = self.gh.pull_head_oid(repo, number)
+            except RuntimeError:
+                continue
+            if not head or head != st.get("unrunnable_head"):
+                continue
+            issue_ref = st.get("issue")
+            body = ""
+            if issue_ref and "#" in str(issue_ref):
+                try:
+                    row = json.loads(
+                        _gh(
+                            ["api", f"repos/{repo}/issues/{str(issue_ref).rsplit('#', 1)[1]}"],
+                            rest=True,
+                        )
+                    )
+                    body = str(row.get("body") or "")
+                except (OSError, RuntimeError, ValueError):
+                    body = ""
+            acceptance = self.acceptance(target, issue_ref, body, head)
+            if acceptance.get("result") != "PASS":
+                # Whatever it answered, this gate version has been probed: once per gate change (#2192).
+                st["unrunnable_gate_version"] = version
+                st["unrunnable_rechecked_at"] = self.now()
+                self.save(st)
+                continue
+            st["unrunnable_recheck_pass"] = True
+            st["unrunnable_rechecked_at"] = self.now()
+            st["unrunnable_gate_version"] = version
+            msg = (
+                f"{MARKER}\nLocal loop: the runtime acceptance gate was repaired; acceptance commands "
+                f"now PASS on head `{head[:8]}` without restarting a local round."
+            )
+            if self.apply:
+                self.gh.comment(repo, number, msg)
+            self.save(st)
+            self.bump("unrunnable-recheck-pass")
+            self.items.append(
+                {
+                    "target": target,
+                    "action": "unrunnable-recheck-pass",
+                    "reason": acceptance.get("detail", "")[:200],
+                }
+            )
+
     # ---- the whole tick
     def run(self) -> str:
+        self.recheck_unrunnable_handoffs()
         prs = [p for p in self.gh.looped_prs() if included_repo(p["repository"]["nameWithOwner"])]
 
         def slot_order(pr: dict) -> float:
