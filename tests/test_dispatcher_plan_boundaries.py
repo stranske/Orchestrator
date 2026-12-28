@@ -12,6 +12,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import claims
 import dispatcher
 import feedback
 import roles
@@ -428,6 +429,11 @@ def test_a_recent_chat_is_kept():
         (token_kept / "data.json").write_text("{}")
         _set_tree_mtime(token_kept, now - (retention + 10) * 86400)
 
+        claim_kept = workspace / "claim-chat-abc"
+        claim_kept.mkdir()
+        (claim_kept / "data.json").write_text("{}")
+        _set_tree_mtime(claim_kept, now - (retention + 10) * 86400)
+
         original_runtime = dispatcher.AGENT_RUNTIME_DIR
         original_db = feedback.DB_PATH
         original_handoff = os.environ.get("HANDOFF_DIR")
@@ -446,6 +452,12 @@ def test_a_recent_chat_is_kept():
                 "resume-token-xyz",
                 cwd=None,
             )
+            assert claims.claim("stranske/Orchestrator#2181", "cursor", pid=os.getpid())
+            assert claims.update_metadata(
+                "stranske/Orchestrator#2181",
+                "cursor",
+                chat_id="claim-chat-abc",
+            )
             report = dispatcher.prune_agent_runtime(
                 retention_days=retention, now=now, dry_run=False
             )
@@ -453,7 +465,9 @@ def test_a_recent_chat_is_kept():
             assert recent.exists()
             assert not stale.exists()
             assert token_kept.exists()
+            assert claim_kept.exists()
         finally:
+            claims.release("stranske/Orchestrator#2181", "cursor")
             dispatcher.AGENT_RUNTIME_DIR = original_runtime
             feedback.DB_PATH = original_db
             if original_handoff is None:
