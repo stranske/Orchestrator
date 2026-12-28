@@ -208,3 +208,36 @@ def test_legacy_window_bounds_future_switches_to_review_clock(tmp_path, monkeypa
             [(start,), (start + 1,)],
         )
     assert switch_review._exploration_window(now=start)["switches"] == 1
+
+
+def test_the_report_asks_github_only_through_its_reader(tmp_path, monkeypatch):
+    import exp_abcd
+    import experiment_producer
+
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(exp_abcd, "EXP_DIR", tmp_path)
+    monkeypatch.setattr(switch_review, "_gh_call", lambda *a, **kw: (False, "", "offline"))
+    root = tmp_path / "exp1"
+    root.mkdir()
+    (root / "meta.json").write_text(
+        json.dumps({"producer": "experiment_producer", "repo": "a/b", "launched_ts": 0})
+    )
+    (root / "producer-delivery.json").write_text(
+        json.dumps({"pr_url": "https://example.invalid/1", "pr_number": 7, "scored_arms": 2})
+    )
+    calls = []
+
+    def reader(argv):
+        calls.append(list(argv))
+        return {"stdout": json.dumps({"merged_at": None})}
+
+    report = {
+        "review_days": 7,
+        "raise_count": 0,
+        "held_off": [],
+        "on_but_idle": [],
+        "unconditioned": [],
+    }
+    rendered = switch_review.format_report(report, gh_fn=reader)
+    assert "winner_prs 1" in rendered
+    assert calls == [["gh", "api", "repos/a/b/pulls/7"]]

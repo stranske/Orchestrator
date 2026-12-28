@@ -3757,10 +3757,10 @@ def strategy_pair_text(state) -> str:
     return f"strategy pair over {sum(int(v) for v in counts.values())} launches: {shown}"
 
 
-def experiment_producer_line():
+def experiment_producer_line(gh_fn=None):
     import experiment_producer
 
-    m = experiment_producer.producer_summary()
+    m = experiment_producer.producer_summary(gh_fn=gh_fn)
     verdict = experiment_producer.trial_verdict(summary_fn=lambda: m)
     state = experiment_producer.read_state()
     end = state.get("trial_end", "not_started")
@@ -4013,7 +4013,7 @@ def format_assess_sandbox_fallback(section: dict) -> str:
     return line
 
 
-def format_report(rep: dict) -> str:
+def format_report(rep: dict, gh_fn=None) -> str:
     lines = [
         "# Switch review — held switches must be revisited, not forgotten",
         "",
@@ -4058,7 +4058,7 @@ def format_report(rep: dict) -> str:
             ]
     except (OSError, ValueError, TypeError):
         lines += ["  strategy experiment: UNKNOWN — no completed scored evaluation", ""]
-    lines += [experiment_producer_line(), ""]
+    lines += [experiment_producer_line(gh_fn=gh_fn), ""]
     adjudicator = [rep[key] for key in ("adjudicator_shadow", "adjudicator_live") if rep.get(key)]
     if adjudicator:
         lines += ["; ".join(adjudicator), ""]

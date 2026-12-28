@@ -93,6 +93,10 @@ LEDGER_ENV = "ORCH_CAPABILITIES_PATH"
 # switch_review's weekly admission section runs capability_admission.report over the whole ledger
 # (~20 s); the many tests that drive switch_review.main() skip it. Its own tests set it back to 1.
 os.environ.setdefault("ORCH_SWITCH_REVIEW_ADMISSION", "0")
+# #2177: no test sees this machine's stored experiments.
+_EXP_TEST_DIR = Path(tempfile.mkdtemp(prefix="orch-test-exp-"))
+os.environ["ORCH_EXP_DIR"] = str(_EXP_TEST_DIR)
+atexit.register(shutil.rmtree, _EXP_TEST_DIR, True)
 # ledger_reconcile's owner-question settlement check runs two read-only models; unrelated tests
 # that call reconcile() skip live model calls. Its own tests set it back to 1.
 os.environ.setdefault("ORCH_OWNER_QUESTION_CHECK", "0")
@@ -240,6 +244,48 @@ def ledger_summary_line(writers: int, *, not_isolated: str | None = None) -> str
         else f"capability ledger isolation: NOT ISOLATED, {not_isolated}"
     )
     return f"{head}; tests that tried to write the real ledger {REAL_LEDGER}: {writers}"
+
+
+def _is_real_gh_call(argv) -> bool:
+    if isinstance(argv, (str, bytes)) or not argv:
+        return False
+    try:
+        exe = os.fsdecode(argv[0])  # type: ignore[index]
+    except Exception:
+        return False
+    if os.path.basename(exe) != "gh":
+        return False
+    found = shutil.which(exe) if exe == "gh" else exe
+    # A fake `gh` a test put in its own tmp dir is not the real program.
+    if found and tempfile.gettempdir() in str(found):
+        return False
+    return True
+
+
+_REAL_GH_MSG = (
+    "test called the real `gh` program; inject a fake reader (gh_fn=...) "
+    "or mark the test @pytest.mark.allows_real_gh (tests/conftest.py, #2177)"
+)
+
+
+@pytest.fixture(autouse=True)
+def _block_real_gh(request, monkeypatch):
+    if request.node.get_closest_marker("allows_real_gh") is not None:
+        return
+    real_run, real_popen = subprocess.run, subprocess.Popen
+
+    def guarded_run(*a, **k):
+        if a and _is_real_gh_call(a[0]):
+            raise AssertionError(_REAL_GH_MSG)
+        return real_run(*a, **k)
+
+    def guarded_popen(*a, **k):
+        if a and _is_real_gh_call(a[0]):
+            raise AssertionError(_REAL_GH_MSG)
+        return real_popen(*a, **k)
+
+    monkeypatch.setattr(subprocess, "run", guarded_run)
+    monkeypatch.setattr(subprocess, "Popen", guarded_popen)
 
 
 @pytest.fixture(autouse=True)
@@ -628,6 +674,10 @@ def pytest_configure(config: pytest.Config) -> None:
         "markers",
         "needs_xdist: runs pytest with `-n`; skipped where pytest-xdist is not installed (a local "
         "interpreter), a failure on CI, where every job installs it",
+    )
+    config.addinivalue_line(
+        "markers",
+        "allows_real_gh: may call the real gh program (tests/conftest.py, #2177)",
     )
     config.addinivalue_line(
         "markers",
