@@ -212,7 +212,6 @@ def test_legacy_window_bounds_future_switches_to_review_clock(tmp_path, monkeypa
 
 def test_the_report_asks_github_only_through_its_reader(tmp_path, monkeypatch):
     import exp_abcd
-    import experiment_producer
 
     monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
     monkeypatch.setattr(exp_abcd, "EXP_DIR", tmp_path)

@@ -23,9 +23,9 @@ of the standard suite so a normal verification run cannot pass while the set is 
 
 from __future__ import annotations
 
-import pytest
-
 import sys
+
+import pytest
 
 import capabilities
 import capability_activation_audit as audit
@@ -336,9 +336,9 @@ def test_unreachable_capabilities_state_a_reason():
         if not r.get("audited", True) and not r.get("not_audited_because")
     ]
     assert not silent, f"audited capabilities blocked with no named defect: {silent}"
-    assert not not_audited_without_reason, (
-        f"not-audited capabilities without a named reason: {not_audited_without_reason}"
-    )
+    assert (
+        not not_audited_without_reason
+    ), f"not-audited capabilities without a named reason: {not_audited_without_reason}"
 
 
 @pytest.mark.allows_real_gh
