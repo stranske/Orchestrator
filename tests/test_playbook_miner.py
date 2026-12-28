@@ -1318,3 +1318,27 @@ def test_eighteen_of_twenty_hits_the_ceiling(tmp_path, monkeypatch):
     assert reading["frozen"]["hold"] == [18, 20]
     assert len(seen) == 20
     assert all(s.startswith("5") for s in seen)
+
+
+def test_the_ceiling_waits_for_the_first_twenty_in_order(tmp_path, monkeypatch):
+    """An early control target that cannot be read yet is not replaced by a later one (#2190)."""
+    read_now = pm.PBM_P1["epoch"] + 2 * DAY
+    _write_admitted_rule(tmp_path, monkeypatch, expires_at=read_now + 30 * DAY)
+    shas = [f"7{h:039d}" for h in range(25)]
+    con = _pbm_brain(
+        [(f"o/r#hold-{h}", "hold", pm.PBM_P1["epoch"] + 60 + h, sha) for h, sha in enumerate(shas)]
+    )
+    late = {shas[0], shas[1], shas[2]}
+
+    def score(repo, sha, runner=None):
+        if unreadable and sha in late:
+            raise RuntimeError("HTTP 502")
+        return {"clean": sha not in late}
+
+    monkeypatch.setattr(pm, "score_push", score)
+    unreadable = True
+    first = pm.production_read(now=read_now, con=con)
+    assert first["frozen"] is None and first["tally"]["hold"]["judged"] == 22
+    unreadable = False
+    second = pm.production_read(now=read_now + DAY, con=con)
+    assert second["frozen"] is None, "17 of the first 20 are clean: below the ceiling"

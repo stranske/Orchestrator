@@ -887,30 +887,28 @@ def production_read(
     tally["invoke"]["assigned"] = len(invoke_units)
     errors = 0
     new_reads = 0
-    hold_capped = False
 
-    def _judge(side: str, unit: dict) -> bool:
-        nonlocal errors, new_reads, hold_capped
+    def _judge(side: str, unit: dict) -> bool | None:
+        """True: judged. False: can never be scored. None: not readable yet."""
+        nonlocal errors, new_reads
         key = f"{unit['repo']}@{unit['sha']}"
         got = cache.get(key)
         if got is None:
             if current - unit["pushed_ts"] < JUDGE_AFTER_S:
                 tally[side]["maturing"] += 1
-                return False
+                return None
             if max_new is not None and new_reads >= max_new:
-                if side == "hold":
-                    hold_capped = True
-                return False
+                return None
             new_reads += 1
             try:
                 got = score_push(unit["repo"], unit["sha"], runner=runner)
             except Exception:  # noqa: BLE001 - unreadable now, retried next read
                 errors += 1
                 tally[side]["maturing"] += 1
-                return False
+                return None
             if got is None:
                 tally[side]["maturing"] += 1
-                return False
+                return None
             cache[key] = got
         if got.get("clean") is None:
             tally[side]["unscored"] += 1
@@ -923,10 +921,13 @@ def production_read(
     ceiling_n = int(bar.get("ceiling_n", 20))
     ceiling_clean = int(bar.get("ceiling_clean", 18))
     ceiling_checked = False
+    in_order = (
+        True  # no earlier control target is still unread: the verdict is final, so is its sample
+    )
     for unit in hold_units:
-        if not _judge("hold", unit):
-            continue
-        if not hold_capped and not ceiling_checked and len(ordered["hold"]) == ceiling_n:
+        judged = _judge("hold", unit)
+        in_order = in_order and judged is not None
+        if judged and in_order and not ceiling_checked and len(ordered["hold"]) == ceiling_n:
             ceiling_checked = True
             hold_clean = sum(ordered["hold"][:ceiling_n])
             if hold_clean >= ceiling_clean:
