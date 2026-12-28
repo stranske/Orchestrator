@@ -1663,7 +1663,110 @@ def test_producer_red_runner_and_isolation(tmp_path, monkeypatch):
     assert argv[:2] == [str(sandbox), "-p"]
     assert "(deny network*)" in argv[2] and "(deny file-write*)" in argv[2]
     assert "(deny file-read*" in argv[2]
+    assert '(literal "/dev/null")' in argv[2]
     assert argv[-2:] == ["pytest", "tests/test_x.py"]
+
+
+def test_the_real_sandbox_runs_a_failing_test(tmp_path, monkeypatch):
+    """RED proof must allow /dev/null; on macOS run pytest inside sandbox-exec."""
+    import sys
+
+    import adapters
+
+    native_sandbox = adapters.SANDBOX_EXEC
+    sandbox_stub = tmp_path / "sandbox-exec"
+    sandbox_stub.touch()
+    monkeypatch.setattr(exp_abcd.adapters, "SANDBOX_EXEC", str(sandbox_stub))
+
+    canon = tmp_path / "canon"
+    wt = tmp_path / "wt"
+    wt.mkdir(parents=True)
+    canon.mkdir()
+    (wt / "tests").mkdir()
+    (wt / "tests/test_red_proof.py").write_text("def test_always_fails():\n    assert False\n")
+
+    pytest_cmd = [
+        sys.executable,
+        "-m",
+        "pytest",
+        "tests/test_red_proof.py",
+        "-q",
+        "--tb=line",
+    ]
+    argv = producer._red_sandbox(pytest_cmd, wt, canon, tmp_path)
+    profile = argv[2]
+    assert '(literal "/dev/null")' in profile
+
+    if sys.platform != "darwin" or not Path(native_sandbox).is_file():
+        return
+
+    monkeypatch.setattr(exp_abcd.adapters, "SANDBOX_EXEC", native_sandbox)
+    argv = producer._red_sandbox(pytest_cmd, wt, canon, tmp_path)
+    env = producer._red_environment("codex", tmp_path)
+    result = subprocess.run(argv, cwd=wt, env=env, capture_output=True, text=True, timeout=120)
+    combined = result.stdout + result.stderr
+    assert "PermissionError" not in combined
+    assert "1 failed" in combined or "AssertionError" in combined
+
+
+def test_a_runner_crash_is_not_a_red_proof(tmp_path, monkeypatch):
+    """A missing junit report is a crash, not 'did not fail by assertion'."""
+    import exp_abcd
+
+    canon = tmp_path / "repo"
+    canon.mkdir()
+
+    def git(wt, *args):
+        return subprocess.run(
+            ["git", "-C", str(wt), *args], check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+    git(canon, "init", "-b", "main")
+    git(canon, "config", "user.email", "test@example.com")
+    git(canon, "config", "user.name", "Test")
+    (canon / "feature.txt").write_text("old")
+    git(canon, "add", ".")
+    git(canon, "commit", "-m", "base")
+    base_sha = git(canon, "rev-parse", "HEAD")
+    root = tmp_path / "exp-root"
+    root.mkdir()
+    monkeypatch.setattr(exp_abcd.provision, "ensure_canonical", lambda repo: canon)
+    monkeypatch.setattr(
+        exp_abcd,
+        "exp_worktree",
+        lambda repo, exp_id, agent, member: tmp_path / f"{exp_id}-{member}",
+    )
+    monkeypatch.setattr(producer, "_red_sandbox", lambda argv, *a: argv)
+    monkeypatch.setattr(exp_abcd.feedback, "record_run", lambda *a, **kw: None)
+
+    def derive(agent, prompt, wt):
+        (wt / "tests").mkdir(parents=True, exist_ok=True)
+        (wt / "tests/test_feature.py").write_text("def test_feature():\n    assert False\n")
+        git(wt, "add", "tests/test_feature.py")
+        git(wt, "commit", "-m", "failing test")
+        (wt / "test-command.txt").write_text("pytest tests/test_feature.py")
+
+    real_run = producer.subprocess.run
+
+    def crashing_red_run(argv, **kwargs):
+        if any(isinstance(part, str) and part.startswith("--junitxml=") for part in argv):
+            return producer.subprocess.CompletedProcess(argv, 1, "runner exploded", "")
+        return real_run(argv, **kwargs)
+
+    monkeypatch.setattr(producer.subprocess, "run", crashing_red_run)
+
+    with pytest.raises(ValueError, match="test runner crashed") as excinfo:
+        producer.freeze_test(
+            "a/b",
+            "## Acceptance Criteria\n- [ ] fixed\n",
+            "crash-exp",
+            "codex",
+            base_sha,
+            root=root,
+            derive_fn=derive,
+        )
+    assert "did not collect and fail by assertion" not in str(excinfo.value)
+    assert "runner exploded" in str(excinfo.value)
 
 
 def test_generation_bump_starts_a_fresh_trial_once(tmp_path, monkeypatch, capsys):
