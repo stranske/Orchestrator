@@ -499,11 +499,34 @@ def default_completion_probe(state: dict) -> dict:
     return {"status": "interrupted", "reason": "synthesis exited without completion marker"}
 
 
+# The options a stored test command may carry. All 73 distinct commands stored in the experiment specs on
+# 2026-12-28 (286 uses) need no other. A runner's remaining options belong in the repository's own configuration.
+_FLAGS = {"-q", "-qq", "-v", "-vv", "-x", "--cov"}
+_VALUE_OPTIONS = {"-k", "-m"}
+_DISCOVER_OPTIONS = {"-s", "-t"}  # of `unittest discover`: directories, checked like every path
+
+
+def _plain_arguments(argv: list[str], *, options: bool = True) -> bool:
+    """Only paths and names inside the checkout and, with OPTIONS, the listed options."""
+    tokens = iter(argv)
+    for token in tokens:
+        if options and token in _FLAGS:
+            continue
+        if options and token in _VALUE_OPTIONS:
+            if next(tokens, None) is None:
+                return False
+            continue
+        path = Path(token)
+        if token.startswith(("-", "@", "~")) or path.is_absolute() or ".." in path.parts:
+            return False
+    return True
+
+
 def _safe_command(argv: list[str]) -> bool:
     if not argv or any(not isinstance(token, str) or not token for token in argv):
         return False
     if argv[:3] == ["git", "diff", "--check"]:
-        return True
+        return _plain_arguments(argv[3:], options=False)
     if argv[:2] == ["node", "--test"]:
         return len(argv) == 3 and argv[2].endswith((".test.js", ".test.cjs", ".test.mjs"))
     if len(argv) >= 5 and argv[0] in {"npm", "pnpm"} and argv[1] == "--prefix":
@@ -514,18 +537,25 @@ def _safe_command(argv: list[str]) -> bool:
             and _safe_command([argv[0], *argv[3:]])
         )
     if argv[0] == "pytest":
-        return True
-    if argv[:3] == ["python3", "-m", "pytest"]:
-        return True
+        return _plain_arguments(argv[1:])
     if re.fullmatch(r"python(?:3(?:\.[0-9]+)?)?", Path(argv[0]).name) and len(argv) >= 3:
-        return argv[1] == "-m" and argv[2] in {"pytest", "unittest"}
+        if argv[1] != "-m" or argv[2] not in {"pytest", "unittest"}:
+            return False
+        given = argv[3:]
+        if argv[2] == "unittest" and given[:1] == ["discover"]:
+            given = [token for token in given if token not in _DISCOVER_OPTIONS]
+        return _plain_arguments(given)
     if argv[:3] == ["uv", "run", "pytest"]:
-        return True
+        return _plain_arguments(argv[3:])
+    rest: list[str] | None = None
     if argv[:2] in (["npm", "test"], ["pnpm", "test"], ["cargo", "test"]):
-        return True
-    if len(argv) >= 3 and argv[:2] in (["npm", "run"], ["pnpm", "run"]):
-        return argv[2].startswith("test") or argv[2] in {"lint", "typecheck"}
-    return False
+        rest = argv[2:]
+    elif len(argv) >= 3 and argv[:2] in (["npm", "run"], ["pnpm", "run"]):
+        if argv[2].startswith("test") or argv[2] in {"lint", "typecheck"}:
+            rest = argv[3:]
+    if rest is None:
+        return False
+    return _plain_arguments(rest[1:] if rest[:1] == ["--"] else rest, options=False)
 
 
 def _run_gate(argv: list[str], worktree: Path, timeout: int = 600) -> dict:

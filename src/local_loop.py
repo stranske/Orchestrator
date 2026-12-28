@@ -633,6 +633,10 @@ def build_prompt(
         if own:
             lines += ["", f"### {title}", lead, ""]
             lines += [f"- [{'x' if i['done'] else ' '}] {i['id']}: {i['text']}" for i in own]
+        else:
+            section_text = section(body, title).strip()
+            if section_text:
+                lines += ["", f"### {title}", section_text[:3000]]
     lines += [
         "---",
         "",
