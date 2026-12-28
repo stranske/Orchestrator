@@ -212,10 +212,22 @@ def test_legacy_window_bounds_future_switches_to_review_clock(tmp_path, monkeypa
 
 def test_the_report_asks_github_only_through_its_reader(tmp_path, monkeypatch):
     import exp_abcd
+    import experiment_producer
 
     monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
     monkeypatch.setattr(exp_abcd, "EXP_DIR", tmp_path)
     monkeypatch.setattr(switch_review, "_gh_call", lambda *a, **kw: (False, "", "offline"))
+    # The real program was not asked: producer_summary's default reader
+    # (experiment_producer.gh_call, which shells out to `gh`) must never run.
+    # The conftest guard would also block a real `gh` subprocess, but this
+    # makes the assertion local to the reader boundary under test, so
+    # dropping gh_fn=reader from format_report() fails here even if the
+    # subprocess guard is ever bypassed.
+    monkeypatch.setattr(
+        experiment_producer,
+        "gh_call",
+        lambda argv: pytest.fail(f"real gh reader called with {argv!r}"),
+    )
     root = tmp_path / "exp1"
     root.mkdir()
     (root / "meta.json").write_text(
