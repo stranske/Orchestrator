@@ -1436,6 +1436,28 @@ def test_a_repaired_gate_clears_the_stop(monkeypatch):
     assert launches and len(launches) == 1
 
 
+@pytest.mark.parametrize("detail", [UNRUNNABLE_DETAIL, "gate error: fetch failed"])
+def test_a_changed_gate_is_probed_once_whatever_it_answers(monkeypatch, detail):
+    gh = FakeGH([pr_node(state="SUCCESS", failing=())])
+    gh.head_oid = "h1"
+    launches: list = []
+    monkeypatch.setattr(ll, "gate_version_digest", lambda: "broken")
+    tick, _, clock = make_tick(gh, launches=launches, acceptance=unrunnable_acceptance)
+    tick.run()
+    run_round_without_push(gh, launches, clock, acceptance=unrunnable_acceptance)
+    gh.prs = []
+    probes: list = []
+
+    def still_unrunnable(*_a):
+        probes.append(1)
+        return {"result": "UNRUNNABLE", "detail": detail}
+
+    for version, expected in (("edited", 1), ("edited", 1), ("edited again", 2)):
+        monkeypatch.setattr(ll, "gate_version_digest", lambda version=version: version)
+        make_tick(gh, acceptance=still_unrunnable)[0].run()
+        assert len(probes) == expected
+
+
 def test_deliberate_break_inverted_gate_version_guard_blocks_repaired_gate(monkeypatch):
     """Acceptance deliberate break: without the version guard, repaired-gate recovery does not run."""
     gh = FakeGH([pr_node(state="SUCCESS", failing=())])

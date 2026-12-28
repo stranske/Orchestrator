@@ -1466,11 +1466,10 @@ class Tick:
                     body = ""
             acceptance = self.acceptance(target, issue_ref, body, head)
             if acceptance.get("result") != "PASS":
-                detail = str(acceptance.get("detail") or "")
-                if not detail.startswith("gate error"):
-                    st["unrunnable_gate_version"] = version
-                    st["unrunnable_rechecked_at"] = self.now()
-                    self.save(st)
+                # Whatever it answered, this gate version has been probed: once per gate change (#2192).
+                st["unrunnable_gate_version"] = version
+                st["unrunnable_rechecked_at"] = self.now()
+                self.save(st)
                 continue
             st["unrunnable_recheck_pass"] = True
             st["unrunnable_rechecked_at"] = self.now()
