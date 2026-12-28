@@ -427,8 +427,10 @@ def rollup(pr: dict, contexts: list[dict] | None = None) -> dict:
     running = False
     latest = {}
     for check in contexts:
+        if not isinstance(check, dict):
+            continue
         if check.get("__typename") == "CheckRun":
-            name = check["name"]
+            name = check.get("name")
             if check.get("status") != "COMPLETED":
                 running = True
                 continue
@@ -441,7 +443,7 @@ def rollup(pr: dict, contexts: list[dict] | None = None) -> dict:
                 latest[name] = finished, check
         elif check.get("__typename") == "StatusContext":
             if check.get("state") in {"FAILURE", "ERROR"}:
-                failing.append({"name": check["context"], "url": check.get("targetUrl") or ""})
+                failing.append({"name": check.get("context"), "url": check.get("targetUrl") or ""})
             elif check.get("state") in PENDING:
                 running = True
     for _, check in latest.values():
@@ -1176,9 +1178,7 @@ class Tick:
                 except (RuntimeError, OSError, subprocess.TimeoutExpired):
                     refused.append(run_id)
             if refused:
-                return self.handoff(
-                    st, pr, repo, labels, f"{reason} (rerun failed for {', '.join(refused)})"
-                )
+                return self.handoff(st, pr, repo, labels, reason)
         return {"action": "wait-ci", "reason": reason}
 
     def resolve_proven_fix_threads(
@@ -1301,7 +1301,12 @@ class Tick:
         failing = ci["failing"][:8]
         if (
             cached.get("head") == ci["head"]
-            and [{"name": item["name"], "url": item["url"]} for item in cached["items"]] == failing
+            and [
+                {"name": item.get("name"), "url": item.get("url")}
+                for item in cached.get("items") or []
+                if isinstance(item, dict)
+            ]
+            == failing
         ):
             return cached["items"]
         items: list[dict] = []
