@@ -2549,7 +2549,7 @@ def _selftest_followup() -> None:
         try:
             assert file_followup(target, head, outcome, gh=failed_search).get("error")
             assert not calls, calls
-            globals()["_find_followup"] = lambda *args: None
+            globals()["_find_followup"] = lambda *args, **kwargs: None
             file_followup(target, head, outcome, gh=failed_search)
             assert any(cmd[1:3] == ["issue", "create"] for cmd in calls), "vacuous break"
             globals()["_find_followup"] = saved_find
