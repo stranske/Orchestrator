@@ -1065,8 +1065,10 @@ class Tick:
         if last.get("pushed") or last.get("productive"):
             return
         normalize_agent_stalls(st)
+        agent = st.get("agent")
+        if not agent:
+            return
         stalls = st["agent_stalls"]
-        agent = st["agent"]
         count = stalls.get(agent, 0)
         if count <= 0:
             return
@@ -1172,10 +1174,13 @@ class Tick:
             st["agent_stalls"] = {}
         else:
             normalize_agent_stalls(st)
-            stalls = st["agent_stalls"]
-            agent = st["agent"]
-            stalls[agent] = stalls.get(agent, 0) + 1
-            st["unproductive"] = stalls[agent]
+            agent = st.get("agent")
+            if agent:
+                stalls = st["agent_stalls"]
+                stalls[agent] = stalls.get(agent, 0) + 1
+                st["unproductive"] = stalls[agent]
+            else:
+                st["unproductive"] = int(st.get("unproductive", 0)) + 1
         if not productive and run_id and self.apply:
             if not self.record_unproductive(run_id, st["target"], last):
                 last["unproductive_annotation_failed"] = True
