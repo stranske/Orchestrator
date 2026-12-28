@@ -95,9 +95,12 @@ def test_the_documents_name_the_default_the_code_has() -> None:
 
     ingest_para = _paragraph_containing(arch, "ORCH_RUNTIME_AC_SHADOW_BUDGET")
     assert shadow_budget in ingest_para
+    assert "orchestrate.sh" in ingest_para
+    assert "12" in ingest_para
+    assert "three" in ingest_para
 
     sweep_para = _paragraph_containing(arch, "disposable executions per sweep")
-    assert "three" in sweep_para
+    assert str(runtime_ac_gate.DEFAULT_EXECUTION_BUDGET) in sweep_para or "three" in sweep_para
 
     fleet_para = _paragraph_containing(claude, "ORCH_DISPATCH_LANE")
     assert dispatch_default == "0"
