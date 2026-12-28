@@ -2360,7 +2360,7 @@ def build_command(
     exactly these directories, each with `--add-dir`. A run that cannot honour them refuses: the
     seat bypass has no sandbox to bound. Other agents ignore it here (`apply_write_boundary`).
 
-    cursor: mode None/'composer' -> Composer/Auto (metered, no --model);
+    cursor: mode None/'composer' -> Composer, `--model CURSOR_COMPOSER_MODEL` (metered);
             'frontier:<model>'   -> draws the metered mid-tier pool with that frontier model.
 
     commits_in_worktree: the run's job is to commit from `cwd`, a linked worktree. A codex run
