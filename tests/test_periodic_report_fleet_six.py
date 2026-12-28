@@ -261,3 +261,118 @@ def test_cost_per_merged_excludes_invalid_prices_and_unmerged_runs(brain):
     assert cell["usd"] == 1.0, cell
     assert cell["usd_per_merged"] == 1.0, cell
     assert "unmeasured" not in cell, cell
+
+
+def test_a_rare_kind_of_failure_is_not_crowded_out(brain):
+    now = int(time.time())
+    for i in range(2):
+        rid = f"renovate-old-{i}"
+        feedback.record_run(
+            rid,
+            f"o/r#{100 + i}",
+            "implement",
+            "none",
+            pr_number=100 + i,
+            ts=now - 7200 - i,
+            source="keepalive",
+            assignment="none",
+            work_type="renovate",
+        )
+        feedback.record_outcome(
+            rid,
+            adjudicated_verdict="",
+            merged=False,
+            durability="abandoned",
+            notes="fixture older renovate failure",
+        )
+    for i in range(60):
+        rid = f"sync-new-{i}"
+        feedback.record_run(
+            rid,
+            f"o/r#{200 + i}",
+            "implement",
+            "none",
+            pr_number=200 + i,
+            ts=now - 100 - i,
+            source="keepalive",
+            assignment="none",
+            work_type="sync",
+        )
+        feedback.record_outcome(
+            rid,
+            adjudicated_verdict="",
+            merged=False,
+            durability="abandoned",
+            notes="fixture sync failure",
+        )
+    feedback.record_run(
+        "sync-dup-closed",
+        "o/r#999",
+        "implement",
+        "none",
+        pr_number=999,
+        ts=now - 10,
+        source="keepalive",
+        assignment="none",
+        work_type="sync",
+    )
+    feedback.record_outcome(
+        "sync-dup-closed",
+        adjudicated_verdict="",
+        merged=False,
+        durability="abandoned",
+        notes="Closing as a duplicate of #200",
+    )
+
+    summary = periodic_report._process_improvement_summary(30)
+    signals = {row["work_type"]: row for row in summary["signals"]}
+    rollup = {row["work_type"]: row for row in summary["work_type_rollup"]}
+    non_agent = {row["work_type"]: row for row in summary["non_agent_by_work_type"]}
+
+    assert set(signals) == {"sync", "renovate"}, signals
+    assert signals["sync"]["failure_count"] == 60, signals["sync"]
+    assert len(signals["sync"]["examples"]) == 50, signals["sync"]
+    assert signals["sync"]["examples_omitted"] == 10, signals["sync"]
+    assert signals["renovate"]["failure_count"] == 2, signals["renovate"]
+    assert len(signals["renovate"]["examples"]) == 2, signals["renovate"]
+    assert signals["renovate"]["examples_omitted"] == 0, signals["renovate"]
+
+    assert rollup["sync"]["durability_failures"] == 60, rollup["sync"]
+    assert rollup["renovate"]["durability_failures"] == 2, rollup["renovate"]
+    assert non_agent["sync"]["durability_failures"] == 60, non_agent["sync"]
+    assert non_agent["renovate"]["durability_failures"] == 2, non_agent["renovate"]
+
+    assert len(summary["suppressed_process_failures"]) == 1
+    assert summary["suppressed_process_failures"][0]["run_id"] == "sync-dup-closed"
+
+    human = periodic_report.format_human(
+        {
+            "db_path": str(feedback.DB_PATH),
+            "window_days": 30,
+            "dataset": {"route_weights_version": None, "table_counts": {}},
+            "route_weights": {"tasks": []},
+            "outcomes": {
+                "window_days": 30,
+                "total": 0,
+                "rollup": {},
+                "by_task_agent_verdict": [],
+            },
+            "process_improvement": summary,
+            "costs_traces": {
+                "window_days": 30,
+                "costs_by_source": [],
+                "trace_status_counts": [],
+                "traces_by_source": [],
+            },
+            "evidence": {
+                "window_days": 30,
+                "open_gaps_by_recurrence": [],
+                "proposals": [],
+                "evidence_types": {"counts_by_status": {}},
+            },
+            "dry_seams": {"overall": "pass", "checks": []},
+            "hypotheses": {"status_counts": {}, "hypotheses": []},
+        }
+    )
+    assert "sync failures=60 examples_omitted=10:" in human, human
+    assert "renovate failures=2:" in human, human

@@ -71,6 +71,7 @@ TABLES = [
     "evidence_types",
 ]
 PROCESS_WORK_TYPES = {"renovate", "sync", "tooling", "docs"}
+PROCESS_SIGNAL_EXAMPLE_LIMIT = 50
 PROCESS_FAILURE_DURABILITIES = {
     "abandoned",
     "reverted",
@@ -871,9 +872,15 @@ def _process_improvement_summary(window_days: int) -> dict:
     work_type_expr = "COALESCE(NULLIF(r.work_type,''),'issue')"
     unsuppressed_failure_expr = (
         f"COALESCE(o.durability,'') IN ({failure_sql}) "
-        "AND LOWER(COALESCE(o.notes,'')) NOT LIKE '%process_ignore=%'"
+        "AND process_suppressed(COALESCE(o.notes,'')) = 0"
     )
     with feedback._conn() as c:
+        c.create_function(
+            "process_suppressed",
+            1,
+            lambda notes: 1 if keepalive_outcomes.process_suppression_reason(notes) else 0,
+            deterministic=True,
+        )
         work_type_rows = c.execute(
             f"SELECT {work_type_expr} AS work_type, COUNT(*), "
             "COALESCE(SUM(CASE WHEN o.run_id IS NOT NULL THEN 1 ELSE 0 END),0), "
@@ -907,7 +914,7 @@ def _process_improvement_summary(window_days: int) -> dict:
             "FROM runs r JOIN outcomes o ON r.run_id=o.run_id "
             f"WHERE r.ts>=? AND {work_type_expr} IN ({process_sql}) "
             f"AND COALESCE(o.durability,'') IN ({failure_sql}) "
-            "ORDER BY r.ts DESC LIMIT 50",
+            "ORDER BY r.ts DESC",
             (since, *sorted(PROCESS_WORK_TYPES), *sorted(PROCESS_FAILURE_DURABILITIES)),
         ).fetchall()
         issue_failures = c.execute(
@@ -975,6 +982,7 @@ def _process_improvement_summary(window_days: int) -> dict:
                 "severity": "MED",
                 "recommendation": _process_action(work_type),
                 "examples": [],
+                "examples_omitted": 0,
             },
         )
         signal["failure_count"] += 1
@@ -985,7 +993,7 @@ def _process_improvement_summary(window_days: int) -> dict:
             signal["abandoned_count"] += 1
         else:
             signal["other_failure_count"] += 1
-        if len(signal["examples"]) < 5:
+        if len(signal["examples"]) < PROCESS_SIGNAL_EXAMPLE_LIMIT:
             signal["examples"].append(
                 {
                     "run_id": run_id,
@@ -999,6 +1007,8 @@ def _process_improvement_summary(window_days: int) -> dict:
                     "ts": ts,
                 }
             )
+        else:
+            signal["examples_omitted"] += 1
 
     signals = sorted(
         signals_by_type.values(),
@@ -2001,9 +2011,11 @@ def format_human(report: dict) -> str:
             f"failure_rate={_fmt_num(row['durability_failure_rate'])}"
         )
     for signal in process.get("signals") or []:
+        omitted = int(signal.get("examples_omitted") or 0)
+        omitted_part = f" examples_omitted={omitted}" if omitted else ""
         lines.append(
-            f"  [{signal['severity']}] {signal['work_type']} failures={signal['failure_count']}: "
-            f"{signal['recommendation']}"
+            f"  [{signal['severity']}] {signal['work_type']} failures={signal['failure_count']}"
+            f"{omitted_part}: {signal['recommendation']}"
         )
     for item in (process.get("non_durable_issue_runs") or [])[:5]:
         lines.append(
