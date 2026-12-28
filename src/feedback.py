@@ -4072,6 +4072,10 @@ def record_run(
         )
         return
     with _conn() if lock_deadline is None else _conn(deadline=lock_deadline) as c:
+        if lock_deadline is not None:
+            # Read the retained metadata after the lock holder commits. Reading before
+            # waiting for the write lock can replace that update with stale values.
+            c.execute("BEGIN IMMEDIATE")
         _record_run_in_conn(
             c,
             run_id,

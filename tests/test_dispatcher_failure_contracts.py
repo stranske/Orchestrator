@@ -503,6 +503,49 @@ def test_a_start_survives_a_reader_that_holds_the_lock(
     }
 
 
+def test_start_retry_preserves_metadata_committed_by_the_lock_holder(profile_start, monkeypatch):
+    plan, launched = profile_start
+    run_id, target, agent = (plan[key] for key in ("run_id", "target", "agent"))
+    d.feedback.record_run(run_id, target, plan["task_type"], agent, model="previous")
+    monkeypatch.setattr(d, "START_SHORT_WAIT_S", 0.05)
+    original = d.feedback.record_run
+    connect = d.feedback._conn
+    attempts = 0
+
+    with closing(sqlite3.connect(d.feedback.DB_PATH)) as holder:
+        holder.execute("BEGIN IMMEDIATE")
+        holder.execute("UPDATE runs SET model = ? WHERE run_id = ?", ("updated", run_id))
+
+        # A SELECT before the retry attempts to write still sees "previous".
+        def release_at_write(statement):
+            if statement == "BEGIN IMMEDIATE" or statement.startswith(
+                "INSERT OR REPLACE INTO runs "
+            ):
+                holder.commit()
+
+        def open_for_retry(**kwargs):
+            conn = connect(**kwargs)
+            conn.set_trace_callback(release_at_write)
+            return conn
+
+        def record(*args, **kwargs):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                return original(*args, **kwargs)
+            with monkeypatch.context() as retry:
+                retry.setattr(d.feedback, "_conn", open_for_retry)
+                return original(*args, **kwargs)
+
+        monkeypatch.setattr(d.feedback, "record_run", record)
+        assert d._spawn(plan) == 42
+
+    assert attempts == 2
+    assert launched == [run_id]
+    with connect() as conn:
+        assert conn.execute("SELECT run_id, model FROM runs").fetchall() == [(run_id, "updated")]
+
+
 def test_a_start_retries_when_the_reader_blocks_a_schema_upgrade(profile_start, monkeypatch):
     plan, launched = profile_start
     original = d.feedback.record_run
