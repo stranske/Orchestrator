@@ -2318,11 +2318,13 @@ function buildTaskAppendix(sections, checkboxCounts, state = {}, options = {}) {
     lines.push('');
   }
 
-  if (sections?.tasks) {
+  const syncedTasks = sections?.tasks ? syncEchoedTaskCheckboxStates(sections.tasks) : '';
+
+  if (syncedTasks) {
     lines.push('### Tasks');
     lines.push('Complete these in order. Mark checkbox done ONLY after implementation is verified:');
     lines.push('');
-    lines.push(sections.tasks);
+    lines.push(syncedTasks);
     lines.push('');
   }
 
@@ -2335,7 +2337,7 @@ function buildTaskAppendix(sections, checkboxCounts, state = {}, options = {}) {
   }
 
   const attemptedTasks = normaliseAttemptedTasks(state?.attempted_tasks);
-  const candidateSource = sections?.tasks || sections?.acceptance || '';
+  const candidateSource = syncedTasks || sections?.acceptance || '';
   const unchecked = uncheckedDedupedActionableItems(candidateSource);
   const attemptedKeys = new Set(attemptedTasks.map((entry) => entry.key));
   const suggested = unchecked.find((item) => !attemptedKeys.has(normaliseTaskKey(item.text))) || unchecked[0];
