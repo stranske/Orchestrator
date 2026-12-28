@@ -1246,10 +1246,7 @@ class Tick:
 
     def _rotation_handoff_reason(self, st: dict) -> str:
         tried = list(st.get("tried") or [])
-        return (
-            f"{STALL_ROUNDS} unproductive rounds per agent"
-            f" ({', '.join(sorted(tried))})"
-        )
+        return f"{STALL_ROUNDS} unproductive rounds per agent" f" ({', '.join(sorted(tried))})"
 
     def next_round(
         self,
