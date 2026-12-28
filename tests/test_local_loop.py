@@ -1179,17 +1179,19 @@ def test_no_other_agent_hands_off_with_the_hold_named():
     assert _HOLD_MSG in tick.items[0]["reason"]
 
 
-def test_capacity_shed_hold_branch_is_wired_once():
-    """Guard the capacity_shed branch: disabling it makes hold rotation behave like a start error."""
-    from paths import MODULE_DIR
-
-    squashed = (MODULE_DIR / "local_loop.py").read_text().replace(" ", "").replace("\n", "")
-    needle = 'ifres.get("refused")=="capacity_shed":'
-    found = squashed.count(needle)
-    assert found == 1, (
-        f"capacity_shed hold branch matches {found} site(s) in local_loop.py, not 1 — "
-        "treating a hold as a start error makes test_an_agent_on_hold_is_replaced_in_the_same_pass fail"
+def test_treating_capacity_shed_like_start_error_fails_hold_rotation(monkeypatch):
+    """Deliberate-break guard: hold rotation requires _launch_result_is_capacity_hold."""
+    monkeypatch.setattr(ll, "_launch_result_is_capacity_hold", lambda _res: False)
+    gh = FakeGH([pr_node(labels=("agent:codex", ll.LABEL))])
+    tick, _launches, _clock = make_tick(
+        gh,
+        rotate=lambda _task, tried: next((a for a in _HOLD_AGENTS if a not in tried), None),
     )
+    tick.launch = lambda *a, **_k: {**_HOLD_REFUSAL, "error": _HOLD_MSG}
+    tick.run()
+    assert tick.items[0]["action"] == "start-error"
+    state = ll.load_state("o/r#3")
+    assert state["start_errors"] == 1
 
 
 def test_hand_off_adds_the_hosted_owner_before_removing_the_local_one(monkeypatch):

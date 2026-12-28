@@ -520,6 +520,11 @@ def _waiting_since(state: dict | None) -> float | None:
     return None
 
 
+def _launch_result_is_capacity_hold(res: dict) -> bool:
+    """True when launch refused because the seat is on hold (dispatcher capacity_shed)."""
+    return res.get("refused") == "capacity_shed"
+
+
 def _wake_if_waiting() -> None:
     """Request a single applied pass if any active PR is waiting for a slot."""
     for path in STATE_DIR.glob("*.json"):
@@ -1238,7 +1243,7 @@ class Tick:
             **({"route_decision": decision} if decision else {}),
         )
         while res.get("error"):
-            if res.get("refused") == "capacity_shed":
+            if _launch_result_is_capacity_hold(res):
                 hold_reason = str(res.get("error") or "capacity hold")
                 tried = set(st["tried"]) | {st["agent"]}
                 nxt = self._rotate_agent("implement", tried) if len(tried) < MAX_AGENTS else None
