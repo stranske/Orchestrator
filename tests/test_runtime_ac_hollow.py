@@ -671,3 +671,42 @@ def test_a_route_exception_or_an_unlisted_outcome_is_still_counted(
     else:
         assert counts["future_outcome"] == 1
     assert sum(counts.values()) == 1
+
+
+def test_shortening_a_proof_twice_changes_nothing():
+    over_tail = "x" * (runtime_ac.TAIL_CHARS + 500)
+    over_verdict = "v" * 60
+    for count in (0, 1, 20, 21, 95):
+        raw = {
+            "verdict": "PASS",
+            "error": over_tail,
+            "green": {
+                "returncode": 0,
+                "stdout_tail": over_tail + "-out",
+                "stderr_tail": over_tail + "-err",
+            },
+            "hollow_nodes": [f"tests/test_example.py::{'n' * 320}_{i}" for i in range(count)],
+            "node_verdict": over_verdict,
+        }
+        once = runtime_ac.bounded_deliberate_break_result(raw)
+        assert once is not None
+        assert once["hollow_nodes_total"] == count
+        assert len(once["hollow_nodes"]) == min(count, runtime_ac.MAX_HOLLOW_NODES)
+        assert len(once["error"]) == runtime_ac.TAIL_CHARS
+        assert len(once["green"]["stdout_tail"]) == runtime_ac.TAIL_CHARS
+        assert len(once["green"]["stderr_tail"]) == runtime_ac.TAIL_CHARS
+        assert len(once["node_verdict"]) == 40
+        assert runtime_ac.bounded_deliberate_break_result(once) == once
+
+    for bad_total in (1, -1, True, False, "95", 95.0, None):
+        raw = {
+            "verdict": "PASS",
+            "error": None,
+            "green": {"returncode": 0},
+            "hollow_nodes": ["t::0", "t::1", "t::2"],
+            "hollow_nodes_total": bad_total,
+        }
+        once = runtime_ac.bounded_deliberate_break_result(raw)
+        assert once is not None
+        assert once["hollow_nodes_total"] == 3
+        assert runtime_ac.bounded_deliberate_break_result(once) == once
