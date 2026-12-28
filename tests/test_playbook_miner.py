@@ -1383,3 +1383,54 @@ def test_the_ceiling_waits_for_a_young_first_control_target(tmp_path, monkeypatc
     late = pm.production_read(now=mature_now, con=con, outcomes_path=outcomes_path)
     assert late["frozen"]["verdict"] == "cannot decide"
     assert late["frozen"]["hold"] == [18, 20]
+
+
+@pytest.mark.parametrize("count", [18, 19])
+def test_the_ceiling_requires_twenty_control_targets(tmp_path, monkeypatch, count):
+    epoch = pm.PBM_P1["epoch"]
+    read_now = epoch + 2 * DAY
+    _write_admitted_rule(tmp_path, monkeypatch, expires_at=read_now + 30 * DAY)
+    con = _pbm_brain(
+        [(f"o/r#hold-{h}", "hold", epoch + 60 + h, f"9{h:039d}") for h in range(count)]
+    )
+    monkeypatch.setattr(pm, "score_push", lambda repo, sha, runner=None: {"clean": True})
+
+    reading = pm.production_read(now=read_now, con=con)
+
+    assert reading["tally"]["hold"]["clean"] == count
+    assert reading["frozen"] is None
+
+
+def test_pending_first_control_blocks_ordinary_scoring(tmp_path, monkeypatch):
+    epoch = pm.PBM_P1["epoch"]
+    read_now = epoch + 2 * DAY
+    _write_admitted_rule(tmp_path, monkeypatch, expires_at=read_now + 30 * DAY)
+    hold_shas = [f"a{h:039d}" for h in range(41)]
+    con = _pbm_brain(
+        [(f"o/r#hold-{h}", "hold", epoch + 60 + h, sha) for h, sha in enumerate(hold_shas)]
+        + [(f"o/r#inv-{i}", "invoke", epoch + 60 + i, f"b{i:039d}") for i in range(160)]
+    )
+    pending = True
+
+    def score(repo, sha, runner=None):
+        if pending and sha == hold_shas[0]:
+            return None
+        return {"clean": sha != hold_shas[19]}
+
+    monkeypatch.setattr(pm, "score_push", score)
+    early = pm.production_read(now=read_now, con=con)
+    assert early["tally"]["hold"]["judged"] == 40
+    assert early["tally"]["invoke"]["judged"] == 160
+    assert early["frozen"] is None
+
+    stop = datetime.fromisoformat(pm.PBM_P1["stop"]).replace(tzinfo=timezone.utc)
+    expired = pm.production_read(
+        now=int(stop.timestamp()) + 1, con=con, state_path=tmp_path / "expired.json"
+    )
+    assert expired["frozen"]["verdict"] == "never_arrived"
+
+    pending = False
+    later = pm.production_read(now=read_now + DAY, con=con)
+    assert later["frozen"]["verdict"] == "cannot decide"
+    assert later["frozen"]["reason"] == "ceiling"
+    assert later["frozen"]["hold"] == [19, 20]

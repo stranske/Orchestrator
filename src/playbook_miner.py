@@ -924,6 +924,8 @@ def production_read(
 
     def _hold_prefix_cleans() -> list[bool] | None:
         """The first ceiling_n control targets in push order, each with a scored clean flag."""
+        if len(hold_units) < ceiling_n:
+            return None
         flags: list[bool] = []
         for unit in hold_units[:ceiling_n]:
             key = f"{unit['repo']}@{unit['sha']}"
@@ -956,7 +958,7 @@ def production_read(
     n_inv, n_hold = int(bar["invoke_n"]), int(bar["hold_n"])
     if not isinstance(frozen, dict):
         stop = datetime.strptime(str(bar["stop"]), "%Y-%m-%d").replace(tzinfo=timezone.utc)
-        if len(ordered["invoke"]) >= n_inv and len(ordered["hold"]) >= n_hold:
+        if ceiling_checked and len(ordered["invoke"]) >= n_inv and len(ordered["hold"]) >= n_hold:
             import lane_hooks
 
             a, c = sum(ordered["invoke"][:n_inv]), sum(ordered["hold"][:n_hold])
