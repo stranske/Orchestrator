@@ -1715,6 +1715,44 @@ def test_the_real_sandbox_runs_a_failing_test(tmp_path, monkeypatch):
     assert "1 failed" in combined or "AssertionError" in combined
 
 
+def test_red_sandbox_dev_null_deliberate_break_and_restore(tmp_path, monkeypatch):
+    """Deliberate-break receipt (#2171): omit the /dev/null seatbelt allow and the RED profile guard fails."""
+    import exp_abcd
+
+    sandbox = tmp_path / "sandbox-exec"
+    sandbox.touch()
+    monkeypatch.setattr(exp_abcd.adapters, "SANDBOX_EXEC", str(sandbox))
+    canon = tmp_path / "canon"
+    wt = tmp_path / "wt"
+    wt.mkdir(parents=True)
+    canon.mkdir()
+    quote = exp_abcd.adapters._seatbelt_quote
+    devnull_allow = f"(allow file-read* file-write* (literal {quote('/dev/null')}))"
+
+    def red_profile():
+        argv = producer._red_sandbox(["pytest", "tests/test_red_proof.py"], wt, canon, tmp_path)
+        return argv[2]
+
+    assert devnull_allow in red_profile()
+
+    real_red_sandbox = producer._red_sandbox
+
+    def red_sandbox_without_devnull(argv, wt_path, canon_path, root):
+        built = real_red_sandbox(argv, wt_path, canon_path, root)
+        broken_profile = built[2].replace(devnull_allow, "")
+        return [built[0], built[1], broken_profile, *built[3:]]
+
+    monkeypatch.setattr(producer, "_red_sandbox", red_sandbox_without_devnull)
+    broken = red_profile()
+    assert devnull_allow not in broken
+    # Profile guard shared with test_the_real_sandbox_runs_a_failing_test.
+    with pytest.raises(AssertionError):
+        assert '(literal "/dev/null")' in broken
+
+    monkeypatch.setattr(producer, "_red_sandbox", real_red_sandbox)
+    assert devnull_allow in red_profile()
+
+
 def test_a_runner_crash_is_not_a_red_proof(tmp_path, monkeypatch):
     """A missing junit report is a crash, not 'did not fail by assertion'."""
     import exp_abcd
