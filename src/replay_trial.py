@@ -3906,6 +3906,40 @@ def selftest() -> int:
         repo_lock_path("owner/repo") == repo_lock_path_from_slug(slug("owner/repo")),
         "prune and repo_lock share one lock path per repo",
     )
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as prune_tmp:
+        global DATA, VENVS
+        prune_data = Path(prune_tmp)
+        prune_venvs = prune_data / "venvs"
+        prune_venvs.mkdir(parents=True)
+        old_data, old_venvs = DATA, VENVS
+        DATA, VENVS = prune_data, prune_venvs
+        try:
+            now_ts = 1_700_000_000.0
+            old_ts = now_ts - 45 * 86400
+            v = prune_venvs / slug("owner/dry-selftest")
+            (v / "bin").mkdir(parents=True)
+            (v / "lib" / "python3.13" / "site-packages").mkdir(parents=True)
+            (v / "bin" / "python").write_text("#!/bin/sh\n")
+            (v / ".replay-ready").write_text("pytest\n")
+            for root, dirs, files in os.walk(v, topdown=False):
+                for name in dirs + files:
+                    path = Path(root) / name
+                    if not path.is_symlink():
+                        os.utime(path, (old_ts, old_ts))
+            os.utime(v, (old_ts, old_ts))
+            seal(v)
+            dry_report = prune_replay_trial(retention_days=30.0, now=now_ts, dry_run=True)
+            ok(dry_report.get("dry_run") is True, "prune dry_run sets dry_run on the report")
+            ok(dry_report["venvs_removable"] == 1, "prune dry_run counts removable venvs")
+            ok(
+                dry_report["venvs_removed"] == 0 and dry_report["bytes_removed"] == 0,
+                "prune dry_run removes nothing",
+            )
+            ok(v.exists(), "prune dry_run leaves expired venv on disk")
+        finally:
+            DATA, VENVS = old_data, old_venvs
     net = {"infra_error": "['git', 'fetch', '-q'] rc=128: error: RPC failed; curl 56 reset"}
     local = {"infra_error": "['git', 'fetch', '-q'] rc=128: fatal: unpack-objects failed"}
     ok(transport_failure(net) and not transport_failure(local), "only a network failure is exempt")
