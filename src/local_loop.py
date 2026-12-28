@@ -1196,8 +1196,8 @@ class Tick:
         if productive:
             st.update(unproductive=0, agent_stalls={})
         elif not last.get("checks_could_not_run"):
-            ran = last.get("agent") or st["agent"]
-            stalls[ran] = stalls.get(ran, 0) + 1
+            if ran := last.get("agent") or st.get("agent"):  # an old state may name neither
+                stalls[ran] = stalls.get(ran, 0) + 1
             st["unproductive"] = int(st.get("unproductive", 0)) + 1
         if not productive and run_id and self.apply:
             if not self.record_unproductive(run_id, st["target"], last):
