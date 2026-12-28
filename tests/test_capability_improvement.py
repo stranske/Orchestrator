@@ -83,6 +83,43 @@ def test_each_monitor_break_is_flagged_only_past_its_evidence_minimum():
     }
 
 
+def test_passing_results_do_not_count_as_ignored():
+    row = vc(
+        "deliberate-break-verifier",
+        usable=347,
+        actionable=11,
+        acted_on=7,
+        outcome=7,
+        outcome_success=7,
+    )
+    sec, recorded = run({"value_chain": {"rows": [row]}})
+    assert sec["candidates"] == []
+    assert recorded == []
+
+
+def test_ignored_requests_still_raise_the_question():
+    row = vc("runtime-ac-checks", usable=347, actionable=40, acted_on=1)
+    sec, recorded = run({"value_chain": {"rows": [row]}})
+    (raised,) = sec["raised"]
+    assert raised["break"] == "not_acted_on"
+    assert raised["n"] == 40
+    assert raised["ratio"] == 1 / 40
+    (question,) = recorded
+    assert "usable 347; actionable 40; acted_on 1" in question["question"]
+
+
+def test_actionable_rows_need_at_least_ten_requests():
+    rows = [
+        vc("no-requests", usable=100, actionable=0),
+        vc("too-few-requests", usable=100, actionable=9),
+        vc("too-few-for-later-rule", usable=100, actionable=9, acted_on=3, outcome=3),
+        vc("unmeasured-requests", usable=100, actionable=None),
+        vc("ten-requests", usable=100, actionable=10),
+        vc("legacy-row", usable=10),
+    ]
+    assert [c["key"] for c in ci.monitor_candidates(rows)] == ["ten-requests", "legacy-row"]
+
+
 def test_a_hook_flags_only_when_both_arms_are_past_the_minimum_and_invoking_does_not_help():
     rows = [
         hook_row("dbv", "closer:repair", inv=(15, 9), hold=(15, 10)),  # 60% vs 67%: flagged

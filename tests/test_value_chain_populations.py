@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+import capabilities
 import paths
 import research_usage_guard
 import value_chain_monitor as monitor
@@ -432,9 +433,15 @@ def test_runtime_ac_population_is_agent_prs_with_an_executable_spec(tmp_path, mo
         )
 
     ran = [{"command": "python -m unittest", "type": "command", "status": "PASS", "returncode": 0}]
-    gate("o/r#1", spec("s1", ["command"], "o/r#11"), status="executed", evidence=ran)  # usable
+    failed = {**ran[0], "status": "FAIL", "returncode": 1}
+    gate(
+        "o/r#1",
+        spec("s1", ["command"], "o/r#11"),
+        status="executed",
+        evidence=[*ran, {**failed, "returncode": None}],
+    )  # usable, with no executed failure
     gate("o/r#2", spec("s2", ["command", "manual"], "o/r#12"))  # demand, merged later: usable
-    recheck("FAIL", "o/r#12", pr="o/r#2", evidence=[{**ran[0], "status": "FAIL", "returncode": 1}])
+    recheck("FAIL", "o/r#12", pr="o/r#2", evidence=[failed])
     gate(
         "o/r#3",
         spec("s3", ["command"], "o/r#13"),
@@ -448,14 +455,26 @@ def test_runtime_ac_population_is_agent_prs_with_an_executable_spec(tmp_path, mo
     recheck("PASS", "o/r#17", pr="o/r#7")  # legacy overall verdict, no check return code
     gate("o/r#8", spec("s8", ["command"], "o/r#12"))  # second PR, same issue as o/r#2
     recheck("PASS", "o/r#12", evidence=ran)  # legacy row without PR identity
+    gate(
+        "o/r#9",
+        spec("s9", ["command"], "o/r#19"),
+        status="executed",
+        evidence=[{"command": "python -m pytest", "status": "FAIL", "returncode": 1}],
+    )  # legacy executable head evidence
+    recheck("FAIL", "o/r#19", pr="o/r#9", evidence=[failed])
+    recheck("PASS", "o/r#19", pr="o/r#9", evidence=ran)  # still one PR that asked for action
     got = monitor._runtime_ac_population(con, NOW - 90 * 86400, NOW)
-    assert (got["demand"], got["usable"]) == (5, 2)
+    assert (got["demand"], got["usable"], got["actionable"]) == (6, 3, 2)
     # Nothing routed on this machine: a measured zero past usable, never the generic edges.
     assert got["situation_chain"]["acted_on"] == 0
-    assert (
-        monitor.situation_count("runtime-ac-checks", {"populations": {"runtime-ac-checks": got}})
-        == 5
-    )
+    ledger = tmp_path / "capabilities.json"
+    capabilities.register("runtime-ac-checks", {"status": "canary"}, path=ledger)
+    (row,) = monitor.report(
+        now=NOW,
+        path=ledger,
+        inputs={"edges": [], "populations": {"runtime-ac-checks": got}},
+    )["rows"]
+    assert (row["situation_count"], row["usable"], row["actionable"]) == (6, 3, 2)
 
 
 def test_an_unmeasured_row_prints_what_it_would_need():
