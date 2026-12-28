@@ -1416,6 +1416,26 @@ def test_a_repaired_gate_clears_the_stop(monkeypatch):
     assert launches and len(launches) == 1
 
 
+def test_a_repaired_gate_does_not_recheck_when_version_unchanged(monkeypatch):
+    """Gate digest must change before `recheck_unrunnable_handoffs` runs acceptance again."""
+    gh = FakeGH([pr_node(state="SUCCESS", failing=())])
+    launches: list = []
+    monkeypatch.setattr(ll, "gate_version_digest", lambda: "same")
+    tick, _, clock = make_tick(gh, launches=launches, acceptance=unrunnable_acceptance)
+    tick.run()
+    run_round_without_push(gh, launches, clock, acceptance=unrunnable_acceptance)
+    gh.prs = []
+    recheck_calls: list = []
+
+    def pass_now(*_a):
+        recheck_calls.append(1)
+        return {"result": "PASS", "detail": "ok"}
+
+    tick2, _, _ = make_tick(gh, acceptance=pass_now)
+    tick2.run()
+    assert len(recheck_calls) == 0
+
+
 def test_the_same_gate_reads_a_commit_once():
     gh = FakeGH([pr_node(state="SUCCESS", failing=())])
     seen: list = []
