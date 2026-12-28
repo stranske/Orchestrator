@@ -116,6 +116,8 @@ def test_the_documents_name_the_default_the_code_has() -> None:
     assert "metered" in capacity_line.lower()
 
     table_para = _paragraph_containing(orchestrator, "| mechanical ")
+    assert "cursor(composer, free)" not in orchestrator
+    assert "free/unlimited" not in orchestrator
     assert "free)" not in table_para or "metered" in table_para
 
     offload_doc = _paragraph_containing(orchestrator, "ORCH_OFFLOAD_TIER")
