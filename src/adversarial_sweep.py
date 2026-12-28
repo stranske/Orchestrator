@@ -74,7 +74,9 @@ def _has_medium_or_high_in_by_reviewer(result: dict) -> bool:
     return False
 
 
-def _get_passing_reviews_with_findings(state_dir: Path, now: int | None = None) -> tuple[list[dict], list[dict]]:
+def _get_passing_reviews_with_findings(
+    state_dir: Path, now: int | None = None
+) -> tuple[list[dict], list[dict]]:
     """Read stored passing reviews and return those with medium or high findings.
 
     Returns a tuple of (passing_with_findings, dropped_reviews) where:
@@ -152,7 +154,7 @@ def _get_passing_reviews_with_findings(state_dir: Path, now: int | None = None) 
     # Sort by recorded_at, newest first; then high before medium
     # Use numeric priority: 0 for high, 1 for medium (so high comes first)
     SEVERITY_PRIORITY = {"high": 0, "medium": 1, "low": 2}
-    
+
     def sort_key(item):
         result = item["result"]
         by_reviewer = result.get("by_reviewer") or {}
@@ -164,7 +166,9 @@ def _get_passing_reviews_with_findings(state_dir: Path, now: int | None = None) 
                 for finding in findings_list:
                     if isinstance(finding, dict):
                         severity = str(finding.get("severity") or "").strip().lower()
-                        if severity in ("medium", "high") and SEVERITY_PRIORITY.get(severity, 2) < SEVERITY_PRIORITY.get(highest_severity, 2):
+                        if severity in ("medium", "high") and SEVERITY_PRIORITY.get(
+                            severity, 2
+                        ) < SEVERITY_PRIORITY.get(highest_severity, 2):
                             highest_severity = severity
         # Sort by: newest first (negative recorded_at), then high before medium
         return (-item["recorded_at"], SEVERITY_PRIORITY.get(highest_severity, 2))

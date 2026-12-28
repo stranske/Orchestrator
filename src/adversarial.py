@@ -2377,7 +2377,7 @@ def _file_followup_locked(
         else:
             stdout = ""
             returncode = 1
-        
+
         if returncode != 0:
             raise RuntimeError("follow-up create response failed; reconciliation required")
         match = re.fullmatch(
@@ -2420,7 +2420,7 @@ def _close_followup_sources(target, out, run, record, *, filed, close_sources=Tr
             metadata = json.loads(pr.stdout)
         else:
             raise RuntimeError("source lookup failed")
-        
+
         refs = metadata["closingIssuesReferences"]
         if refs and metadata.get("state") != "MERGED":
             raise RuntimeError("source closure requires a merged PR")
@@ -2438,7 +2438,7 @@ def _close_followup_sources(target, out, run, record, *, filed, close_sources=Tr
                 state_json = json.loads(state.stdout)
             else:
                 raise RuntimeError("source state lookup failed")
-            
+
             if state_json["state"] == "OPEN":
                 done = run(
                     [
@@ -2459,7 +2459,7 @@ def _close_followup_sources(target, out, run, record, *, filed, close_sources=Tr
                     done_returncode = done.returncode
                 else:
                     done_returncode = 0
-                
+
                 if done_returncode != 0:
                     raise RuntimeError("source closure failed; retry remains required")
                 closed.append(f"{src}#{ref['number']}")
