@@ -90,7 +90,8 @@ jobs:
             --python-version "${{ matrix.python-version }}" \
             --exit-code "$rc" \
             --log "$RUNNER_TEMP/whole-suite.txt" \
-            --output "$RUNNER_TEMP/whole-suite-result-${{ matrix.python-version }}.json"
+            --output "$RUNNER_TEMP/whole-suite-result-${{ matrix.python-version }}.json" \
+            || echo "::warning title=whole-suite result::the failing tests could not be extracted"
           {
             echo "## Whole suite on ${GITHUB_SHA:0:8}, Python ${{ matrix.python-version }}: exit $rc"
             echo
