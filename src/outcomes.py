@@ -365,13 +365,11 @@ def _branch_pr_lookup(
     it would read the unanswered branch as empty. None means every candidate branch answered "no PR
     here", which is the only result the closed-issue abandonment verdict may be built on.
 
-    For shared branches listed in `window_branches` (such as `orch/issue-N`), when `started_ts` is
-    known, every PR of the branch is read and one opened before `started_ts` or after `ended_ts` (when
-    that is known) is skipped: another run's PR is not credited to this run, and a newer one does not
-    hide this run's own. A PR missing `headRefName` or `createdAt` is unanswered.
+    A branch in `window_branches` (such as `orch/issue-N`) is shared by several runs. Every PR of it is
+    read, and only one opened between `started_ts` and `ended_ts` is this run's (`_shared_branch_pr`).
     """
     for branch in branches:
-        if started_ts is not None and branch in window_branches:
+        if branch in window_branches:
             answer = _shared_branch_pr(repo, branch, started_ts, ended_ts)
         else:
             answer = _pr_list_by_head(repo, branch)
@@ -381,27 +379,39 @@ def _branch_pr_lookup(
     return None
 
 
-def _shared_branch_pr(repo: str, branch: str, started_ts: int, ended_ts: int | None) -> dict | None:
-    """The PR this run opened on a branch other runs use too; None when it opened none."""
+def _shared_branch_pr(
+    repo: str, branch: str, started_ts: int | None, ended_ts: int | None
+) -> dict | None:
+    """The PR this run opened on a branch other runs use too; None when it opened none.
+
+    With the run's end unknown, a PR opened after its start may be a later run's: unanswered.
+    """
+
+    def unknown(status: str, error: str) -> dict:
+        return {"lookup_status": status, "branch": branch, "error": error}
+
     rows = _prs_by_head(repo, branch, SHARED_BRANCH_PR_LIMIT)
     if isinstance(rows, dict):
         return rows
     for row in rows:
-        opened = pushed_branches.pr_opened_in_window(row, branch, started_ts, end_ts=ended_ts)
+        opened = pushed_branches.pr_opened_in_window(row, branch, started_ts or 0, end_ts=ended_ts)
         if opened is None:
-            return {
-                "lookup_status": "parse_failed",
-                "branch": branch,
-                "error": "the PR on a shared branch has no headRefName or createdAt to check",
-            }
+            return unknown(
+                "parse_failed", "the PR on a shared branch has no headRefName or createdAt to check"
+            )
+        if opened and (started_ts is None or ended_ts is None):
+            return unknown(
+                "lookup_failed",
+                f"#{row.get('number')} is on a branch several runs share, and when this run started "
+                "or ended is not recorded",
+            )
         if opened:
             return row
     if len(rows) >= SHARED_BRANCH_PR_LIMIT:
-        return {
-            "lookup_status": "lookup_failed",
-            "branch": branch,
-            "error": f"{len(rows)} or more PRs on a shared branch, none of the ones read is this run's",
-        }
+        return unknown(
+            "lookup_failed",
+            f"{len(rows)} or more PRs on a shared branch, none of the ones read is this run's",
+        )
     return None
 
 

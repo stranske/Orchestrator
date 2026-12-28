@@ -624,7 +624,9 @@ def test_shared_orch_branch_pr_opened_before_run_is_not_credited(brain, monkeypa
     assert earlier is not None and earlier["lookup_status"] == "no_pr_for_branch", earlier
 
     current_pr["pr"] = own_pr
-    later = outcomes._local_pr_state("stranske/Orchestrator#1866", "gemini", started_ts=LABEL)
+    later = outcomes._local_pr_state(
+        "stranske/Orchestrator#1866", "gemini", started_ts=LABEL, ended_ts=LABEL + 600
+    )
     assert later is not None and later["lookup_status"] == "found" and later["number"] == 51, later
 
     # Missing createdAt on the shared branch cannot be checked against started_ts: stay unanswered.
@@ -772,6 +774,8 @@ def test_a_newer_pr_of_another_run_does_not_hide_this_runs_own(monkeypatch):
     found = look(LABEL + 120)
     assert found is not None and found["number"] == 60, found
     assert look(LABEL + 30) is None  # both PRs were read and neither is this run's
+    unsure = look(None)  # its end is not recorded: a later run's PR must not be credited to it
+    assert unsure is not None and unsure["lookup_status"] in outcomes.UNANSWERED_LOOKUPS, unsure
     rows[:] = [{**rows[0], "number": n} for n in range(100, 100 + outcomes.SHARED_BRANCH_PR_LIMIT)]
     cut = look(LABEL + 120)  # the list may go on: that is unknown, not "no PR"
     assert cut is not None and cut["lookup_status"] in outcomes.UNANSWERED_LOOKUPS, cut
