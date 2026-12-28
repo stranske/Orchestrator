@@ -361,3 +361,130 @@ def test_a_repository_run_gets_its_model_from_the_log(tmp_path, monkeypatch):
             (run_id,),
         ).fetchone()
     assert row == ("complete", "openai", "gpt-5.6-terra", None)
+
+
+def test_no_model_in_the_log_stays_unresolved_with_a_reason(tmp_path, monkeypatch):
+    monkeypatch.setenv("ORCH_PUSH_RECORD_DISABLED", "1")
+    workspace = tmp_path / "repo-worktree-empty-model"
+    workspace.mkdir(parents=True)
+    started = int(time.time())
+    stamp = time.strftime("%Y-%m-%dT%H-%M-%S", time.localtime(started))
+    sessions = tmp_path / "codex-sessions"
+    (sessions / "2026").mkdir(parents=True)
+    (sessions / "2026" / f"rollout-{stamp}-no-model.jsonl").write_text(
+        json.dumps({"type": "session_meta", "payload": {"cwd": str(workspace.resolve())}})
+        + "\n"
+        + json.dumps({"type": "turn_context", "payload": {"model": "<synthetic>"}})
+        + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(adapters, "CODEX_SESSIONS", sessions)
+
+    probed_calls = []
+    real_cli_reported_model = adapters.cli_reported_model
+
+    def spy_cli_reported_model(
+        agent, probe_workspace, *, started_ts=None, window_s=7200, log_file=None
+    ):
+        result = real_cli_reported_model(
+            agent,
+            probe_workspace,
+            started_ts=started_ts,
+            window_s=window_s,
+            log_file=log_file,
+        )
+        probed_calls.append((agent, probe_workspace, result))
+        return result
+
+    monkeypatch.setattr(adapters, "cli_reported_model", spy_cli_reported_model)
+
+    run_id = "repo-run-no-model-in-log"
+    profile_id = "codex-5.6-terra-high"
+    feedback.record_run(run_id, "owner/repo#2184", "implement", "codex", ts=started)
+    feedback.record_execution_attempt(
+        run_id,
+        attempt_id=f"attempt:profile:{run_id}",
+        operation_role="worker",
+        profile_id=profile_id,
+        requested_provider="openai",
+        requested_model="gpt-5.6-sol",
+        status="started",
+        source="orchestrator-profile-decision",
+        started_ts=started,
+    )
+    ledger_reconcile.record_completion(
+        run_id,
+        "codex",
+        target="owner/repo#2184",
+        task_type="implement",
+        started_ts=started,
+        selected_profile_id=profile_id,
+        requested_model="gpt-5.6-sol",
+        workspace=str(workspace),
+    )
+
+    assert len(probed_calls) == 1
+    assert probed_calls[0][0] == "codex"
+    assert probed_calls[0][1] == str(workspace)
+    assert probed_calls[0][2]["model"] is None
+    assert probed_calls[0][2]["reason"] == "codex_rollout_named_no_real_model"
+
+    with feedback._conn() as conn:
+        row = conn.execute(
+            "SELECT status, resolved_provider, resolved_model, fallback_reason "
+            "FROM execution_attempts WHERE run_id=?",
+            (run_id,),
+        ).fetchone()
+    assert row == (
+        "unresolved",
+        None,
+        None,
+        "resolved_model_not_reported_by_completion:codex_rollout_named_no_real_model",
+    )
+    assert row[3] != "resolved_model_not_reported_by_completion"
+
+    missing_workspace = tmp_path / "repo-worktree-no-log"
+    missing_workspace.mkdir(parents=True)
+    missing_run_id = "repo-run-missing-log"
+    feedback.record_run(missing_run_id, "owner/repo#2184", "implement", "codex", ts=started)
+    feedback.record_execution_attempt(
+        missing_run_id,
+        attempt_id=f"attempt:profile:{missing_run_id}",
+        operation_role="worker",
+        profile_id=profile_id,
+        requested_provider="openai",
+        requested_model="gpt-5.6-sol",
+        status="started",
+        source="orchestrator-profile-decision",
+        started_ts=started,
+    )
+    ledger_reconcile.record_completion(
+        missing_run_id,
+        "codex",
+        target="owner/repo#2184",
+        task_type="implement",
+        started_ts=started,
+        selected_profile_id=profile_id,
+        requested_model="gpt-5.6-sol",
+        workspace=str(missing_workspace),
+    )
+
+    assert len(probed_calls) == 2
+    assert probed_calls[1][0] == "codex"
+    assert probed_calls[1][1] == str(missing_workspace)
+    assert probed_calls[1][2]["model"] is None
+    assert probed_calls[1][2]["reason"] == "no_codex_rollout_matched_workspace"
+
+    with feedback._conn() as conn:
+        missing_row = conn.execute(
+            "SELECT status, resolved_provider, resolved_model, fallback_reason "
+            "FROM execution_attempts WHERE run_id=?",
+            (missing_run_id,),
+        ).fetchone()
+    assert missing_row == (
+        "unresolved",
+        None,
+        None,
+        "resolved_model_not_reported_by_completion:no_codex_rollout_matched_workspace",
+    )
+    assert missing_row[3] != "resolved_model_not_reported_by_completion"
