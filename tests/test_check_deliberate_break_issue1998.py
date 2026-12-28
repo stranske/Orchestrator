@@ -30,6 +30,14 @@ _ANCHOR_FALLBACK_ACCEPTANCE = """
 - [ ] Deliberate-break → revert: rename one command in the contract to a missing module, confirm that named test FAILS, then revert.
 """
 
+_ISSUE_2173_ACCEPTANCE = """
+### Acceptance Criteria
+- Named test: `tests/test_durability_review_followup.py::test_a_repair_named_in_the_real_reply_is_matched` uses a saved reply.
+- Deliberate break, then revert: compare the short name again and confirm that the first test fails, then restore it.
+
+`src/durability_sweep.py:1812-1818` compares owner/login with the run repository.
+"""
+
 
 def test_issue1998_fallback_marker_targets_contract_and_named_test() -> None:
     spec = mod.parse_deliberate_break_spec(_ISSUE_1998_ACCEPTANCE)
@@ -50,6 +58,13 @@ def test_issue1998_anchor_fallback_parses_file_and_test_with_clause() -> None:
         == "tests/test_product_contract.py::test_every_contract_function_names_an_existing_command"
     )
     assert spec.test_file == "tests/test_product_contract.py"
+
+
+def test_issue2173_break_target_is_durability_sweep() -> None:
+    """Short-name deliberate breaks target src/, not the named pytest file (#2173)."""
+    spec = mod.parse_deliberate_break_spec(_ISSUE_2173_ACCEPTANCE)
+    assert spec is not None
+    assert spec.break_file == "src/durability_sweep.py"
 
 
 def test_issue1998_named_test_parsing() -> None:

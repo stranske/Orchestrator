@@ -373,6 +373,15 @@ def _infer_break_file(break_line: str, named_line: str, markdown: str) -> str | 
         if implementation_paths:
             return implementation_paths[0]
 
+    if re.search(r"\bshort\s+name\b", break_line, re.IGNORECASE):
+        implementation_paths = [
+            path
+            for path in re.findall(r"`(src/[^`:]+\.py)(?::[^`]+)?`", markdown)
+            if not path.endswith("test_")
+        ]
+        if implementation_paths:
+            return implementation_paths[0]
+
     ordered_paths: list[str] = []
     for text in (named_line, markdown):
         ordered_paths.extend(_candidate_paths(text))
