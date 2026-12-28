@@ -390,7 +390,7 @@ def _journal_call(
             call.update(value)
         elif kind is inspect.Parameter.VAR_POSITIONAL:
             call[f"*{name}"] = list(value)
-        elif name != "conn":
+        elif name not in {"conn", "lock_timeout_s", "lock_deadline"}:
             call[name] = value
     if fn.__name__ == "record_influence_edge" and (bound.arguments.get("kwargs") or {}).get(
         "metadata"
@@ -1375,6 +1375,55 @@ class _ClosingConnection(sqlite3.Connection):
             self.close()
 
 
+class _StartWriteConnection(_ClosingConnection):
+    """Share a busy deadline across schema setup, statements and commit."""
+
+    deadline: float
+
+    def _refresh_busy_timeout(self) -> None:
+        remaining_ms = max(0, int((self.deadline - time.monotonic()) * 1000))
+        super().execute(f"PRAGMA busy_timeout={remaining_ms}")
+
+    def execute(self, sql, parameters=(), /):
+        self._refresh_busy_timeout()
+        return super().execute(sql, parameters)
+
+    def executescript(self, sql_script, /):
+        # A native script gives every statement the same busy timeout. Run each schema
+        # statement with the time left, preserving the script's implicit commit and autocommit.
+        if self.in_transaction:
+            self.commit()
+        isolation_level = self.isolation_level
+        self.isolation_level = None
+        try:
+            cursor = self.cursor()
+            start = 0
+            for separator in re.finditer(";", sql_script):
+                end = separator.end()
+                statement = sql_script[start:end]
+                if sqlite3.complete_statement(statement):
+                    self._refresh_busy_timeout()
+                    cursor.execute(statement)
+                    start = end
+            self._refresh_busy_timeout()
+            return cursor.execute(sql_script[start:])
+        finally:
+            self.isolation_level = isolation_level
+
+    def commit(self):
+        self._refresh_busy_timeout()
+        return super().commit()
+
+    def __exit__(self, *exc):
+        try:
+            if exc[0] is None:
+                self._refresh_busy_timeout()
+        except BaseException:
+            self.close()
+            raise
+        return super().__exit__(*exc)
+
+
 # Brain files whose schema is known to this process, by (path, device, inode). Cached files with
 # the current user_version skip DDL and migrations. On cached files both the version read and any
 # required schema work use the short timeout, so a lock can leave schema work for the next open.
@@ -1408,35 +1457,92 @@ def _read_user_version(c: sqlite3.Connection) -> int:
     return int(c.execute("PRAGMA user_version").fetchone()[0])
 
 
-def _conn(*, timeout: float = 5.0) -> sqlite3.Connection:
+def is_database_locked(exc: sqlite3.OperationalError) -> bool:
+    code = getattr(exc, "sqlite_errorcode", None)
+    if isinstance(code, int):
+        return (code & 255) in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
+    return str(exc).lower() in {"database is locked", "database table is locked"}
+
+
+def _start_lock_log() -> Path:
+    return DB_PATH.with_name(f"{DB_PATH.name}.start-locks.jsonl")
+
+
+def record_start_lock_event(program: str, event: str) -> None:
+    """Append a start disposition independently of the locked Brain."""
+    row = (json.dumps({"program": program, "event": event, "ts": int(time.time())}) + "\n").encode()
+    try:
+        fd = os.open(_start_lock_log(), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            if os.write(fd, row) != len(row):
+                raise OSError("short append")
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        print(f"[feedback] could not record start lock event: {exc}", file=sys.stderr)
+
+
+def start_lock_counts() -> dict:
+    """Return cumulative start lock counts, including the per-program breakdown."""
+    counts = {"refused": 0, "saved": 0}
+    by_program: dict[str, dict[str, int]] = {}
+    try:
+        with _start_lock_log().open(encoding="utf-8") as log:
+            for line in log:
+                row = json.loads(line)
+                event, program = row["event"], row["program"]
+                counts[event] += 1
+                by_program.setdefault(program, {"refused": 0, "saved": 0})[event] += 1
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, KeyError, TypeError):
+        return {"error": "unreadable"}
+    return {**counts, "by_program": by_program}
+
+
+def _conn(*, timeout: float = 5.0, deadline: float | None = None) -> sqlite3.Connection:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    c = sqlite3.connect(str(DB_PATH), timeout=timeout, factory=_ClosingConnection)
+    if deadline is None:
+        c = sqlite3.connect(str(DB_PATH), timeout=timeout, factory=_ClosingConnection)
+    else:
+        remaining = max(0.0, deadline - time.monotonic())
+        bounded = sqlite3.connect(str(DB_PATH), timeout=remaining, factory=_StartWriteConnection)
+        bounded.deadline = deadline
+        c = bounded
     try:
         key = _schema_key(DB_PATH)
         ensured = key is not None and key in _SCHEMA_ENSURED
-        if ensured:
+        short_schema_wait = ensured and deadline is None
+        if short_schema_wait:
             c.execute(f"PRAGMA busy_timeout={SCHEMA_RETRY_BUSY_MS}")
         try:
-            skip_schema = ensured and _read_user_version(c) == BRAIN_SCHEMA_VERSION
-            if not skip_schema:
-                c.executescript(SCHEMA)
-                _migrate_schema(c)
-                # Additive v2 profile tables live in the same durable Brain.  Import lazily
-                # to keep execution_profiles independent from this connection factory.
-                execution_profiles.ensure_schema(c)
-                c.execute(f"PRAGMA user_version = {BRAIN_SCHEMA_VERSION}")
-                c.commit()
+            # A fresh dispatcher can use the schema another process already prepared
+            # and spend its deadline on the start write. Keep the cold-open schema
+            # check for an ordinary caller, including its profile registry refresh.
+            if (ensured or deadline is not None) and _read_user_version(c) == BRAIN_SCHEMA_VERSION:
+                return c
+            c.executescript(SCHEMA)
+            _migrate_schema(c)
+            # Additive v2 profile tables live in the same durable Brain.  Import lazily
+            # to keep execution_profiles independent from this connection factory.
+            execution_profiles.ensure_schema(c)
+            c.execute(f"PRAGMA user_version = {BRAIN_SCHEMA_VERSION}")
+            c.commit()
         except sqlite3.OperationalError as exc:
-            if "locked" not in str(exc):
+            if not is_database_locked(exc):
                 raise
             c.rollback()
+            # A start can retry within its deadline. Falling back to a partly migrated
+            # schema could turn the lock into a missing-table or missing-column error.
+            if deadline is not None:
+                raise
             # Ensured earlier in this process, or by another one: the tables are there, so read
             # them as they are. The step runs again on the next open. Only a file with no schema
             # yet raises (2026-12-13: a sweep's FIRST open died here while the tick held a write).
             if not ensured and not _has_schema(c):
                 raise
         finally:
-            if ensured:
+            if short_schema_wait:
                 c.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
         key = _schema_key(DB_PATH)
         if key is not None:
@@ -3938,6 +4044,7 @@ def record_run(
     acceptance_gate_ids=None,
     *,
     conn: sqlite3.Connection | None = None,
+    lock_deadline: float | None = None,
 ):
     if conn is not None:
         _record_run_in_conn(
@@ -3967,7 +4074,11 @@ def record_run(
             acceptance_gate_ids=acceptance_gate_ids,
         )
         return
-    with _conn() as c:
+    with _conn() if lock_deadline is None else _conn(deadline=lock_deadline) as c:
+        if lock_deadline is not None:
+            # Read the retained metadata after the lock holder commits. Reading before
+            # waiting for the write lock can replace that update with stale values.
+            c.execute("BEGIN IMMEDIATE")
         _record_run_in_conn(
             c,
             run_id,
@@ -8878,11 +8989,11 @@ def snapshot_json(path=None) -> dict:
 
 
 @_journaled
-def record_profile_decision(envelope: dict) -> str:
+def record_profile_decision(envelope: dict, *, lock_deadline: float | None = None) -> str:
     """Persist one replayable profile-selection envelope in the additive v2 plane."""
     import execution_profiles
 
-    with _conn() as c:
+    with _conn() if lock_deadline is None else _conn(deadline=lock_deadline) as c:
         execution_profiles.record_decision(c, envelope)
     return str(envelope["decision_id"])
 
