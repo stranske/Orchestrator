@@ -29,6 +29,17 @@ import paths
 
 KEEPALIVE_LOOP = ".github/scripts/keepalive_loop.js"
 
+_PROGRESS_HARNESS = r"""
+const fs = require('node:fs');
+const path = require('node:path');
+const scriptPath = process.argv[1];
+const payload = JSON.parse(process.argv[2]);
+const outPath = process.argv[3];
+const { buildTaskProgressSnapshot } = require(path.resolve(scriptPath));
+const snap = buildTaskProgressSnapshot(payload.body);
+fs.writeFileSync(outPath, JSON.stringify(snap), 'utf8');
+"""
+
 _HARNESS = r"""
 const fs = require('node:fs');
 const path = require('node:path');
@@ -96,11 +107,46 @@ def _run_auto_reconcile(body: str, llm_completed_tasks: list[str]) -> dict[str, 
         return json.loads(out_path.read_text(encoding="utf-8"))
 
 
+def _task_progress(body: str) -> dict[str, Any]:
+    script = _keepalive_script()
+    payload = json.dumps({"body": body})
+    with tempfile.TemporaryDirectory() as tmpdir:
+        out_path = Path(tmpdir) / "snap.json"
+        proc = subprocess.run(
+            ["node", "-e", _PROGRESS_HARNESS, str(script), payload, str(out_path)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        return json.loads(out_path.read_text(encoding="utf-8"))
+
+
 _UPSTREAM_GAP_REASON = (
     "Upstream stranske/Workflows autoReconcileTasks (PR #2125 sync/workflows-delivery) "
     "uses an unanchored regex over the full PR body without excluding Acceptance Criteria; "
     "PR #2117 fixed only this repo's copy, which the fleet template sync replaces"
 )
+
+
+def test_task_progress_skips_unchecked_duplicates_outside_auto_status_summary() -> None:
+    """Checked tasks in the auto-status block must not reappear as extra unchecked copies."""
+    task = "Implement feature X for the local loop"
+    body = "\n".join(
+        [
+            "<!-- auto-status-summary:start -->",
+            "### Tasks",
+            f"- [x] {task}",
+            "<!-- auto-status-summary:end -->",
+            "",
+            "### Tasks",
+            f"- [ ] {task}",
+        ]
+    )
+    snap = _task_progress(body)
+    assert snap["total"] == 1
+    assert snap["completed"] == 1
 
 
 def test_auto_reconcile_tasks_checks_matching_unchecked_task() -> None:

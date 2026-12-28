@@ -1988,16 +1988,16 @@ function parseKeepaliveChecklistSections(body) {
   const outside = String(body || '').replace(
     /<!-- auto-status-summary:start -->[\s\S]*?<!-- auto-status-summary:end -->/g, '',
   );
-  const itemKey = (item) => `${item.checked}:${normaliseTaskKey(item.text)}`;
-  const represented = outside === String(body || '')
-    ? new Set(extractChecklistItems([sections.tasks, sections.acceptance].join('\n')).map(itemKey))
-    : new Set();
+  const itemTextKey = (item) => normaliseTaskKey(item.text);
+  const representedTexts = new Set(
+    extractChecklistItems([sections.tasks, sections.acceptance].join('\n')).map(itemTextKey),
+  );
   const additional = [];
   let capturing = false;
   for (const line of visibleChecklistContent(outside).split('\n')) {
     const item = extractChecklistItems(line)[0];
     if (item) {
-      capturing = isActionableChecklistItemText(item.text) && !represented.has(itemKey(item));
+      capturing = isActionableChecklistItemText(item.text) && !representedTexts.has(itemTextKey(item));
       if (capturing) additional.push(line);
     } else if (capturing && /^\s+\S/.test(line)) {
       additional.push(line);
