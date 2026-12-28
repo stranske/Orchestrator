@@ -4754,6 +4754,69 @@ def _selftest():
             "o/r",
         ) == {1}
 
+        repo_full = "stranske/Orchestrator"
+        merge_ts = _parse_gh_ts(old)
+        assert merge_ts is not None, old
+        repair_pr = {
+            "number": 2141,
+            "state": "MERGED",
+            "mergedAt": _iso_days_ago(now, 5),
+            "files": [{"path": "src/durability_sweep.py"}],
+        }
+        followup_cache = {
+            repo_full: {
+                "complete": True,
+                "items": {
+                    2130: {
+                        "number": 2130,
+                        "state": "CLOSED",
+                        "closedByPullRequestsReferences": [
+                            {
+                                "number": 2141,
+                                "repository": {
+                                    "name": "Orchestrator",
+                                    "owner": {"login": "stranske"},
+                                },
+                            }
+                        ],
+                    }
+                },
+                "by_merge": {(repo_full.lower(), 2020): [2130]},
+            }
+        }
+        broke, note = _adversarial_review_followup_check(
+            repo_full,
+            2020,
+            merge_ts,
+            followup_cache,
+            _pr_fn=lambda _repo, num: repair_pr if num == 2141 else None,
+        )
+        assert broke is True and "#2141" in note, (broke, note)
+        foreign_only = {
+            repo_full: {
+                **followup_cache[repo_full],
+                "items": {
+                    2130: {
+                        **followup_cache[repo_full]["items"][2130],
+                        "closedByPullRequestsReferences": [
+                            {
+                                "number": 2141,
+                                "repository": {"nameWithOwner": "stranske/Workflows"},
+                            }
+                        ],
+                    }
+                },
+            }
+        }
+        broke_foreign, note_foreign = _adversarial_review_followup_check(
+            repo_full,
+            2020,
+            merge_ts,
+            foreign_only,
+            _pr_fn=lambda _repo, num: repair_pr if num == 2141 else None,
+        )
+        assert broke_foreign is False and note_foreign == "", (broke_foreign, note_foreign)
+
         cases = [
             (
                 "clean",
