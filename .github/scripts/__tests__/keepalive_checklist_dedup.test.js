@@ -99,6 +99,36 @@ test('buildTaskAppendix omits stale Additional PR task mirrors when canonical ta
   assert.doesNotMatch(appendix, /### Suggested Next Task/);
 });
 
+test('issue #2180 verbatim Additional PR mirrors do not block completion', () => {
+  const holdDetect =
+    'In `src/local_loop.py:1243` tell "agent on hold" from other start errors by the field that the launch already returns: `refused` is `capacity_shed` (`src/dispatcher.py:3589-3597`).';
+  const holdRotate =
+    "For a hold, choose the next agent with `_rotate_agent`, with the held agent among those tried, and start it in the same pass; repeat this while the next one is on hold too, at most until `MAX_AGENTS` were tried. Store the router's decision for the new agent as `src/local_loop.py:1206-1208` does.";
+  const body = `
+### Tasks
+- [x] ${holdDetect}
+- [x] ${holdRotate}
+
+### Additional PR tasks
+- [ ] ${holdDetect}
+- [ ] ${holdRotate}
+
+### Acceptance Criteria
+- [x] Named test: tests/test_local_loop.py::test_an_agent_on_hold_is_replaced_in_the_same_pass
+- [x] Named test: tests/test_local_loop.py::test_no_other_agent_hands_off_with_the_hold_named
+- [x] Deliberate break, then revert
+`;
+  const sections = parseKeepaliveChecklistSections(body);
+  const deduped = mergeDedupedActionableItems(sections);
+  const taskCounts = dedupedSectionCounts(deduped, 'tasks');
+  const appendix = buildTaskAppendix(sections, {}, {}, { taskCounts });
+  assert.equal(taskCounts.total, 2);
+  assert.equal(taskCounts.unchecked, 0);
+  assert.match(appendix, /\*\*Progress:\*\* 2\/2 tasks complete, 0 remaining/);
+  assert.doesNotMatch(appendix, /### Additional PR tasks/);
+  assert.doesNotMatch(appendix, /### Suggested Next Task/);
+});
+
 test('propagateCheckedTaskMirrors checks duplicate task lines', () => {
   const task = 'Implement hold rotation in local_loop';
   const body = `
