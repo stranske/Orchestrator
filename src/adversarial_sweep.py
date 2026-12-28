@@ -74,19 +74,22 @@ def _has_medium_or_high_in_by_reviewer(result: dict) -> bool:
     return False
 
 
-def _get_passing_reviews_with_findings(state_dir: Path, now: int | None = None) -> list[dict]:
+def _get_passing_reviews_with_findings(state_dir: Path, now: int | None = None) -> tuple[list[dict], list[dict]]:
     """Read stored passing reviews and return those with medium or high findings.
 
-    Returns a list of panel records that:
-    - Have verdict == PASS
-    - Have medium or high findings in by_reviewer
-    - Are not older than 7 days (unless already filed)
+    Returns a tuple of (passing_with_findings, dropped_reviews) where:
+    - passing_with_findings: list of panel records that:
+      - Have verdict == PASS
+      - Have medium or high findings in by_reviewer
+      - Are not older than 7 days
+    - dropped_reviews: list of panel records that were dropped (too old)
     """
     folder = state_dir / adversarial.PANEL_ARTIFACT_DIR
     passing_with_findings: list[dict] = []
+    dropped_reviews: list[dict] = []
 
     if not folder.exists():
-        return passing_with_findings
+        return passing_with_findings, dropped_reviews
 
     now = int(time.time()) if now is None else now
 
@@ -121,7 +124,18 @@ def _get_passing_reviews_with_findings(state_dir: Path, now: int | None = None) 
         # Check age - only include if not too old
         age = now - recorded_at
         if age > PASSING_FOLLOWUP_AGE_LIMIT_S:
-            # Too old, mark as dropped
+            # Too old, mark as dropped with reason
+            dropped_reviews.append(
+                {
+                    "target": str(doc.get("target", "")),
+                    "head": str(doc.get("head", "")),
+                    "key": str(doc.get("key", path.stem)),
+                    "result": result,
+                    "recorded_at": recorded_at,
+                    "path": path,
+                    "drop_reason": "too old",
+                }
+            )
             continue
 
         passing_with_findings.append(
@@ -136,6 +150,9 @@ def _get_passing_reviews_with_findings(state_dir: Path, now: int | None = None) 
         )
 
     # Sort by recorded_at, newest first; then high before medium
+    # Use numeric priority: 0 for high, 1 for medium (so high comes first)
+    SEVERITY_PRIORITY = {"high": 0, "medium": 1, "low": 2}
+    
     def sort_key(item):
         result = item["result"]
         by_reviewer = result.get("by_reviewer") or {}
@@ -147,13 +164,13 @@ def _get_passing_reviews_with_findings(state_dir: Path, now: int | None = None) 
                 for finding in findings_list:
                     if isinstance(finding, dict):
                         severity = str(finding.get("severity") or "").strip().lower()
-                        if severity in ("medium", "high") and severity > highest_severity:
+                        if severity in ("medium", "high") and SEVERITY_PRIORITY.get(severity, 2) < SEVERITY_PRIORITY.get(highest_severity, 2):
                             highest_severity = severity
         # Sort by: newest first (negative recorded_at), then high before medium
-        return (-item["recorded_at"], 0 if highest_severity == "high" else 1)
+        return (-item["recorded_at"], SEVERITY_PRIORITY.get(highest_severity, 2))
 
     passing_with_findings.sort(key=sort_key)
-    return passing_with_findings
+    return passing_with_findings, dropped_reviews
 
 
 def _get_closed_passing_followup_issues(
@@ -224,6 +241,8 @@ def _file_passing_followups(
     # In production, this would be more sophisticated
     brake_active = False
     brake_repaired_count = 0
+    max_to_file = 0  # Initialize to prevent UnboundLocalError
+    daily_limit_reached = False
 
     try:
         # Try to read state from file
@@ -241,6 +260,7 @@ def _file_passing_followups(
         max_to_file = adversarial.DAILY_FOLLOWUP_LIMIT - current_count
         if max_to_file <= 0:
             # Daily limit reached
+            daily_limit_reached = True
             waiting_count = len(passing_reviews)
             return {
                 "filed": filed_count,
@@ -249,7 +269,7 @@ def _file_passing_followups(
                 "dropped": dropped_count,
                 "brake_active": False,
                 "brake_repaired": 0,
-                "daily_limit_reached": True,
+                "daily_limit_reached": daily_limit_reached,
             }
 
         # In dry_run mode, all passing reviews can be filed (we're just counting)
@@ -301,7 +321,7 @@ def _file_passing_followups(
         "dropped": dropped_count,
         "brake_active": brake_active,
         "brake_repaired": brake_repaired_count,
-        "daily_limit_reached": max_to_file <= 0,
+        "daily_limit_reached": daily_limit_reached,
     }
 
 
@@ -638,7 +658,7 @@ def run(
             started.append({"target": ref, "ts": now, "pid": out.get("pid")})
             starts[ref] = [*(starts.get(ref) or []), {"ts": now, "pid": out.get("pid")}]
         # Handle passing reviews with medium/high findings (issue #2168)
-        passing_reviews = _get_passing_reviews_with_findings(state_dir, now=now)
+        passing_reviews, dropped_reviews = _get_passing_reviews_with_findings(state_dir, now=now)
         passing_result = _file_passing_followups(
             state_dir,
             passing_reviews,
@@ -651,7 +671,7 @@ def run(
             "filed_today": passing_result["filed"],
             "waiting": passing_result["waiting"],
             "can_be_filed": passing_result["can_be_filed"],
-            "dropped": passing_result["dropped"],
+            "dropped": passing_result["dropped"] + len(dropped_reviews),
         }
         if passing_result.get("daily_limit_reached"):
             passing_followups["note"] = "daily limit of 5 reached"

@@ -1674,6 +1674,9 @@ def _check_code_still_on_main(finding: dict, repo: str, run) -> bool:
     """Check if the code referenced in a finding is still on main.
 
     Returns True if code is still there, False if it's gone or check fails.
+    The `run` argument can be either:
+    - A function returning CompletedProcess (with .returncode, .stdout, .stderr)
+    - A function returning parsed JSON or raising an exception
     """
     file_path = finding.get("file") or finding.get("path")
     if not file_path or not isinstance(file_path, str):
@@ -1694,10 +1697,20 @@ def _check_code_still_on_main(finding: dict, repo: str, run) -> bool:
                 "Accept: application/vnd.github.raw",
             ]
         )
-        if result.returncode == 0:
+        # Handle both CompletedProcess (from subprocess.run) and parsed JSON (from gh_json)
+        if isinstance(result, (dict, list, str, type(None))):
+            # gh_json style: returns parsed JSON or None
+            # If we got a result (not None), the file exists
+            return result is not None
+        elif hasattr(result, "returncode"):
+            # subprocess.run style: check returncode
+            if result.returncode == 0:
+                return True
+            # File not found on main
+            return False
+        else:
+            # Unexpected type, assume it's still there (safe default)
             return True
-        # File not found on main
-        return False
     except Exception:
         # If check fails, assume it's still there (safe default)
         return True
@@ -1707,6 +1720,9 @@ def _check_no_open_issue_for_file_and_line(finding: dict, repo: str, run, key: s
     """Check if there's already an open issue for the same file and line.
 
     Returns True if no such issue exists, False if one does.
+    The `run` argument can be either:
+    - A function returning CompletedProcess (with .returncode, .stdout, .stderr)
+    - A function returning parsed JSON or raising an exception
     """
     file_path = finding.get("file") or finding.get("path")
     if not file_path or not isinstance(file_path, str):
@@ -1724,10 +1740,10 @@ def _check_no_open_issue_for_file_and_line(finding: dict, repo: str, run, key: s
         line_num = int(match.group(1))
 
     try:
-        # Search for open issues mentioning this file and line
+        # Search for open issues mentioning this file
+        # Note: GitHub search doesn't support line: qualifier, so we search by file only
+        # and check the body text for line numbers manually
         search_query = f"is:issue is:open repo:{repo} {file_path}"
-        if line_num:
-            search_query += f" line:{line_num}"
 
         result = run(
             [
@@ -1739,22 +1755,46 @@ def _check_no_open_issue_for_file_and_line(finding: dict, repo: str, run, key: s
             ]
         )
 
-        if result.returncode != 0:
-            # Search failed, assume no duplicate
+        # Handle both CompletedProcess and parsed JSON results
+        if isinstance(result, (dict, list, str, type(None))):
+            # gh_json style: already parsed
+            data = result
+            if not isinstance(data, dict):
+                return True
+        elif hasattr(result, "returncode"):
+            # subprocess.run style
+            if result.returncode != 0:
+                # Search failed, assume no duplicate
+                return True
+            try:
+                data = json.loads(result.stdout)
+            except (ValueError, TypeError):
+                return True
+        else:
             return True
 
-        data = json.loads(result.stdout)
         nodes = data.get("data", {}).get("search", {}).get("nodes", [])
 
         # Check if any open issue has our marker
         for node in nodes:
             if isinstance(node, dict):
                 body = node.get("body", "")
+                # Check for our marker
                 if f"{PASSING_FOLLOWUP_MARKER_PREFIX}:{key}" in body:
                     return False
-                # Also check if it mentions the same file and line
-                if line_num and file_path in body and f"line:{line_num}" in body:
-                    return False
+                # Check if it mentions the same file and line (manually check body for line numbers)
+                if line_num and file_path in body:
+                    # Look for line references in the body
+                    # Match patterns like "line:10", "line 10", "L10", "src/file.py:10", etc.
+                    line_patterns = [
+                        rf"line:\d{1,5}",  # line:10
+                        rf"line\s+{line_num}\b",  # line 10
+                        rf"L{line_num}\b",  # L10
+                        rf"{re.escape(file_path)}:{line_num}(?::\d+)?",  # src/file.py:10 or src/file.py:10:20
+                    ]
+                    for pattern in line_patterns:
+                        if re.search(pattern, body):
+                            return False
 
         return True
     except Exception:
@@ -1854,9 +1894,15 @@ def _find_followup(
             "number,title,body",
         ]
     )
-    if found.returncode != 0:
+    # Handle both CompletedProcess and parsed JSON
+    if isinstance(found, (dict, list)):
+        rows = found
+    elif hasattr(found, "returncode"):
+        if found.returncode != 0:
+            raise RuntimeError("follow-up search failed; no create permitted")
+        rows = json.loads(found.stdout)
+    else:
         raise RuntimeError("follow-up search failed; no create permitted")
-    rows = json.loads(found.stdout)
     if not isinstance(rows, list) or any(
         not isinstance(row, dict)
         or type(row.get("number")) is not int
@@ -2068,19 +2114,15 @@ def file_followup(
                 except BlockingIOError:
                     return {"filed": False, "reason": "follow-up locked; retry", "key": key}
 
-                # Store the reason for any skipped findings
+                # Store the reason for any skipped findings - pass to _file_followup_locked
+                # which will handle writing the record with proper state
                 skipped_count = len(findings) - len(valid_findings)
+                skipped_info = None
                 if skipped_count > 0:
-                    _write_followup_record(
-                        record,
-                        {
-                            "key": key,
-                            "repo": repo,
-                            "state": "create_pending",
-                            "skipped_findings": skipped_count,
-                            "reason": "some findings skipped (code gone or duplicate)",
-                        },
-                    )
+                    skipped_info = {
+                        "skipped_findings": skipped_count,
+                        "reason": "some findings skipped (code gone or duplicate)",
+                    }
 
                 result_out = _file_followup_locked(
                     target,
@@ -2092,6 +2134,7 @@ def file_followup(
                     close_sources=close_sources,
                     second_reader=second_reader,
                     passing=True,
+                    skipped_info=skipped_info,
                 )
 
                 # Update daily count if successful
@@ -2213,6 +2256,7 @@ def _file_followup_locked(
     close_sources: bool = True,
     second_reader: bool = False,
     passing: bool = False,
+    skipped_info: dict | None = None,
 ) -> dict:
     try:
         prior = json.loads(record.read_text(encoding="utf-8"))
@@ -2276,11 +2320,20 @@ def _file_followup_locked(
             ["gh", "label", "list", "-R", repo, "--search", "priority", "--json", "name"]
         )
         try:
-            have = (
-                {row.get("name") for row in json.loads(labels_out.stdout or "[]")}
-                if labels_out.returncode == 0
-                else set()
-            )
+            # Handle both CompletedProcess and parsed JSON results
+            if isinstance(labels_out, (dict, list, str, type(None))):
+                # gh_json style: already parsed
+                rows = labels_out if isinstance(labels_out, list) else []
+                have = {row.get("name") for row in rows if isinstance(row, dict)} if rows else set()
+            elif hasattr(labels_out, "returncode"):
+                # subprocess.run style
+                have = (
+                    {row.get("name") for row in json.loads(labels_out.stdout or "[]")}
+                    if labels_out.returncode == 0
+                    else set()
+                )
+            else:
+                have = set()
         except (ValueError, TypeError, AttributeError):
             have = set()
         label = wanted if wanted in have else None
@@ -2301,12 +2354,34 @@ def _file_followup_locked(
             cmd += ["--label", label]
         # A crash, timeout, nonzero exit or malformed success response after this point is
         # ambiguous. Search may recover the issue, but absence cannot authorize another POST.
-        _write_followup_record(record, {"key": key, "repo": repo, "state": "create_pending"})
+        # Include skipped_info in create_pending record if provided
+        create_pending_data = {"key": key, "repo": repo, "state": "create_pending"}
+        if skipped_info:
+            create_pending_data.update(skipped_info)
+        _write_followup_record(record, create_pending_data)
         made = run(cmd)
-        if made.returncode != 0:
+        # Handle both CompletedProcess and parsed JSON/string results
+        if isinstance(made, (dict, list, str, type(None))):
+            # gh_json style: if it's a string, it might be the URL
+            if isinstance(made, str):
+                stdout = made
+                returncode = 0
+            else:
+                # Non-string result from gh_json, treat as success but no URL
+                stdout = ""
+                returncode = 0
+        elif hasattr(made, "returncode"):
+            # subprocess.run style
+            stdout = made.stdout
+            returncode = made.returncode
+        else:
+            stdout = ""
+            returncode = 1
+        
+        if returncode != 0:
             raise RuntimeError("follow-up create response failed; reconciliation required")
         match = re.fullmatch(
-            rf"https://github\.com/{re.escape(repo)}/issues/([1-9]\d*)", made.stdout.strip()
+            rf"https://github\.com/{re.escape(repo)}/issues/([1-9]\d*)", stdout.strip()
         )
         if not match:
             raise RuntimeError("invalid follow-up create response; reconciliation required")
@@ -2314,6 +2389,9 @@ def _file_followup_locked(
     else:
         issue = existing
     out = {"issue": issue, "repo": repo, "label": label, "closed_source": [], "key": key}
+    # Include skipped_info in the final record if provided
+    if skipped_info:
+        out.update(skipped_info)
     # Filing must survive a failed source-issue lookup/close or a crash during disposition.
     _write_followup_record(record, out)
     return _close_followup_sources(
@@ -2333,18 +2411,35 @@ def _close_followup_sources(target, out, run, record, *, filed, close_sources=Tr
     closed = list(out.get("closed_source") or [])
     try:
         pr = run(["gh", "pr", "view", num, "-R", repo, "--json", "closingIssuesReferences,state"])
-        if pr.returncode != 0:
+        # Handle both CompletedProcess and parsed JSON
+        if isinstance(pr, (dict, list)):
+            metadata = pr
+        elif hasattr(pr, "returncode"):
+            if pr.returncode != 0:
+                raise RuntimeError("source lookup failed")
+            metadata = json.loads(pr.stdout)
+        else:
             raise RuntimeError("source lookup failed")
-        metadata = json.loads(pr.stdout)
+        
         refs = metadata["closingIssuesReferences"]
         if refs and metadata.get("state") != "MERGED":
             raise RuntimeError("source closure requires a merged PR")
         for ref in refs:
             src = f"{ref['repository']['owner']['login']}/{ref['repository']['name']}"
             state = run(["gh", "issue", "view", str(ref["number"]), "-R", src, "--json", "state"])
-            if state.returncode != 0:
+            # Handle both CompletedProcess and parsed JSON
+            if isinstance(state, dict):
+                state_returncode = 0
+                state_json = state
+            elif hasattr(state, "returncode"):
+                state_returncode = state.returncode
+                if state_returncode != 0:
+                    raise RuntimeError("source state lookup failed")
+                state_json = json.loads(state.stdout)
+            else:
                 raise RuntimeError("source state lookup failed")
-            if json.loads(state.stdout)["state"] == "OPEN":
+            
+            if state_json["state"] == "OPEN":
                 done = run(
                     [
                         "gh",
@@ -2357,7 +2452,15 @@ def _close_followup_sources(target, out, run, record, *, filed, close_sources=Tr
                         f"Delivered by {target}. The adversarial panel's open finding on that merge continues in {repo}#{issue}.",
                     ]
                 )
-                if done.returncode != 0:
+                # Handle both CompletedProcess and parsed JSON/string
+                if isinstance(done, str):
+                    done_returncode = 0
+                elif hasattr(done, "returncode"):
+                    done_returncode = done.returncode
+                else:
+                    done_returncode = 0
+                
+                if done_returncode != 0:
                     raise RuntimeError("source closure failed; retry remains required")
                 closed.append(f"{src}#{ref['number']}")
         out.update(closed_source=closed, closure_complete=True)
