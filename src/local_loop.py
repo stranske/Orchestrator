@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
 import inspect
 import json
 import math
@@ -82,6 +83,7 @@ FRESH = 2 * 3600  # closer-core honours the loop's ownership only while its stat
 MAX_FAIL_JOBS = 3
 LOG_LINES = 40
 START_ERRORS = 3  # consecutive failed round starts before hand-off
+UNRUNNABLE_HANDOFF_RECHECK_S = 14 * 24 * 3600  # re-probe handed-off PRs after a gate repair
 PR_OUTCOME_CHUNK = 25  # batched direct PR reads in local_loop status (stranske/Orchestrator#1976)
 PENDING = {None, "PENDING", "EXPECTED"}
 FAILED_CONCLUSIONS = {"FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED", "CANCELLED"}
@@ -589,6 +591,14 @@ def build_prompt(
             str(acceptance.get("detail") or "")[-3000:],
             "```",
         ]
+    if acceptance and repeatable_unrunnable(acceptance):
+        lines += [
+            "",
+            "## Acceptance commands could not run on the current head",
+            "```",
+            str(acceptance.get("detail") or "")[-3000:],
+            "```",
+        ]
     if review_threads:
         repo = (pr.get("repository") or {}).get("nameWithOwner") or st["target"].split("#", 1)[0]
         pr_num = pr.get("number") or st["target"].split("#", 1)[-1]
@@ -693,6 +703,39 @@ def default_hosted_agent(task_type: str, current: str) -> str | None:
     return (pick or {}).get("agent")
 
 
+def gate_version_digest() -> str:
+    from paths import MODULE_DIR
+
+    digest = hashlib.sha256()
+    for name in ("runtime_ac.py", "runtime_ac_gate.py"):
+        digest.update((MODULE_DIR / name).read_bytes())
+    return digest.hexdigest()[:16]
+
+
+def format_gate_detail(gate: dict) -> str:
+    lines = [str(gate.get("reason") or gate.get("summary") or "unknown")]
+    for row in gate.get("unproven") or []:
+        if not isinstance(row, dict):
+            continue
+        cid = row.get("id") or "?"
+        cause = row.get("cause") or ""
+        command = row.get("command") or ""
+        lines.append(f"check {cid} ({cause}); command: {command}")
+    tail = gate.get("tool_error_tail")
+    if tail:
+        lines.append(str(tail))
+    return "\n".join(lines)[:3000]
+
+
+def repeatable_unrunnable(acceptance: dict | None) -> bool:
+    if not acceptance or acceptance.get("result") != "UNRUNNABLE":
+        return False
+    detail = str(acceptance.get("detail") or "")
+    if "no gate commands" in detail:
+        return False
+    return not detail.startswith("gate error")
+
+
 def default_acceptance(pr_target: str, issue_target: str | None, body: str, head: str) -> dict:
     import keepalive_supervisor  # noqa: PLC0415
 
@@ -703,10 +746,12 @@ def default_acceptance(pr_target: str, issue_target: str | None, body: str, head
     except Exception as exc:  # noqa: BLE001 — an unrunnable gate is reported, never a pass
         return {"result": "UNRUNNABLE", "detail": f"gate error: {str(exc)[:300]}"}
     result = str(gate.get("result") or "UNRUNNABLE").upper()
-    return {
-        "result": result if result in {"PASS", "FAIL"} else "UNRUNNABLE",
-        "detail": str(gate.get("reason") or gate.get("summary") or gate)[:3000],
-    }
+    normalized = result if result in {"PASS", "FAIL"} else "UNRUNNABLE"
+    if normalized == "UNRUNNABLE":
+        detail = format_gate_detail(gate)
+    else:
+        detail = str(gate.get("reason") or gate.get("summary") or gate)[:3000]
+    return {"result": normalized, "detail": detail}
 
 
 def default_launch(
@@ -1124,6 +1169,9 @@ class Tick:
             ticked=ticked,
             productive=productive,
         )
+        evidence = st.get("evidence")
+        if isinstance(evidence, dict) and evidence.get("head") == ci["head"]:
+            last["acceptance"] = dict(evidence)
         st["last_ci"] = ci["state"]
         st["unproductive"] = 0 if productive else int(st.get("unproductive", 0)) + 1
         if not productive and run_id and self.apply:
@@ -1142,9 +1190,14 @@ class Tick:
 
     def evidence(self, st: dict, target: str, body: str, head: str) -> dict:
         ev = st.get("evidence") or {}
-        if ev.get("head") == head:
+        version = gate_version_digest()
+        if ev.get("head") == head and ev.get("gate_version") == version:
             return ev
-        ev = {"head": head, **self.acceptance(target, st.get("issue"), body, head)}
+        ev = {
+            "head": head,
+            "gate_version": version,
+            **self.acceptance(target, st.get("issue"), body, head),
+        }
         if "gate error" not in str(ev.get("detail")):  # a transient gate error is retried next tick
             st["evidence"] = ev
         return ev
@@ -1190,6 +1243,18 @@ class Tick:
     ) -> dict:
         if sum(1 for round_ in st["rounds"] if not round_.get("never_ran")) >= ROUND_CAP:
             return self.handoff(st, pr, repo, labels, f"round cap {ROUND_CAP} reached")
+        if repeatable_unrunnable(acceptance):
+            prev = next((r for r in reversed(st["rounds"]) if r.get("closed")), None)
+            prev_acc = (prev or {}).get("acceptance") if isinstance(prev, dict) else None
+            if (
+                prev
+                and prev.get("pushed") is False
+                and isinstance(prev_acc, dict)
+                and prev_acc.get("head") == pr["headRefOid"]
+                and prev_acc.get("detail") == acceptance.get("detail")
+                and prev_acc.get("gate_version") == acceptance.get("gate_version")
+            ):
+                return self.handoff_unrunnable(st, pr, repo, labels, acceptance)
         if int(st.get("unproductive", 0)) >= STALL_ROUNDS:
             tried = set(st["tried"])
             nxt = self._rotate_agent("implement", tried) if len(tried) < MAX_AGENTS else None
@@ -1286,6 +1351,22 @@ class Tick:
         st["waiting_since"] = None
         return {"action": "done", "reason": f"{rounds} rounds"}
 
+    def handoff_unrunnable(
+        self, st: dict, pr: dict, repo: str, labels: set[str], acceptance: dict
+    ) -> dict:
+        st["unrunnable_handoff"] = True
+        st["unrunnable_gate_version"] = acceptance.get("gate_version")
+        st["unrunnable_head"] = pr["headRefOid"]
+        st["unrunnable_handoff_at"] = self.now()
+        detail = str(acceptance.get("detail") or "")[:200]
+        return self.handoff(
+            st,
+            pr,
+            repo,
+            labels,
+            f"acceptance commands could not run twice on the same head ({detail})",
+        )
+
     def handoff(self, st: dict, pr: dict, repo: str, labels: set[str], reason: str) -> dict:
         """Hosted keepalive takes the PR: one owner. Hosted labels go on first, then agents:local-loop
         comes off, so a failed write leaves an owner (the next tick retries), never an unowned PR.
@@ -1328,8 +1409,77 @@ class Tick:
             state["waiting_since"] = None
             self.save(state)
 
+    def recheck_unrunnable_handoffs(self) -> None:
+        version = gate_version_digest()
+        lookup = getattr(self.gh, "pr_outcomes_for_targets", None)
+        for path in STATE_DIR.glob("*.json"):
+            try:
+                st = json.loads(path.read_text())
+            except (OSError, ValueError):
+                continue
+            if st.get("status") != "handed-off" or not st.get("unrunnable_handoff"):
+                continue
+            handed_at = float(st.get("unrunnable_handoff_at") or 0)
+            if self.now() - handed_at > UNRUNNABLE_HANDOFF_RECHECK_S:
+                continue
+            if st.get("unrunnable_recheck_pass"):
+                continue
+            if st.get("unrunnable_gate_version") == version:
+                continue
+            target = st.get("target")
+            if not isinstance(target, str) or "#" not in target:
+                continue
+            repo, number_s = target.split("#", 1)
+            if not number_s.isdigit():
+                continue
+            number = int(number_s)
+            outcome = lookup([target]).get(target) if callable(lookup) else None
+            if outcome and outcome != "OPEN":
+                continue
+            try:
+                head = self.gh.pull_head_oid(repo, number)
+            except RuntimeError:
+                continue
+            if not head or head != st.get("unrunnable_head"):
+                continue
+            issue_ref = st.get("issue")
+            body = ""
+            if issue_ref and "#" in str(issue_ref):
+                try:
+                    row = json.loads(
+                        _gh(
+                            ["api", f"repos/{repo}/issues/{str(issue_ref).rsplit('#', 1)[1]}"],
+                            rest=True,
+                        )
+                    )
+                    body = str(row.get("body") or "")
+                except (OSError, RuntimeError, ValueError):
+                    body = ""
+            acceptance = self.acceptance(target, issue_ref, body, head)
+            if acceptance.get("result") != "PASS":
+                continue
+            st["unrunnable_recheck_pass"] = True
+            st["unrunnable_rechecked_at"] = self.now()
+            st["unrunnable_gate_version"] = version
+            msg = (
+                f"{MARKER}\nLocal loop: the runtime acceptance gate was repaired; acceptance commands "
+                f"now PASS on head `{head[:8]}` without restarting a local round."
+            )
+            if self.apply:
+                self.gh.comment(repo, number, msg)
+            self.save(st)
+            self.bump("unrunnable-recheck-pass")
+            self.items.append(
+                {
+                    "target": target,
+                    "action": "unrunnable-recheck-pass",
+                    "reason": acceptance.get("detail", "")[:200],
+                }
+            )
+
     # ---- the whole tick
     def run(self) -> str:
+        self.recheck_unrunnable_handoffs()
         prs = [p for p in self.gh.looped_prs() if included_repo(p["repository"]["nameWithOwner"])]
 
         def slot_order(pr: dict) -> float:

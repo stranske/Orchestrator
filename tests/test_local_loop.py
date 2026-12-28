@@ -76,6 +76,7 @@ def pr_node(
     labels=("agent:codex", ll.LABEL),
     body=ISSUE_BODY,
     number=7,
+    pr_number=3,
     author="stranske",
     review_threads=(),
 ):
@@ -90,7 +91,7 @@ def pr_node(
         for i, n in enumerate(failing)
     ]
     return {
-        "number": 3,
+        "number": pr_number,
         "state": "OPEN",
         "isDraft": False,
         "headRefName": "codex/issue-7",
@@ -130,6 +131,7 @@ class FakeGH:
         self.head_oid = "headsha"
         self.resolve_raises_for: set[str] = set()
         self.compare_status_by_head: dict[str, str] = {}
+        self.pr_outcomes: dict[str, str] = {}
 
     def looped_prs(self):
         return self.prs
@@ -172,6 +174,9 @@ class FakeGH:
 
     def comment(self, repo, n, body):
         self.calls.append(("comment", n, body))
+
+    def pr_outcomes_for_targets(self, targets):
+        return {t: self.pr_outcomes.get(t, "OPEN") for t in targets}
 
 
 @pytest.fixture(autouse=True)
@@ -1321,6 +1326,127 @@ def test_ended_prs_reads_every_page(monkeypatch):
     monkeypatch.setattr(ll, "_gh", gh)
     assert len(ll.GitHub().merged_prs()) == 101
     assert afters == [None, "after=c1"]
+
+
+UNRUNNABLE_DETAIL = (
+    "tests_skipped\n"
+    "check ac1 (skipped tests); command: pytest tests/test_widget.py -q"
+)
+
+
+def unrunnable_acceptance(*_a):
+    return {"result": "UNRUNNABLE", "detail": UNRUNNABLE_DETAIL}
+
+
+def test_the_agent_is_told_which_check_could_not_run():
+    gh = FakeGH([pr_node(state="SUCCESS", failing=())])
+    tick, launches, _ = make_tick(gh, acceptance=unrunnable_acceptance)
+    tick.run()
+    assert tick.items[0]["action"] == "round"
+    prompt = launches[0]["prompt"]
+    assert "check ac1" in prompt and "pytest tests/test_widget.py" in prompt
+    assert "Acceptance commands could not run" in prompt
+
+
+def test_a_second_round_for_an_unrunnable_check_is_not_sent():
+    gh = FakeGH([pr_node(state="SUCCESS", failing=())])
+    launches: list = []
+    tick, _, clock = make_tick(gh, launches=launches, acceptance=unrunnable_acceptance)
+    tick.run()
+    assert tick.items[0]["action"] == "round"
+    t = run_round_without_push(gh, launches, clock, acceptance=unrunnable_acceptance)
+    assert t.items[0]["action"] == "handed-off"
+    assert "check ac1" in t.items[0]["reason"]
+    assert len(launches) == 1
+
+
+def test_a_push_or_another_reason_allows_another_round(monkeypatch):
+    gh = FakeGH([pr_node(state="SUCCESS", failing=(), head="h1")])
+    launches: list = []
+    tick, _, clock = make_tick(gh, launches=launches, acceptance=unrunnable_acceptance)
+    tick.run()
+    set_pr_head(gh, "h2", state="SUCCESS")
+    t = run_round_without_push(gh, launches, clock, acceptance=unrunnable_acceptance)
+    assert t.items[0]["action"] == "round"
+    assert len(launches) == 2
+    t2 = run_round_without_push(gh, launches, clock, acceptance=unrunnable_acceptance)
+    assert t2.items[0]["action"] == "handed-off"
+
+    gh2 = FakeGH([pr_node(state="SUCCESS", failing=(), pr_number=55)])
+    launches2: list = []
+    seen = {"n": 0}
+
+    def shifting(*_a):
+        seen["n"] += 1
+        if seen["n"] == 1:
+            return {"result": "UNRUNNABLE", "detail": UNRUNNABLE_DETAIL}
+        return {"result": "FAIL", "detail": "named test failed on head"}
+
+    tick3, _, clock3 = make_tick(gh2, launches=launches2, acceptance=shifting)
+    tick3.run()
+    monkeypatch.setattr(ll, "gate_version_digest", lambda: "v2")
+    t2 = run_round_without_push(gh2, launches2, clock3, acceptance=shifting)
+    assert t2.items[0]["action"] == "round"
+    assert len(launches2) == 2
+
+
+def test_a_repaired_gate_clears_the_stop(monkeypatch):
+    gh = FakeGH([pr_node(state="SUCCESS", failing=())])
+    gh.head_oid = "h1"
+    launches: list = []
+    monkeypatch.setattr(ll, "gate_version_digest", lambda: "broken")
+    tick, _, clock = make_tick(gh, launches=launches, acceptance=unrunnable_acceptance)
+    tick.run()
+    run_round_without_push(gh, launches, clock, acceptance=unrunnable_acceptance)
+    gh.prs = []
+    recheck_calls: list = []
+
+    def pass_now(*_a):
+        recheck_calls.append(1)
+        return {"result": "PASS", "detail": "ok"}
+
+    calls_before = len(gh.calls)
+    monkeypatch.setattr(ll, "gate_version_digest", lambda: "fixed")
+    tick2, _, _ = make_tick(gh, acceptance=pass_now)
+    tick2.run()
+    assert len(recheck_calls) == 1
+    repaired = [c for c in gh.calls if c[0] == "comment" and "repaired" in c[2].lower()]
+    assert len(repaired) == 1
+    new_calls = gh.calls[calls_before:]
+    assert not [c for c in new_calls if c[0] in ("add", "remove")]
+    assert launches and len(launches) == 1
+
+
+def test_the_same_gate_reads_a_commit_once():
+    gh = FakeGH([pr_node(state="SUCCESS", failing=())])
+    seen: list = []
+
+    def gate(*_a):
+        seen.append(1)
+        return {"result": "UNRUNNABLE", "detail": UNRUNNABLE_DETAIL}
+
+    tick, _, clock = make_tick(gh, running=False, acceptance=gate)
+    tick.run()
+    assert len(seen) == 1
+    tick2, _, _ = make_tick(gh, running=True, acceptance=gate, now=clock["t"] + 600)
+    tick2.run()
+    assert len(seen) == 1
+
+    gh2 = FakeGH([pr_node(state="SUCCESS", failing=(), pr_number=56)])
+    seen2: list = []
+
+    def gate_error_a(*_a):
+        seen2.append(1)
+        return {"result": "UNRUNNABLE", "detail": "gate error: down"}
+
+    def gate_error_b(*_a):
+        seen2.append(1)
+        return {"result": "UNRUNNABLE", "detail": "gate error: still down"}
+
+    tick3, launches3, clock3 = make_tick(gh2, running=False, acceptance=gate_error_a)
+    tick3.run()
+    run_round_without_push(gh2, launches3, clock3, running=False, acceptance=gate_error_b)
+    assert len(seen2) == 2
 
 
 def test_default_launch_passes_route_decision_on_the_command_line(monkeypatch, tmp_path):
