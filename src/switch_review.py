@@ -1329,16 +1329,57 @@ def _registered_consumer_repos(
     return list(MAINT_68_REGISTRY_FALLBACK), reason
 
 
-def _checks_all_green(status_check_rollup: object) -> bool:
-    if not isinstance(status_check_rollup, dict):
-        return False
-    state = str(status_check_rollup.get("state") or "").upper()
-    if state == "SUCCESS":
-        return True
-    contexts = status_check_rollup.get("contexts") or []
-    if not isinstance(contexts, list) or not contexts:
-        return False
-    return all(str((row or {}).get("state") or "").upper() == "SUCCESS" for row in contexts)
+PR_LIST_CHECKS_MAX = 100  # `gh pr list` returns at most this many checks of a pull request
+_CHECK_PASSED = {"SUCCESS", "SKIPPED", "NEUTRAL"}
+
+
+def _checks_all_green(status_check_rollup: object) -> bool | None:
+    """Are all checks of this `statusCheckRollup` green? None when the reply cannot say.
+
+    `gh pr list` and `gh pr view` return a LIST: check runs with `status` and `conclusion`, commit
+    statuses with `state`. As in `gh pr checks` the newest run of a check counts. A GraphQL reply is a
+    dictionary with the total `state`. Until #2179 only the dictionary was read, so each list read "no".
+    """
+    if isinstance(status_check_rollup, dict):
+        if str(status_check_rollup.get("state") or "").upper() == "SUCCESS":
+            return True
+        status_check_rollup = status_check_rollup.get("contexts")
+    if not isinstance(status_check_rollup, list) or not status_check_rollup:
+        return None
+    newest: dict[tuple, tuple[str, str]] = {}
+    for row in status_check_rollup:
+        if not isinstance(row, dict):
+            return None
+        result = row.get("state")
+        if result is None and "status" in row:
+            done = str(row["status"] or "").upper() == "COMPLETED"
+            result = row.get("conclusion") if done else "PENDING"
+        if not result:
+            return None
+        name = row.get("name") or row.get("context") or len(newest)
+        # A queued run has no start time yet and is the newest all the same.
+        started = "~" if result == "PENDING" else str(row.get("startedAt") or "")
+        key = (row.get("workflowName"), name)
+        if key not in newest or started >= newest[key][0]:
+            newest[key] = (started, str(result).upper())
+    return all(result in _CHECK_PASSED for _started, result in newest.values())
+
+
+def _pr_checks_green(repo: str, pr: dict, *, gh_fn) -> bool | None:
+    """`_checks_all_green` for a `gh pr list` row. A list at the limit may be cut, so unless it already
+    shows a failure the full one is read; None when that read fails."""
+    rollup = pr.get("statusCheckRollup")
+    green = _checks_all_green(rollup)
+    if green is False or not isinstance(rollup, list) or len(rollup) < PR_LIST_CHECKS_MAX:
+        return green
+    ok, out, _reason = gh_fn(
+        ["pr", "view", str(pr.get("number")), "--repo", repo, "--json", "statusCheckRollup"]
+    )
+    try:
+        reply = json.loads(out) if ok else None
+    except json.JSONDecodeError:
+        return None
+    return _checks_all_green(reply.get("statusCheckRollup")) if isinstance(reply, dict) else None
 
 
 _REVIEW_THREADS_QUERY = (
@@ -1491,12 +1532,15 @@ def _open_canaries(*, now: int, gh_fn, repos_fn) -> dict:
                 continue
             created = _parse_iso_ts(str(pr.get("createdAt") or ""))
             age_days = None if created is None else round((now - created) / 86400, 1)
-            checks_green = _checks_all_green(pr.get("statusCheckRollup"))
+            checks_green = _pr_checks_green(repo, pr, gh_fn=gh_fn)
             unresolved, thread_reason = _unresolved_review_threads(
                 repo, int(pr["number"]), gh_fn=gh_fn
             )
             drainable = (
-                checks_green and unresolved == 0 and age_days is not None and thread_reason == ""
+                checks_green is True
+                and unresolved == 0
+                and age_days is not None
+                and thread_reason == ""
             )
             rows.append(
                 {
@@ -1536,6 +1580,7 @@ def _open_canaries(*, now: int, gh_fn, repos_fn) -> dict:
         "open": open_rows,
         "open_count": len(open_rows),
         "drainable_count": drainable_count,
+        "checks_unknown_count": sum(1 for row in open_rows if row["checks_green"] is None),
         "repos_checked": len(repos),
         "measurement": measurement,
         "repo_errors": repo_errors,
@@ -4206,15 +4251,17 @@ def format_report(rep: dict) -> str:
             lines.append(
                 f"  sync canaries: open={canaries.get('open_count')} "
                 f"drainable={canaries.get('drainable_count')} "
+                f"checks unknown={canaries.get('checks_unknown_count')} "
                 f"(repos checked={canaries.get('repos_checked', 0)})"
             )
             for row in canaries.get("open") or []:
                 unresolved = row.get("unresolved_threads")
                 unresolved_text = "unmeasured" if unresolved is None else str(unresolved)
+                green = row.get("checks_green")
                 lines.append(
                     f"    {row.get('repo')}#{row.get('number')} "
                     f"{row.get('branch')} age={row.get('age_days')}d "
-                    f"checks_green={row.get('checks_green')} "
+                    f"checks_green={'unknown' if green is None else green} "
                     f"unresolved_threads={unresolved_text}"
                 )
         continuation = fleet.get("maint_82_continuation") or {}

@@ -33,6 +33,7 @@ import feedback
 import redirect_apply
 import redirect_shadow
 import switch_review
+import triage_shadow
 
 FLAG = redirect_apply.BOOTSTRAP_FLAG
 NOW = 1_800_000_000
@@ -371,3 +372,121 @@ def test_review_declares_its_switches_so_a_map_edit_rebaselines(sandbox, monkeyp
         capability_propensity._projection_drift("switch-review", settled, findings, population)
         is None
     )
+
+
+# Four of the 129 checks `gh pr view 2190 -R stranske/trip-planner --json statusCheckRollup` returned on
+# 2026-12-28, one of each kind; links and end times left out.
+REAL_CHECKS = [
+    {
+        "__typename": "CheckRun",
+        "conclusion": "SUCCESS",
+        "name": "Evaluate keepalive loop",
+        "startedAt": "2026-12-28T20:16:48Z",
+        "status": "COMPLETED",
+        "workflowName": "Agents Gate Followups",
+    },
+    {
+        "__typename": "CheckRun",
+        "conclusion": "SKIPPED",
+        "name": "check",
+        "startedAt": "2026-12-28T20:02:22Z",
+        "status": "COMPLETED",
+        "workflowName": "Agents Verifier",
+    },
+    {
+        "__typename": "CheckRun",
+        "conclusion": "NEUTRAL",
+        "name": "Header rules - stranske-trip-planner",
+        "startedAt": "2026-12-28T20:02:23Z",
+        "status": "COMPLETED",
+        "workflowName": "",
+    },
+    {
+        "__typename": "StatusContext",
+        "context": "Gate / gate",
+        "startedAt": "2026-12-28T20:32:34Z",
+        "state": "SUCCESS",
+    },
+]
+CANARY = "sync/workflows-candidate"
+ALL_KINDS_OPEN = {"number": 2190, "headRefName": CANARY, "createdAt": "2026-12-28T05:14:12Z"}
+
+
+def _with(**changed) -> list[dict]:
+    """The real reply with its successful check run changed."""
+    return [{**REAL_CHECKS[0], **changed}, *REAL_CHECKS[1:]]
+
+
+def test_a_real_reply_with_green_checks_reads_green():
+    assert switch_review._checks_all_green(REAL_CHECKS) is True
+
+
+def test_one_failed_check_reads_not_green():
+    assert switch_review._checks_all_green(_with(conclusion="FAILURE")) is False
+    assert switch_review._checks_all_green(_with(status="IN_PROGRESS", conclusion="")) is False
+    failed_status = [*REAL_CHECKS[:-1], {**REAL_CHECKS[-1], "state": "FAILURE"}]
+    assert switch_review._checks_all_green(failed_status) is False
+
+
+def test_the_newest_run_of_a_check_counts():
+    old = {**REAL_CHECKS[0], "conclusion": "FAILURE", "startedAt": "2026-12-28T01:00:00Z"}
+    assert switch_review._checks_all_green([*REAL_CHECKS, old]) is True
+    queued = {**REAL_CHECKS[0], "status": "QUEUED", "conclusion": "", "startedAt": None}
+    assert switch_review._checks_all_green([queued, *REAL_CHECKS]) is False
+
+
+@pytest.mark.parametrize("reply", [None, [], {}, "SUCCESS", ["row"], [{"name": "gate"}]])
+def test_a_reply_that_cannot_say_reads_unknown(reply):
+    assert switch_review._checks_all_green(reply) is None
+
+
+def _canaries(listed: list[dict], full=None) -> tuple[dict, list]:
+    """The open sync pull request of one repository: (what the page reads, single reads made)."""
+    views: list = []
+
+    def gh(args, **_k):
+        if args[:2] == ["pr", "list"]:
+            row = {**ALL_KINDS_OPEN, "isDraft": False, "statusCheckRollup": listed}
+            return True, json.dumps([row]), ""
+        if args[:2] == ["pr", "view"]:
+            views.append(args)
+            return (full is not None), json.dumps({"statusCheckRollup": full}), ""
+        threads = {"reviewThreads": {"nodes": []}}
+        return True, json.dumps({"data": {"repository": {"pullRequest": threads}}}), ""
+
+    got = switch_review._open_canaries(
+        now=NOW, gh_fn=gh, repos_fn=lambda: ["stranske/trip-planner"]
+    )
+    return got, views
+
+
+def test_a_list_cut_at_its_limit_is_read_in_full():
+    """`gh pr list` ends at 100 checks; a failure behind them would read as green."""
+    cut = [{**REAL_CHECKS[0], "name": f"job {n}"} for n in range(switch_review.PR_LIST_CHECKS_MAX)]
+    failed = {**REAL_CHECKS[0], "name": "job 100", "conclusion": "FAILURE"}
+    for full, green in ((cut + [failed], False), (cut + REAL_CHECKS, True), (None, None)):
+        got, views = _canaries(cut, full)
+        assert got["open"][0]["checks_green"] is green and len(views) == 1
+    assert _canaries(REAL_CHECKS)[1] == [], "a short list is complete"
+
+
+@pytest.mark.parametrize(
+    ("listed", "ready", "unknown", "mark"),
+    [
+        (REAL_CHECKS, 1, 0, "True"),
+        (_with(conclusion="FAILURE"), 0, 0, "False"),
+        ([], 0, 1, "unknown"),
+    ],
+)
+def test_the_page_counts_unknown_apart_from_not_green(listed, ready, unknown, mark, monkeypatch):
+    # Two lines of the page read the machine's own records; they are not what is tested.
+    monkeypatch.setattr(triage_shadow, "summary_line", lambda: "")
+    monkeypatch.setattr(switch_review, "comparative_routing_line", lambda _rep: "")
+    got, _views = _canaries(listed)
+    assert (got["open_count"], got["drainable_count"]) == (1, ready)
+    empty: dict = dict.fromkeys(("held_off", "on_but_idle", "unconditioned"), [])
+    page = switch_review.format_report(
+        {**empty, "review_days": 7, "raise_count": 0, "fleet_gates": {"canaries": got}}
+    )
+    assert f"open=1 drainable={ready} checks unknown={unknown} " in page
+    assert f"checks_green={mark} " in page
