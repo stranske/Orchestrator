@@ -591,6 +591,8 @@ def test_prune_replay_trial_dry_run_does_not_unseal_or_delete(
     now = time.time()
     old_time = now - (45 * 86400)
     expired = _make_fake_venv(venvs_dir, "owner/dry-run", mtime=old_time, sealed=True)
+    lock_path = replay_trial.repo_lock_path("owner/dry-run")
+    assert not lock_path.exists()
     unseal_calls: list[Path] = []
     rm_calls: list[Path] = []
 
@@ -606,8 +608,10 @@ def test_prune_replay_trial_dry_run_does_not_unseal_or_delete(
     assert report["dry_run"] is True
     assert report["venvs_removable"] == 1
     assert report["venvs_removed"] == 0
+    assert report["bytes_removable"] > 0
     assert report["bytes_removed"] == 0
     assert expired.exists()
+    assert not lock_path.exists(), "dry_run must not create the repo lock file"
     assert unseal_calls == []
     assert rm_calls == []
 
