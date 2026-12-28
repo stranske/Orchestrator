@@ -7226,6 +7226,7 @@ module.exports = {
   mergeCanonicalAcceptanceSections,
   resolveAppendixAcceptanceSections,
   buildTaskProgressSnapshot,
+  parseKeepaliveChecklistSections,
   extractSourceSection,
   resolvePrNumber,
   resolveGateRun,

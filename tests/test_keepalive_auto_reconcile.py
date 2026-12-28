@@ -306,3 +306,55 @@ def test_task_progress_ignores_duplicate_unchecked_tasks_outside_auto_status() -
     snapshot = _run_task_progress_snapshot(body)
     assert snapshot["total"] == 1
     assert snapshot["completed"] == 1
+
+
+_SECTIONS_HARNESS = r"""
+const fs = require('node:fs');
+const path = require('node:path');
+const scriptPath = process.argv[1];
+const payload = JSON.parse(process.argv[2]);
+const { parseKeepaliveChecklistSections } = require(path.resolve(scriptPath));
+const sections = parseKeepaliveChecklistSections(payload.body);
+fs.writeFileSync(process.argv[3], JSON.stringify(sections), 'utf8');
+"""
+
+
+def _run_parse_keepalive_sections(body: str) -> dict[str, Any]:
+    script = _keepalive_script()
+    payload = json.dumps({"body": body})
+    with tempfile.TemporaryDirectory() as tmpdir:
+        out_path = Path(tmpdir) / "out.json"
+        proc = subprocess.run(
+            ["node", "-e", _SECTIONS_HARNESS, str(script), payload, str(out_path)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        return json.loads(out_path.read_text(encoding="utf-8"))
+
+
+def test_parse_keepalive_sections_omit_duplicate_issue_tasks_when_auto_status_checked() -> None:
+    """#2196: unchecked issue tasks in the PR preamble must not appear as Additional PR tasks."""
+    task = (
+        "In `src/local_loop.py:1171-1208`, for every empty round **except one whose cause is that "
+        "the checks could not run**, choose the next agent after **one** unproductive round"
+    )
+    body = "\n".join(
+        [
+            "## Summary",
+            "Rotation stall rule for local loop.",
+            "",
+            "### Tasks",
+            f"- [ ] {task}",
+            "",
+            "<!-- auto-status-summary:start -->",
+            "### Tasks",
+            f"- [x] {task}",
+            "<!-- auto-status-summary:end -->",
+        ]
+    )
+    sections = _run_parse_keepalive_sections(body)
+    tasks = sections.get("tasks") or ""
+    assert "Additional PR tasks" not in tasks, tasks
