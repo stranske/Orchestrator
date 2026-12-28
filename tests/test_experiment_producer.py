@@ -1767,6 +1767,9 @@ def test_a_runner_crash_is_not_a_red_proof(tmp_path, monkeypatch):
             derive_fn=derive,
         )
     assert "did not collect and fail by assertion" not in str(excinfo.value)
+    red_log = (root / "test-spec-red.log").read_text()
+    assert red_log == "runner exploded"
+    assert red_log in str(excinfo.value)
     assert "runner exploded" in str(excinfo.value)
 
     spec_file = tmp_path / "crash-spec.md"
