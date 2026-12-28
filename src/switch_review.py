@@ -4854,6 +4854,7 @@ def _selftest() -> None:
         _GH_CALL_RUNNER = saved_runner
     _selftest_gate_expiry()
     _selftest_capacity_shed()
+    _selftest_checks_all_green_list_form()
     _selftest_comparative_line()
     _selftest_worktree_git_refusals()
     proof: dict = {
@@ -4903,6 +4904,24 @@ def _selftest() -> None:
         "rows and states its drained and unmeasured states, the shed sweep names each marker's "
         "drain and removes none, the worktree-git section prints its zero and counts both writers)"
     )
+
+
+def _selftest_checks_all_green_list_form() -> None:
+    """#2179: `gh pr list` rolls checks up as a list; unknown when empty, not the old false negative."""
+    green = [
+        {"status": "COMPLETED", "conclusion": "SUCCESS", "name": "gate", "workflowName": "CI"},
+        {"status": "COMPLETED", "conclusion": "NEUTRAL", "name": "hdr", "workflowName": ""},
+        {"context": "Gate / gate", "state": "SUCCESS"},
+    ]
+    assert _checks_all_green(green) is True
+    assert (
+        _checks_all_green(
+            [{"status": "COMPLETED", "conclusion": "FAILURE", "name": "gate", "workflowName": "CI"}]
+        )
+        is False
+    )
+    assert _checks_all_green([]) is None
+    assert _checks_all_green(None) is None
 
 
 def _selftest_comparative_line() -> None:
