@@ -341,6 +341,8 @@ def prune_replay_trial(
     not locked, not referenced by current/active trials or stored evidence, and not
     symlinks outside `VENVS`. Takes each environment's repo lock without waiting before removal
     and holds it through `unseal()` and the delete; the lock file stays on disk after release.
+    When `dry_run` is true, only measures and reports removable venvs — no repo lock for delete,
+    no `unseal()`, and no `shutil.rmtree()`.
 
     The report carries: `bytes_found` (total size of venvs), `bytes_removable` (size of expired venvs),
     `bytes_removed`, `venvs_removed`, `venvs_protected`, and `dry_run` status."""
@@ -417,6 +419,20 @@ def prune_replay_trial(
             report["venvs_protected"] += 1
             continue
 
+        if dry_run:
+            if _venv_lock_held(venv_dir):
+                report["venvs_protected"] += 1
+                continue
+            max_mtime = _replay_tree_max_mtime(venv_dir)
+            if max_mtime is None:
+                continue
+            age_days = (now - max_mtime) / 86400.0
+            if age_days < retention_days:
+                continue
+            report["venvs_removable"] += 1
+            report["bytes_removable"] += venv_size
+            continue
+
         lock_fh = None
         try:
             lock_fh = lock_path.open("a")
@@ -438,9 +454,6 @@ def prune_replay_trial(
 
             report["venvs_removable"] += 1
             report["bytes_removable"] += venv_size
-
-            if dry_run:
-                continue
 
             errors: list[str] = []
             try:
