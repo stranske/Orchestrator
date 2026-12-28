@@ -521,14 +521,25 @@ def test_prune_replay_trial_holds_the_lock_while_deleting(isolated_replay_state,
     lock_path.write_text("")
 
     real_unseal = replay_trial.unseal
+    real_rmtree = shutil.rmtree
 
-    def unseal_while_lock_must_still_be_held(path: Path) -> None:
-        with lock_path.open("a") as fh:
+    def expect_env_lock_refused(venv_dir: Path) -> None:
+        env_lock = replay_trial._venv_lock_path(venv_dir)
+        assert env_lock == lock_path
+        with env_lock.open("a") as fh:
             with pytest.raises(BlockingIOError):
                 fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def unseal_while_env_lock_must_be_held(path: Path) -> None:
+        expect_env_lock_refused(path)
         real_unseal(path)
 
-    monkeypatch.setattr(replay_trial, "unseal", unseal_while_lock_must_still_be_held)
+    def delete_while_env_lock_must_be_held(path, *args, **kwargs):
+        expect_env_lock_refused(Path(path))
+        return real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(replay_trial, "unseal", unseal_while_env_lock_must_be_held)
+    monkeypatch.setattr(shutil, "rmtree", delete_while_env_lock_must_be_held)
 
     report = replay_trial.prune_replay_trial(retention_days=30.0, now=now, dry_run=False)
 
