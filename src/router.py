@@ -1559,6 +1559,7 @@ def local_capacity(
     `running` = live local delegate claims (claims.active_claims: an agent's claim is released by its
     wrapper when it exits and a dead holder's claim is reaped). Only runs within the wall-clock
     limit count as drainable. Unknown inputs never close the gate (fail toward motion).
+    A campaign trial's lease is not counted: it reserves an issue and starts no agent.
     Returns {ok, running, cap, drainable, load1, load_limit, reason}.
 
     A host configured with no local agents (ORCH_LOCAL_AGENT_CAP=0, the hosted seat) is closed by
@@ -1583,6 +1584,14 @@ def local_capacity(
     if running is None:
         try:
             active = claims.active_claims(include_meta=True)
+            # A campaign trial's lease is renewed every opener round for up to 48 h and runs nothing. Counted as an
+            # agent, five of them held 5/3 slots all of 2026-12-28 while 57 repairs waited for an exit that no
+            # process could make.
+            active = {
+                target: meta
+                for target, meta in active.items()
+                if meta.get("agent") != claims.CAMPAIGN_TRIAL_AGENT
+            }
             now = time.time()
             for target, meta in active.items():
                 started = meta.get("started_ts")
