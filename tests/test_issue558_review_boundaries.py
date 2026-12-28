@@ -9,6 +9,7 @@ import pytest
 import adapters
 import adversarial as adv
 import feedback
+import router
 
 HEAD = "a" * 40
 MERGED = "b" * 40
@@ -244,3 +245,62 @@ def test_boundary_refuses_a_cwd_that_regrants_live_state(monkeypatch, tmp_path):
         adv, "_git", lambda *a: subprocess.CompletedProcess(a, 0, str(tmp_path / "gitdir"), "")
     )
     assert adv._git_write_boundary("vibe", str(tmp_path / "review")) is None
+
+
+def test_an_ordinary_clone_can_be_reviewed(tmp_path, monkeypatch):
+    origin = tmp_path / "origin"
+    clone = tmp_path / "clone"
+    subprocess.run(["git", "init", "-q", str(origin)], check=True)
+    (origin / "tracked.txt").write_text("base\n")
+    subprocess.run(["git", "-C", str(origin), "add", "tracked.txt"], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(origin),
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@e",
+            "commit",
+            "-qm",
+            "base",
+        ],
+        check=True,
+    )
+    subprocess.run(["git", "clone", "-q", str(origin), str(clone)], check=True)
+
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setattr(feedback, "DB_PATH", tmp_path / "brain" / "feedback.db")
+    monkeypatch.delenv("CODEX_SANDBOX", raising=False)
+    monkeypatch.delenv("ORCH_CODEX_BYPASS_INNER_SANDBOX", raising=False)
+    if not Path(adapters.SANDBOX_EXEC).exists():
+        fake_sandbox = tmp_path / "sandbox-exec"
+        fake_sandbox.write_text("")
+        monkeypatch.setattr(adapters, "SANDBOX_EXEC", str(fake_sandbox))
+
+    reviewers = [
+        entry["agent"]
+        for entry in router.ROUTE_TABLE[adv.REVIEW_TASK_TYPE]["agents"]
+        if entry["agent"] not in router.BACKUP_AGENTS
+        and adapters.write_boundary_unenforceable(entry["agent"]) is None
+    ]
+    assert {"codex", "claude", "gemini", "cursor", "vibe"}.issubset(reviewers)
+
+    git_dir = (clone / ".git").resolve()
+    for agent in reviewers:
+        boundary = adv._git_write_boundary(agent, str(clone))
+        assert boundary is not None, agent
+        assert str(git_dir) in boundary["protect"], agent
+        protect, allow = adapters.write_boundary_roots(
+            boundary["protect"], boundary["allow"], clone, agent=agent
+        )
+        assert str(git_dir) in protect, agent
+        assert allow == [str(clone.resolve())], agent
+
+    nested = clone / "nested-secret"
+    nested.mkdir()
+    with pytest.raises(adapters.WorkspaceRefused, match="lies under writable grant"):
+        adapters.write_boundary_roots([nested], [], clone, agent="gemini")
+    with pytest.raises(adapters.WorkspaceRefused, match="lies under writable grant"):
+        adapters.write_boundary_roots([git_dir], [], clone, agent="muse")

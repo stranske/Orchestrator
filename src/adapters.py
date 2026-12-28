@@ -2020,6 +2020,8 @@ def write_boundary_roots(
                     f"refusing {agent}: protected path {path} equals writable grant {grant}"
                 )
             if root in protected_path.parents:
+                if protected_path == root / ".git" and write_boundary_unenforceable(agent) is None:
+                    continue
                 raise WorkspaceRefused(
                     f"refusing {agent}: protected path {path} lies under writable grant {grant}"
                 )
