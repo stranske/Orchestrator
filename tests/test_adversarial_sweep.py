@@ -528,7 +528,7 @@ class Hub:
             return said("src/x.py\ntests/test_x.py\n")
         if "/contents/src/x.py" not in text:
             return said("", 1, "gh: Not Found (HTTP 404)")
-        if "ref=main" in text:
+        if "ref=HEAD" in text:
             return said("", 1, "gh: Not Found (HTTP 404)") if self.main is None else said(self.main)
         return said(SOURCE)
 
@@ -659,7 +659,7 @@ def test_what_the_second_reader_files_is_left_out(tmp_path, filing):
     assert filing(hub)["left_out"] == 1 and not hub.made
 
 
-@pytest.mark.parametrize("down", ["ref=main", "--state open", "issue create"])
+@pytest.mark.parametrize("down", ["ref=HEAD", "--state open", "issue create"])
 def test_an_unanswered_read_is_neither_gone_nor_filed(tmp_path, filing, down):
     store_review(tmp_path, 1, verdict())
     report = filing(Hub(down=[down]))
@@ -686,7 +686,7 @@ def test_the_daily_limit_holds_and_drains(tmp_path, filing):
 
 def test_an_old_finding_leaves_the_list_and_is_counted(tmp_path, filing):
     store_review(tmp_path, 1, verdict())
-    hub = Hub(down=["ref=main"])
+    hub = Hub(down=["ref=HEAD"])
     assert filing(hub)["waiting"] == 1
     hub.down.clear()
     report = filing(hub, NOW + 8 * DAY)

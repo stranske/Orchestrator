@@ -140,7 +140,7 @@ def why_not(
     code = next((text.strip() for text in lines if text.strip()), None)
     if code is None:
         return f"{path}:{line} is not in the reviewed code"
-    now = _file_at(gh, repo, path, "main")
+    now = _file_at(gh, repo, path, "HEAD")  # the default branch, whatever its name
     if now is None or code not in {text.strip() for text in now.split("\n")}:
         return f"the code at {path}:{line} is no longer on main"
     mention = re.compile(re.escape(f"{path}:{line}") + r"(?!\d)")
