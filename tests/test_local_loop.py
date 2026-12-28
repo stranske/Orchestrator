@@ -1092,6 +1092,23 @@ def test_counted_rounds_excludes_never_ran():
     assert ll.counted_rounds(st) == 2
 
 
+def test_acceptance_exempt_does_not_undo_stalls_after_never_ran():
+    st = {
+        "agent": "codex",
+        "agent_stalls": {"codex": 1},
+        "unproductive": 1,
+        "tried": ["codex"],
+        "rounds": [{"closed": True, "never_ran": "agent exited 1 after 5s", "productive": False}],
+    }
+    tick = ll.Tick(gh=None, apply=False, now=lambda: 1000.0)
+    tick._maybe_exempt_acceptance_stall(
+        st,
+        "CI is green; the acceptance commands could not run (incomplete).",
+        st["rounds"][-1],
+    )
+    assert st["agent_stalls"] == {"codex": 1}
+
+
 def test_rounds_that_never_ran_do_not_rotate_or_count(monkeypatch):
     # The initial start plus both failed launches would reach this cap under the old counting rule.
     monkeypatch.setattr(ll, "ROUND_CAP", 3)

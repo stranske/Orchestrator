@@ -1069,6 +1069,8 @@ class Tick:
 
         if not _cause_acceptance_could_not_run(cause):
             return
+        if last.get("never_ran"):
+            return
         if last.get("pushed") or last.get("productive"):
             return
         normalize_agent_stalls(st)
