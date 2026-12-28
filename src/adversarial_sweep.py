@@ -36,6 +36,7 @@ from typing import Any
 
 import adversarial
 import fleet_shapes
+import pass_followups
 import value_chain_monitor
 
 STATE_FILE = "adversarial-sweep.json"
@@ -271,6 +272,8 @@ def summary_line(report: Mapping[str, Any]) -> str:
         line += f"; gave up on {', '.join(report['gave_up'])}"
     if report["merge_list"] != "complete":
         line += f"; merge list {report['merge_list']}, so the total is a lower bound"
+    if report.get("passed"):
+        line += f"\n{pass_followups.line(report['passed'])}"
     return line
 
 
@@ -284,6 +287,7 @@ def run(
     fetch_fn=None,
     spawn_fn=None,
     alive: Callable[[Any], bool] = _alive,
+    followup_gh=None,
 ) -> dict[str, Any]:
     now = int(time.time()) if now is None else now
     env = os.environ if env is None else env
@@ -389,6 +393,8 @@ def run(
                     "listed_through": now if unread == 0 else listed_through,
                 },
             )
+        # After the sweep's own state is stored, so that a fault here cannot forget a started panel.
+        report["passed"] = pass_followups.step(state_dir, now=now, gh=followup_gh, dry_run=dry_run)
     return report
 
 
