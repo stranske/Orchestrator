@@ -333,6 +333,9 @@ def test_review_followup_backfill_summary_prints_changed_and_unread_counts():
     assert "review-followup backfill 4 remaining after this run, re-read 2" in _summary_line(review)
 
 
+GH_ISSUE_2130_CLOSING_REFS_CMD = (
+    "gh issue view 2130 -R stranske/Orchestrator --json closedByPullRequestsReferences"
+)
 _FIXTURE_2130 = (
     Path(__file__).resolve().parent
     / "fixtures"
@@ -376,7 +379,8 @@ def _adversarial_check_from_issue_2130_fixture():
 
 
 def test_a_repair_named_in_the_real_reply_is_matched():
-    """`gh issue view 2130 --json closedByPullRequestsReferences` names owner/login, not nameWithOwner."""
+    """Saved output of GH_ISSUE_2130_CLOSING_REFS_CMD; owner/login, not nameWithOwner."""
+    assert _FIXTURE_2130.is_file(), f"refresh with: {GH_ISSUE_2130_CLOSING_REFS_CMD}"
     broke, note = _adversarial_check_from_issue_2130_fixture()
     assert broke is True and f"#{REPAIR_2141}" in note, (broke, note)
 
@@ -460,7 +464,7 @@ def test_a_repair_in_another_repository_is_not_matched():
             },
         }
     }
-    broke_other, _note = ds._adversarial_review_followup_check(
+    broke_other, note_other = ds._adversarial_review_followup_check(
         repo, MERGE_PR, MERGED_AT, only_other, _pr_fn=pr_fn
     )
-    assert broke_other is False
+    assert broke_other is False and note_other == "", (broke_other, note_other)
