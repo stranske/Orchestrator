@@ -338,15 +338,6 @@ def _infer_break_file(break_line: str, named_line: str, markdown: str) -> str | 
                 paths.append(path_only)
         return paths
 
-    if re.search(r"\bversion of the gate\b", break_line, re.I):
-        loop_paths = [
-            path
-            for path in re.findall(r"`(src/[^`:]+\.py)(?::[^`]+)?`", markdown)
-            if path.endswith("local_loop.py")
-        ]
-        if loop_paths:
-            return loop_paths[0]
-
     # Prefer the file explicitly described as being reverted. A deliberate-break
     # line may name the test command before its actual mutation target.
     for revert_match in re.finditer(

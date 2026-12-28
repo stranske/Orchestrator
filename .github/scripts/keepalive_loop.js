@@ -1988,16 +1988,16 @@ function parseKeepaliveChecklistSections(body) {
   const outside = String(body || '').replace(
     /<!-- auto-status-summary:start -->[\s\S]*?<!-- auto-status-summary:end -->/g, '',
   );
-  const itemTextKey = (item) => normaliseTaskKey(item.text);
-  const representedTexts = new Set(
-    extractChecklistItems([sections.tasks, sections.acceptance].join('\n')).map(itemTextKey),
-  );
+  const itemKey = (item) => `${item.checked}:${normaliseTaskKey(item.text)}`;
+  const represented = outside === String(body || '')
+    ? new Set(extractChecklistItems([sections.tasks, sections.acceptance].join('\n')).map(itemKey))
+    : new Set();
   const additional = [];
   let capturing = false;
   for (const line of visibleChecklistContent(outside).split('\n')) {
     const item = extractChecklistItems(line)[0];
     if (item) {
-      capturing = isActionableChecklistItemText(item.text) && !representedTexts.has(itemTextKey(item));
+      capturing = isActionableChecklistItemText(item.text) && !represented.has(itemKey(item));
       if (capturing) additional.push(line);
     } else if (capturing && /^\s+\S/.test(line)) {
       additional.push(line);
@@ -2023,116 +2023,27 @@ function toActionableChecklistCounts(markdown) {
   };
 }
 
-function dedupedChecklistCheckedByKey(markdown) {
-  const byKey = new Map();
-  for (const item of extractChecklistItems(markdown).filter((row) => isActionableChecklistItemText(row.text))) {
-    const key = normaliseTaskKey(item.text);
-    const prev = byKey.get(key);
-    if (prev === undefined || item.checked) {
-      byKey.set(key, Boolean(item.checked));
-    }
-  }
-  return byKey;
-}
-
-/**
- * Check off unchecked task echoes when another copy of the same task is already [x].
- * Acceptance criteria sections are never modified.
- */
-function syncEchoedTaskCheckboxStates(body) {
-  const text = String(body || '');
-  if (!text) {
-    return text;
-  }
-  const checkedByKey = dedupedChecklistCheckedByKey(text);
-  let inAcceptance = false;
-  return text
-    .split('\n')
-    .map((line) => {
-      const trimmed = line.trim();
-      if (/^#{1,6}\s+/.test(trimmed)) {
-        inAcceptance = isAcceptanceHeading(line);
-        return line;
-      }
-      if (inAcceptance) {
-        return line;
-      }
-      const match = line.match(/^(\s*(?:[-*+]|\d+[.)])\s*)\[(\s|x|X)\](\s*.+)$/);
-      if (!match) {
-        return line;
-      }
-      if (match[2].toLowerCase() === 'x') {
-        return line;
-      }
-      const taskText = normaliseTaskText(match[3] || '');
-      if (!taskText || !isActionableChecklistItemText(taskText)) {
-        return line;
-      }
-      if (!checkedByKey.get(normaliseTaskKey(taskText))) {
-        return line;
-      }
-      return `${match[1]}[x]${match[3]}`;
-    })
-    .join('\n');
-}
-
-/** One row per normalised task text; a checked copy wins over a later unchecked echo. */
-function actionableChecklistCountsDeduped(markdown) {
-  const byKey = dedupedChecklistCheckedByKey(markdown);
-  let checked = 0;
-  for (const done of byKey.values()) {
-    if (done) checked += 1;
-  }
-  const total = byKey.size;
-  return {
-    total,
-    checked,
-    unchecked: Math.max(0, total - checked),
-  };
-}
-
-function uncheckedDedupedActionableItems(markdown) {
-  const checkedByKey = dedupedChecklistCheckedByKey(markdown);
-  const byKey = new Map();
-  for (const item of extractChecklistItems(markdown).filter((row) => isActionableChecklistItemText(row.text))) {
-    const key = normaliseTaskKey(item.text);
-    if (!checkedByKey.get(key)) {
-      byKey.set(key, item);
-    }
-  }
-  return [...byKey.values()];
-}
-
 function buildTaskProgressSnapshot(body) {
   const sections = parseKeepaliveChecklistSections(body);
-  const byIdentity = new Map();
+  const identities = [];
+  let completed = 0;
   for (const [section, markdown] of [
     ['tasks', sections.tasks || ''],
     ['acceptance', sections.acceptance || ''],
   ]) {
-    for (const [key, done] of dedupedChecklistCheckedByKey(markdown).entries()) {
-      byIdentity.set(`${section}:${key}`, done);
+    const actionable = extractChecklistItems(markdown)
+      .filter((item) => isActionableChecklistItemText(item.text));
+    for (const item of actionable) {
+      identities.push(`${section}:${normaliseTaskKey(item.text)}`);
+      if (item.checked) completed += 1;
     }
   }
-  const identities = Array.from(byIdentity.keys()).sort();
-  let completed = 0;
-  for (const done of byIdentity.values()) {
-    if (done) completed += 1;
-  }
+  identities.sort();
   return {
     schema: 1,
     total: identities.length,
     completed,
     fingerprint: crypto.createHash('sha256').update(JSON.stringify(identities)).digest('hex'),
-  };
-}
-
-function actionableChecklistCountsFromBody(body) {
-  const snap = buildTaskProgressSnapshot(body || '');
-  return {
-    total: snap.total,
-    checked: snap.completed,
-    unchecked: Math.max(0, snap.total - snap.completed),
   };
 }
 
@@ -2278,29 +2189,6 @@ async function resolveAppendixAcceptanceSections(normalisedSections, determinist
   return { ...merged, acceptance: patchedSections.acceptance };
 }
 
-/** Drop echoed Additional PR task copies from agent prompts once every item is checked. */
-function omitRedundantAdditionalPrTasksSection(markdown) {
-  const text = String(markdown || '').trim();
-  if (!text) {
-    return text;
-  }
-  const marker = '### Additional PR tasks';
-  const idx = text.indexOf(marker);
-  if (idx < 0) {
-    return text;
-  }
-  const head = text.slice(0, idx).trimEnd();
-  const tail = text.slice(idx + marker.length).trim();
-  if (!tail) {
-    return head;
-  }
-  const items = extractChecklistItems(tail).filter((row) => isActionableChecklistItemText(row.text));
-  if (!items.length || !items.every((item) => item.checked)) {
-    return text;
-  }
-  return head;
-}
-
 /**
  * Build the task appendix that gets passed to the agent prompt.
  * This provides explicit, structured tasks and acceptance criteria.
@@ -2312,16 +2200,11 @@ function omitRedundantAdditionalPrTasksSection(markdown) {
  */
 function buildTaskAppendix(sections, checkboxCounts, state = {}, options = {}) {
   const lines = [];
-  const syncedTasks = sections?.tasks ? syncEchoedTaskCheckboxStates(sections.tasks) : '';
-  const displayTasks = syncedTasks ? omitRedundantAdditionalPrTasksSection(syncedTasks) : '';
-  const taskProgress = actionableChecklistCountsDeduped(displayTasks || sections?.tasks || '');
 
   lines.push('---');
   lines.push('## PR Tasks and Acceptance Criteria');
   lines.push('');
-  lines.push(
-    `**Progress:** ${taskProgress.checked}/${taskProgress.total} tasks complete, ${taskProgress.unchecked} remaining`,
-  );
+  lines.push(`**Progress:** ${checkboxCounts.checked}/${checkboxCounts.total} tasks complete, ${checkboxCounts.unchecked} remaining`);
   lines.push('');
 
   // Add reconciliation reminder if the previous iteration made changes but didn't check off tasks
@@ -2346,11 +2229,11 @@ function buildTaskAppendix(sections, checkboxCounts, state = {}, options = {}) {
     lines.push('');
   }
 
-  if (displayTasks) {
+  if (sections?.tasks) {
     lines.push('### Tasks');
     lines.push('Complete these in order. Mark checkbox done ONLY after implementation is verified:');
     lines.push('');
-    lines.push(displayTasks);
+    lines.push(sections.tasks);
     lines.push('');
   }
 
@@ -2363,8 +2246,11 @@ function buildTaskAppendix(sections, checkboxCounts, state = {}, options = {}) {
   }
 
   const attemptedTasks = normaliseAttemptedTasks(state?.attempted_tasks);
-  const candidateSource = displayTasks || sections?.acceptance || '';
-  const unchecked = uncheckedDedupedActionableItems(candidateSource);
+  const candidateSource = sections?.tasks || sections?.acceptance || '';
+  const taskItems = extractChecklistItems(candidateSource).filter((item) =>
+    isActionableChecklistItemText(item.text)
+  );
+  const unchecked = taskItems.filter((item) => !item.checked);
   const attemptedKeys = new Set(attemptedTasks.map((entry) => entry.key));
   const suggested = unchecked.find((item) => !attemptedKeys.has(normaliseTaskKey(item.text))) || unchecked[0];
 
@@ -3577,8 +3463,11 @@ async function evaluateKeepaliveLoop({ github: rawGithub, context, core, payload
 
     const sections = parseScopeTasksAcceptanceSections(pr.body || '');
     const normalisedSections = parseKeepaliveChecklistSections(pr.body || '');
+    const combinedChecklist = [normalisedSections?.tasks, normalisedSections?.acceptance]
+      .filter(Boolean)
+      .join('\n');
+    const checkboxCounts = toActionableChecklistCounts(combinedChecklist);
     const taskProgressSnapshot = buildTaskProgressSnapshot(pr.body || '');
-    const checkboxCounts = actionableChecklistCountsFromBody(pr.body || '');
     const tasksPresent = checkboxCounts.total > 0;
     const tasksRemaining = checkboxCounts.unchecked > 0;
 
@@ -3586,8 +3475,8 @@ async function evaluateKeepaliveLoop({ github: rawGithub, context, core, payload
     // Tasks = what the agent works on (checkable by agent and auto-reconciliation).
     // Acceptance criteria = what must be independently verified (only verifier or agent).
     // The stop decision requires BOTH to be satisfied.
-    const taskCounts = actionableChecklistCountsDeduped(normalisedSections?.tasks || '');
-    const acceptanceCounts = actionableChecklistCountsDeduped(normalisedSections?.acceptance || '');
+    const taskCounts = toActionableChecklistCounts(normalisedSections?.tasks || '');
+    const acceptanceCounts = toActionableChecklistCounts(normalisedSections?.acceptance || '');
     const allTasksDone = taskCounts.total === 0 || taskCounts.unchecked === 0;
     const allCriteriaMet = acceptanceCounts.total === 0 || acceptanceCounts.unchecked === 0;
     const allComplete = tasksPresent && !tasksRemaining && allTasksDone && allCriteriaMet;
@@ -4723,9 +4612,8 @@ async function updateKeepaliveLoopSummary({ github: rawGithub, context, core, in
       }
     }
     const focusSections = prBody ? parseKeepaliveChecklistSections(prBody) : {};
-    const focusUnchecked = uncheckedDedupedActionableItems(
-      focusSections.tasks || focusSections.acceptance || '',
-    );
+    const focusItems = extractChecklistItems(focusSections.tasks || focusSections.acceptance || '');
+    const focusUnchecked = focusItems.filter((item) => !item.checked);
     const currentFocus = normaliseTaskText(previousState?.current_focus || '');
     const fallbackFocus = focusUnchecked[0]?.text || '';
 
@@ -4734,7 +4622,10 @@ async function updateKeepaliveLoopSummary({ github: rawGithub, context, core, in
     // agent ran and before autoReconcile updated the PR body.  By re-counting
     // here we correctly credit work done this round.
     if (prBody) {
-      const liveCounts = actionableChecklistCountsFromBody(prBody);
+      const liveCombined = [focusSections.tasks, focusSections.acceptance]
+        .filter(Boolean)
+        .join('\n');
+      const liveCounts = toActionableChecklistCounts(liveCombined);
       const staleTotal = tasksTotal;
       const staleUnchecked = tasksUnchecked;
       tasksTotal = liveCounts.total;
@@ -6590,9 +6481,8 @@ async function markAgentRunning({ github: rawGithub, context, core, inputs }) {
   }
   const prBody = await fetchPrBody({ github, context, prNumber, core });
   const focusSections = prBody ? parseKeepaliveChecklistSections(prBody) : {};
-  const focusUnchecked = uncheckedDedupedActionableItems(
-    focusSections.tasks || focusSections.acceptance || '',
-  );
+  const focusItems = extractChecklistItems(focusSections.tasks || focusSections.acceptance || '');
+  const focusUnchecked = focusItems.filter((item) => !item.checked);
   const attemptedTasks = normaliseAttemptedTasks(previousState?.attempted_tasks);
   const attemptedKeys = new Set(attemptedTasks.map((entry) => entry.key));
   const suggestedFocus = focusUnchecked.find((item) => !attemptedKeys.has(normaliseTaskKey(item.text))) || focusUnchecked[0];
@@ -7052,10 +6942,7 @@ async function autoReconcileTasks({ github: rawGithub, context, prNumber, baseSh
     return { updated: false, tasksChecked: 0, details: `Failed to get PR: ${error.message}` };
   }
 
-  let updatedBody = syncEchoedTaskCheckboxStates(pr.body || '');
-  const echoSyncBefore = countCheckboxes(updatedBody).checked - countCheckboxes(pr.body || '').checked;
-
-  const sections = parseScopeTasksAcceptanceSections(updatedBody);
+  const sections = parseScopeTasksAcceptanceSections(pr.body || '');
   // Only auto-reconcile TASK checkboxes, never acceptance criteria.
   // Acceptance criteria must be independently verified — auto-checking them
   // was a key failure mode in PR #228 where criteria were marked met without
@@ -7104,31 +6991,6 @@ async function autoReconcileTasks({ github: rawGithub, context, prNumber, baseSh
   }
 
   if (highConfidence.length === 0) {
-    if (echoSyncBefore > 0 && updatedBody !== (pr.body || '')) {
-      try {
-        await github.rest.pulls.update({
-          owner: context.repo.owner,
-          repo: context.repo.repo,
-          pull_number: prNumber,
-          body: updatedBody,
-        });
-        log(`Synced ${echoSyncBefore} echoed task checkbox(es) already complete elsewhere`);
-      } catch (error) {
-        log(`Failed to update PR body: ${error.message}`);
-        return {
-          updated: false,
-          tasksChecked: 0,
-          details: `Failed to sync echoed tasks: ${error.message}`,
-          sources,
-        };
-      }
-      return {
-        updated: true,
-        tasksChecked: echoSyncBefore,
-        details: `Synced ${echoSyncBefore} echoed task checkbox(es) from completed copies`,
-        sources,
-      };
-    }
     log('No high-confidence task matches to auto-check');
     return {
       updated: false,
@@ -7139,7 +7001,8 @@ async function autoReconcileTasks({ github: rawGithub, context, prNumber, baseSh
   }
 
   // Update PR body to check off matched tasks
-  let checkedCount = echoSyncBefore > 0 ? echoSyncBefore : 0;
+  let updatedBody = pr.body;
+  let checkedCount = 0;
   let llmTasksChecked = 0;
 
   for (const match of highConfidence) {
@@ -7155,7 +7018,7 @@ async function autoReconcileTasks({ github: rawGithub, context, prNumber, baseSh
     }
   }
 
-  if (checkedCount === 0 && updatedBody === (pr.body || '')) {
+  if (checkedCount === 0) {
     log('Matched tasks but no checkbox patterns found to update.');
     return {
       updated: false,
@@ -7363,9 +7226,6 @@ module.exports = {
   mergeCanonicalAcceptanceSections,
   resolveAppendixAcceptanceSections,
   buildTaskProgressSnapshot,
-  actionableChecklistCountsFromBody,
-  actionableChecklistCountsDeduped,
-  syncEchoedTaskCheckboxStates,
   extractSourceSection,
   resolvePrNumber,
   resolveGateRun,
