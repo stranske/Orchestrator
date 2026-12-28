@@ -523,6 +523,12 @@ def normalize_agent_stalls(st: dict) -> None:
     st["agent_stalls"] = stalls
 
 
+def counted_rounds(st: dict) -> int:
+    """Rounds that count toward ``ROUND_CAP`` hand-off (``never_ran`` rounds are excluded)."""
+
+    return sum(1 for round_ in st.get("rounds") or [] if not round_.get("never_ran"))
+
+
 def load_state(target: str) -> dict | None:
     if not included_target(target):
         return None
@@ -1267,7 +1273,7 @@ class Tick:
         acceptance: dict | None,
         review_threads: list[dict] | None = None,
     ) -> dict:
-        if sum(1 for round_ in st["rounds"] if not round_.get("never_ran")) >= ROUND_CAP:
+        if counted_rounds(st) >= ROUND_CAP:
             return self.handoff(st, pr, repo, labels, f"round cap {ROUND_CAP} reached")
         normalize_agent_stalls(st)
         stalls = st["agent_stalls"]

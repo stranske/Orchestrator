@@ -1081,6 +1081,17 @@ def test_a_round_for_checks_that_could_not_run_does_not_change_the_agent_early()
     assert "acceptance commands could not run" in launches[-1]["prompt"].lower()
 
 
+def test_counted_rounds_excludes_never_ran():
+    st = {
+        "rounds": [
+            {"closed": True, "productive": True},
+            {"closed": True, "never_ran": "agent exited 1 after 5s"},
+            {"closed": True},
+        ]
+    }
+    assert ll.counted_rounds(st) == 2
+
+
 def test_rounds_that_never_ran_do_not_rotate_or_count(monkeypatch):
     # The initial start plus both failed launches would reach this cap under the old counting rule.
     monkeypatch.setattr(ll, "ROUND_CAP", 3)
