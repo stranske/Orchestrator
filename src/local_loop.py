@@ -1237,10 +1237,38 @@ class Tick:
             rationale,
             **({"route_decision": decision} if decision else {}),
         )
-        if not res.get("error"):
-            # Only the rotated-to round was a router decision; later rounds continue the same agent.
-            st.pop("route_decision", None)
-        if res.get("error"):
+        while res.get("error"):
+            if res.get("refused") == "capacity_shed":
+                hold_reason = str(res.get("error") or "capacity hold")
+                tried = set(st["tried"])
+                nxt = self._rotate_agent("implement", tried) if len(tried) < MAX_AGENTS else None
+                if not nxt:
+                    return self.handoff(
+                        st,
+                        pr,
+                        repo,
+                        labels,
+                        f"every local agent on hold ({', '.join(sorted(tried))}): "
+                        f"{hold_reason[:150]}",
+                    )
+                st.update(agent=nxt, tried=sorted(tried | {nxt}))
+                decision = getattr(self.rotate, "last_decision", None)
+                if isinstance(decision, dict) and decision.get("chosen") == nxt:
+                    st["route_decision"] = decision
+                else:
+                    st.pop("route_decision", None)
+                res = self.launch(
+                    st["agent"],
+                    st["target"],
+                    prompt,
+                    rationale,
+                    **(
+                        {"route_decision": st.get("route_decision")}
+                        if st.get("route_decision")
+                        else {}
+                    ),
+                )
+                continue
             st["start_errors"] = int(st.get("start_errors", 0)) + 1
             if st["start_errors"] >= START_ERRORS:
                 return self.handoff(
@@ -1251,6 +1279,8 @@ class Tick:
                     f"{START_ERRORS} round starts failed: {res['error'][:150]}",
                 )
             return {"action": "start-error", "reason": str(res["error"])[:200]}
+        # Only the rotated-to round was a router decision; later rounds continue the same agent.
+        st.pop("route_decision", None)
         self._cap = None  # one more local agent now runs
         st["start_errors"] = 0
         st["waiting_since"] = None

@@ -1122,6 +1122,58 @@ def test_repeated_start_errors_hand_off():
     )
 
 
+_HOLD_AGENTS = ("codex", "claude", "gemini")
+_HOLD_REFUSAL = {"refused": "capacity_shed", "exit": 2}
+_HOLD_MSG = "codex is held by billing"
+
+
+def test_an_agent_on_hold_is_replaced_in_the_same_pass():
+    gh = FakeGH([pr_node(labels=("agent:codex", ll.LABEL))])
+    launches: list = []
+    tick, launches, _clock = make_tick(
+        gh,
+        launches=launches,
+        rotate=lambda _task, tried: next((a for a in _HOLD_AGENTS if a not in tried), None),
+    )
+    held = set(_HOLD_AGENTS[:2])
+
+    def launch(agent, target, prompt, rationale, route_decision=None):
+        launches.append(
+            {
+                "agent": agent,
+                "target": target,
+                "prompt": prompt,
+                "rationale": rationale,
+                "route_decision": route_decision,
+            }
+        )
+        if agent in held:
+            return {**_HOLD_REFUSAL, "error": _HOLD_MSG}
+        run_id = f"o__r_3-{agent}-hold-test"
+        return {"pid": 1, "log": "/tmp/round.log", "run_id": run_id}
+
+    tick.launch = launch
+    tick.run()
+    assert tick.items[0]["action"] == "round"
+    state = ll.load_state("o/r#3")
+    assert state["start_errors"] == 0
+    assert launches[-1]["agent"] == "gemini"
+    assert len([item for item in launches if item["agent"] in held]) == 2
+
+
+def test_no_other_agent_hands_off_with_the_hold_named():
+    gh = FakeGH([pr_node(labels=("agent:codex", ll.LABEL))])
+    tick, _launches, _clock = make_tick(
+        gh,
+        rotate=lambda _task, tried: next((a for a in _HOLD_AGENTS if a not in tried), None),
+    )
+    tick.launch = lambda *a, **_k: {**_HOLD_REFUSAL, "error": _HOLD_MSG}
+    tick.run()
+    assert tick.items[0]["action"] == "handed-off"
+    assert "on hold" in tick.items[0]["reason"]
+    assert _HOLD_MSG in tick.items[0]["reason"]
+
+
 def test_hand_off_adds_the_hosted_owner_before_removing_the_local_one(monkeypatch):
     monkeypatch.setattr(ll, "ROUND_CAP", 1)
     gh = FakeGH([pr_node(labels=("agent:codex", ll.LABEL, "agents:keepalive"))])
