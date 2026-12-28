@@ -595,6 +595,13 @@ def test_prune_replay_trial_dry_run_does_not_unseal_or_delete(
     assert not lock_path.exists()
     unseal_calls: list[Path] = []
     rm_calls: list[Path] = []
+    append_lock_opens: list[Path] = []
+    real_path_open = Path.open
+
+    def track_path_open(self: Path, mode: str = "r", *args, **kwargs):
+        if mode == "a" and self.name.endswith(".lock"):
+            append_lock_opens.append(self)
+        return real_path_open(self, mode, *args, **kwargs)
 
     monkeypatch.setattr(replay_trial, "unseal", lambda p: unseal_calls.append(p))
     monkeypatch.setattr(
@@ -602,6 +609,7 @@ def test_prune_replay_trial_dry_run_does_not_unseal_or_delete(
         "rmtree",
         lambda path, *args, **kwargs: rm_calls.append(Path(path)),
     )
+    monkeypatch.setattr(Path, "open", track_path_open)
 
     report = replay_trial.prune_replay_trial(retention_days=30.0, now=now, dry_run=True)
 
@@ -614,6 +622,7 @@ def test_prune_replay_trial_dry_run_does_not_unseal_or_delete(
     assert not lock_path.exists(), "dry_run must not create the repo lock file"
     assert unseal_calls == []
     assert rm_calls == []
+    assert append_lock_opens == [], "dry_run must not open repo lock for the delete flock path"
 
 
 def test_prune_replay_trial_unseals_expired_and_protects_active_or_referenced(
