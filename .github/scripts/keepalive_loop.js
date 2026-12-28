@@ -2289,11 +2289,15 @@ async function resolveAppendixAcceptanceSections(normalisedSections, determinist
  */
 function buildTaskAppendix(sections, checkboxCounts, state = {}, options = {}) {
   const lines = [];
+  const syncedTasks = sections?.tasks ? syncEchoedTaskCheckboxStates(sections.tasks) : '';
+  const taskProgress = actionableChecklistCountsDeduped(syncedTasks || sections?.tasks || '');
 
   lines.push('---');
   lines.push('## PR Tasks and Acceptance Criteria');
   lines.push('');
-  lines.push(`**Progress:** ${checkboxCounts.checked}/${checkboxCounts.total} tasks complete, ${checkboxCounts.unchecked} remaining`);
+  lines.push(
+    `**Progress:** ${taskProgress.checked}/${taskProgress.total} tasks complete, ${taskProgress.unchecked} remaining`,
+  );
   lines.push('');
 
   // Add reconciliation reminder if the previous iteration made changes but didn't check off tasks
@@ -2317,8 +2321,6 @@ function buildTaskAppendix(sections, checkboxCounts, state = {}, options = {}) {
     lines.push(sections.scope);
     lines.push('');
   }
-
-  const syncedTasks = sections?.tasks ? syncEchoedTaskCheckboxStates(sections.tasks) : '';
 
   if (syncedTasks) {
     lines.push('### Tasks');
