@@ -1329,8 +1329,7 @@ def test_ended_prs_reads_every_page(monkeypatch):
 
 
 UNRUNNABLE_DETAIL = (
-    "tests_skipped\n"
-    "check ac1 (skipped tests); command: pytest tests/test_widget.py -q"
+    "tests_skipped\n" "check ac1 (skipped tests); command: pytest tests/test_widget.py -q"
 )
 
 
