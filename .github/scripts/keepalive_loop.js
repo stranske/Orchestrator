@@ -2115,7 +2115,7 @@ async function maybeSyncCheckedTaskMirrorsToPr({ github, context, prNumber, pr, 
   const current = pr && typeof pr.body === 'string' ? pr : { ...(pr || {}), body: '' };
   const mirrorSync = propagateCheckedTaskMirrors(current.body || '');
   if (mirrorSync.updated <= 0) {
-    return { pr: current, updated: false };
+    return { pr: current, updated: false, mirrorsSynced: 0 };
   }
   const log = (msg) => core?.info?.(msg) || console.log(msg);
   log(`Propagated checked state to ${mirrorSync.updated} duplicate task mirror(s)`);
@@ -2126,7 +2126,7 @@ async function maybeSyncCheckedTaskMirrorsToPr({ github, context, prNumber, pr, 
     || !context?.repo?.repo
     || !prNumber
   ) {
-    return { pr: nextPr, updated: false };
+    return { pr: nextPr, updated: false, mirrorsSynced: mirrorSync.updated };
   }
   try {
     await github.rest.pulls.update({
@@ -2135,10 +2135,10 @@ async function maybeSyncCheckedTaskMirrorsToPr({ github, context, prNumber, pr, 
       pull_number: prNumber,
       body: mirrorSync.body,
     });
-    return { pr: nextPr, updated: true };
+    return { pr: nextPr, updated: true, mirrorsSynced: mirrorSync.updated };
   } catch (error) {
     log(`Failed to sync duplicate task mirrors: ${error.message}`);
-    return { pr: nextPr, updated: false };
+    return { pr: nextPr, updated: false, mirrorsSynced: mirrorSync.updated };
   }
 }
 
@@ -7134,11 +7134,11 @@ async function autoReconcileTasks({ github: rawGithub, context, prNumber, baseSh
 
   if (highConfidence.length === 0) {
     log('No high-confidence task matches to auto-check');
-    if (mirrorSync.updated > 0) {
+    if (mirrorAtReconcile.mirrorsSynced > 0) {
       return {
-        updated: true,
-        tasksChecked: mirrorSync.updated,
-        details: `Synced ${mirrorSync.updated} duplicate task mirror checkbox(es) from canonical tasks`,
+        updated: mirrorAtReconcile.updated,
+        tasksChecked: mirrorAtReconcile.mirrorsSynced,
+        details: `Synced ${mirrorAtReconcile.mirrorsSynced} duplicate task mirror checkbox(es) from canonical tasks`,
         sources,
       };
     }

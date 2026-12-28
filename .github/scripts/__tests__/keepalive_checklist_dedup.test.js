@@ -151,6 +151,7 @@ test('maybeSyncCheckedTaskMirrorsToPr writes mirror checkboxes before agent prom
     core: null,
   });
   assert.equal(result.updated, true);
+  assert.equal(result.mirrorsSynced, 1);
   assert.match(saved, /Additional PR tasks[\s\S]*\[x\]/);
 });
 
