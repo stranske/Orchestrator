@@ -1924,7 +1924,7 @@ def _find_followup(
 
 
 def followup_body(
-    target: str, head: str, outcome: dict, *, second_reader: bool = False, passing: bool = False
+    target: str, head: str, outcome: dict, *, second_reader: bool = False, passing: bool = False, valid_findings: list | None = None
 ) -> str:
     result = outcome.get("result") or {}
     reviewer = ", ".join(outcome.get("reviewed_by") or []) or "unrecorded"
@@ -1932,18 +1932,22 @@ def followup_body(
 
     # For passing reviews, get findings from by_reviewer; for blocked, use blockers
     if passing:
-        by_reviewer = result.get("by_reviewer") or {}
-        # Collect all findings from by_reviewer that are medium or high severity
-        all_findings = []
-        for reviewer_name, reviewer_data in by_reviewer.items():
-            if isinstance(reviewer_data, dict):
-                findings_list = reviewer_data.get("findings", [])
-                for finding in findings_list:
-                    if isinstance(finding, dict):
-                        severity = str(finding.get("severity") or "").strip().lower()
-                        # Only include medium or high findings for passing reviews
-                        if severity in ("medium", "high"):
-                            all_findings.append(finding)
+        # If valid_findings is provided, use that (filtered list from file_followup)
+        if valid_findings is not None:
+            all_findings = valid_findings
+        else:
+            by_reviewer = result.get("by_reviewer") or {}
+            # Collect all findings from by_reviewer that are medium or high severity
+            all_findings = []
+            for reviewer_name, reviewer_data in by_reviewer.items():
+                if isinstance(reviewer_data, dict):
+                    findings_list = reviewer_data.get("findings", [])
+                    for finding in findings_list:
+                        if isinstance(finding, dict):
+                            severity = str(finding.get("severity") or "").strip().lower()
+                            # Only include medium or high findings for passing reviews
+                            if severity in ("medium", "high"):
+                                all_findings.append(finding)
         findings = (
             "\n".join(
                 f"- **{f.get('severity')}** (confidence {f.get('confidence')}): {f.get('finding')}"
@@ -2135,6 +2139,7 @@ def file_followup(
                     second_reader=second_reader,
                     passing=True,
                     skipped_info=skipped_info,
+                    valid_findings=valid_findings,
                 )
 
                 # Update daily count if successful
@@ -2257,6 +2262,7 @@ def _file_followup_locked(
     second_reader: bool = False,
     passing: bool = False,
     skipped_info: dict | None = None,
+    valid_findings: list | None = None,
 ) -> dict:
     try:
         prior = json.loads(record.read_text(encoding="utf-8"))
@@ -2347,7 +2353,7 @@ def _file_followup_locked(
             title,
             "--body",
             followup_body(
-                target, head, {**outcome, "key": key}, second_reader=second_reader, passing=passing
+                target, head, {**outcome, "key": key}, second_reader=second_reader, passing=passing, valid_findings=valid_findings
             ),
         ]
         if label:
@@ -2886,7 +2892,7 @@ def _selftest_followup() -> None:
         try:
             assert file_followup(target, head, outcome, gh=failed_search).get("error")
             assert not calls, calls
-            globals()["_find_followup"] = lambda *args: None
+            globals()["_find_followup"] = lambda *args, **kwargs: None
             file_followup(target, head, outcome, gh=failed_search)
             assert any(cmd[1:3] == ["issue", "create"] for cmd in calls), "vacuous break"
             globals()["_find_followup"] = saved_find
