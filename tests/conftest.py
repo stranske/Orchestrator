@@ -246,23 +246,10 @@ def ledger_summary_line(writers: int, *, not_isolated: str | None = None) -> str
     return f"{head}; tests that tried to write the real ledger {REAL_LEDGER}: {writers}"
 
 
-def _is_real_gh_call(argv) -> bool:
-    if isinstance(argv, (str, bytes)):
-        try:
-            text = os.fsdecode(argv).strip()
-        except Exception:
-            return False
-        if not text:
-            return False
-        argv = text.replace(";", " ").split()
-        if not argv:
-            return False
-    elif not argv:
-        return False
-    try:
-        exe = os.fsdecode(argv[0])
-    except Exception:
-        return False
+_SHELL_NAMES = {"sh", "bash", "zsh", "dash"}
+
+
+def _exe_is_real_gh(exe: str) -> bool:
     if os.path.basename(exe) != "gh":
         return False
     found = shutil.which(exe) if exe == "gh" else exe
@@ -273,6 +260,40 @@ def _is_real_gh_call(argv) -> bool:
         except Exception:
             pass
     return True
+
+
+def _is_real_gh_call(argv, executable=None) -> bool:
+    if executable is not None:
+        try:
+            return _exe_is_real_gh(os.fsdecode(executable))
+        except Exception:
+            return False
+    if isinstance(argv, (str, bytes)):
+        try:
+            text = os.fsdecode(argv).strip()
+        except Exception:
+            return False
+        if not text:
+            return False
+        # First token of each command segment (`a && gh ...`, `x; gh ...`) is a launch.
+        for segment in text.replace("&&", ";").replace("||", ";").replace("|", ";").split(";"):
+            tokens = segment.split()
+            if tokens and _exe_is_real_gh(tokens[0]):
+                return True
+        return False
+    if not argv:
+        return False
+    try:
+        exe = os.fsdecode(argv[0])
+    except Exception:
+        return False
+    if os.path.basename(exe) in _SHELL_NAMES and "-c" in argv:
+        try:
+            following = argv[list(argv).index("-c") + 1]
+        except (ValueError, IndexError):
+            return False
+        return _is_real_gh_call(following)
+    return _exe_is_real_gh(exe)
 
 
 _REAL_GH_MSG = (
@@ -286,22 +307,51 @@ def _block_real_gh(request, monkeypatch):
     if request.node.get_closest_marker("allows_real_gh") is not None:
         return
     real_run, real_popen = subprocess.run, subprocess.Popen
+    real_call, real_check_call = subprocess.call, subprocess.check_call
+    real_check_output, real_system = subprocess.check_output, os.system
 
     def _cmd(a, k):
         return a[0] if a else k.get("args", k.get("command"))
 
+    def _blocked(a, k) -> bool:
+        return _is_real_gh_call(_cmd(a, k), executable=k.get("executable"))
+
     def guarded_run(*a, **k):
-        if _is_real_gh_call(_cmd(a, k)):
+        if _blocked(a, k):
             raise AssertionError(_REAL_GH_MSG)
         return real_run(*a, **k)
 
     def guarded_popen(*a, **k):
-        if _is_real_gh_call(_cmd(a, k)):
+        if _blocked(a, k):
             raise AssertionError(_REAL_GH_MSG)
         return real_popen(*a, **k)
 
+    def guarded_call(*a, **k):
+        if _blocked(a, k):
+            raise AssertionError(_REAL_GH_MSG)
+        return real_call(*a, **k)
+
+    def guarded_check_call(*a, **k):
+        if _blocked(a, k):
+            raise AssertionError(_REAL_GH_MSG)
+        return real_check_call(*a, **k)
+
+    def guarded_check_output(*a, **k):
+        if _blocked(a, k):
+            raise AssertionError(_REAL_GH_MSG)
+        return real_check_output(*a, **k)
+
+    def guarded_system(command, *a, **k):
+        if _is_real_gh_call(command):
+            raise AssertionError(_REAL_GH_MSG)
+        return real_system(command, *a, **k)
+
     monkeypatch.setattr(subprocess, "run", guarded_run)
     monkeypatch.setattr(subprocess, "Popen", guarded_popen)
+    monkeypatch.setattr(subprocess, "call", guarded_call)
+    monkeypatch.setattr(subprocess, "check_call", guarded_check_call)
+    monkeypatch.setattr(subprocess, "check_output", guarded_check_output)
+    monkeypatch.setattr(os, "system", guarded_system)
 
 
 @pytest.fixture(autouse=True)
