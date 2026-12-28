@@ -376,6 +376,34 @@ def test_actionable_checklist_counts_dedupe_checked_and_unchecked_copies() -> No
     assert counts == {"total": 1, "checked": 1, "unchecked": 0}, counts
 
 
+def test_parse_keepalive_sections_drop_redundant_additional_when_deduped_complete() -> None:
+    """Agent appendix must not list phantom unchecked tasks when dedupe is all checked (#2196)."""
+    task = "In src/local_loop.py rotate after one unproductive round"
+    markdown = "\n".join(
+        [
+            f"- [x] {task}",
+            "### Additional PR tasks",
+            f"- [ ] {task}",
+        ]
+    )
+    body = "\n".join(
+        [
+            "### Tasks",
+            markdown,
+            "",
+            "<!-- auto-status-summary:start -->",
+            "### Tasks",
+            f"- [x] {task}",
+            "<!-- auto-status-summary:end -->",
+        ]
+    )
+    sections = _run_parse_keepalive_sections(body)
+    tasks = sections.get("tasks") or ""
+    assert "Additional PR tasks" not in tasks, tasks
+    counts = _run_actionable_checklist_counts(tasks)
+    assert counts == {"total": 1, "checked": 1, "unchecked": 0}, counts
+
+
 def test_parse_keepalive_sections_omit_duplicate_issue_tasks_when_auto_status_checked() -> None:
     """#2196: unchecked issue tasks in the PR preamble must not appear as Additional PR tasks."""
     task = (

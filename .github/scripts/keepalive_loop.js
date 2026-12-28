@@ -2007,9 +2007,10 @@ function parseKeepaliveChecklistSections(body) {
     /<!-- auto-status-summary:start -->[\s\S]*?<!-- auto-status-summary:end -->/g, '',
   );
   const taskIdentity = (item) => normaliseTaskKey(item.text);
-  const represented = new Set(
-    extractChecklistItems([sections.tasks, sections.acceptance].join('\n')).map(taskIdentity),
+  const canonicalItems = dedupeActionableChecklistItems(
+    [sections.tasks, sections.acceptance].join('\n'),
   );
+  const represented = new Set(canonicalItems.map((item) => taskIdentity(item)));
   const additional = [];
   let capturing = false;
   for (const line of visibleChecklistContent(outside).split('\n')) {
@@ -2026,6 +2027,14 @@ function parseKeepaliveChecklistSections(body) {
   if (additional.length) {
     sections.tasks = [sections.tasks, '### Additional PR tasks', additional.join('\n')]
       .filter(Boolean).join('\n\n');
+  }
+  // Deduped counts may already be complete while redundant unchecked copies remain visible.
+  if (sections.tasks && sections.tasks.includes('### Additional PR tasks')) {
+    const unchecked = dedupeActionableChecklistItems(sections.tasks).filter((item) => !item.checked)
+      .length;
+    if (unchecked === 0) {
+      sections.tasks = sections.tasks.split(/\n### Additional PR tasks\n/)[0].trimEnd();
+    }
   }
   return sections;
 }
