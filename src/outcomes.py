@@ -345,6 +345,7 @@ def _branch_pr_lookup(
     *,
     window_branches: set[str] | frozenset[str] = frozenset(),
     started_ts: int | None = None,
+    ended_ts: int | None = None,
 ) -> dict | None:
     """Ask each candidate branch in order; return the first answer that is not "no PR here".
 
@@ -354,8 +355,9 @@ def _branch_pr_lookup(
     here", which is the only result the closed-issue abandonment verdict may be built on.
 
     For shared branches listed in `window_branches` (such as `orch/issue-N`), when `started_ts` is
-    known, a PR opened before `started_ts` is skipped so an earlier agent's PR on the shared branch
-    is not credited to a later run; a PR missing `headRefName` or `createdAt` is unanswered.
+    known, a PR opened before `started_ts` or after `ended_ts` (when that is known) is skipped so
+    another run's PR on the shared branch is not credited to this one; a PR missing `headRefName` or
+    `createdAt` is unanswered.
     """
     for branch in branches:
         answer = _pr_list_by_head(repo, branch)
@@ -364,7 +366,9 @@ def _branch_pr_lookup(
         if answer.get("lookup_status") != "found":
             return answer
         if started_ts is not None and branch in window_branches:
-            opened = pushed_branches.pr_opened_in_window(answer, branch, started_ts)
+            opened = pushed_branches.pr_opened_in_window(
+                answer, branch, started_ts, end_ts=ended_ts
+            )
             if opened is None:
                 return {
                     "lookup_status": "parse_failed",
@@ -1185,6 +1189,7 @@ def _local_pr_state(
     agent: str | None = None,
     pushes: dict | None = None,
     started_ts: int | None = None,
+    ended_ts: int | None = None,
 ) -> dict | None:
     """Live: a LOCAL delegate's target is an ISSUE (owner/repo#N); its agent opened a PR on the
     deterministic branch orchestrator/issue-N (provision.py), or on a branch it named itself.
@@ -1199,6 +1204,8 @@ def _local_pr_state(
     linked to issue N carry its head commit (`_attach_replacement`, after `started_ts`, the run's
     start)? A target that is itself a PR has no issue to read: its FAIL stands, marked `not_read`.
     """
+    if ended_ts is None and isinstance(pushes, dict) and pushes.get("window_end") is not None:
+        ended_ts = int(pushes["window_end"])
     repo, num = provision.parse_target(target)
     if num is None:
         return {"lookup_status": "invalid_target", "target": target}
@@ -1226,6 +1233,7 @@ def _local_pr_state(
         candidates,
         window_branches={f"{dispatcher.INFRA_BRANCH_PREFIX}/issue-{num}"},
         started_ts=started_ts,
+        ended_ts=ended_ts,
     )
     if pr is not None:
         # FOUND: its state decides. Unanswered: it carries no state, so the run is skipped.

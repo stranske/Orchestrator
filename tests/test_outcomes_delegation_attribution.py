@@ -691,3 +691,56 @@ def test_backfill_triage_disagreements_passes_started_ts_for_shared_orch_branch(
     assert result["graded"] == [], result
     assert len(result["pending"]) == 1, result
     assert result["pending"][0]["state"]["lookup_status"] == "no_pr_for_branch", result
+
+
+def test_shared_orch_branch_pr_opened_after_run_window_end_is_not_credited(brain, monkeypatch):
+    """A PR on `orch/issue-N` created after the run's `run_pushes.window_end` is not credited."""
+    window_end = LABEL + 120
+    pushes = {
+        "status": "read",
+        "branches": [],
+        "window_start": LABEL,
+        "window_end": window_end,
+    }
+    in_window_pr = {
+        "number": 60,
+        "headRefName": "orch/issue-1866",
+        "state": "MERGED",
+        "createdAt": iso(60),
+        "mergedAt": iso(90),
+        "closedAt": iso(90),
+    }
+    late_pr = {
+        "number": 61,
+        "headRefName": "orch/issue-1866",
+        "state": "MERGED",
+        "createdAt": iso(200),
+        "mergedAt": iso(250),
+        "closedAt": iso(250),
+    }
+    current_pr = {"pr": late_pr}
+
+    def fake_run(argv, **_kw):
+        verb = tuple(argv[1:3])
+        if verb == ("pr", "view"):
+            return subprocess.CompletedProcess(argv, *NOT_A_PR)
+        if verb == ("pr", "list"):
+            branch = argv[argv.index("--head") + 1]
+            if branch == "orch/issue-1866":
+                return subprocess.CompletedProcess(argv, 0, json.dumps([current_pr["pr"]]), "")
+            return subprocess.CompletedProcess(argv, *NO_PR)
+        if verb == ("issue", "view"):
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"state": "OPEN"}), "")
+        raise AssertionError(f"unexpected gh call: {argv}")
+
+    monkeypatch.setattr(outcomes.subprocess, "run", fake_run)
+    skipped = outcomes._local_pr_state(
+        "stranske/Orchestrator#1866", "gemini", pushes=pushes, started_ts=LABEL
+    )
+    assert skipped is not None and skipped["lookup_status"] == "no_pr_for_branch", skipped
+
+    current_pr["pr"] = in_window_pr
+    found = outcomes._local_pr_state(
+        "stranske/Orchestrator#1866", "gemini", pushes=pushes, started_ts=LABEL
+    )
+    assert found is not None and found["lookup_status"] == "found" and found["number"] == 60, found
