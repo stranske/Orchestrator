@@ -1697,8 +1697,14 @@ def test_the_real_sandbox_runs_a_failing_test(tmp_path, monkeypatch):
     profile = argv[2]
     assert '(literal "/dev/null")' in profile
 
-    if sys.platform != "darwin" or not Path(native_sandbox).is_file():
-        return
+    if sys.platform != "darwin":
+        pytest.skip(
+            "real sandbox-exec RED proof runs only on macOS (Linux CI checks the profile only)"
+        )
+    if not Path(native_sandbox).is_file():
+        pytest.skip(
+            f"sandbox-exec missing at {native_sandbox!r}; run RED proof on macOS before merge"
+        )
 
     monkeypatch.setattr(exp_abcd.adapters, "SANDBOX_EXEC", native_sandbox)
     argv = producer._red_sandbox(pytest_cmd, wt, canon, tmp_path)
