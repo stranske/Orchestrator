@@ -1989,15 +1989,20 @@ function parseKeepaliveChecklistSections(body) {
     /<!-- auto-status-summary:start -->[\s\S]*?<!-- auto-status-summary:end -->/g, '',
   );
   const itemKey = (item) => `${item.checked}:${normaliseTaskKey(item.text)}`;
-  const represented = outside === String(body || '')
-    ? new Set(extractChecklistItems([sections.tasks, sections.acceptance].join('\n')).map(itemKey))
-    : new Set();
+  const canonicalItems = extractChecklistItems([sections.tasks, sections.acceptance].join('\n'));
+  const representedByFullKey = new Set(canonicalItems.map(itemKey));
+  const representedByTextKey = new Set(canonicalItems.map((item) => normaliseTaskKey(item.text)));
+  const hasAutoStatusSummary = outside !== String(body || '');
   const additional = [];
   let capturing = false;
   for (const line of visibleChecklistContent(outside).split('\n')) {
     const item = extractChecklistItems(line)[0];
     if (item) {
-      capturing = isActionableChecklistItemText(item.text) && !represented.has(itemKey(item));
+      const taskKey = normaliseTaskKey(item.text);
+      const alreadyRepresented = hasAutoStatusSummary
+        ? representedByTextKey.has(taskKey)
+        : representedByFullKey.has(itemKey(item));
+      capturing = isActionableChecklistItemText(item.text) && !alreadyRepresented;
       if (capturing) additional.push(line);
     } else if (capturing && /^\s+\S/.test(line)) {
       additional.push(line);
