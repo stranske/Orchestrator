@@ -1424,13 +1424,15 @@ def test_a_repaired_gate_clears_the_stop(monkeypatch):
 
     calls_before = len(gh.calls)
     monkeypatch.setattr(ll, "gate_version_digest", lambda: "fixed")
-    tick2, _, _ = make_tick(gh, acceptance=pass_now)
+    tick2, tick2_launches, _ = make_tick(gh, acceptance=pass_now)
     tick2.run()
     assert len(recheck_calls) == 1
     repaired = [c for c in gh.calls if c[0] == "comment" and "repaired" in c[2].lower()]
     assert len(repaired) == 1
+    assert "`h1`" in repaired[0][2]
     new_calls = gh.calls[calls_before:]
     assert not [c for c in new_calls if c[0] in ("add", "remove")]
+    assert not tick2_launches
     assert launches and len(launches) == 1
 
 
@@ -1479,6 +1481,74 @@ def test_a_repaired_gate_does_not_recheck_when_version_unchanged(monkeypatch):
     tick2, _, _ = make_tick(gh, acceptance=pass_now)
     tick2.run()
     assert len(recheck_calls) == 0
+
+
+def _handoff_then_probe(monkeypatch, result):
+    gh = FakeGH([pr_node(state="SUCCESS", failing=())])
+    gh.head_oid = "h1"
+    launches: list = []
+    monkeypatch.setattr(ll, "gate_version_digest", lambda: "broken")
+    tick, _, clock = make_tick(gh, launches=launches, acceptance=unrunnable_acceptance)
+    tick.run()
+    run_round_without_push(gh, launches, clock, acceptance=unrunnable_acceptance)
+    gh.prs = []
+    probes: list = []
+
+    def probe(*_a):
+        probes.append(1)
+        return {"result": result, "detail": "still bad" if result != "PASS" else "ok"}
+
+    return gh, launches, probes, probe
+
+
+@pytest.mark.parametrize("result", ["FAIL", "UNRUNNABLE"])
+def test_non_pass_probe_digest_is_persisted_until_gate_changes(monkeypatch, result):
+    gh, launches, probes, probe = _handoff_then_probe(monkeypatch, result)
+    monkeypatch.setattr(ll, "gate_version_digest", lambda: "v2")
+    tick2, tick2_launches, _ = make_tick(gh, acceptance=probe)
+    tick2.run()
+    assert len(probes) == 1
+    calls_after_probe = len(gh.calls)
+    tick3, tick3_launches, _ = make_tick(gh, acceptance=probe)
+    tick3.run()
+    assert len(probes) == 1
+    assert len(gh.calls) == calls_after_probe
+    assert not tick3_launches
+    passes: list = []
+
+    def pass_now(*_a):
+        passes.append(1)
+        return {"result": "PASS", "detail": "ok"}
+
+    monkeypatch.setattr(ll, "gate_version_digest", lambda: "v3")
+    tick4, tick4_launches, _ = make_tick(gh, acceptance=pass_now)
+    tick4.run()
+    assert len(passes) == 1
+    assert not tick4_launches
+    assert len([c for c in gh.calls if c[0] == "comment" and "repaired" in c[2].lower()]) == 1
+
+
+def test_excluded_handoff_is_never_read(monkeypatch):
+    st = {
+        "target": "stranske/collab-admin#9",
+        "status": "handed-off",
+        "unrunnable_handoff": True,
+        "unrunnable_handoff_at": 1000.0,
+        "unrunnable_head": "h1",
+        "unrunnable_gate_version": "old",
+        "rounds": [],
+    }
+    ll.STATE_DIR.mkdir(parents=True, exist_ok=True)
+    ll.state_path(st["target"]).write_text(json.dumps(st))
+    gh = FakeGH([])
+    reads: list = []
+    gh.pr_outcomes_for_targets = lambda targets: reads.append(1) or {t: "open" for t in targets}  # type: ignore[method-assign]
+    probes: list = []
+    tick, _, _ = make_tick(
+        gh, acceptance=lambda *_a: probes.append(1) or {"result": "PASS", "detail": "ok"}
+    )
+    tick.recheck_unrunnable_handoffs()
+    assert not reads and not probes and not gh.calls
 
 
 def test_the_same_gate_reads_a_commit_once():

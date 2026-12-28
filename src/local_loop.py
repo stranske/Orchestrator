@@ -1431,17 +1431,19 @@ class Tick:
                 continue
             if st.get("unrunnable_recheck_pass"):
                 continue
-            if unrunnable_recheck_skip_unchanged_gate(st.get("unrunnable_gate_version"), version):
-                continue
             target = st.get("target")
-            if not isinstance(target, str) or "#" not in target:
+            if not isinstance(target, str) or "#" not in target or not included_target(target):
                 continue
             repo, number_s = target.split("#", 1)
             if not number_s.isdigit():
                 continue
             number = int(number_s)
-            outcome = lookup([target]).get(target) if callable(lookup) else None
-            if outcome and outcome != "OPEN":
+            if unrunnable_recheck_skip_unchanged_gate(st.get("unrunnable_gate_version"), version):
+                continue
+            if not callable(lookup):
+                continue
+            outcome = lookup([target]).get(target)
+            if not isinstance(outcome, str) or outcome.casefold() != "open":
                 continue
             try:
                 head = self.gh.pull_head_oid(repo, number)
@@ -1464,6 +1466,11 @@ class Tick:
                     body = ""
             acceptance = self.acceptance(target, issue_ref, body, head)
             if acceptance.get("result") != "PASS":
+                detail = str(acceptance.get("detail") or "")
+                if not detail.startswith("gate error"):
+                    st["unrunnable_gate_version"] = version
+                    st["unrunnable_rechecked_at"] = self.now()
+                    self.save(st)
                 continue
             st["unrunnable_recheck_pass"] = True
             st["unrunnable_rechecked_at"] = self.now()
