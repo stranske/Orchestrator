@@ -130,6 +130,44 @@ _UPSTREAM_GAP_REASON = (
 )
 
 
+def test_deduped_task_section_counts_ignore_additional_pr_echoes() -> None:
+    """Separate task tracking must not treat echoed unchecked copies as open work."""
+    task = "Implement feature X for the local loop"
+    tasks_markdown = "\n".join(
+        [
+            "Complete these in order.",
+            f"- [x] {task}",
+            "",
+            "### Additional PR tasks",
+            f"- [ ] {task}",
+        ]
+    )
+    harness = r"""
+const fs = require('node:fs');
+const path = require('node:path');
+const scriptPath = process.argv[1];
+const payload = JSON.parse(process.argv[2]);
+const outPath = process.argv[3];
+const { actionableChecklistCountsDeduped } = require(path.resolve(scriptPath));
+const counts = actionableChecklistCountsDeduped(payload.tasksMarkdown);
+fs.writeFileSync(outPath, JSON.stringify(counts), 'utf8');
+"""
+    script = _keepalive_script()
+    payload = json.dumps({"tasksMarkdown": tasks_markdown})
+    with tempfile.TemporaryDirectory() as tmpdir:
+        out_path = Path(tmpdir) / "counts.json"
+        proc = subprocess.run(
+            ["node", "-e", harness, str(script), payload, str(out_path)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        counts = json.loads(out_path.read_text(encoding="utf-8"))
+    assert counts == {"total": 1, "checked": 1, "unchecked": 0}
+
+
 def test_task_progress_skips_unchecked_duplicates_outside_auto_status_summary() -> None:
     """Checked tasks in the auto-status block must not reappear as extra unchecked copies."""
     task = "Implement feature X for the local loop"

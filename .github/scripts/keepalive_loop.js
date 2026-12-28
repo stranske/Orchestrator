@@ -2023,6 +2023,45 @@ function toActionableChecklistCounts(markdown) {
   };
 }
 
+function dedupedChecklistCheckedByKey(markdown) {
+  const byKey = new Map();
+  for (const item of extractChecklistItems(markdown).filter((row) => isActionableChecklistItemText(row.text))) {
+    const key = normaliseTaskKey(item.text);
+    const prev = byKey.get(key);
+    if (prev === undefined || item.checked) {
+      byKey.set(key, Boolean(item.checked));
+    }
+  }
+  return byKey;
+}
+
+/** One row per normalised task text; a checked copy wins over a later unchecked echo. */
+function actionableChecklistCountsDeduped(markdown) {
+  const byKey = dedupedChecklistCheckedByKey(markdown);
+  let checked = 0;
+  for (const done of byKey.values()) {
+    if (done) checked += 1;
+  }
+  const total = byKey.size;
+  return {
+    total,
+    checked,
+    unchecked: Math.max(0, total - checked),
+  };
+}
+
+function uncheckedDedupedActionableItems(markdown) {
+  const checkedByKey = dedupedChecklistCheckedByKey(markdown);
+  const byKey = new Map();
+  for (const item of extractChecklistItems(markdown).filter((row) => isActionableChecklistItemText(row.text))) {
+    const key = normaliseTaskKey(item.text);
+    if (!checkedByKey.get(key)) {
+      byKey.set(key, item);
+    }
+  }
+  return [...byKey.values()];
+}
+
 function buildTaskProgressSnapshot(body) {
   const sections = parseKeepaliveChecklistSections(body);
   const byIdentity = new Map();
@@ -2030,14 +2069,8 @@ function buildTaskProgressSnapshot(body) {
     ['tasks', sections.tasks || ''],
     ['acceptance', sections.acceptance || ''],
   ]) {
-    const actionable = extractChecklistItems(markdown)
-      .filter((item) => isActionableChecklistItemText(item.text));
-    for (const item of actionable) {
-      const identity = `${section}:${normaliseTaskKey(item.text)}`;
-      const prev = byIdentity.get(identity);
-      if (prev === undefined || item.checked) {
-        byIdentity.set(identity, Boolean(item.checked));
-      }
+    for (const [key, done] of dedupedChecklistCheckedByKey(markdown).entries()) {
+      byIdentity.set(`${section}:${key}`, done);
     }
   }
   const identities = Array.from(byIdentity.keys()).sort();
@@ -2262,10 +2295,7 @@ function buildTaskAppendix(sections, checkboxCounts, state = {}, options = {}) {
 
   const attemptedTasks = normaliseAttemptedTasks(state?.attempted_tasks);
   const candidateSource = sections?.tasks || sections?.acceptance || '';
-  const taskItems = extractChecklistItems(candidateSource).filter((item) =>
-    isActionableChecklistItemText(item.text)
-  );
-  const unchecked = taskItems.filter((item) => !item.checked);
+  const unchecked = uncheckedDedupedActionableItems(candidateSource);
   const attemptedKeys = new Set(attemptedTasks.map((entry) => entry.key));
   const suggested = unchecked.find((item) => !attemptedKeys.has(normaliseTaskKey(item.text))) || unchecked[0];
 
@@ -3487,8 +3517,8 @@ async function evaluateKeepaliveLoop({ github: rawGithub, context, core, payload
     // Tasks = what the agent works on (checkable by agent and auto-reconciliation).
     // Acceptance criteria = what must be independently verified (only verifier or agent).
     // The stop decision requires BOTH to be satisfied.
-    const taskCounts = toActionableChecklistCounts(normalisedSections?.tasks || '');
-    const acceptanceCounts = toActionableChecklistCounts(normalisedSections?.acceptance || '');
+    const taskCounts = actionableChecklistCountsDeduped(normalisedSections?.tasks || '');
+    const acceptanceCounts = actionableChecklistCountsDeduped(normalisedSections?.acceptance || '');
     const allTasksDone = taskCounts.total === 0 || taskCounts.unchecked === 0;
     const allCriteriaMet = acceptanceCounts.total === 0 || acceptanceCounts.unchecked === 0;
     const allComplete = tasksPresent && !tasksRemaining && allTasksDone && allCriteriaMet;
@@ -4624,8 +4654,9 @@ async function updateKeepaliveLoopSummary({ github: rawGithub, context, core, in
       }
     }
     const focusSections = prBody ? parseKeepaliveChecklistSections(prBody) : {};
-    const focusItems = extractChecklistItems(focusSections.tasks || focusSections.acceptance || '');
-    const focusUnchecked = focusItems.filter((item) => !item.checked);
+    const focusUnchecked = uncheckedDedupedActionableItems(
+      focusSections.tasks || focusSections.acceptance || '',
+    );
     const currentFocus = normaliseTaskText(previousState?.current_focus || '');
     const fallbackFocus = focusUnchecked[0]?.text || '';
 
@@ -4634,10 +4665,7 @@ async function updateKeepaliveLoopSummary({ github: rawGithub, context, core, in
     // agent ran and before autoReconcile updated the PR body.  By re-counting
     // here we correctly credit work done this round.
     if (prBody) {
-      const liveCombined = [focusSections.tasks, focusSections.acceptance]
-        .filter(Boolean)
-        .join('\n');
-      const liveCounts = toActionableChecklistCounts(liveCombined);
+      const liveCounts = actionableChecklistCountsFromBody(prBody);
       const staleTotal = tasksTotal;
       const staleUnchecked = tasksUnchecked;
       tasksTotal = liveCounts.total;
@@ -6493,8 +6521,9 @@ async function markAgentRunning({ github: rawGithub, context, core, inputs }) {
   }
   const prBody = await fetchPrBody({ github, context, prNumber, core });
   const focusSections = prBody ? parseKeepaliveChecklistSections(prBody) : {};
-  const focusItems = extractChecklistItems(focusSections.tasks || focusSections.acceptance || '');
-  const focusUnchecked = focusItems.filter((item) => !item.checked);
+  const focusUnchecked = uncheckedDedupedActionableItems(
+    focusSections.tasks || focusSections.acceptance || '',
+  );
   const attemptedTasks = normaliseAttemptedTasks(previousState?.attempted_tasks);
   const attemptedKeys = new Set(attemptedTasks.map((entry) => entry.key));
   const suggestedFocus = focusUnchecked.find((item) => !attemptedKeys.has(normaliseTaskKey(item.text))) || focusUnchecked[0];
@@ -7239,6 +7268,7 @@ module.exports = {
   resolveAppendixAcceptanceSections,
   buildTaskProgressSnapshot,
   actionableChecklistCountsFromBody,
+  actionableChecklistCountsDeduped,
   extractSourceSection,
   resolvePrNumber,
   resolveGateRun,
