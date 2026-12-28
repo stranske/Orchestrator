@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+
+Nearest: adversarial_sweep.py - that one starts reviews; this one files what a finished, passing review found.
 """Follow-up issues for the medium and high findings of after-merge reviews that PASSED (#2168).
 
 `adversarial.file_followup` files what a BLOCKED review found. What a passing review found beside its
