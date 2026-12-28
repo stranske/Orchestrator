@@ -2035,6 +2035,47 @@ function dedupedChecklistCheckedByKey(markdown) {
   return byKey;
 }
 
+/**
+ * Check off unchecked task echoes when another copy of the same task is already [x].
+ * Acceptance criteria sections are never modified.
+ */
+function syncEchoedTaskCheckboxStates(body) {
+  const text = String(body || '');
+  if (!text) {
+    return text;
+  }
+  const checkedByKey = dedupedChecklistCheckedByKey(text);
+  let inAcceptance = false;
+  return text
+    .split('\n')
+    .map((line) => {
+      const trimmed = line.trim();
+      if (/^#{1,6}\s+/.test(trimmed)) {
+        inAcceptance = isAcceptanceHeading(line);
+        return line;
+      }
+      if (inAcceptance) {
+        return line;
+      }
+      const match = line.match(/^(\s*(?:[-*+]|\d+[.)])\s*)\[(\s|x|X)\](\s*.+)$/);
+      if (!match) {
+        return line;
+      }
+      if (match[2].toLowerCase() === 'x') {
+        return line;
+      }
+      const taskText = normaliseTaskText(match[3] || '');
+      if (!taskText || !isActionableChecklistItemText(taskText)) {
+        return line;
+      }
+      if (!checkedByKey.get(normaliseTaskKey(taskText))) {
+        return line;
+      }
+      return `${match[1]}[x]${match[3]}`;
+    })
+    .join('\n');
+}
+
 /** One row per normalised task text; a checked copy wins over a later unchecked echo. */
 function actionableChecklistCountsDeduped(markdown) {
   const byKey = dedupedChecklistCheckedByKey(markdown);
@@ -6983,7 +7024,10 @@ async function autoReconcileTasks({ github: rawGithub, context, prNumber, baseSh
     return { updated: false, tasksChecked: 0, details: `Failed to get PR: ${error.message}` };
   }
 
-  const sections = parseScopeTasksAcceptanceSections(pr.body || '');
+  let updatedBody = syncEchoedTaskCheckboxStates(pr.body || '');
+  const echoSyncBefore = countCheckboxes(updatedBody).checked - countCheckboxes(pr.body || '').checked;
+
+  const sections = parseScopeTasksAcceptanceSections(updatedBody);
   // Only auto-reconcile TASK checkboxes, never acceptance criteria.
   // Acceptance criteria must be independently verified — auto-checking them
   // was a key failure mode in PR #228 where criteria were marked met without
@@ -7032,6 +7076,31 @@ async function autoReconcileTasks({ github: rawGithub, context, prNumber, baseSh
   }
 
   if (highConfidence.length === 0) {
+    if (echoSyncBefore > 0 && updatedBody !== (pr.body || '')) {
+      try {
+        await github.rest.pulls.update({
+          owner: context.repo.owner,
+          repo: context.repo.repo,
+          pull_number: prNumber,
+          body: updatedBody,
+        });
+        log(`Synced ${echoSyncBefore} echoed task checkbox(es) already complete elsewhere`);
+      } catch (error) {
+        log(`Failed to update PR body: ${error.message}`);
+        return {
+          updated: false,
+          tasksChecked: 0,
+          details: `Failed to sync echoed tasks: ${error.message}`,
+          sources,
+        };
+      }
+      return {
+        updated: true,
+        tasksChecked: echoSyncBefore,
+        details: `Synced ${echoSyncBefore} echoed task checkbox(es) from completed copies`,
+        sources,
+      };
+    }
     log('No high-confidence task matches to auto-check');
     return {
       updated: false,
@@ -7042,8 +7111,7 @@ async function autoReconcileTasks({ github: rawGithub, context, prNumber, baseSh
   }
 
   // Update PR body to check off matched tasks
-  let updatedBody = pr.body;
-  let checkedCount = 0;
+  let checkedCount = echoSyncBefore > 0 ? echoSyncBefore : 0;
   let llmTasksChecked = 0;
 
   for (const match of highConfidence) {
@@ -7059,7 +7127,7 @@ async function autoReconcileTasks({ github: rawGithub, context, prNumber, baseSh
     }
   }
 
-  if (checkedCount === 0) {
+  if (checkedCount === 0 && updatedBody === (pr.body || '')) {
     log('Matched tasks but no checkbox patterns found to update.');
     return {
       updated: false,
@@ -7269,6 +7337,7 @@ module.exports = {
   buildTaskProgressSnapshot,
   actionableChecklistCountsFromBody,
   actionableChecklistCountsDeduped,
+  syncEchoedTaskCheckboxStates,
   extractSourceSection,
   resolvePrNumber,
   resolveGateRun,

@@ -130,6 +130,44 @@ _UPSTREAM_GAP_REASON = (
 )
 
 
+def test_sync_echoed_task_checkbox_states_checks_additional_copies() -> None:
+    """Unchecked echoes under Additional PR tasks sync when the canonical task is done."""
+    task = "Implement feature X for the local loop"
+    body = "\n".join(
+        [
+            "### Tasks",
+            f"- [x] {task}",
+            "",
+            "### Additional PR tasks",
+            f"- [ ] {task}",
+        ]
+    )
+    harness = r"""
+const fs = require('node:fs');
+const path = require('node:path');
+const scriptPath = process.argv[1];
+const payload = JSON.parse(process.argv[2]);
+const outPath = process.argv[3];
+const { syncEchoedTaskCheckboxStates } = require(path.resolve(scriptPath));
+const next = syncEchoedTaskCheckboxStates(payload.body);
+fs.writeFileSync(outPath, JSON.stringify({ next }), 'utf8');
+"""
+    script = _keepalive_script()
+    payload = json.dumps({"body": body})
+    with tempfile.TemporaryDirectory() as tmpdir:
+        out_path = Path(tmpdir) / "sync.json"
+        proc = subprocess.run(
+            ["node", "-e", harness, str(script), payload, str(out_path)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        synced = json.loads(out_path.read_text(encoding="utf-8"))["next"]
+    assert f"- [x] {task}" in synced.splitlines()[4]
+
+
 def test_deduped_task_section_counts_ignore_additional_pr_echoes() -> None:
     """Separate task tracking must not treat echoed unchecked copies as open work."""
     task = "Implement feature X for the local loop"
