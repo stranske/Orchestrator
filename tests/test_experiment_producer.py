@@ -1728,6 +1728,30 @@ def test_the_real_sandbox_runs_a_failing_test(tmp_path, monkeypatch):
     assert "1 failed" in combined or "AssertionError" in combined
 
 
+def test_the_sandbox_can_start_a_linked_interpreter_under_home(tmp_path, monkeypatch):
+    """A consumer's .venv links to a uv interpreter under HOME, whose folder is a link as well."""
+    home = tmp_path / "home"
+    real = home / "uv/cpython-3.14.3/bin/python3.14"
+    real.parent.mkdir(parents=True)
+    real.touch()
+    alias = home / "uv/cpython-3.14"
+    alias.symlink_to(real.parents[1])
+    canon = home / "repo"
+    python = canon / ".venv/bin/python"
+    python.parent.mkdir(parents=True)
+    python.symlink_to(alias / "bin/python3.14")
+    stub = tmp_path / "sandbox-exec"
+    stub.touch()
+    monkeypatch.setattr(exp_abcd.adapters, "SANDBOX_EXEC", str(stub))
+    monkeypatch.setattr(producer.Path, "home", classmethod(lambda cls: home))
+    profile = producer._red_sandbox([str(python), "-m", "pytest"], canon, canon, tmp_path)[2]
+    for link in (python, alias):
+        assert f'(allow file-read* (literal "{link}"))' in profile
+    assert f'(allow file-read* (subpath "{real.parents[1]}"))' in profile
+    assert f'(subpath "{home / "uv"}")' not in profile
+    assert 'file-write* (subpath "' + str(real.parents[1]) not in profile
+
+
 def test_red_sandbox_dev_null_deliberate_break_and_restore(tmp_path, monkeypatch):
     """Deliberate-break receipt (#2171): omit the /dev/null seatbelt allow and the RED profile guard fails."""
     import exp_abcd
