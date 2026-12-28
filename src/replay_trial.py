@@ -210,8 +210,17 @@ def _replay_tree_size(path: Path) -> int:
     return total
 
 
+def repo_lock_path(repo: str) -> Path:
+    """The flock file `repo_lock` and `prune_replay_trial` share (beside the venv, never inside it)."""
+    return VENVS / f"{slug(repo)}.lock"
+
+
 def _venv_lock_path(venv_dir: Path) -> Path:
-    return VENVS / f"{venv_dir.name}.lock"
+    return repo_lock_path_from_slug(venv_dir.name)
+
+
+def repo_lock_path_from_slug(repo_slug: str) -> Path:
+    return VENVS / f"{repo_slug}.lock"
 
 
 def _venv_lock_held(venv_dir: Path) -> bool:
@@ -1052,7 +1061,7 @@ def repo_lock(repo: str):
         tlock = _THREAD_LOCKS.setdefault(repo, threading.Lock())
     with tlock:
         VENVS.mkdir(parents=True, exist_ok=True)
-        with open(VENVS / f"{slug(repo)}.lock", "a") as fh:
+        with open(repo_lock_path(repo), "a") as fh:
             fcntl.flock(fh, fcntl.LOCK_EX)
             try:
                 yield
