@@ -1179,6 +1179,18 @@ def test_no_other_agent_hands_off_with_the_hold_named():
     assert _HOLD_MSG in tick.items[0]["reason"]
 
 
+def test_capacity_shed_hold_branch_is_wired_once():
+    from paths import MODULE_DIR
+
+    squashed = (MODULE_DIR / "local_loop.py").read_text().replace(" ", "").replace("\n", "")
+    needle = 'ifres.get("refused")=="capacity_shed":'
+    found = squashed.count(needle)
+    assert found == 1, (
+        f"capacity_shed hold branch matches {found} site(s) in local_loop.py, not 1 — "
+        "treating a hold as a start error makes test_an_agent_on_hold_is_replaced_in_the_same_pass fail"
+    )
+
+
 def test_hand_off_adds_the_hosted_owner_before_removing_the_local_one(monkeypatch):
     monkeypatch.setattr(ll, "ROUND_CAP", 1)
     gh = FakeGH([pr_node(labels=("agent:codex", ll.LABEL, "agents:keepalive"))])
