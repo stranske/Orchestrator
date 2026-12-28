@@ -3097,7 +3097,14 @@ def _spawn(d: dict) -> int:
     if d.get("profile_decision"):
         # Profile telemetry is causal routing evidence, not best-effort logging.
         # Refuse to start if the replayable envelope cannot be retained.
-        start_writes.write(feedback.record_profile_decision, d["profile_decision"], required=True)
+        try:
+            start_writes.write(
+                feedback.record_profile_decision, d["profile_decision"], required=True
+            )
+        except sqlite3.OperationalError as exc:
+            if feedback.is_database_locked(exc):
+                claims.release(d["target"], d["agent"])
+            raise
     # SAME INVARIANT AS THE OFFLOAD PATH, applied here before this path can grow the same defect.
     # It is latent today (no caller supplies `selected_profile_id`, so there are 0 worker attempts
     # on non-offload runs) -- but the shape is identical, and gemini, cursor and vibe all dispatch
@@ -3128,7 +3135,6 @@ def _spawn(d: dict) -> int:
             decision_id = profile_decision["decision_id"]
             assert isinstance(decision_id, str), "profile_decision decision_id is persisted as text"
             feedback.attach_profile_attempt_to_decision(decision_id, profile_attempt_id)
-    start_writes.admitted()
     adapters.record_ledger(
         d["agent"],
         count=1,
@@ -3287,6 +3293,7 @@ def _spawn(d: dict) -> int:
                 error=f"process start failed: {exc}",
             )
             raise
+    start_writes.admitted()
     if d["agent"] == "muse":
         # A delegated run is detached, so its exit and duration are not known here; the row counts
         # the exec (what the plan's allowance is spent on) with rc "spawned" and 0 seconds.

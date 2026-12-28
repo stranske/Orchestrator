@@ -850,7 +850,7 @@ def remote_tick(
         # a refusal, it pointed at a run id nothing recorded, and a later delegation of the same
         # target to the same agent inherited it: of the 210 rejected `remote:` role edges in the
         # Brain on 2026-10-04, 2 were written in the tick that recorded their run.
-        if not dry_run and is_delegation(row):
+        if not dry_run and is_delegation(row) and not res.get("feedback_locked"):
             repo, num = provision.parse_target(item["target"])
             downstream_run_id = f"remote:{repo}#{num}:{pick['agent']}"
             rejected_ids = []

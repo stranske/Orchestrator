@@ -399,7 +399,7 @@ def profile_start(tmp_path, monkeypatch):
     monkeypatch.setattr(d.adapters, "record_ledger", lambda *a, **k: None)
     monkeypatch.setattr(d.adapters, "wrapper_python", lambda: "python3")
     monkeypatch.setattr(d.adapters, "can_report_cli_identity", lambda *_: (False, "fixture"))
-    monkeypatch.setattr(d.claims, "release", lambda *_: None)
+    monkeypatch.setenv("HANDOFF_DIR", str(tmp_path / "handoff"))
     monkeypatch.setattr(d.claims, "launch_guard", lambda *_: nullcontext(()))
     monkeypatch.setattr(d.claims, "update_metadata", lambda *a, **k: True)
 
@@ -455,20 +455,23 @@ def test_a_start_survives_a_reader_that_holds_the_lock(profile_start, monkeypatc
     }
 
 
-def test_a_refused_start_is_counted(profile_start, monkeypatch):
+@pytest.mark.parametrize("writer", ["record_run", "record_profile_decision"])
+def test_a_refused_start_is_counted(profile_start, monkeypatch, writer):
     plan, launched = profile_start
-    original = d.feedback.record_run
+    original = getattr(d.feedback, writer)
     waits = []
     monkeypatch.setattr(d, "START_SHORT_WAIT_S", 0.05)
     monkeypatch.setattr(d, "START_TOTAL_WAIT_S", 0.2)
+    assert d.claims.claim(plan["target"], plan["agent"])
 
     def write(*args, lock_timeout_s, **kwargs):
+        if not waits:
+            _hold_read_lock(reader)
         waits.append(lock_timeout_s)
         return original(*args, lock_timeout_s=lock_timeout_s, **kwargs)
 
-    monkeypatch.setattr(d.feedback, "record_run", write)
+    monkeypatch.setattr(d.feedback, writer, write)
     with closing(sqlite3.connect(d.feedback.DB_PATH)) as reader:
-        _hold_read_lock(reader)
         with pytest.raises(sqlite3.OperationalError, match="database is locked"):
             d._spawn(plan)
         assert d.feedback.start_lock_counts() == {
@@ -478,8 +481,37 @@ def test_a_refused_start_is_counted(profile_start, monkeypatch):
         }
     assert len(waits) == 2 and waits[0] == 0.05 and 0 < waits[1] < 0.2
     assert launched == []
+    assert d.claims.holder(plan["target"]) is None
     with d.feedback._conn() as c:
-        assert c.execute("SELECT run_id FROM runs").fetchall() == []
+        assert c.execute("SELECT decision_id FROM routing_decisions_v2").fetchall() == []
+        expected_runs = [] if writer == "record_run" else [(plan["run_id"],)]
+        assert c.execute("SELECT run_id FROM runs").fetchall() == expected_runs
+
+
+def test_recovered_write_with_failed_process_start_is_not_counted_as_saved(
+    profile_start, monkeypatch
+):
+    plan, launched = profile_start
+    original = d.feedback.record_run
+    attempted = False
+
+    def write(*args, **kwargs):
+        nonlocal attempted
+        if not attempted:
+            attempted = True
+            raise sqlite3.OperationalError("database is locked")
+        return original(*args, **kwargs)
+
+    def spawn(*args, **kwargs):
+        raise OSError("fixture process start failed")
+
+    monkeypatch.setattr(d.feedback, "record_run", write)
+    monkeypatch.setattr(d.subprocess, "Popen", spawn)
+    with pytest.raises(OSError, match="fixture process start failed"):
+        d._spawn(plan)
+
+    assert launched == []
+    assert d.feedback.start_lock_counts() == {"refused": 0, "saved": 0, "by_program": {}}
 
 
 def test_start_writes_share_the_sixty_second_budget(monkeypatch):

@@ -90,7 +90,13 @@ def test_tick_propagates_other_operational_errors(monkeypatch):
 def test_tick_keeps_applied_delegations_when_feedback_is_locked(monkeypatch):
     dispatcher = tick.dispatcher
     posts = []
-    monkeypatch.setattr(tick.roles, "activate_tick_triage", lambda *a, **k: {})
+    edges = []
+    monkeypatch.setattr(
+        tick.roles, "activate_tick_triage", lambda *a, **k: {"result": {"role_run_id": "triage-1"}}
+    )
+    monkeypatch.setattr(
+        tick.feedback, "record_influence_edge", lambda **kwargs: edges.append(kwargs)
+    )
     monkeypatch.setattr(tick.claims, "reap_stale", lambda: None)
     monkeypatch.setattr(tick.claims, "holder", lambda _: None)
     monkeypatch.setattr(tick.router, "select_remote_agent", lambda *a, **k: {"agent": "codex"})
@@ -119,6 +125,7 @@ def test_tick_keeps_applied_delegations_when_feedback_is_locked(monkeypatch):
     ]
     assert len(posts) == plan["delegations"] == 2
     assert all(row["applied"] for row in plan["chosen"])
+    assert [edge["target_run_id"] for edge in edges] == ["remote:o/r#2:codex"]
 
 
 def _headline(monkeypatch, tmp_path, capsys, chosen: list[dict]) -> str:
