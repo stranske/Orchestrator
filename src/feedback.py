@@ -1389,8 +1389,26 @@ class _StartWriteConnection(_ClosingConnection):
         return super().execute(sql, parameters)
 
     def executescript(self, sql_script, /):
-        self._refresh_busy_timeout()
-        return super().executescript(sql_script)
+        # A native script gives every statement the same busy timeout. Run each schema
+        # statement with the time left, preserving the script's implicit commit and autocommit.
+        if self.in_transaction:
+            self.commit()
+        isolation_level = self.isolation_level
+        self.isolation_level = None
+        try:
+            cursor = self.cursor()
+            start = 0
+            for separator in re.finditer(";", sql_script):
+                end = separator.end()
+                statement = sql_script[start:end]
+                if sqlite3.complete_statement(statement):
+                    self._refresh_busy_timeout()
+                    cursor.execute(statement)
+                    start = end
+            self._refresh_busy_timeout()
+            return cursor.execute(sql_script[start:])
+        finally:
+            self.isolation_level = isolation_level
 
     def commit(self):
         self._refresh_busy_timeout()

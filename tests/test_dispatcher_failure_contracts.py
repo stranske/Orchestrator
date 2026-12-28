@@ -589,6 +589,32 @@ def test_start_writes_share_the_sixty_second_budget(monkeypatch):
     assert clock == 60.0
 
 
+def test_start_schema_statements_share_the_attempt_deadline(monkeypatch):
+    clock = 0.0
+    waits = []
+    monkeypatch.setattr(d.time, "monotonic", lambda: clock)
+
+    with sqlite3.connect(":memory:", factory=d.feedback._StartWriteConnection) as conn:
+        conn.deadline = 5.0
+
+        def capture_wait():
+            nonlocal clock
+            waits.append(sqlite3.Connection.execute(conn, "PRAGMA busy_timeout").fetchone()[0])
+            clock += 3.0
+
+        conn.create_function("capture_wait", 0, capture_wait)
+        conn.executescript(
+            "CREATE TABLE setup (name TEXT, observed INTEGER);"
+            "INSERT INTO setup VALUES ('first;step', capture_wait());"
+            "INSERT INTO setup VALUES ('second', capture_wait());"
+            "INSERT INTO setup VALUES ('third', capture_wait());"
+        )
+        assert not conn.in_transaction
+        assert conn.execute("SELECT COUNT(*) FROM setup").fetchone() == (3,)
+
+    assert waits == [5000, 2000, 0]
+
+
 @pytest.mark.parametrize("actual_exit", [0, 1])
 def test_pending_accounting_classifies_original_provider_exit(
     profiled_offload, monkeypatch, actual_exit
