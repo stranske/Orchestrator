@@ -23,6 +23,7 @@ def _deliberate_break_base_ref(repo: Path) -> str:
             return ref
     pytest.skip("need upstream/main or origin/main for base replay")
 
+
 # verify_spec archives and mutates tracked contract files; keep off parallel xdist workers.
 pytestmark = pytest.mark.xdist_group("product_contract_disk")
 
