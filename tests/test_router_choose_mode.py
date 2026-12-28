@@ -98,6 +98,33 @@ def test_each_short_resource_stops_a_start_and_is_named(monkeypatch):
     assert reading()["ok"]
 
 
+def test_the_github_reading_is_kept_until_a_ledger_write_or_the_next_minute(monkeypatch):
+    """A kept verdict that outlived its evidence would hold starts back, or let them through, on old news."""
+    verdict, stamp, now, asked = [gh_capacity.OK], [1, 1], [600.0], []
+    monkeypatch.setattr(
+        gh_capacity, "state", lambda r: asked.append(r) or (verdict[0], {"reason": "10/5000"})
+    )
+    monkeypatch.setattr(
+        gh_capacity,
+        "GH_LEDGER",
+        SimpleNamespace(stat=lambda: SimpleNamespace(st_mtime_ns=stamp[0], st_size=stamp[1])),
+    )
+    monkeypatch.setattr(router.time, "time", lambda: now[0])
+    router._github_short.cache_clear()
+    try:
+        assert router.github_short() is None and len(asked) == 2
+        verdict[0], now[0] = gh_capacity.SHED, 659.0
+        assert router.github_short() is None and len(asked) == 2  # same write, same minute: kept
+        stamp[0] = 2
+        assert router.github_short() == "GitHub core 10/5000"  # a write is seen at once
+        verdict[0], stamp[1] = gh_capacity.OK, 2
+        assert router.github_short() is None  # also when only the size moved
+        verdict[0], now[0] = gh_capacity.SHED, 660.0
+        assert router.github_short() == "GitHub core 10/5000"  # and the clock alone refreshes it
+    finally:
+        router._github_short.cache_clear()
+
+
 @pytest.mark.parametrize(
     "error", [OSError("gone"), subprocess.TimeoutExpired("sysctl", 5), ValueError("x")]
 )
