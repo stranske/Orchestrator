@@ -165,10 +165,11 @@ def _second_reader_findings(key: str, state_dir: Path) -> list[dict[str, Any]]:
 
 
 def read_endings(items: Mapping[str, dict[str, Any]], *, gh: Gh) -> bool:
-    """Store how each filed issue ended: closed by a merged change, or not. False when unread."""
+    """Store how each filed issue ended: closed by a merged change, or not. False when unread. An issue
+    that GitHub says does not exist (deleted, moved) is stored as gone and not asked for again."""
     by_repo: dict[str, dict[int, dict[str, Any]]] = {}
     for item in items.values():
-        if item["status"] == "filed" and "ended" not in item:
+        if item["status"] == "filed" and "ended" not in item and "gone" not in item:
             by_repo.setdefault(item["target"].split("#")[0], {})[item["issue"]] = item
     complete = True
     for repo, open_ones in by_repo.items():
@@ -180,17 +181,27 @@ def read_endings(items: Mapping[str, dict[str, Any]], *, gh: Gh) -> bool:
         asked = " ".join(f"i{number}:issue(number:{number}){fields}" for number in open_ones)
         query = f'query{{repository(owner:"{owner}",name:"{name}"){{{asked}}}}}'
         got = gh(["gh", "api", "graphql", "-f", f"query={query}"])
-        try:
-            rows = json.loads(got.stdout)["data"]["repository"] if got.returncode == 0 else None
+        try:  # with one issue missing gh exits 1 and still prints the others
+            answer = json.loads(got.stdout)
+            rows = answer["data"]["repository"]
+            missing = {
+                (e.get("path") or [None])[-1]
+                for e in answer.get("errors") or []
+                if e.get("type") == "NOT_FOUND"
+            }
             for number, item in open_ones.items():
-                row = (rows or {})[f"i{number}"]
-                if row["state"] == "CLOSED":
+                row = rows[f"i{number}"]
+                if row is None and f"i{number}" in missing:
+                    item["gone"] = True
+                elif row is None:
+                    complete = False
+                elif row["state"] == "CLOSED":
                     by = row["closedByPullRequestsReferences"]["nodes"]
                     item["ended"] = {
                         "at": row["closedAt"],
                         "repaired": any(p["merged"] for p in by),
                     }
-        except (KeyError, TypeError, ValueError):
+        except (AttributeError, KeyError, TypeError, ValueError):
             complete = False
     return complete
 
@@ -245,10 +256,13 @@ def step(
     except FileNotFoundError:
         items = {}
     reviews = passed_reviews(state_dir)
-    known = {item["target"] for item in items.values()}
+    known = {item["target"]: key for key, item in items.items()}
     for key, review in reviews.items():
-        if review["target"] not in known:  # the seven days begin when this step first sees it
+        old = known.get(review["target"])
+        if old is None:  # the seven days begin when this step first sees it
             items[key] = {"target": review["target"], "status": "waiting", "seen": now}
+        elif old != key and items[old]["status"] == "waiting":  # a newer review takes its place
+            items[key] = items.pop(old)
     waiting = {key: item for key, item in items.items() if item["status"] == "waiting"}
     for key, item in list(waiting.items()):
         if now - item["seen"] >= KEEP_S:
@@ -256,7 +270,9 @@ def step(
             del waiting[key]
         elif key not in reviews:
             item.update(
-                status="left_out", at=now, reasons=["a newer review of the merge replaced it"]
+                status="left_out",
+                at=now,
+                reasons=["a newer review of the merge has no such finding"],
             )
             del waiting[key]
     limit, slowed = daily_limit(items, read=read_endings(items, gh=run))

@@ -727,6 +727,47 @@ def test_filing_slows_down_and_recovers(tmp_path, filing):
     assert after(five, down=["graphql"]) == (1, unread, 0)
 
 
+def test_a_newer_review_takes_the_place_of_a_waiting_one(tmp_path, filing):
+    """Its finding is filed; the seven days still count from the first review."""
+    store_review(tmp_path, 1, verdict())
+    assert filing(Hub(down=["issue list"]))["waiting"] == 1
+    newer = tmp_path / adversarial.PANEL_ARTIFACT_DIR / f"{'b' * 64}.json"
+    old = newer.with_name(f"{1:064x}.json")
+    newer.write_text(json.dumps({**json.loads(old.read_text()), "recorded_at": NOW + 60}))
+    hub = Hub()
+    report = filing(hub, NOW + 2 * 3600)
+    assert (report["filed_today"], report["left_out"]) == (1, 0) and len(hub.made) == 1
+    assert stored(tmp_path)["o/r#1"]["seen"] == NOW
+
+
+def test_a_deleted_issue_does_not_slow_the_filing_for_good(tmp_path, filing):
+    """GitHub answers "not found" for it: it is set aside, and the others are still read."""
+
+    class Deleted(Hub):
+        def __call__(self, cmd):
+            got = super().__call__(cmd)
+            if cmd[1:3] == ["api", "graphql"] and "i101:" in " ".join(cmd):
+                answer = json.loads(got.stdout)
+                answer["data"]["repository"]["i101"] = None
+                answer["errors"] = [{"type": self.kind, "path": ["repository", "i101"]}]
+                return SimpleNamespace(returncode=1, stdout=json.dumps(answer), stderr="gh: ...")
+            return got
+
+    items = {
+        f"old{n}": {"target": f"o/r#{900 + n}", "status": "filed", "issue": n, "at": 0, "seen": 0}
+        for n in (101, 102)
+    }
+    (tmp_path / pass_followups.STATE_FILE).write_text(json.dumps({"items": items}))
+    hub = Deleted(endings=[None, True])
+    hub.kind = "INTERNAL"  # a fault of the moment is not "gone"
+    report = filing(hub)
+    assert report["limit"] == 1 and report["first_repaired"] == 1
+    assert "gone" not in stored(tmp_path)["o/r#1001"]
+    hub.kind = "NOT_FOUND"
+    assert filing(hub)["slowed"] is None
+    assert stored(tmp_path)["o/r#1001"]["gone"] is True
+
+
 def test_a_lost_state_file_finds_the_issue_that_was_filed(tmp_path, filing):
     store_review(tmp_path, 1, verdict())
     hub = Hub()
