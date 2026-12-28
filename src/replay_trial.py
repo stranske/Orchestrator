@@ -3938,6 +3938,10 @@ def selftest() -> int:
                 "prune dry_run removes nothing",
             )
             ok(v.exists(), "prune dry_run leaves expired venv on disk")
+            ok(
+                not repo_lock_path("owner/dry-selftest").exists(),
+                "prune dry_run does not create the repo lock file",
+            )
         finally:
             DATA, VENVS = old_data, old_venvs
     net = {"infra_error": "['git', 'fetch', '-q'] rc=128: error: RPC failed; curl 56 reset"}
