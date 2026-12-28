@@ -35,6 +35,23 @@ def test_unmarked_real_gh_via_os_system_is_rejected():
         os.system("gh api repos/o/r")
 
 
+def test_unmarked_real_gh_via_popen_is_rejected():
+    with pytest.raises(AssertionError, match="called the real `gh` program"):
+        subprocess.Popen(["gh", "api", "repos/o/r"])
+
+
+def test_unmarked_real_gh_via_call_and_check_call_are_rejected():
+    with pytest.raises(AssertionError, match="called the real `gh` program"):
+        subprocess.call(["gh", "api", "repos/o/r"])
+    with pytest.raises(AssertionError, match="called the real `gh` program"):
+        subprocess.check_call(["gh", "api", "repos/o/r"])
+
+
+def test_unmarked_real_gh_by_absolute_path_is_rejected():
+    with pytest.raises(AssertionError, match="called the real `gh` program"):
+        subprocess.run(["/usr/bin/gh", "api", "repos/o/r"], capture_output=True)
+
+
 def test_non_gh_subprocess_still_runs():
     proc = subprocess.run(["sh", "-c", "echo ok"], capture_output=True, text=True)
     assert proc.stdout.strip() == "ok"
