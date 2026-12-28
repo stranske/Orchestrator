@@ -3809,7 +3809,13 @@ def main(argv: list[str] | None = None) -> int:
                 _f("stall", "cands").write_text(json.dumps(merged, indent=1))
             print(f"select-stalls stopped: {exc}", file=sys.stderr, flush=True)
             return 2
-        attempt = select_attempt_stalls(why)
+        stopped = ""
+        try:
+            attempt = select_attempt_stalls(why)
+        except (
+            ApiBudgetExhausted
+        ) as exc:  # keep the closer's stalls, and what an earlier read stored
+            stopped, attempt = str(exc), load_json(_f("stall", "cands"))
         found = merge_sources(closer, attempt)
         old = load_json(_f("stall", "cands"))
         _f("stall", "cands").parent.mkdir(parents=True, exist_ok=True)
@@ -3820,6 +3826,9 @@ def main(argv: list[str] | None = None) -> int:
         )
         for reason, n in sorted(why.items(), key=lambda kv: -kv[1]):
             print(f"  {n:4d}  {reason}")
+        if stopped:
+            print(f"select-stalls stopped: {stopped}", file=sys.stderr, flush=True)
+            return 2
         return 0
     if a.cmd.startswith("premerge-"):
         pcands = load_json(_f("premerge", "cands"))

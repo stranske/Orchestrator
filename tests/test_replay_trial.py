@@ -2103,3 +2103,23 @@ def test_await_api_budget_stops_trial_after_third_wait_and_keeps_what_was_read(
     stored_arms = rt.load(rt._f("opener", "arms"))
     assert [r["key"] for r in stored_arms] == ["o/r#1"]
     assert all("infra_error" not in r for r in stored_arms)
+
+
+def test_a_stop_in_the_second_stall_reader_keeps_the_first_ones_result(
+    monkeypatch, tmp_path, capsys
+):
+    monkeypatch.setattr(rt, "DATA", tmp_path / "data")
+    stored = {**issue(9), "kind": "stall", "source": "attempt"}
+    rt._f("stall", "cands").parent.mkdir(parents=True, exist_ok=True)
+    rt._f("stall", "cands").write_text(json.dumps([stored]))
+    fresh = {**issue(1), "kind": "stall", "source": "closer"}
+    monkeypatch.setattr(rt, "select_closer_stalls", lambda *a, **k: [fresh])
+
+    def stop(why=None):
+        raise rt.ApiBudgetExhausted("exhausted in the second reader")
+
+    monkeypatch.setattr(rt, "select_attempt_stalls", stop)
+    assert rt.main(["select-stalls"]) == 2
+    assert "select-stalls stopped: exhausted in the second reader" in capsys.readouterr().err
+    kept = json.loads(rt._f("stall", "cands").read_text())
+    assert sorted(c["issue"] for c in kept) == [1, 9]
