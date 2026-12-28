@@ -3760,7 +3760,14 @@ def strategy_pair_text(state) -> str:
 def experiment_producer_line(gh_fn=None):
     import experiment_producer
 
-    m = experiment_producer.producer_summary(gh_fn=gh_fn)
+    # No reader injected: keep the pre-#2177 zero-argument call, so existing
+    # stand-ins for producer_summary (tests replace it with a zero-arg lambda)
+    # keep working; only an explicit reader is passed through.
+    m = (
+        experiment_producer.producer_summary()
+        if gh_fn is None
+        else experiment_producer.producer_summary(gh_fn=gh_fn)
+    )
     verdict = experiment_producer.trial_verdict(summary_fn=lambda: m)
     state = experiment_producer.read_state()
     end = state.get("trial_end", "not_started")
@@ -4058,7 +4065,12 @@ def format_report(rep: dict, gh_fn=None) -> str:
             ]
     except (OSError, ValueError, TypeError):
         lines += ["  strategy experiment: UNKNOWN — no completed scored evaluation", ""]
-    lines += [experiment_producer_line(gh_fn=gh_fn), ""]
+    # Same zero-argument compatibility as experiment_producer_line: stand-ins
+    # replaced with a zero-arg lambda must not receive an unexpected keyword.
+    lines += [
+        experiment_producer_line() if gh_fn is None else experiment_producer_line(gh_fn=gh_fn),
+        "",
+    ]
     adjudicator = [rep[key] for key in ("adjudicator_shadow", "adjudicator_live") if rep.get(key)]
     if adjudicator:
         lines += ["; ".join(adjudicator), ""]

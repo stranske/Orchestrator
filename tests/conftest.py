@@ -247,25 +247,76 @@ def ledger_summary_line(writers: int, *, not_isolated: str | None = None) -> str
 
 
 _SHELL_NAMES = {"sh", "bash", "zsh", "dash"}
+# Shell words that only dispatch the next word, so `exec gh ...` launches gh.
+_LAUNCH_PREFIXES = {"exec", "command", "builtin"}
 
 
-def _exe_is_real_gh(exe: str) -> bool:
+def _temp_roots(extra_roots=()) -> list[Path]:
+    roots = []
+    for candidate in (tempfile.gettempdir(), os.environ.get("TMPDIR"), *extra_roots):
+        if candidate:
+            try:
+                roots.append(Path(candidate).resolve())
+            except Exception:  # noqa: BLE001 -- classification must never break a launch
+                pass
+    return roots
+
+
+def _exe_is_real_gh(exe: str, *, path=None, cwd=None, extra_roots=()) -> bool:
     if os.path.basename(exe) != "gh":
         return False
-    found = shutil.which(exe) if exe == "gh" else exe
-    if found:
-        try:
-            if Path(found).resolve().is_relative_to(Path(tempfile.gettempdir()).resolve()):
-                return False
-        except Exception:
-            pass
+    if exe == "gh" or os.path.basename(exe) == exe:
+        # Resolve the way the child will: through the PATH it is handed, not
+        # the test process's PATH. A test that puts a stub gh first on the
+        # child's PATH (env=... or a monkeypatched PATH) launches that stub.
+        found = shutil.which(exe, path=path)
+        if not found:
+            return True  # no stub answers; the call may only reach the real gh
+    else:
+        found = exe
+    try:
+        resolved = Path(found)
+        if not resolved.is_absolute():
+            resolved = Path(cwd or os.getcwd()) / resolved
+        resolved = resolved.resolve()
+        if any(resolved.is_relative_to(root) for root in _temp_roots(extra_roots)):
+            return False
+    except Exception:  # noqa: BLE001 -- an unresolvable path is not proven a stub
+        pass
     return True
 
 
-def _is_real_gh_call(argv, executable=None) -> bool:
+def _effective_path(env) -> str | None:
+    if env is None:
+        return None  # the child inherits this process's PATH; which() reads it
+    try:
+        if "PATH" in env:
+            return os.fsdecode(env["PATH"])
+    except Exception:  # noqa: BLE001
+        pass
+    return os.defpath
+
+
+def _segment_launch(text: str) -> str | None:
+    """The executable a shell command segment launches, past dispatch words."""
+    tokens = text.split()
+    while tokens and (tokens[0] in _LAUNCH_PREFIXES or _is_env_assignment(tokens[0])):
+        tokens = tokens[1:]
+    return tokens[0] if tokens else None
+
+
+def _is_env_assignment(token: str) -> bool:
+    name, sep, _ = token.partition("=")
+    return bool(sep) and name.replace("_", "").isalnum() and not name[0].isdigit()
+
+
+def _is_real_gh_call(argv, executable=None, *, env=None, cwd=None, extra_roots=()) -> bool:
+    path = _effective_path(env)
     if executable is not None:
         try:
-            return _exe_is_real_gh(os.fsdecode(executable))
+            return _exe_is_real_gh(
+                os.fsdecode(executable), path=path, cwd=cwd, extra_roots=extra_roots
+            )
         except Exception:
             return False
     if isinstance(argv, (str, bytes)):
@@ -276,9 +327,12 @@ def _is_real_gh_call(argv, executable=None) -> bool:
         if not text:
             return False
         # First token of each command segment (`a && gh ...`, `x; gh ...`) is a launch.
-        for segment in text.replace("&&", ";").replace("||", ";").replace("|", ";").split(";"):
-            tokens = segment.split()
-            if tokens and _exe_is_real_gh(tokens[0]):
+        segments = (
+            text.replace("&&", ";").replace("||", ";").replace("|", ";").replace("\n", ";")
+        ).split(";")
+        for segment in segments:
+            exe = _segment_launch(segment)
+            if exe and _exe_is_real_gh(exe, path=path, cwd=cwd, extra_roots=extra_roots):
                 return True
         return False
     if not argv:
@@ -292,8 +346,8 @@ def _is_real_gh_call(argv, executable=None) -> bool:
             following = argv[list(argv).index("-c") + 1]
         except (ValueError, IndexError):
             return False
-        return _is_real_gh_call(following)
-    return _exe_is_real_gh(exe)
+        return _is_real_gh_call(following, env=env, cwd=cwd, extra_roots=extra_roots)
+    return _exe_is_real_gh(exe, path=path, cwd=cwd, extra_roots=extra_roots)
 
 
 _REAL_GH_MSG = (
@@ -313,8 +367,22 @@ def _block_real_gh(request, monkeypatch):
     def _cmd(a, k):
         return a[0] if a else k.get("args", k.get("command"))
 
+    # A stub gh a test installs under its own pytest temp root is not the real
+    # program, even where CI's runner-owned basetemp is outside $TMPDIR.
+    extra_roots = ()
+    try:
+        extra_roots = (request.config._tmp_path_factory.getbasetemp(),)
+    except Exception:  # noqa: BLE001 -- classification falls back to $TMPDIR alone
+        pass
+
     def _blocked(a, k) -> bool:
-        return _is_real_gh_call(_cmd(a, k), executable=k.get("executable"))
+        return _is_real_gh_call(
+            _cmd(a, k),
+            executable=k.get("executable"),
+            env=k.get("env"),
+            cwd=k.get("cwd"),
+            extra_roots=extra_roots,
+        )
 
     def guarded_run(*a, **k):
         if _blocked(a, k):

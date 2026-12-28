@@ -60,3 +60,32 @@ def test_temporary_fake_gh_is_allowed():
     fake.chmod(0o755)
     proc = subprocess.run([str(fake), "api", "x"], capture_output=True, text=True)
     assert proc.stdout.strip() == "fake-gh"
+
+
+def _fake_gh_dir() -> Path:
+    fake_dir = Path(tempfile.mkdtemp(prefix="orch-fake-gh-"))
+    fake = fake_dir / "gh"
+    fake.write_text("#!/bin/sh\necho fake-gh\n")
+    fake.chmod(0o755)
+    return fake_dir
+
+
+def test_fake_gh_first_on_the_child_path_is_allowed():
+    # The child is handed its own PATH; resolving gh through the test
+    # process's PATH would mistake this stub for the real program.
+    env = {**os.environ, "PATH": f"{_fake_gh_dir()}{os.pathsep}{os.environ.get('PATH', '')}"}
+    proc = subprocess.run(["gh", "api", "x"], env=env, capture_output=True, text=True)
+    assert proc.stdout.strip() == "fake-gh"
+
+
+def test_fake_gh_reached_through_a_shell_segment_is_allowed():
+    env = {**os.environ, "PATH": f"{_fake_gh_dir()}{os.pathsep}{os.environ.get('PATH', '')}"}
+    proc = subprocess.run(
+        ["sh", "-c", "true; exec gh api x"], env=env, capture_output=True, text=True
+    )
+    assert proc.stdout.strip() == "fake-gh"
+
+
+def test_unmarked_real_gh_via_exec_is_rejected():
+    with pytest.raises(AssertionError, match="called the real `gh` program"):
+        subprocess.run(["sh", "-c", "exec gh api repos/o/r"], capture_output=True)
