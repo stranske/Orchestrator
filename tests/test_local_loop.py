@@ -1434,6 +1434,33 @@ def test_a_repaired_gate_clears_the_stop(monkeypatch):
     assert launches and len(launches) == 1
 
 
+def test_deliberate_break_inverted_gate_version_guard_blocks_repaired_gate(monkeypatch):
+    """Acceptance deliberate break: without the version guard, repaired-gate recovery does not run."""
+    gh = FakeGH([pr_node(state="SUCCESS", failing=())])
+    gh.head_oid = "h1"
+    launches: list = []
+    monkeypatch.setattr(ll, "gate_version_digest", lambda: "broken")
+    tick, _, clock = make_tick(gh, launches=launches, acceptance=unrunnable_acceptance)
+    tick.run()
+    run_round_without_push(gh, launches, clock, acceptance=unrunnable_acceptance)
+    gh.prs = []
+    recheck_calls: list = []
+
+    def pass_now(*_a):
+        recheck_calls.append(1)
+        return {"result": "PASS", "detail": "ok"}
+
+    monkeypatch.setattr(
+        ll,
+        "unrunnable_recheck_skip_unchanged_gate",
+        lambda stored, current: stored != current,
+    )
+    monkeypatch.setattr(ll, "gate_version_digest", lambda: "fixed")
+    tick2, _, _ = make_tick(gh, acceptance=pass_now)
+    tick2.run()
+    assert len(recheck_calls) == 0
+
+
 def test_a_repaired_gate_does_not_recheck_when_version_unchanged(monkeypatch):
     """Gate digest must change before `recheck_unrunnable_handoffs` runs acceptance again."""
     gh = FakeGH([pr_node(state="SUCCESS", failing=())])

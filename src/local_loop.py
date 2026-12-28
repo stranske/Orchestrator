@@ -736,6 +736,13 @@ def repeatable_unrunnable(acceptance: dict | None) -> bool:
     return not detail.startswith("gate error")
 
 
+def unrunnable_recheck_skip_unchanged_gate(
+    stored_version: str | None, current_version: str
+) -> bool:
+    """True when a handed-off PR should not be acceptance-rechecked (gate digest unchanged)."""
+    return stored_version == current_version
+
+
 def default_acceptance(pr_target: str, issue_target: str | None, body: str, head: str) -> dict:
     import keepalive_supervisor  # noqa: PLC0415
 
@@ -1424,7 +1431,7 @@ class Tick:
                 continue
             if st.get("unrunnable_recheck_pass"):
                 continue
-            if st.get("unrunnable_gate_version") == version:
+            if unrunnable_recheck_skip_unchanged_gate(st.get("unrunnable_gate_version"), version):
                 continue
             target = st.get("target")
             if not isinstance(target, str) or "#" not in target:
