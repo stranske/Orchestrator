@@ -744,3 +744,34 @@ def test_shared_orch_branch_pr_opened_after_run_window_end_is_not_credited(brain
         "stranske/Orchestrator#1866", "gemini", pushes=pushes, started_ts=LABEL
     )
     assert found is not None and found["lookup_status"] == "found" and found["number"] == 60, found
+
+
+def test_a_newer_pr_of_another_run_does_not_hide_this_runs_own(monkeypatch):
+    """Two runs, one `orch/issue-N`: the first run's merged PR is found behind the second run's."""
+    row = {"headRefName": "orch/issue-1866", "state": "MERGED", "mergedAt": None, "closedAt": None}
+    rows = [
+        {**row, "number": 61, "createdAt": iso(200)},
+        {**row, "number": 60, "createdAt": iso(60)},
+    ]
+
+    def fake_run(argv, **_kw):
+        limit = int(argv[argv.index("--limit") + 1])
+        return subprocess.CompletedProcess(argv, 0, json.dumps(rows[:limit]), "")
+
+    monkeypatch.setattr(outcomes.subprocess, "run", fake_run)
+
+    def look(ended: int | None) -> dict | None:
+        return outcomes._branch_pr_lookup(
+            "o/r",
+            ["orch/issue-1866"],
+            window_branches={"orch/issue-1866"},
+            started_ts=LABEL,
+            ended_ts=ended,
+        )
+
+    found = look(LABEL + 120)
+    assert found is not None and found["number"] == 60, found
+    assert look(LABEL + 30) is None  # both PRs were read and neither is this run's
+    rows[:] = [{**rows[0], "number": n} for n in range(100, 100 + outcomes.SHARED_BRANCH_PR_LIMIT)]
+    cut = look(LABEL + 120)  # the list may go on: that is unknown, not "no PR"
+    assert cut is not None and cut["lookup_status"] in outcomes.UNANSWERED_LOOKUPS, cut

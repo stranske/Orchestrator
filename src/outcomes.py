@@ -294,7 +294,20 @@ def _pr_state(target: str, agent: str | None = None) -> dict | None:
         return {"lookup_status": "parse_failed", "target": target}
 
 
+# PRs read per shared branch. More than this and "none of them is this run's" is not an answer.
+SHARED_BRANCH_PR_LIMIT = 30
+
+
 def _pr_list_by_head(repo: str, branch: str) -> dict | None:
+    """The newest PR with this head, None when GitHub says there is none, else why it is unknown."""
+    rows = _prs_by_head(repo, branch, 1)
+    if isinstance(rows, dict):
+        return rows
+    return rows[0] if rows else None
+
+
+def _prs_by_head(repo: str, branch: str, limit: int) -> list[dict] | dict:
+    """Up to `limit` PRs with this head, newest first, or one record that says why it is unknown."""
     r = subprocess.run(
         [
             "gh",
@@ -309,7 +322,7 @@ def _pr_list_by_head(repo: str, branch: str) -> dict | None:
             "--json",
             "number,title,url,headRefName,state,mergedAt,closedAt,createdAt",
             "--limit",
-            "1",
+            str(limit),
         ],
         capture_output=True,
         text=True,
@@ -325,18 +338,16 @@ def _pr_list_by_head(repo: str, branch: str) -> dict | None:
         arr = json.loads(r.stdout)
     except Exception:
         return {"lookup_status": "parse_failed", "branch": branch}
-    # None is reserved for GitHub answering "no PR has this head": only an empty LIST says that.
+    # "No PR has this head" is said by an empty LIST only.
     # `{}` or `null` is falsy too, and reading it as an answer would be the same unknown-as-no.
     # Likewise "found" needs a PR record with a state; `[{}]` is no more an answer than `{}`.
-    if not isinstance(arr, list) or (
-        arr and not (isinstance(arr[0], dict) and isinstance(arr[0].get("state"), str))
+    if not isinstance(arr, list) or not all(
+        isinstance(row, dict) and isinstance(row.get("state"), str) for row in arr
     ):
         return {"lookup_status": "parse_failed", "branch": branch}
-    if not arr:
-        return None
-    arr[0]["lookup_status"] = "found"
-    arr[0]["branch"] = branch
-    return arr[0]
+    for row in arr:
+        row.update(lookup_status="found", branch=branch)
+    return arr
 
 
 def _branch_pr_lookup(
@@ -355,29 +366,42 @@ def _branch_pr_lookup(
     here", which is the only result the closed-issue abandonment verdict may be built on.
 
     For shared branches listed in `window_branches` (such as `orch/issue-N`), when `started_ts` is
-    known, a PR opened before `started_ts` or after `ended_ts` (when that is known) is skipped so
-    another run's PR on the shared branch is not credited to this one; a PR missing `headRefName` or
-    `createdAt` is unanswered.
+    known, every PR of the branch is read and one opened before `started_ts` or after `ended_ts` (when
+    that is known) is skipped: another run's PR is not credited to this run, and a newer one does not
+    hide this run's own. A PR missing `headRefName` or `createdAt` is unanswered.
     """
     for branch in branches:
-        answer = _pr_list_by_head(repo, branch)
+        if started_ts is not None and branch in window_branches:
+            answer = _shared_branch_pr(repo, branch, started_ts, ended_ts)
+        else:
+            answer = _pr_list_by_head(repo, branch)
         if answer is None:
             continue
-        if answer.get("lookup_status") != "found":
-            return answer
-        if started_ts is not None and branch in window_branches:
-            opened = pushed_branches.pr_opened_in_window(
-                answer, branch, started_ts, end_ts=ended_ts
-            )
-            if opened is None:
-                return {
-                    "lookup_status": "parse_failed",
-                    "branch": branch,
-                    "error": "the PR on a shared branch has no headRefName or createdAt to check",
-                }
-            if not opened:
-                continue
         return answer
+    return None
+
+
+def _shared_branch_pr(repo: str, branch: str, started_ts: int, ended_ts: int | None) -> dict | None:
+    """The PR this run opened on a branch other runs use too; None when it opened none."""
+    rows = _prs_by_head(repo, branch, SHARED_BRANCH_PR_LIMIT)
+    if isinstance(rows, dict):
+        return rows
+    for row in rows:
+        opened = pushed_branches.pr_opened_in_window(row, branch, started_ts, end_ts=ended_ts)
+        if opened is None:
+            return {
+                "lookup_status": "parse_failed",
+                "branch": branch,
+                "error": "the PR on a shared branch has no headRefName or createdAt to check",
+            }
+        if opened:
+            return row
+    if len(rows) >= SHARED_BRANCH_PR_LIMIT:
+        return {
+            "lookup_status": "lookup_failed",
+            "branch": branch,
+            "error": f"{len(rows)} or more PRs on a shared branch, none of the ones read is this run's",
+        }
     return None
 
 
