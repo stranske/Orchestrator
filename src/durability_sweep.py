@@ -2698,11 +2698,6 @@ def _injected_review_fetch(_review_fn, *, hermetic: bool):
     return None
 
 
-def sweep_hermetic_mode(*, _state_fn=None, _fix_fn=None, _gh=None) -> bool:
-    """Return whether follow-up reads must stay on injected paths (no live `gh`)."""
-    return _state_fn is not None or _fix_fn is not None or _gh is not None
-
-
 def sweep_durability(
     *,
     grace_days: int = GRACE_DAYS,
@@ -2843,7 +2838,7 @@ def sweep_durability(
     # refresh the verdict independently of durability's grace-period selection.
     if _state_fn is None or _verifier_fetch_fn is not None:
         summary.update(refresh_verifier_verdicts(dry_run=dry_run, _fetch_fn=_verifier_fetch_fn))
-    hermetic = sweep_hermetic_mode(_state_fn=_state_fn, _fix_fn=_fix_fn, _gh=_gh)
+    hermetic = _state_fn is not None or _fix_fn is not None or _gh is not None
     review_fetch = _injected_review_fetch(_review_fn, hermetic=hermetic)
     now = int(_now or time.time())
     summary["runtime_ac_post_merge"] = _post_merge_rechecks(

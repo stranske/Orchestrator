@@ -180,22 +180,14 @@ def test_hermetic_sweep_without_review_fn_never_calls_live_followup_search(brain
 
 
 def test_a_sweep_without_injected_readers_reads_follow_ups(brain, monkeypatch):
-    """Production sweeps with no injected _review_fn must wire live follow-up reads, not the hermetic stub."""
-
+    """The production call injects nothing, so it must read the follow-up issues itself (#2186)."""
     calls: list[str] = []
-
-    def tracking_fetch(repo):
-        calls.append(repo)
-        return [], True
-
-    monkeypatch.setattr(ds, "_fetch_repo_review_followups", tracking_fetch)
-
-    hermetic = ds.sweep_hermetic_mode(_state_fn=None, _fix_fn=None, _gh=None)
-    assert hermetic is False, "production sweep_durability must not force hermetic follow-up reads"
-    review_fetch = ds._injected_review_fetch(None, hermetic=hermetic)
-    assert review_fetch is None, "uninjected sweeps must not use the hermetic empty follow-up stub"
-
-    ds.read_review_followup_issues(REPO, _fetch=review_fetch)
+    monkeypatch.setattr(
+        ds, "_fetch_repo_review_followups", lambda repo: (calls.append(repo) or [], True)
+    )
+    monkeypatch.setattr(ds, "_gh_answer", PrView({(REPO, MERGE_PR): _pr(MERGE_PR, MERGED_AT)}))
+    _merged("orig", REPO, MERGE_PR, MERGED_AT)
+    ds.sweep_durability(_now=NOW, _verifier_fetch_fn=lambda _repo, _nums: {})
     assert calls == [REPO]
 
 
