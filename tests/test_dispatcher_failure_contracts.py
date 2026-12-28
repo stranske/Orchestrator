@@ -644,6 +644,49 @@ def test_a_refused_start_is_counted(profile_start, monkeypatch, writer):
         assert c.execute("SELECT run_id FROM runs").fetchall() == expected_runs
 
 
+@pytest.mark.parametrize("profile_recovers", [True, False])
+def test_start_lock_event_reflects_both_required_writes(
+    profile_start, monkeypatch, profile_recovers
+):
+    plan, launched = profile_start
+    monkeypatch.setattr(d, "START_SHORT_WAIT_S", 0.05)
+    monkeypatch.setattr(d, "START_TOTAL_WAIT_S", 0.75)
+    attempts = []
+
+    with closing(sqlite3.connect(d.feedback.DB_PATH)) as reader:
+
+        def lock_first_attempt(writer, *, release_on_busy):
+            original = getattr(d.feedback, writer)
+
+            def write(*args, **kwargs):
+                if writer not in attempts:
+                    _hold_read_lock(reader)
+                attempts.append(writer)
+                try:
+                    return original(*args, **kwargs)
+                except sqlite3.OperationalError as exc:
+                    if release_on_busy and d.feedback.is_database_locked(exc):
+                        reader.rollback()
+                    raise
+
+            monkeypatch.setattr(d.feedback, writer, write)
+
+        lock_first_attempt("record_run", release_on_busy=True)
+        lock_first_attempt("record_profile_decision", release_on_busy=profile_recovers)
+
+        if profile_recovers:
+            assert d._spawn(plan) == 42
+        else:
+            with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+                d._spawn(plan)
+
+        counts = {"refused": int(not profile_recovers), "saved": int(profile_recovers)}
+        assert d.feedback.start_lock_counts() == {**counts, "by_program": {"cursor": counts}}
+
+    assert attempts == ["record_run"] * 2 + ["record_profile_decision"] * 2
+    assert launched == ([plan["run_id"]] if profile_recovers else [])
+
+
 def test_recovered_write_with_failed_process_start_is_not_counted_as_saved(
     profile_start, monkeypatch
 ):
