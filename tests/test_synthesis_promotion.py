@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 import sqlite3
 import subprocess
 import sys
@@ -626,3 +627,43 @@ def test_a_refused_top_up_is_reported_and_retried(tmp_path: Path, monkeypatch) -
     assert again["actions"] == ["promotion_credit_topped_up"]
     assert [r["capability_id"] for r in recorded] == ["synthesis-promotion"]
     assert not promotion.needs_promotion_top_up(written[-1])
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "pytest tests/test_x.py",
+        "pytest --cov",
+        "pytest -q tests/test_x.py::test_y -k 'a and not b' -m slow -x",
+        "python3 -m pytest tests/test_x.py -q",
+        "python -m unittest tests.test_x",
+        "uv run pytest tests/test_x.py",
+        "npm --prefix frontend test -- x.test.tsx",
+        "npm run lint",
+        "node --test a.test.js",
+        "git diff --check",
+    ],
+)
+def test_stored_test_commands_still_run(command):
+    assert promotion._safe_command(shlex.split(command))
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "pytest tests/test_x.py --an-option=value",
+        "pytest tests/test_x.py -o name=value",
+        "python3 -m pytest -z tests/test_x.py",
+        "python3 -m unittest --an-option tests.test_x",
+        "uv run pytest --an-option tests",
+        "npm test -- --an-option",
+        "npm --prefix frontend test -- --an-option",
+        "git diff --check --an-option=value",
+        "pytest /elsewhere/test_x.py",
+        "pytest ../other/test_x.py",
+        "pytest @arguments.txt",
+        "pytest tests/test_x.py -k",
+    ],
+)
+def test_a_stored_command_carries_only_the_listed_options(command):
+    assert not promotion._safe_command(shlex.split(command))
