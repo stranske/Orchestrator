@@ -190,8 +190,9 @@ def test_a_sweep_without_injected_readers_reads_follow_ups(brain, monkeypatch):
 
     monkeypatch.setattr(ds, "_fetch_repo_review_followups", tracking_fetch)
 
-    assert ds.sweep_hermetic_mode() is False
-    review_fetch = ds._injected_review_fetch(None, hermetic=ds.sweep_hermetic_mode())
+    hermetic = ds.sweep_hermetic_mode(_state_fn=None, _fix_fn=None, _gh=None)
+    assert hermetic is False, "production sweep_durability must not force hermetic follow-up reads"
+    review_fetch = ds._injected_review_fetch(None, hermetic=hermetic)
     assert review_fetch is None, "uninjected sweeps must not use the hermetic empty follow-up stub"
 
     ds.read_review_followup_issues(REPO, _fetch=review_fetch)
