@@ -2025,8 +2025,7 @@ function toActionableChecklistCounts(markdown) {
 
 function buildTaskProgressSnapshot(body) {
   const sections = parseKeepaliveChecklistSections(body);
-  const identities = [];
-  let completed = 0;
+  const byIdentity = new Map();
   for (const [section, markdown] of [
     ['tasks', sections.tasks || ''],
     ['acceptance', sections.acceptance || ''],
@@ -2034,16 +2033,32 @@ function buildTaskProgressSnapshot(body) {
     const actionable = extractChecklistItems(markdown)
       .filter((item) => isActionableChecklistItemText(item.text));
     for (const item of actionable) {
-      identities.push(`${section}:${normaliseTaskKey(item.text)}`);
-      if (item.checked) completed += 1;
+      const identity = `${section}:${normaliseTaskKey(item.text)}`;
+      const prev = byIdentity.get(identity);
+      if (prev === undefined || item.checked) {
+        byIdentity.set(identity, Boolean(item.checked));
+      }
     }
   }
-  identities.sort();
+  const identities = Array.from(byIdentity.keys()).sort();
+  let completed = 0;
+  for (const done of byIdentity.values()) {
+    if (done) completed += 1;
+  }
   return {
     schema: 1,
     total: identities.length,
     completed,
     fingerprint: crypto.createHash('sha256').update(JSON.stringify(identities)).digest('hex'),
+  };
+}
+
+function actionableChecklistCountsFromBody(body) {
+  const snap = buildTaskProgressSnapshot(body || '');
+  return {
+    total: snap.total,
+    checked: snap.completed,
+    unchecked: Math.max(0, snap.total - snap.completed),
   };
 }
 
@@ -3463,11 +3478,8 @@ async function evaluateKeepaliveLoop({ github: rawGithub, context, core, payload
 
     const sections = parseScopeTasksAcceptanceSections(pr.body || '');
     const normalisedSections = parseKeepaliveChecklistSections(pr.body || '');
-    const combinedChecklist = [normalisedSections?.tasks, normalisedSections?.acceptance]
-      .filter(Boolean)
-      .join('\n');
-    const checkboxCounts = toActionableChecklistCounts(combinedChecklist);
     const taskProgressSnapshot = buildTaskProgressSnapshot(pr.body || '');
+    const checkboxCounts = actionableChecklistCountsFromBody(pr.body || '');
     const tasksPresent = checkboxCounts.total > 0;
     const tasksRemaining = checkboxCounts.unchecked > 0;
 
@@ -7226,6 +7238,7 @@ module.exports = {
   mergeCanonicalAcceptanceSections,
   resolveAppendixAcceptanceSections,
   buildTaskProgressSnapshot,
+  actionableChecklistCountsFromBody,
   extractSourceSection,
   resolvePrNumber,
   resolveGateRun,
