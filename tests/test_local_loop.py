@@ -1333,6 +1333,24 @@ UNRUNNABLE_DETAIL = (
 )
 
 
+def test_format_gate_detail_and_repeatable_unrunnable():
+    gate = {
+        "reason": "tests_skipped",
+        "unproven": [
+            {"id": "ac1", "cause": "skipped tests", "command": "pytest tests/test_widget.py -q"}
+        ],
+    }
+    assert ll.format_gate_detail(gate) == UNRUNNABLE_DETAIL
+    tool = {"reason": "tool_error", "tool_error_tail": "tail-bits"}
+    assert ll.format_gate_detail(tool) == "tool_error\ntail-bits"
+    acc = {"result": "UNRUNNABLE", "detail": UNRUNNABLE_DETAIL}
+    assert ll.repeatable_unrunnable(acc)
+    assert not ll.repeatable_unrunnable({"result": "UNRUNNABLE", "detail": "gate error: down"})
+    assert not ll.repeatable_unrunnable(
+        {"result": "UNRUNNABLE", "detail": "no gate commands in issue body"}
+    )
+
+
 def unrunnable_acceptance(*_a):
     return {"result": "UNRUNNABLE", "detail": UNRUNNABLE_DETAIL}
 
