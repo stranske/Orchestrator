@@ -13,6 +13,9 @@ keeps the row pending; closed without such a repair does not count as a repair.
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import pytest
 from test_durability_fix_search_coverage import (
     DAY,
@@ -290,7 +293,8 @@ def _summary_line(review: dict) -> str:
 
 def test_review_followup_backfill_summary_prints_changed_and_unread_counts():
     """Backfill reports how many rows relabeled (broke_later) and how many it could not read (unread)."""
-    assert "review-followup backfill fully drained" in _summary_line({"remaining": 0})
+    drained = _summary_line({"remaining": 0, "selected": 1, "broke_later": 1, "unread": 0})
+    assert "review-followup backfill fully drained, re-read 1 (broke_later 1" in drained
     review = {
         "remaining": 4,
         "selected": 2,
@@ -309,3 +313,110 @@ def test_review_followup_backfill_summary_prints_changed_and_unread_counts():
     ) in line, line
     review["counted"] = "after"
     assert "review-followup backfill 4 remaining after this run, re-read 2" in _summary_line(review)
+
+
+_FIXTURE_2130 = (
+    Path(__file__).resolve().parent
+    / "fixtures"
+    / "durability_review_followup_issue_2130_closed_by.json"
+)
+MERGE_2020 = 2020
+FOLLOWUP_2130 = 2130
+REPAIR_2141 = 2141
+
+
+def test_a_repair_named_in_the_real_reply_is_matched():
+    """`gh issue view 2130 --json closedByPullRequestsReferences` names owner/login, not nameWithOwner."""
+    body = json.loads(_FIXTURE_2130.read_text())
+    repo = REPO
+    merged_ts = MERGED_AT
+    review_cache = {
+        repo: {
+            "complete": True,
+            "items": {
+                FOLLOWUP_2130: {
+                    "number": FOLLOWUP_2130,
+                    "state": "CLOSED",
+                    "closedByPullRequestsReferences": body["closedByPullRequestsReferences"],
+                }
+            },
+            "by_merge": {(repo.lower(), MERGE_2020): [FOLLOWUP_2130]},
+        }
+    }
+    repair_pr = {
+        "number": REPAIR_2141,
+        "state": "MERGED",
+        "mergedAt": _iso(MERGED_AT + 2 * 3600),
+        "files": [{"path": "src/durability_sweep.py"}],
+    }
+
+    def pr_fn(r, num):
+        return repair_pr if r == repo and num == REPAIR_2141 else None
+
+    broke, note = ds._adversarial_review_followup_check(
+        repo, MERGE_2020, merged_ts, review_cache, _pr_fn=pr_fn
+    )
+    assert broke is True and f"#{REPAIR_2141}" in note, (broke, note)
+
+
+def test_a_repair_in_another_repository_is_not_matched():
+    """A closing PR with the same number in another repo must not count as this repo's repair."""
+    refs = [
+        {
+            "number": REPAIR_PR,
+            "repository": {"name": "Orchestrator", "owner": {"login": "stranske"}},
+        },
+        {
+            "number": REPAIR_PR,
+            "repository": {"nameWithOwner": "stranske/Workflows"},
+        },
+    ]
+    repo = REPO
+    review_cache = {
+        repo: {
+            "complete": True,
+            "items": {
+                FOLLOWUP_ISSUE: {
+                    "number": FOLLOWUP_ISSUE,
+                    "state": "CLOSED",
+                    "closedByPullRequestsReferences": refs,
+                }
+            },
+            "by_merge": {(repo.lower(), MERGE_PR): [FOLLOWUP_ISSUE]},
+        }
+    }
+    this_repair = {
+        "number": REPAIR_PR,
+        "state": "MERGED",
+        "mergedAt": _iso(MERGED_AT + 2 * 3600),
+        "files": [{"path": "src/durability_sweep.py"}],
+    }
+    other_repair = {
+        **this_repair,
+        "files": [{"path": "src/other_product.py"}],
+    }
+
+    def pr_fn(r, num):
+        if num != REPAIR_PR:
+            return None
+        return this_repair if r == repo else other_repair
+
+    broke, note = ds._adversarial_review_followup_check(
+        repo, MERGE_PR, MERGED_AT, review_cache, _pr_fn=pr_fn
+    )
+    assert broke is True and f"#{REPAIR_PR}" in note, (broke, note)
+    only_other = {
+        repo: {
+            **review_cache[repo],
+            "items": {
+                FOLLOWUP_ISSUE: {
+                    **review_cache[repo]["items"][FOLLOWUP_ISSUE],
+                    "closedByPullRequestsReferences": [refs[1]],
+                }
+            },
+        }
+    }
+    broke_other, _note = ds._adversarial_review_followup_check(
+        repo, MERGE_PR, MERGED_AT, only_other, _pr_fn=pr_fn
+    )
+    assert broke_other is False

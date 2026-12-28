@@ -1,0 +1,15 @@
+{
+  "state": "CLOSED",
+  "closedByPullRequestsReferences": [
+    {
+      "number": 2141,
+      "repository": {
+        "name": "Orchestrator",
+        "owner": {
+          "login": "stranske"
+        }
+      },
+      "url": "https://github.com/stranske/Orchestrator/pull/2141"
+    }
+  ]
+}
