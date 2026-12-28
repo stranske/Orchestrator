@@ -23,6 +23,24 @@ def _assert_red_seatbelt_allows_devnull(profile: str) -> None:
     assert '(literal "/dev/null")' in profile
 
 
+def _red_proof_pytest_command():
+    import sys
+
+    return [
+        sys.executable,
+        "-m",
+        "pytest",
+        "tests/test_red_proof.py",
+        "-q",
+        "--tb=line",
+    ]
+
+
+def _write_failing_red_test(wt: Path) -> None:
+    (wt / "tests").mkdir(exist_ok=True)
+    (wt / "tests/test_red_proof.py").write_text("def test_always_fails():\n    assert False\n")
+
+
 @pytest.fixture(autouse=True)
 def isolate(tmp_path, monkeypatch):
     monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path / "state"))
@@ -1687,17 +1705,8 @@ def test_the_real_sandbox_runs_a_failing_test(tmp_path, monkeypatch):
     wt = tmp_path / "wt"
     wt.mkdir(parents=True)
     canon.mkdir()
-    (wt / "tests").mkdir()
-    (wt / "tests/test_red_proof.py").write_text("def test_always_fails():\n    assert False\n")
-
-    pytest_cmd = [
-        sys.executable,
-        "-m",
-        "pytest",
-        "tests/test_red_proof.py",
-        "-q",
-        "--tb=line",
-    ]
+    _write_failing_red_test(wt)
+    pytest_cmd = _red_proof_pytest_command()
     argv = producer._red_sandbox(pytest_cmd, wt, canon, tmp_path)
     _assert_red_seatbelt_allows_devnull(argv[2])
 
