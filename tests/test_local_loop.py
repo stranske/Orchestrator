@@ -1130,11 +1130,15 @@ _HOLD_MSG = "codex is held by billing"
 def test_an_agent_on_hold_is_replaced_in_the_same_pass():
     gh = FakeGH([pr_node(labels=("agent:codex", ll.LABEL))])
     launches: list = []
-    tick, launches, _clock = make_tick(
-        gh,
-        launches=launches,
-        rotate=lambda _task, tried: next((a for a in _HOLD_AGENTS if a not in tried), None),
-    )
+    decision = {"chosen": "gemini", "route_source": "route_weights", "policy": "posterior*pacing"}
+
+    def rotate(_task, tried):
+        nxt = next((a for a in _HOLD_AGENTS if a not in tried), None)
+        if nxt == "gemini":
+            rotate.last_decision = decision  # type: ignore[attr-defined]
+        return nxt
+
+    tick, launches, _clock = make_tick(gh, launches=launches, rotate=rotate)
     held = set(_HOLD_AGENTS[:2])
 
     def launch(agent, target, prompt, rationale, route_decision=None):
@@ -1158,6 +1162,7 @@ def test_an_agent_on_hold_is_replaced_in_the_same_pass():
     state = ll.load_state("o/r#3")
     assert state["start_errors"] == 0
     assert launches[-1]["agent"] == "gemini"
+    assert launches[-1]["route_decision"] == decision
     assert len([item for item in launches if item["agent"] in held]) == 2
 
 
