@@ -195,21 +195,21 @@ class _StartWrites:
 
     def write(self, persist, *args, required: bool, **fields) -> None:
         started = time.monotonic()
+        deadline = started + self.remaining
         try:
             try:
-                persist(*args, **fields, lock_timeout_s=min(START_SHORT_WAIT_S, self.remaining))
+                persist(*args, **fields, lock_deadline=min(started + START_SHORT_WAIT_S, deadline))
             except sqlite3.OperationalError as exc:
-                remaining = self.remaining - (time.monotonic() - started)
-                if not feedback.is_database_locked(exc) or remaining <= 0:
+                if not feedback.is_database_locked(exc) or time.monotonic() >= deadline:
                     raise
-                persist(*args, **fields, lock_timeout_s=remaining)
+                persist(*args, **fields, lock_deadline=deadline)
                 self.recovered = True
         except sqlite3.OperationalError as exc:
             if required and feedback.is_database_locked(exc):
                 feedback.record_start_lock_event(self.agent, "refused")
             raise
         finally:
-            self.remaining = max(0.0, self.remaining - (time.monotonic() - started))
+            self.remaining = max(0.0, deadline - time.monotonic())
 
     def admitted(self) -> None:
         if self.recovered:

@@ -390,7 +390,7 @@ def _journal_call(
             call.update(value)
         elif kind is inspect.Parameter.VAR_POSITIONAL:
             call[f"*{name}"] = list(value)
-        elif name not in {"conn", "lock_timeout_s"}:
+        elif name not in {"conn", "lock_timeout_s", "lock_deadline"}:
             call[name] = value
     if fn.__name__ == "record_influence_edge" and (bound.arguments.get("kwargs") or {}).get(
         "metadata"
@@ -1487,7 +1487,8 @@ def _conn(*, timeout: float = 5.0, deadline: float | None = None) -> sqlite3.Con
     if deadline is None:
         c = sqlite3.connect(str(DB_PATH), timeout=timeout, factory=_ClosingConnection)
     else:
-        bounded = sqlite3.connect(str(DB_PATH), timeout=timeout, factory=_StartWriteConnection)
+        remaining = max(0.0, deadline - time.monotonic())
+        bounded = sqlite3.connect(str(DB_PATH), timeout=remaining, factory=_StartWriteConnection)
         bounded.deadline = deadline
         c = bounded
     try:
@@ -1525,13 +1526,6 @@ def _conn(*, timeout: float = 5.0, deadline: float | None = None) -> sqlite3.Con
         c.close()
         raise
     return c
-
-
-def _start_write_connection(lock_timeout_s: float | None) -> sqlite3.Connection:
-    if lock_timeout_s is None:
-        return _conn()
-    deadline = time.monotonic() + lock_timeout_s
-    return _conn(timeout=lock_timeout_s, deadline=deadline)
 
 
 def record_review_round(
@@ -4025,7 +4019,7 @@ def record_run(
     acceptance_gate_ids=None,
     *,
     conn: sqlite3.Connection | None = None,
-    lock_timeout_s: float | None = None,
+    lock_deadline: float | None = None,
 ):
     if conn is not None:
         _record_run_in_conn(
@@ -4055,7 +4049,7 @@ def record_run(
             acceptance_gate_ids=acceptance_gate_ids,
         )
         return
-    with _start_write_connection(lock_timeout_s) as c:
+    with _conn() if lock_deadline is None else _conn(deadline=lock_deadline) as c:
         _record_run_in_conn(
             c,
             run_id,
@@ -8966,11 +8960,11 @@ def snapshot_json(path=None) -> dict:
 
 
 @_journaled
-def record_profile_decision(envelope: dict, *, lock_timeout_s: float | None = None) -> str:
+def record_profile_decision(envelope: dict, *, lock_deadline: float | None = None) -> str:
     """Persist one replayable profile-selection envelope in the additive v2 plane."""
     import execution_profiles
 
-    with _start_write_connection(lock_timeout_s) as c:
+    with _conn() if lock_deadline is None else _conn(deadline=lock_deadline) as c:
         execution_profiles.record_decision(c, envelope)
     return str(envelope["decision_id"])
 

@@ -420,11 +420,15 @@ def _hold_read_lock(reader):
 
 
 @pytest.mark.parametrize("writer", ["record_run", "record_profile_decision"])
-def test_a_start_survives_a_reader_that_holds_the_lock(profile_start, monkeypatch, writer):
+def test_a_start_survives_a_reader_that_holds_the_lock(
+    profile_start, monkeypatch, tmp_path, writer
+):
     plan, launched = profile_start
     original = getattr(d.feedback, writer)
     committed = []
     timer = None
+    journal = tmp_path / "feedback.jsonl"
+    monkeypatch.setenv(d.feedback.JOURNAL_ENV, str(journal))
 
     with closing(sqlite3.connect(d.feedback.DB_PATH, check_same_thread=False)) as reader:
 
@@ -448,6 +452,10 @@ def test_a_start_survives_a_reader_that_holds_the_lock(profile_start, monkeypatc
 
     assert launched == [plan["run_id"]]
     assert committed == [writer]
+    entries = [json.loads(line) for line in journal.read_text().splitlines()]
+    attempts = [entry for entry in entries if entry["fn"] == writer]
+    assert len(attempts) == 1
+    assert "lock_deadline" not in attempts[0]["args"]
     with d.feedback._conn() as c:
         assert c.execute("SELECT run_id FROM runs").fetchall() == [(plan["run_id"],)]
         assert c.execute("SELECT decision_id FROM routing_decisions_v2").fetchall() == [
@@ -499,16 +507,16 @@ def test_local_delegate_records_its_run_once_before_launch(profile_start, monkey
 def test_a_refused_start_is_counted(profile_start, monkeypatch, writer):
     plan, launched = profile_start
     original = getattr(d.feedback, writer)
-    waits = []
+    deadlines = []
     monkeypatch.setattr(d, "START_SHORT_WAIT_S", 0.05)
     monkeypatch.setattr(d, "START_TOTAL_WAIT_S", 0.2)
     assert d.claims.claim(plan["target"], plan["agent"])
 
-    def write(*args, lock_timeout_s, **kwargs):
-        if not waits:
+    def write(*args, lock_deadline, **kwargs):
+        if not deadlines:
             _hold_read_lock(reader)
-        waits.append(lock_timeout_s)
-        return original(*args, lock_timeout_s=lock_timeout_s, **kwargs)
+        deadlines.append(lock_deadline)
+        return original(*args, lock_deadline=lock_deadline, **kwargs)
 
     monkeypatch.setattr(d.feedback, writer, write)
     with closing(sqlite3.connect(d.feedback.DB_PATH)) as reader:
@@ -519,7 +527,8 @@ def test_a_refused_start_is_counted(profile_start, monkeypatch, writer):
             "saved": 0,
             "by_program": {"cursor": {"refused": 1, "saved": 0}},
         }
-    assert len(waits) == 2 and waits[0] == 0.05 and 0 < waits[1] < 0.2
+    short_deadline, final_deadline = deadlines
+    assert 0 < final_deadline - short_deadline <= 0.151
     assert launched == []
     assert d.claims.holder(plan["target"]) is None
     with d.feedback._conn() as c:
@@ -556,25 +565,27 @@ def test_recovered_write_with_failed_process_start_is_not_counted_as_saved(
 
 def test_start_writes_share_the_sixty_second_budget(monkeypatch):
     clock = 0.0
-    waits = []
+    deadlines = []
     monkeypatch.setattr(d.time, "monotonic", lambda: clock)
     start = d._StartWrites("cursor")
 
-    def save_run(*, lock_timeout_s):
+    def save_run(*, lock_deadline):
         nonlocal clock
-        waits.append(lock_timeout_s)
+        deadlines.append(lock_deadline)
         clock += 4.0
 
-    def locked(*, lock_timeout_s):
+    def locked(*, lock_deadline):
         nonlocal clock
-        waits.append(lock_timeout_s)
-        clock += lock_timeout_s
+        deadlines.append(lock_deadline)
+        # The feedback wrapper may spend time preparing the write before opening SQLite.
+        clock += 1.0
+        clock += max(0.0, lock_deadline - clock)
         raise sqlite3.OperationalError("database is locked")
 
     start.write(save_run, required=True)
     with pytest.raises(sqlite3.OperationalError, match="database is locked"):
         start.write(locked, required=True)
-    assert waits == [5.0, 5.0, 51.0]
+    assert deadlines == [5.0, 9.0, 60.0]
     assert clock == 60.0
 
 
