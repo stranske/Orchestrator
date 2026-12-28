@@ -3,7 +3,13 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const { buildTaskProgressSnapshot } = require('../keepalive_loop.js');
+const {
+  buildTaskProgressSnapshot,
+  dedupedSectionCounts,
+  mergeDedupedActionableItems,
+  parseKeepaliveChecklistSections,
+  propagateCheckedTaskMirrors,
+} = require('../keepalive_loop.js');
 
 test('unchecked tasks outside auto-status-summary do not duplicate canonical tasks', () => {
   const sharedTask =
@@ -45,4 +51,38 @@ Stale unchecked copies outside any auto-status block:
   const snapshot = buildTaskProgressSnapshot(body);
   assert.equal(snapshot.total, 3);
   assert.equal(snapshot.completed, 3);
+});
+
+test('deduped task counts ignore stale unchecked mirrors in Additional PR tasks', () => {
+  const body = `
+### Tasks
+- [x] Implement hold rotation in local_loop
+- [x] Detect capacity_shed hold refusal
+
+### Additional PR tasks
+- [ ] Implement hold rotation in local_loop
+- [ ] Detect capacity_shed hold refusal
+
+### Acceptance Criteria
+- [x] Named tests pass
+`;
+  const sections = parseKeepaliveChecklistSections(body);
+  const deduped = mergeDedupedActionableItems(sections);
+  const taskCounts = dedupedSectionCounts(deduped, 'tasks');
+  assert.equal(taskCounts.total, 2);
+  assert.equal(taskCounts.unchecked, 0);
+});
+
+test('propagateCheckedTaskMirrors checks duplicate task lines', () => {
+  const task = 'Implement hold rotation in local_loop';
+  const body = `
+### Tasks
+- [x] ${task}
+
+### Additional PR tasks
+- [ ] ${task}
+`;
+  const { body: synced, updated } = propagateCheckedTaskMirrors(body);
+  assert.equal(updated, 1);
+  assert.match(synced, /Additional PR tasks[\s\S]*\[x\]/);
 });

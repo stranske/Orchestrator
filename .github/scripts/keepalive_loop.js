@@ -2046,6 +2046,46 @@ function mergeDedupedActionableItems(sections) {
   return [...byKey.values()];
 }
 
+function dedupedSectionCounts(dedupedItems, section) {
+  const entries = dedupedItems.filter((entry) => entry.section === section);
+  const checked = entries.filter((entry) => entry.item.checked).length;
+  return {
+    total: entries.length,
+    checked,
+    unchecked: Math.max(0, entries.length - checked),
+  };
+}
+
+/** Check off unchecked mirrors when another copy of the same task is already checked. */
+function propagateCheckedTaskMirrors(body) {
+  const allItems = extractChecklistItems(body).filter((item) =>
+    isActionableChecklistItemText(item.text),
+  );
+  const checkedKeys = new Set(
+    allItems.filter((item) => item.checked).map((item) => normaliseTaskKey(item.text)),
+  );
+  if (!checkedKeys.size) {
+    return { body: String(body || ''), updated: 0 };
+  }
+  let updated = 0;
+  const lines = String(body || '').split('\n');
+  const out = lines.map((line) => {
+    const item = extractChecklistItems(line)[0];
+    if (!item || item.checked || !isActionableChecklistItemText(item.text)) {
+      return line;
+    }
+    if (!checkedKeys.has(normaliseTaskKey(item.text))) {
+      return line;
+    }
+    if (!/\[\s*\]/.test(line)) {
+      return line;
+    }
+    updated += 1;
+    return line.replace(/\[\s*\]/, '[x]');
+  });
+  return { body: out.join('\n'), updated };
+}
+
 function buildTaskProgressSnapshot(body) {
   const sections = parseKeepaliveChecklistSections(body);
   const merged = mergeDedupedActionableItems(sections);
@@ -3494,13 +3534,8 @@ async function evaluateKeepaliveLoop({ github: rawGithub, context, core, payload
     // Tasks = what the agent works on (checkable by agent and auto-reconciliation).
     // Acceptance criteria = what must be independently verified (only verifier or agent).
     // The stop decision requires BOTH to be satisfied.
-    const taskCounts = toActionableChecklistCounts(normalisedSections?.tasks || '');
-    const acceptanceOnly = dedupedItems.filter((entry) => entry.section === 'acceptance');
-    const acceptanceCounts = {
-      total: acceptanceOnly.length,
-      checked: acceptanceOnly.filter((entry) => entry.item.checked).length,
-      unchecked: acceptanceOnly.filter((entry) => !entry.item.checked).length,
-    };
+    const taskCounts = dedupedSectionCounts(dedupedItems, 'tasks');
+    const acceptanceCounts = dedupedSectionCounts(dedupedItems, 'acceptance');
     const allTasksDone = taskCounts.total === 0 || taskCounts.unchecked === 0;
     const allCriteriaMet = acceptanceCounts.total === 0 || acceptanceCounts.unchecked === 0;
     const allComplete = tasksPresent && !tasksRemaining && allTasksDone && allCriteriaMet;
@@ -6966,7 +7001,25 @@ async function autoReconcileTasks({ github: rawGithub, context, prNumber, baseSh
     return { updated: false, tasksChecked: 0, details: `Failed to get PR: ${error.message}` };
   }
 
-  const sections = parseScopeTasksAcceptanceSections(pr.body || '');
+  let updatedBody = pr.body || '';
+  const mirrorSync = propagateCheckedTaskMirrors(updatedBody);
+  if (mirrorSync.updated > 0) {
+    updatedBody = mirrorSync.body;
+    log(`Propagated checked state to ${mirrorSync.updated} duplicate task mirror(s)`);
+    try {
+      await github.rest.pulls.update({
+        owner: context.repo.owner,
+        repo: context.repo.repo,
+        pull_number: prNumber,
+        body: updatedBody,
+      });
+      pr.body = updatedBody;
+    } catch (error) {
+      log(`Failed to sync duplicate task mirrors: ${error.message}`);
+    }
+  }
+
+  const sections = parseScopeTasksAcceptanceSections(updatedBody);
   // Only auto-reconcile TASK checkboxes, never acceptance criteria.
   // Acceptance criteria must be independently verified — auto-checking them
   // was a key failure mode in PR #228 where criteria were marked met without
@@ -7016,6 +7069,14 @@ async function autoReconcileTasks({ github: rawGithub, context, prNumber, baseSh
 
   if (highConfidence.length === 0) {
     log('No high-confidence task matches to auto-check');
+    if (mirrorSync.updated > 0) {
+      return {
+        updated: true,
+        tasksChecked: mirrorSync.updated,
+        details: `Synced ${mirrorSync.updated} duplicate task mirror checkbox(es) from canonical tasks`,
+        sources,
+      };
+    }
     return {
       updated: false,
       tasksChecked: 0,
@@ -7025,7 +7086,7 @@ async function autoReconcileTasks({ github: rawGithub, context, prNumber, baseSh
   }
 
   // Update PR body to check off matched tasks
-  let updatedBody = pr.body;
+  updatedBody = updatedBody || pr.body || '';
   let checkedCount = 0;
   let llmTasksChecked = 0;
 
@@ -7249,7 +7310,11 @@ module.exports = {
   buildTaskAppendix,
   mergeCanonicalAcceptanceSections,
   resolveAppendixAcceptanceSections,
+  parseKeepaliveChecklistSections,
   buildTaskProgressSnapshot,
+  dedupedSectionCounts,
+  mergeDedupedActionableItems,
+  propagateCheckedTaskMirrors,
   extractSourceSection,
   resolvePrNumber,
   resolveGateRun,
