@@ -2,14 +2,18 @@
 
 import copy
 import os
+import re
+import shlex
 import socket
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 import dispatcher
+import feedback
 import roles
 
 # The real tagger, captured before setUp patches it: the Thompson test below needs its behaviour.
@@ -369,3 +373,90 @@ class NetHygieneBoundaries(unittest.TestCase):
         self.assertNotIn("secret", rows[0])
         self.assertIn("[REDACTED]", rows[0])
         self.assertEqual(rows[1], "NODE_OPTIONS=--max-old-space-size=2048")
+
+
+def _set_tree_mtime(path: Path, ts: float) -> None:
+    if path.is_dir() and not path.is_symlink():
+        for root, dirs, files in os.walk(path, topdown=False, followlinks=False):
+            for name in files + dirs:
+                child = os.path.join(root, name)
+                if not os.path.islink(child):
+                    os.utime(child, (ts, ts))
+    if not path.is_symlink():
+        os.utime(path, (ts, ts))
+
+
+def test_the_cleanup_covers_the_folder_cursor_is_given():
+    """Cursor start env and retention list must agree on config/chats (issue #2181)."""
+    prelude = dispatcher._agent_runtime_prelude("cursor")
+    match = re.search(r"export CURSOR_CONFIG_DIR=([^;\s]+)", prelude)
+    assert match is not None, prelude
+    config_dir = Path(shlex.split(match.group(1))[0])
+    chat_dir = config_dir / "chats"
+    assert chat_dir == config_dir.parent / Path(dispatcher.CURSOR_CHAT_HISTORY_REL)
+    history_paths = [
+        folder_rel.replace("\\", "/")
+        for folder_rel, _is_session in dispatcher.AGENT_HISTORY_FOLDERS["cursor"]
+    ]
+    assert dispatcher.CURSOR_CHAT_HISTORY_REL in history_paths
+
+
+def test_a_recent_chat_is_kept():
+    """Nested config/chats layout: age pruning and resume-token protection (issue #2181)."""
+    with tempfile.TemporaryDirectory(prefix="cursor-chat-retention-") as tmpdir_str:
+        tmpdir = Path(tmpdir_str)
+        agent_runtime = tmpdir / "agent-runtime"
+        cursor_base = agent_runtime / "cursor"
+        workspace = cursor_base / dispatcher.CURSOR_CHAT_HISTORY_REL / "project"
+        workspace.mkdir(parents=True)
+
+        now = time.time()
+        retention = dispatcher.AGENT_RUNTIME_RETENTION_DAYS_DEFAULT
+
+        recent = workspace / "chat-yesterday"
+        recent.mkdir()
+        (recent / "data.json").write_text("{}")
+        _set_tree_mtime(recent, now - 86400)
+
+        stale = workspace / "chat-last-month"
+        stale.mkdir()
+        (stale / "data.json").write_text("{}")
+        _set_tree_mtime(stale, now - (retention + 10) * 86400)
+
+        token_kept = workspace / "resume-token-xyz"
+        token_kept.mkdir()
+        (token_kept / "data.json").write_text("{}")
+        _set_tree_mtime(token_kept, now - (retention + 10) * 86400)
+
+        original_runtime = dispatcher.AGENT_RUNTIME_DIR
+        original_db = feedback.DB_PATH
+        original_handoff = os.environ.get("HANDOFF_DIR")
+        handoff = tmpdir / "handoff"
+        handoff.mkdir(parents=True)
+
+        dispatcher.AGENT_RUNTIME_DIR = agent_runtime
+        feedback.DB_PATH = tmpdir / "feedback" / "orchestrator.db"
+        os.environ["HANDOFF_DIR"] = str(handoff)
+
+        try:
+            feedback.record_resume_token(
+                "run-resume-2181",
+                "cursor",
+                "cursor_chat",
+                "resume-token-xyz",
+                cwd=None,
+            )
+            report = dispatcher.prune_agent_runtime(
+                retention_days=retention, now=now, dry_run=False
+            )
+            assert report["failed"] == 0
+            assert recent.exists()
+            assert not stale.exists()
+            assert token_kept.exists()
+        finally:
+            dispatcher.AGENT_RUNTIME_DIR = original_runtime
+            feedback.DB_PATH = original_db
+            if original_handoff is None:
+                os.environ.pop("HANDOFF_DIR", None)
+            else:
+                os.environ["HANDOFF_DIR"] = original_handoff
