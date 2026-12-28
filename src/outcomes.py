@@ -1909,7 +1909,10 @@ def backfill_triage_disagreements(*, limit: int = 100, _state_fn=None) -> dict:
                 state = _state_fn(row["target"])
             elif is_local_delegate(row.get("mode"), row.get("target")):
                 state = _local_pr_state(
-                    row["target"], row.get("agent"), pushes=feedback.run_pushes(row["run_id"])
+                    row["target"],
+                    row.get("agent"),
+                    pushes=feedback.run_pushes(row["run_id"]),
+                    started_ts=row.get("ts"),
                 )
             elif needs_delegation_guard(row.get("source")):
                 state = _delegated_pr_state(row["target"], row.get("agent"), row.get("ts"))
