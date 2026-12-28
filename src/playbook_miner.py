@@ -647,6 +647,8 @@ PBM_P1: dict[str, Any] = {
     "alpha": 0.05,
     "invoke_n": 160,
     "hold_n": 40,
+    "ceiling_n": 20,
+    "ceiling_clean": 18,
     "effect": 0.20,
     "power": "0.87 at clean base 0.70, 0.80 at 0.65",
     "stop": "2027-06-30",
@@ -757,11 +759,42 @@ def production_read(
     outcomes_path: Path | None = None,
     state_path: Path | None = None,
 ) -> dict:
-    """PBM-P1's reading. Scores matured, unscored units (cached), then applies the frozen bar."""
+    """PBM-P1's reading. Returns a stored verdict before reading; otherwise scores hold first for
+    the ceiling check, then invoke, and applies the frozen bar."""
     import sqlite3
 
     current = int(time.time()) if now is None else now
     bar = PBM_P1
+    empty_tally = {
+        s: {"assigned": 0, "judged": 0, "clean": 0, "maturing": 0, "unscored": 0}
+        for s in ("invoke", "hold")
+    }
+    state_file = state_path or READ_STATE_PATH
+    try:
+        state = json.loads(state_file.read_text())
+    except (OSError, ValueError):
+        state = {}
+    if not isinstance(state, dict):
+        state = {}
+    frozen = state.get("frozen")
+    if isinstance(frozen, dict):
+        raw_last = state.get("last_read")
+        last = raw_last if isinstance(raw_last, dict) else {}
+        stored_tally = last.get("tally")
+        tally = (
+            stored_tally
+            if isinstance(stored_tally, dict) and {"invoke", "hold"} <= set(stored_tally)
+            else empty_tally
+        )
+        return {
+            "bar": bar,
+            "tally": tally,
+            "frozen": frozen,
+            "units": int(last.get("units") or 0),
+            "errors": int(last.get("errors") or 0),
+            "admission": admission_summary(now=current),
+        }
+
     own = con is None
     if own:
         con = sqlite3.connect(f"file:{feedback.DB_PATH}?mode=ro", uri=True)
@@ -775,46 +808,62 @@ def production_read(
         cache = json.loads(cache_path.read_text())
     except (OSError, ValueError):
         cache = {}
-    tally = {
-        s: {"assigned": 0, "judged": 0, "clean": 0, "maturing": 0, "unscored": 0}
-        for s in ("invoke", "hold")
-    }
+    tally = empty_tally
     ordered: dict[str, list[bool]] = {"invoke": [], "hold": []}
+    hold_units = [u for u in units if u.get("arm") == "hold"]
+    invoke_units = [u for u in units if u.get("arm") == "invoke"]
+    tally["hold"]["assigned"] = len(hold_units)
+    tally["invoke"]["assigned"] = len(invoke_units)
     errors = 0
-    for unit in units:
-        side = unit["arm"] if unit["arm"] in tally else None
-        if side is None:
-            continue
-        tally[side]["assigned"] += 1
+
+    def _judge(side: str, unit: dict) -> bool:
+        nonlocal errors
         key = f"{unit['repo']}@{unit['sha']}"
         got = cache.get(key)
         if got is None:
             if current - unit["pushed_ts"] < JUDGE_AFTER_S:
                 tally[side]["maturing"] += 1
-                continue
+                return False
             try:
                 got = score_push(unit["repo"], unit["sha"], runner=runner)
             except Exception:  # noqa: BLE001 - unreadable now, retried next read
                 errors += 1
                 tally[side]["maturing"] += 1
-                continue
+                return False
             if got is None:
                 tally[side]["maturing"] += 1
-                continue
+                return False
             cache[key] = got
         if got.get("clean") is None:
             tally[side]["unscored"] += 1
-            continue
+            return False
         tally[side]["judged"] += 1
         tally[side]["clean"] += int(bool(got["clean"]))
         ordered[side].append(bool(got["clean"]))
+        return True
+
+    ceiling_n = int(bar.get("ceiling_n", 20))
+    ceiling_clean = int(bar.get("ceiling_clean", 18))
+    ceiling_checked = False
+    for unit in hold_units:
+        if not _judge("hold", unit):
+            continue
+        if not ceiling_checked and len(ordered["hold"]) == ceiling_n:
+            ceiling_checked = True
+            hold_clean = sum(ordered["hold"][:ceiling_n])
+            if hold_clean >= ceiling_clean:
+                frozen = {
+                    "verdict": "cannot decide",
+                    "reason": "ceiling",
+                    "invoke": [None, 0],
+                    "hold": [hold_clean, ceiling_n],
+                    "decided_at": current,
+                }
+                break
+    if not isinstance(frozen, dict):
+        for unit in invoke_units:
+            _judge("invoke", unit)
     _write_atomic(cache_path, cache)
-    state_file = state_path or READ_STATE_PATH
-    try:
-        state = json.loads(state_file.read_text())
-    except (OSError, ValueError):
-        state = {}
-    frozen = state.get("frozen")
     n_inv, n_hold = int(bar["invoke_n"]), int(bar["hold_n"])
     if not isinstance(frozen, dict):
         stop = datetime.strptime(str(bar["stop"]), "%Y-%m-%d").replace(tzinfo=timezone.utc)
@@ -838,8 +887,8 @@ def production_read(
                 "hold": [None, len(ordered["hold"])],
                 "decided_at": current,
             }
-        if frozen:
-            state["frozen"] = frozen
+    if isinstance(frozen, dict):
+        state["frozen"] = frozen
     state["last_read"] = {"at": current, "tally": tally, "units": len(units), "errors": errors}
     _write_atomic(state_file, state)
     return {
@@ -912,6 +961,12 @@ def format_production_read(reading: dict) -> str:
         return head + (
             f"condition never arrived: {frozen['invoke'][1]} of {bar['invoke_n']} and "
             f"{frozen['hold'][1]} of {bar['hold_n']}"
+        )
+    if frozen["verdict"] == "cannot decide":
+        clean, total = frozen["hold"]
+        return head + (
+            f"cannot decide (ceiling: {clean}/{total} hold judged clean); "
+            "mined rules kept; a replacement measure is owed"
         )
     tail = (
         f"uplift {frozen['uplift'] * 100:+.0f} pts, p {frozen['p']:.3f} (frozen at "

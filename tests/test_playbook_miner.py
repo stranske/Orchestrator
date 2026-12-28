@@ -773,3 +773,144 @@ def test_the_detail_path_pages_commits_and_stops_at_the_heavy_paths_hundred(monk
     assert calls == [f"after=c{n}" for n in range(page, 100, page)]
     assert nodes[99]["commit"]["messageHeadline"] == "chore: autofix formatting"
     assert len({n["commit"]["oid"] for n in nodes}) == 100
+
+
+def test_a_control_group_at_the_ceiling_ends_the_test_and_keeps_the_rules(tmp_path, monkeypatch):
+    import sqlite3
+
+    read_now = pm.PBM_P1["epoch"] + 2 * DAY
+    admit_path = tmp_path / "admitted.json"
+    admit_path.write_text(
+        json.dumps(
+            {
+                "candidates": [
+                    {
+                        "repo": "o/r",
+                        "rule_id": "pbm-a",
+                        "source": "autofix",
+                        "signature": "autofix:o/r",
+                        "counted_for_gate0": True,
+                        "admissible_30d": True,
+                        "expires_at": read_now + DAY,
+                        "prs": 4,
+                        "candidate_text": "Run black with line-length 100 before pushing changes.",
+                    }
+                ]
+            }
+        )
+    )
+    monkeypatch.setattr(pm, "ADMIT_FROM", str(admit_path))
+
+    con = sqlite3.connect(":memory:")
+    con.execute(
+        "CREATE TABLE runs (run_id TEXT, ts INTEGER, target TEXT, mode TEXT, source TEXT, "
+        "routing_metadata TEXT)"
+    )
+    con.execute("CREATE TABLE run_pushes (run_id TEXT, branches_json TEXT)")
+
+    arm_by_sha: dict[str, str] = {}
+    clean_by_sha: dict[str, bool] = {}
+    idx = 0
+    for h in range(23):
+        # Interleave invoke targets earlier than later hold targets to verify control-first order.
+        if h < 10:
+            inv_sha = f"{idx:040d}"
+            arm_by_sha[inv_sha] = "invoke"
+            clean_by_sha[inv_sha] = True
+            con.execute(
+                "INSERT INTO runs VALUES (?,?,?,?,?,?)",
+                (
+                    f"r{idx}",
+                    pm.PBM_P1["epoch"] + idx,
+                    f"o/r#inv-{h}",
+                    "local",
+                    "orchestrator_local",
+                    json.dumps(
+                        {
+                            "repo_playbook": {
+                                "injected": True,
+                                "held": False,
+                                "mined": {"arm": "invoke", "rules": ["pbm-a"]},
+                            }
+                        }
+                    ),
+                ),
+            )
+            con.execute(
+                "INSERT INTO run_pushes VALUES (?,?)",
+                (
+                    f"r{idx}",
+                    json.dumps(
+                        [
+                            {
+                                "branch": "b",
+                                "pushed_ts": pm.PBM_P1["epoch"] + idx + 60,
+                                "sha": inv_sha,
+                            }
+                        ]
+                    ),
+                ),
+            )
+            idx += 1
+
+        hold_sha = f"{idx:040d}"
+        arm_by_sha[hold_sha] = "hold"
+        clean_by_sha[hold_sha] = h != 5  # 19 of first 20 control targets clean, 1 dirty
+        con.execute(
+            "INSERT INTO runs VALUES (?,?,?,?,?,?)",
+            (
+                f"r{idx}",
+                pm.PBM_P1["epoch"] + idx,
+                f"o/r#hold-{h}",
+                "local",
+                "orchestrator_local",
+                json.dumps(
+                    {
+                        "repo_playbook": {
+                            "injected": True,
+                            "held": False,
+                            "mined": {"arm": "hold", "rules": ["pbm-a"]},
+                        }
+                    }
+                ),
+            ),
+        )
+        con.execute(
+            "INSERT INTO run_pushes VALUES (?,?)",
+            (
+                f"r{idx}",
+                json.dumps(
+                    [{"branch": "b", "pushed_ts": pm.PBM_P1["epoch"] + idx + 60, "sha": hold_sha}]
+                ),
+            ),
+        )
+        idx += 1
+
+    seen_shas: list[str] = []
+
+    def fake_score(repo, sha, runner=None):
+        seen_shas.append(sha)
+        return {"clean": clean_by_sha[sha]}
+
+    monkeypatch.setattr(pm, "score_push", fake_score)
+
+    reading = pm.production_read(now=read_now, con=con)
+    frozen = reading["frozen"]
+    assert isinstance(frozen, dict)
+    assert frozen["verdict"] == "cannot decide"
+    assert frozen["hold"] == [19, 20]
+    assert len(seen_shas) == 20
+    assert all(arm_by_sha[sha] == "hold" for sha in seen_shas)
+    assert len(pm.admitted_rules("o/r", now=read_now)) == 1
+
+    line = pm.format_production_read(reading)
+    assert "cannot decide" in line
+    assert "withdrawn" not in line
+
+    # A subsequent read returns the stored verdict without touching GitHub or the database.
+    def fail_score(*a, **k):
+        raise AssertionError("score_push must not be called once a verdict is stored")
+
+    monkeypatch.setattr(pm, "score_push", fail_score)
+    again = pm.production_read(now=read_now + DAY, con=None)
+    assert again["frozen"] == frozen
