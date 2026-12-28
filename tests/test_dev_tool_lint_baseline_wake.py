@@ -15,6 +15,10 @@ def test_park_triage_probe_points_at_ready_flag():
     }
 
 
+def _expected_docs_head_branch(merge_sha: str) -> str:
+    return f"chore/lint-baseline-{merge_sha[:12]}"
+
+
 def _happy_gh(head: str):
     def gh(argv: list[str]):
         if argv[0] == "api" and argv[1].startswith(f"repos/{wake.REPO}/commits?"):
@@ -33,6 +37,9 @@ def _happy_gh(head: str):
                 ]
             }
         if argv[:2] == ["pr", "list"] and "open" in argv:
+            head_idx = argv.index("--head")
+            assert argv[head_idx + 1] == _expected_docs_head_branch(head)
+            assert ":" not in argv[head_idx + 1]
             return [
                 {
                     "number": 99,

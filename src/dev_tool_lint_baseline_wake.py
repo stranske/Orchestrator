@@ -177,7 +177,8 @@ def _automated_docs_pr(
     after_merge_at: str | None,
     merge_sha: str,
 ) -> dict[str, Any] | None:
-    head = f"stranske:chore/lint-baseline-{merge_sha[:12]}"
+    # gh pr list --head takes a bare branch name, not owner:branch (see gh pr list --help).
+    head_branch = f"chore/lint-baseline-{merge_sha[:12]}"
     items = _gh_json(
         [
             "pr",
@@ -185,7 +186,7 @@ def _automated_docs_pr(
             "-R",
             REPO,
             "--head",
-            head,
+            head_branch,
             "--state",
             "open",
             "--json",
@@ -400,6 +401,11 @@ def _selftest() -> None:
     good = evaluate(gh_fn=gh)
     assert good["ready"] is True, good
     assert good["docs_pr"]["number"] == 2400
+    open_pr_lists = [c for c in calls if c[:2] == ["pr", "list"] and "--state" in c and "open" in c]
+    assert len(open_pr_lists) == 1
+    head_idx = open_pr_lists[0].index("--head")
+    assert open_pr_lists[0][head_idx + 1] == f"chore/lint-baseline-{head[:12]}"
+    assert ":" not in open_pr_lists[0][head_idx + 1]
 
     def gh_no_merge(argv: list[str]) -> Any:
         if argv[0] == "api" and argv[1].startswith(f"repos/{REPO}/commits?"):
