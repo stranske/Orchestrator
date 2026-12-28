@@ -2773,7 +2773,7 @@ def _runtime_ac_check_verdicts(evidence: Any) -> set[str]:
         and row.get("status") in ("PASS", "FAIL")
         and type(row.get("returncode")) is int
         and (
-            row.get("type") in {"command", "frontend", "deliberate_break"}
+            row.get("type") in {"command", "frontend", "deliberate_break", "non_regression"}
             # The older head writer emitted only pytest command rows, without a type.
             or (row.get("type") is None and runtime_ac._invokes_pytest(row.get("command")))
         )
