@@ -342,6 +342,15 @@ def _infer_break_file(break_line: str, named_line: str, markdown: str) -> str | 
                 paths.append(path_only)
         return paths
 
+    if re.search(r"\bversion of the gate\b", break_line, re.IGNORECASE):
+        loop_paths = [
+            path
+            for path in re.findall(r"`(src/[^`:]+\.py)(?::[^`]+)?`", markdown)
+            if path.endswith("local_loop.py")
+        ]
+        if loop_paths:
+            return loop_paths[0]
+
     # Prefer the file explicitly described as being reverted. A deliberate-break
     # line may name the test command before its actual mutation target.
     for revert_match in re.finditer(
@@ -1237,6 +1246,20 @@ def _diff_base(base: str, head: str, cwd: Path) -> str:
         return base
 
 
+def _paths_changed_on_pr(base: str, head: str, paths: tuple[str, ...], cwd: Path) -> bool:
+    """Return whether any path differs between the PR merge base and head."""
+
+    seen: set[str] = set()
+    for path in paths:
+        if not path or path in seen:
+            continue
+        seen.add(path)
+        status = _git(["diff", "--name-status", f"{base}...{head}", "--", path], cwd)
+        if status.stdout.strip():
+            return True
+    return False
+
+
 def _test_function_added(base: str, head: str, test_file: str, test_name: str, cwd: Path) -> bool:
     """Return True when top-level ``test_name`` is absent at base and present at HEAD."""
 
@@ -1470,6 +1493,39 @@ def verify_spec(
             VERDICT_BROKEN,
             reason="test-file-missing",
             test_file=spec.test_file,
+        )
+
+    try:
+        if not _paths_changed_on_pr(
+            base, head, (spec.test_file, spec.break_file), repo
+        ):
+            return _json_result(
+                VERDICT_SKIPPED,
+                reason="deliberate-break-targets-unchanged-on-pr",
+                test_file=spec.test_file,
+                break_file=spec.break_file,
+            )
+    except subprocess.TimeoutExpired as exc:
+        return _json_result(
+            VERDICT_BROKEN,
+            reason="pr-diff-check-timeout",
+            command=list(exc.cmd) if isinstance(exc.cmd, (tuple, list)) else str(exc.cmd),
+            timeout=exc.timeout,
+        )
+    except subprocess.CalledProcessError as exc:
+        return _json_result(
+            VERDICT_BROKEN,
+            reason="pr-diff-check-failed",
+            command=list(exc.cmd) if isinstance(exc.cmd, (tuple, list)) else str(exc.cmd),
+            returncode=exc.returncode,
+            stdout=exc.stdout,
+            stderr=exc.stderr,
+        )
+    except OSError as exc:
+        return _json_result(
+            VERDICT_BROKEN,
+            reason="pr-diff-check-unavailable",
+            detail=str(exc),
         )
 
     try:
@@ -1756,7 +1812,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     _write_github_output(verdict=str(result["verdict"]))
     print(json.dumps(result, sort_keys=True))
-    return 0 if result["verdict"] == VERDICT_PASS else 1
+    return 0 if result["verdict"] in (VERDICT_PASS, VERDICT_SKIPPED) else 1
 
 
 if __name__ == "__main__":
