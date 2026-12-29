@@ -4914,6 +4914,41 @@ def _selftest_checks_all_green_list_form() -> None:
         {"context": "Gate / gate", "state": "SUCCESS"},
     ]
     assert _checks_all_green(green) is True
+    # Same four kinds as tests/test_switch_review_bootstrap_drain.py REAL_CHECKS (2026-12-28 sample).
+    real = [
+        {
+            "__typename": "CheckRun",
+            "conclusion": "SUCCESS",
+            "name": "Evaluate keepalive loop",
+            "startedAt": "2026-12-28T20:16:48Z",
+            "status": "COMPLETED",
+            "workflowName": "Agents Gate Followups",
+        },
+        {
+            "__typename": "CheckRun",
+            "conclusion": "SKIPPED",
+            "name": "check",
+            "startedAt": "2026-12-28T20:02:22Z",
+            "status": "COMPLETED",
+            "workflowName": "Agents Verifier",
+        },
+        {
+            "__typename": "CheckRun",
+            "conclusion": "NEUTRAL",
+            "name": "Header rules - stranske-trip-planner",
+            "startedAt": "2026-12-28T20:02:23Z",
+            "status": "COMPLETED",
+            "workflowName": "",
+        },
+        {
+            "__typename": "StatusContext",
+            "context": "Gate / gate",
+            "startedAt": "2026-12-28T20:32:34Z",
+            "state": "SUCCESS",
+        },
+    ]
+    assert _checks_all_green(real) is True
+    assert _checks_all_green([{**real[0], "conclusion": "FAILURE"}, *real[1:]]) is False
     assert (
         _checks_all_green(
             [{"status": "COMPLETED", "conclusion": "FAILURE", "name": "gate", "workflowName": "CI"}]
