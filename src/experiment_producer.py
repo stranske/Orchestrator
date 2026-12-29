@@ -879,11 +879,7 @@ def gh_call(argv):
                 return {"stdout": ""}
             return {"error": (proc.stderr or proc.stdout)[-500:]}
         return {"stdout": proc.stdout}
-    except (OSError, subprocess.TimeoutExpired, AssertionError) as exc:
-        # AssertionError is the tests/conftest.py real-gh guard (#2177) refusing
-        # the launch; like any other gh failure, that is "could not read/write",
-        # never a crash. Shard-4 autofix: this default reader was the remaining
-        # unguarded gh boundary reached by unstubbed report/producer tests.
+    except (OSError, subprocess.TimeoutExpired) as exc:
         return {"error": str(exc)}
 
 
