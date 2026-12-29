@@ -34,6 +34,85 @@ def test_evaluate_reports_github_unavailable():
     assert "github unavailable" in result["reason"]
 
 
+def test_evaluate_precondition_no_pin_change_after_anchor():
+    """Live main has no qualifying sync yet; evaluate must stay not-ready with this reason."""
+
+    def gh(_argv: list[str]):
+        return []
+
+    result = wake.evaluate(gh_fn=gh)
+    assert result["ready"] is False
+    assert wake.PIN_PATH in result["reason"]
+    assert wake.AFTER_MERGE_SHA in result["reason"]
+    assert result["park_triage_probe"] == wake.PARK_TRIAGE_WAKE_PROBE
+
+
+def test_first_pin_merge_none_when_compare_not_ahead_of_anchor():
+    head = "ebfba033" + "0" * 32
+
+    def gh(argv: list[str]):
+        if argv[0] == "api" and f"path={wake.PIN_PATH}" in argv[1]:
+            return [{"sha": head}]
+        if argv[0] == "api" and "/compare/" in argv[1]:
+            return {"status": "identical"}
+        raise AssertionError(argv)
+
+    assert wake.first_pin_merge_after(gh_fn=gh) is None
+
+
+def test_walk_first_parent_chain_empty_when_head_hits_stop_prefix():
+    stop = wake.AFTER_MERGE_SHA
+
+    def gh(argv: list[str]):
+        if argv[0] == "api" and argv[1].startswith(f"repos/{wake.REPO}/commits?"):
+            return [{"sha": stop + "0" * 32, "parents": []}]
+        raise AssertionError(argv)
+
+    assert wake._walk_first_parent_chain(gh_fn=gh, stop_prefix=stop) == []
+
+
+def test_walk_first_parent_chain_breaks_when_parent_sha_missing():
+    only = "ddd" + "0" * 37
+
+    def gh(argv: list[str]):
+        if argv[0] == "api" and argv[1].startswith(f"repos/{wake.REPO}/commits?"):
+            return [{"sha": only, "parents": [{}]}]
+        raise AssertionError(argv)
+
+    chain = wake._walk_first_parent_chain(gh_fn=gh)
+    assert len(chain) == 1 and chain[0]["sha"] == only
+
+
+def test_candidate_pin_merge_skips_commits_not_ahead_of_anchor():
+    after = wake.AFTER_MERGE_SHA
+    older = "111" + "0" * 37
+
+    def gh(argv: list[str]):
+        if argv[0] == "api" and "/compare/" in argv[1]:
+            return {"status": "behind"}
+        raise AssertionError(argv)
+
+    rows = [
+        {
+            "sha": older,
+            "parents": [{"sha": after + "0" * 32}],
+            "commit": {"committer": {"date": "2026-12-30T12:00:00Z"}},
+        }
+    ]
+    assert wake._candidate_pin_merge_on_chain(rows, {older}, after, gh_fn=gh) is None
+
+
+def test_main_selftest_flag_invokes_selftest(monkeypatch):
+    seen: list[str] = []
+
+    def stub() -> None:
+        seen.append("ok")
+
+    monkeypatch.setattr(wake, "_selftest", stub)
+    assert wake.main(["--selftest"]) == 0
+    assert seen == ["ok"]
+
+
 def test_run_for_head_ci_queries_commit_and_push_event():
     head = "aabbccdd" + "0" * 32
     seen: list[list[str]] = []
