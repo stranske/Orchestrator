@@ -579,7 +579,11 @@ def test_switch_review_fleet_measures_validation_guards() -> None:
 def test_registry_fallback_covers_every_registered_repository(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """When GitHub cannot supply maint-68 YAML, fleet gates scan all 17 fallback repos."""
+    """When GitHub cannot supply maint-68 YAML, fleet gates scan all 17 fallback repos.
+
+    Deliberate-break check (revert immediately): shrink ``MAINT_68_REGISTRY_FALLBACK``
+    to the pre-#2232 five-repo list on ``origin/main``; this test must fail on ``len(repos) == 17``.
+    """
     import consumer_sync_artifact_ingest
 
     monkeypatch.setattr(consumer_sync_artifact_ingest, "TEST_REGISTRY", [])
