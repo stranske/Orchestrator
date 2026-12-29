@@ -1714,16 +1714,14 @@ def test_the_real_sandbox_runs_a_failing_test(tmp_path, monkeypatch):
         pytest.skip(
             "real sandbox-exec RED proof runs only on macOS (Linux CI checks the profile only)"
         )
-    if not Path(native_sandbox).is_file():
-        pytest.skip(
-            f"sandbox-exec missing at {native_sandbox!r}; run RED proof on macOS before merge"
-        )
+    assert Path(native_sandbox).is_file(), f"sandbox-exec missing at {native_sandbox!r} on macOS"
 
     monkeypatch.setattr(exp_abcd.adapters, "SANDBOX_EXEC", native_sandbox)
     argv = producer._red_sandbox(pytest_cmd, wt, canon, tmp_path)
     env = producer._red_environment("codex", tmp_path)
     result = subprocess.run(argv, cwd=wt, env=env, capture_output=True, text=True, timeout=120)
     combined = result.stdout + result.stderr
+    assert result.returncode == 1, combined
     assert "PermissionError" not in combined
     assert "1 failed" in combined or "AssertionError" in combined
 
@@ -1790,7 +1788,8 @@ def test_red_sandbox_dev_null_deliberate_break_and_restore(tmp_path, monkeypatch
     assert devnull_allow in red_profile()
 
 
-def test_a_runner_crash_is_not_a_red_proof(tmp_path, monkeypatch):
+@pytest.mark.parametrize("written", [True, False])
+def test_a_runner_crash_is_not_a_red_proof(tmp_path, monkeypatch, written):
     """A missing junit report is a crash, not 'did not fail by assertion'."""
     import exp_abcd
 
@@ -1828,17 +1827,17 @@ def test_a_runner_crash_is_not_a_red_proof(tmp_path, monkeypatch):
         (wt / "test-command.txt").write_text("pytest tests/test_feature.py")
 
     real_run = producer.subprocess.run
-    long_stdout = "\n".join(f"line-{i}" for i in range(30))
+    long_stdout = "\n".join(f"line-{i}" for i in range(30)) if written else ""
 
     def crashing_red_run(argv, **kwargs):
         if any(isinstance(part, str) and part.startswith("--junitxml=") for part in argv):
-            return producer.subprocess.CompletedProcess(argv, 1, long_stdout, "")
+            return producer.subprocess.CompletedProcess(argv, 134, long_stdout, "")
         return real_run(argv, **kwargs)
 
     monkeypatch.setattr(producer.subprocess, "run", crashing_red_run)
 
     spec = "## Acceptance Criteria\n- [ ] fixed\n"
-    with pytest.raises(ValueError, match="test runner crashed") as excinfo:
+    with pytest.raises(ValueError, match=r"test runner crashed \(exit 134\)") as excinfo:
         producer.freeze_test(
             "a/b",
             spec,
@@ -1852,8 +1851,11 @@ def test_a_runner_crash_is_not_a_red_proof(tmp_path, monkeypatch):
     red_log = (root / "test-spec-red.log").read_text()
     assert red_log == long_stdout
     crash_reason = str(excinfo.value)
-    assert "line-9" not in crash_reason
-    assert "line-10" in crash_reason and "line-29" in crash_reason
+    if written:
+        assert "line-9" not in crash_reason
+        assert "line-10" in crash_reason and "line-29" in crash_reason
+    else:
+        assert crash_reason.endswith("(no output)")
 
     spec_file = tmp_path / "crash-spec.md"
     spec_file.write_text(spec)
@@ -1876,7 +1878,7 @@ def test_a_runner_crash_is_not_a_red_proof(tmp_path, monkeypatch):
             producer_metadata={"producer": "experiment_producer"},
         )
     assert "did not collect and fail by assertion" not in str(excinfo.value)
-    assert "line-29" in str(excinfo.value)
+    assert ("line-29" if written else "(no output)") in str(excinfo.value)
 
 
 def test_generation_bump_starts_a_fresh_trial_once(tmp_path, monkeypatch, capsys):

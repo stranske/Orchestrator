@@ -1196,11 +1196,11 @@ def freeze_test(repo, spec, exp_id, agent, base_sha, *, root, derive_fn=None):
             timeout=120,
             check=False,
         )
-        log_path = Path(root) / "test-spec-red.log"
-        log_path.write_text(red.stdout + red.stderr)
+        output = red.stdout + red.stderr
+        (Path(root) / "test-spec-red.log").write_text(output)
         if not report.is_file():
-            tail = "\n".join(log_path.read_text().splitlines()[-20:])
-            raise ValueError(f"test runner crashed: {tail}")
+            tail = "\n".join(output.splitlines()[-20:]) or "(no output)"
+            raise ValueError(f"test runner crashed (exit {red.returncode}): {tail}")
         import xml.etree.ElementTree as ET
 
         cases = list(ET.parse(report).getroot().iter("testcase"))
