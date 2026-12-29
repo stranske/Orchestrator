@@ -6942,11 +6942,13 @@ async function autoReconcileTasks({ github: rawGithub, context, prNumber, baseSh
     return { updated: false, tasksChecked: 0, details: `Failed to get PR: ${error.message}` };
   }
 
-  const sections = parseScopeTasksAcceptanceSections(pr.body || '');
+  const sections = parseKeepaliveChecklistSections(pr.body || '');
   // Only auto-reconcile TASK checkboxes, never acceptance criteria.
   // Acceptance criteria must be independently verified — auto-checking them
   // was a key failure mode in PR #228 where criteria were marked met without
-  // actual verification.
+  // actual verification. parseKeepaliveChecklistSections also surfaces duplicate
+  // unchecked copies of the same task text outside the canonical Tasks heading
+  // (issue-body echo); parseScopeTasksAcceptanceSections alone left those at 8/12.
   const taskText = sections.tasks || '';
 
   if (!taskText) {
@@ -7008,10 +7010,28 @@ async function autoReconcileTasks({ github: rawGithub, context, prNumber, baseSh
   for (const match of highConfidence) {
     // Escape special regex characters in task text
     const escaped = match.task.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const pattern = new RegExp(`(^|\\n)(\\s*(?:[-*+]|\\d+[.)])\\s*)\\[\\s*\\](\\s*${escaped})`, 'i');
+    // Every copy of the task (#2099 echoes), but only the WHOLE task text and never a line in an
+    // acceptance section or code fence: a prefix match checked `Add x without regressions` for
+    // `Add x` (#2117).
+    const pattern = new RegExp(`^(\\s*(?:[-*+]|\\d+[.)])\\s*)\\[\\s*\\](\\s*${escaped}\\s*)$`, 'i');
+    let inAcceptance = false;
+    let inCodeBlock = false;
+    let replaced = false;
+    const lines = updatedBody.split('\n');
+    for (let index = 0; index < lines.length; index++) {
+      if (isCodeFenceLine(lines[index])) {
+        inCodeBlock = !inCodeBlock;
+        continue;
+      }
+      if (inCodeBlock) continue;
+      if (/^#{1,6}\s/.test(lines[index])) inAcceptance = isAcceptanceHeading(lines[index]);
+      if (inAcceptance || !pattern.test(lines[index])) continue;
+      lines[index] = lines[index].replace(pattern, '$1[x]$2');
+      replaced = true;
+    }
 
-    if (pattern.test(updatedBody)) {
-      updatedBody = updatedBody.replace(pattern, '$1$2[x]$3');
+    if (replaced) {
+      updatedBody = lines.join('\n');
       checkedCount++;
       if (match.source === 'llm') llmTasksChecked++;
       log(`Auto-checked task: ${match.task.slice(0, 50)}... (${match.reason})`);

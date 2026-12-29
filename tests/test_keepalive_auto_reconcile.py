@@ -1,16 +1,11 @@
 """Regression tests for keepalive autoReconcileTasks matching and acceptance-section guards.
 
-Tracks the advisory second-reader finding from PR #2158 (issue #2163):
-- On Orchestrator ``main``, ``.github/scripts/keepalive_loop.js`` (PR #2117) anchors task matching
-  to the whole checkbox text and skips Acceptance Criteria sections, so the reported false matches
-  do not reproduce on ``main``.
-- ``.github/scripts/keepalive_loop.js`` is synced from ``stranske/Workflows`` (PR #2125 /
-  ``origin/sync/workflows-delivery``), where ``autoReconcileTasks`` still runs an unanchored regex
-  over the entire PR body without excluding Acceptance Criteria sections (``stranske/Workflows#6396``
-  and ``#6404`` only scope ``parseKeepaliveChecklistSections`` dedup).
-- Keeping the safety assertions under ``xfail(strict=False)`` preserves the regression guard in
-  this repo without re-blocking the fleet template sync PR (#2125) before ``stranske/Workflows``
-  fixes ``autoReconcileTasks`` at the source (same pattern as PR #2156).
+Enforces current Orchestrator ``.github/scripts/keepalive_loop.js`` behavior for issue #2163:
+line-wise, end-anchored whole-checkbox task matching, regex-literal escaping, echoed task-copy
+reconciliation via ``parseKeepaliveChecklistSections``, and skipping Acceptance Criteria /
+Definition of Done sections when reconciling completed tasks. Upstream ``stranske/Workflows``
+``autoReconcileTasks`` is tracked separately (``stranske/Workflows#6396``, ``#6404``); this suite
+stays strict rather than marking regressions as xfail.
 """
 
 from __future__ import annotations
@@ -96,13 +91,6 @@ def _run_auto_reconcile(body: str, llm_completed_tasks: list[str]) -> dict[str, 
         return json.loads(out_path.read_text(encoding="utf-8"))
 
 
-_UPSTREAM_GAP_REASON = (
-    "Upstream stranske/Workflows autoReconcileTasks (PR #2125 sync/workflows-delivery) "
-    "uses an unanchored regex over the full PR body without excluding Acceptance Criteria; "
-    "PR #2117 fixed only this repo's copy, which the fleet template sync replaces"
-)
-
-
 def test_auto_reconcile_tasks_checks_matching_unchecked_task() -> None:
     """Harness sanity check: an exact unchecked task under Tasks is checked."""
     body = "\n".join(
@@ -140,7 +128,6 @@ def test_auto_reconcile_tasks_escapes_regex_metacharacters() -> None:
     assert outcome["body"].splitlines()[2] == "- [ ] Add widgetXjs"
 
 
-@pytest.mark.xfail(strict=False, reason=_UPSTREAM_GAP_REASON)
 @pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["lf", "crlf"])
 def test_auto_reconcile_tasks_does_not_prefix_match_longer_task(newline: str) -> None:
     """Completing an already checked task must not prefix-match a longer unchecked task."""
@@ -163,7 +150,6 @@ def test_auto_reconcile_tasks_does_not_prefix_match_longer_task(newline: str) ->
     assert lines[2] == f"- [ ] {task} tests", "a longer task is not a prefix match"
 
 
-@pytest.mark.xfail(strict=False, reason=_UPSTREAM_GAP_REASON)
 @pytest.mark.parametrize(
     "heading",
     ["### Acceptance Criteria", "#### Acceptance criteria", "### Definition of Done"],
@@ -191,7 +177,6 @@ def test_auto_reconcile_tasks_never_checks_acceptance_criteria(heading: str, new
     assert lines[5] == f"- [ ] {task}", "same-text acceptance stays unchecked"
 
 
-@pytest.mark.xfail(strict=False, reason=_UPSTREAM_GAP_REASON)
 def test_auto_reconcile_tasks_checks_every_task_copy_but_never_an_acceptance_criterion() -> None:
     """autoReconcileTasks checks every task copy but never an acceptance criterion."""
     task = "Add widget.js"
