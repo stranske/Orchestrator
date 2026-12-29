@@ -219,6 +219,10 @@ beside it as `orch-sync-mirror.sh.bak-2026-10-01`.
 > **Superseded later on 2026-10-02:** the sync now ships the whole `tests/` tree, so the contract
 > at the end of this section no longer applies. The adversary capture stays inlined in
 > `tests/test_ux_review_adversary.py`; see the last section.
+>
+> <!-- docs-drift-repair:1b83aeb0bc3d43ce (issue #2216): before="The fixture stays inlined";
+>     after names tests/test_ux_review_adversary.py; verified by check_docs_drift --only the
+>     removed fixture path. -->
 
 Under `tests/`, the sync ships exactly two things: the top-level `tests/*.py`, copied from the
 working tree, and `tests/rail_exercises/`, from `git archive HEAD`. PR #349 added a third kind of
