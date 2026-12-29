@@ -53,6 +53,22 @@ def test_verify_floor_mirror_skipped_max_is_twenty_one():
     assert floor["mirror_skipped_max"] == 21
 
 
+def test_verify_py_reports_mirror_skip_ceiling_on_exec_mirror_shape():
+    """Code path `verify_before_sync.sh` uses: shape EXEC MIRROR → `_ceiling_report` / `mirror_skipped_max`."""
+    floor = json.loads(FLOOR.read_text(encoding="utf-8"))
+    assert verify.shape_key("skipped_max", verify.EXEC_MIRROR) == "mirror_skipped_max"
+    at_21 = {key: 0 for key, _ in verify.CEILINGS}
+    at_21["skipped_max"] = 21
+    ok, rendered = verify._ceiling_report(floor, at_21, shape=verify.EXEC_MIRROR)
+    assert ok == []
+    assert rendered["skipped_max"] == "21/21 max [mirror_skipped_max]"
+    pr2062 = {**at_21, "skipped_max": 22}
+    over, _ = verify._ceiling_report(floor, pr2062, shape=verify.EXEC_MIRROR)
+    assert len(over) == 1
+    assert "`mirror_skipped_max`" in over[0]
+    assert "22" in over[0] and "21" in over[0]
+
+
 def test_no_generated_reports_passes_in_built_exec_mirror_not_skipped(tmp_path):
     """`scripts/verify_before_sync.sh` runs verify.py on `build_exec_mirror.sh` output (#2062 skip)."""
     absent = env_prereq.git_repo_absent()
