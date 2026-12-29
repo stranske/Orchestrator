@@ -820,6 +820,47 @@ def test_first_pin_merge_ignores_comment_only_autofix_touch():
     assert wake.first_pin_merge_after(gh_fn=gh) is None
 
 
+def test_evaluate_not_ready_for_comment_only_main_pin_touch():
+    """Issue #2072 task 1 precondition: comment-only sync on main is not a qualifying merge."""
+
+    comment_only = "3b4b22f2" + "0" * 32
+
+    def gh(argv: list[str]):
+        if argv[0] == "api" and f"path={wake.PIN_PATH}" in argv[1]:
+            return [
+                {
+                    "sha": comment_only,
+                    "commit": {"committer": {"date": "2026-12-30T12:00:00Z"}},
+                    "parents": [{"sha": ANCHOR}],
+                }
+            ]
+        if argv[0] == "api" and "/compare/" in argv[1]:
+            return {"status": "ahead"}
+        if argv[0] == "api" and argv[1].startswith(f"repos/{wake.REPO}/commits?"):
+            return [
+                {
+                    "sha": comment_only,
+                    "commit": {"committer": {"date": "2026-12-30T12:00:00Z"}},
+                    "parents": [{"sha": ANCHOR}],
+                },
+                {
+                    "sha": ANCHOR,
+                    "commit": {"committer": {"date": "2026-12-24T12:00:00Z"}},
+                    "parents": [],
+                },
+            ]
+        if argv[0] == "api" and argv[1] == f"repos/{wake.REPO}/commits/{comment_only}":
+            return {"files": [{"filename": wake.PIN_PATH}], "parents": [{"sha": ANCHOR}]}
+        if argv[0] == "api" and argv[1].startswith(f"repos/{wake.REPO}/contents/{wake.PIN_PATH}"):
+            return _b64(SAMPLE_PINS_TEXT)
+        raise AssertionError(argv)
+
+    result = wake.evaluate(gh_fn=gh)
+    assert result["ready"] is False
+    assert wake.PIN_PATH in result["reason"]
+    assert wake.AFTER_MERGE_SHA in result["reason"]
+
+
 def test_first_pin_merge_ignores_comment_only_first_parent_merge():
     """Mirrors main @ 5c39df526a9e: sync merge commit touches PIN_PATH but pins are unchanged."""
     unrelated = "1a6c1849" + "0" * 32
