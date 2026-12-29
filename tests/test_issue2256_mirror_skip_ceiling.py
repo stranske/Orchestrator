@@ -22,6 +22,8 @@ import verify
 
 ROOT_GUARD = Path(__file__).resolve().parent / "test_root_is_clean.py"
 BUILDER = paths.REPO_ROOT / "scripts" / "build_exec_mirror.sh"
+PRESYNC = paths.REPO_ROOT / "scripts" / "verify_before_sync.sh"
+CI_YML = paths.REPO_ROOT / ".github/workflows/ci.yml"
 FLOOR = paths.REPO_ROOT / ".verify-floor.json"
 
 
@@ -51,6 +53,31 @@ def test_verify_floor_mirror_skipped_max_is_twenty_one():
     """Same agreement `verify.py` enforces for `verify.EXEC_MIRROR` via `_ceiling_problems`."""
     floor = json.loads(FLOOR.read_text(encoding="utf-8"))
     assert floor["mirror_skipped_max"] == 21
+
+
+def test_ci_exec_mirror_job_runs_verify_before_sync_on_build_exec_mirror():
+    """Acceptance #2256: CI's flat exec-mirror path is `build_exec_mirror.sh` → `verify_before_sync.sh`."""
+    ci = CI_YML.read_text(encoding="utf-8")
+    assert "verify_before_sync.sh" in ci and "build_exec_mirror.sh" in ci
+    presync = PRESYNC.read_text(encoding="utf-8")
+    assert "verify.py" in presync
+    assert "VERIFY_BEFORE_SYNC_TREE" in presync
+
+
+def test_verify_py_selftest_is_skip_ceiling_gate_for_verify_before_sync():
+    """`verify_before_sync.sh` delegates mirror skip ceilings to verify.py (`_ceiling_report` pins)."""
+    proc = subprocess.run(
+        [sys.executable, str(paths.MODULE_DIR / "verify.py"), "--selftest"],
+        cwd=str(paths.REPO_ROOT),
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    joined = proc.stdout + proc.stderr
+    assert proc.returncode == 0, joined
+    low = joined.lower()
+    assert "skip ceiling" in low and "mirror" in low
 
 
 @pytest.mark.checkout_only
