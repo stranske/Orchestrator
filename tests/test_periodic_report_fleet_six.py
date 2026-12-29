@@ -9,6 +9,7 @@ import pytest
 
 import feedback
 import fleet_shapes
+import observability_dashboard
 import periodic_report
 
 
@@ -261,3 +262,219 @@ def test_cost_per_merged_excludes_invalid_prices_and_unmerged_runs(brain):
     assert cell["usd"] == 1.0, cell
     assert cell["usd_per_merged"] == 1.0, cell
     assert "unmeasured" not in cell, cell
+
+
+def test_a_rare_kind_of_failure_is_not_crowded_out(brain):
+    now = int(time.time())
+    for i in range(2):
+        rid = f"renovate-old-{i}"
+        feedback.record_run(
+            rid,
+            f"o/r#{100 + i}",
+            "implement",
+            "none",
+            pr_number=100 + i,
+            ts=now - 7200 - i,
+            source="keepalive",
+            assignment="none",
+            work_type="renovate",
+        )
+        feedback.record_outcome(
+            rid,
+            adjudicated_verdict="",
+            merged=False,
+            durability="abandoned",
+            notes="fixture older renovate failure",
+        )
+    for i in range(60):
+        rid = f"sync-new-{i}"
+        feedback.record_run(
+            rid,
+            f"o/r#{200 + i}",
+            "implement",
+            "none",
+            pr_number=200 + i,
+            ts=now - 100 - i,
+            source="keepalive",
+            assignment="none",
+            work_type="sync",
+        )
+        feedback.record_outcome(
+            rid,
+            adjudicated_verdict="",
+            merged=False,
+            durability="abandoned",
+            notes="fixture sync failure",
+        )
+    feedback.record_run(
+        "sync-dup-closed",
+        "o/r#999",
+        "implement",
+        "none",
+        pr_number=999,
+        ts=now - 10,
+        source="keepalive",
+        assignment="none",
+        work_type="sync",
+    )
+    feedback.record_outcome(
+        "sync-dup-closed",
+        adjudicated_verdict="",
+        merged=False,
+        durability="abandoned",
+        notes="Closing as a duplicate of #200",
+    )
+
+    summary = periodic_report._process_improvement_summary(30)
+    signals = {row["work_type"]: row for row in summary["signals"]}
+    rollup = {row["work_type"]: row for row in summary["work_type_rollup"]}
+    non_agent = {row["work_type"]: row for row in summary["non_agent_by_work_type"]}
+
+    assert set(signals) == {"sync", "renovate"}, signals
+    assert signals["sync"]["failure_count"] == 60, signals["sync"]
+    assert len(signals["sync"]["examples"]) == 50, signals["sync"]
+    assert signals["sync"]["examples_omitted"] == 10, signals["sync"]
+    assert signals["renovate"]["failure_count"] == 2, signals["renovate"]
+    assert len(signals["renovate"]["examples"]) == 2, signals["renovate"]
+    assert signals["renovate"]["examples_omitted"] == 0, signals["renovate"]
+
+    assert rollup["sync"]["durability_failures"] == 60, rollup["sync"]
+    assert rollup["renovate"]["durability_failures"] == 2, rollup["renovate"]
+    assert non_agent["sync"]["durability_failures"] == 60, non_agent["sync"]
+    assert non_agent["renovate"]["durability_failures"] == 2, non_agent["renovate"]
+
+    assert summary["suppressed_process_failure_count"] == 1
+    assert summary["suppressed_process_failures_omitted"] == 0
+    assert len(summary["suppressed_process_failures"]) == 1
+    assert summary["suppressed_process_failures"][0]["run_id"] == "sync-dup-closed"
+
+    human = periodic_report.format_human(
+        {
+            "db_path": str(feedback.DB_PATH),
+            "window_days": 30,
+            "dataset": {"route_weights_version": None, "table_counts": {}},
+            "route_weights": {"tasks": []},
+            "outcomes": {
+                "window_days": 30,
+                "total": 0,
+                "rollup": {},
+                "by_task_agent_verdict": [],
+            },
+            "process_improvement": summary,
+            "costs_traces": {
+                "window_days": 30,
+                "costs_by_source": [],
+                "trace_status_counts": [],
+                "traces_by_source": [],
+            },
+            "evidence": {
+                "window_days": 30,
+                "open_gaps_by_recurrence": [],
+                "proposals": [],
+                "evidence_types": {"counts_by_status": {}},
+            },
+            "dry_seams": {"overall": "pass", "checks": []},
+            "hypotheses": {"status_counts": {}, "hypotheses": []},
+        }
+    )
+    assert "sync failures=60 examples_omitted=10:" in human, human
+    assert "renovate failures=2:" in human, human
+
+
+def test_suppressed_process_failures_and_dashboard_alerts_stay_bounded(brain):
+    now = int(time.time())
+    for i in range(55):
+        rid = f"sync-dup-{i}"
+        feedback.record_run(
+            rid,
+            f"o/r#{300 + i}",
+            "implement",
+            "none",
+            pr_number=300 + i,
+            ts=now - 10 - i,
+            source="keepalive",
+            assignment="none",
+            work_type="sync",
+        )
+        feedback.record_outcome(
+            rid,
+            adjudicated_verdict="",
+            merged=False,
+            durability="abandoned",
+            notes=f"Closing as a duplicate of #{200 + i}",
+        )
+    for i in range(10):
+        rid = f"sync-fail-{i}"
+        feedback.record_run(
+            rid,
+            f"o/r#{400 + i}",
+            "implement",
+            "none",
+            pr_number=400 + i,
+            ts=now - 200 - i,
+            source="keepalive",
+            assignment="none",
+            work_type="sync",
+        )
+        feedback.record_outcome(
+            rid,
+            adjudicated_verdict="",
+            merged=False,
+            durability="abandoned",
+            notes="fixture sync failure",
+        )
+
+    summary = periodic_report._process_improvement_summary(30)
+    assert summary["suppressed_process_failure_count"] == 55, summary
+    assert len(summary["suppressed_process_failures"]) == 50, summary
+    assert summary["suppressed_process_failures_omitted"] == 5, summary
+    assert summary["signals"][0]["failure_count"] == 10, summary["signals"]
+    assert len(summary["signals"][0]["examples"]) == 10, summary["signals"]
+
+    minimal_report = {
+        "db_path": str(feedback.DB_PATH),
+        "window_days": 30,
+        "dataset": {"route_weights_version": None, "table_counts": {}},
+        "route_weights": {"tasks": []},
+        "outcomes": {
+            "window_days": 30,
+            "total": 0,
+            "rollup": {},
+            "by_task_agent_verdict": [],
+        },
+        "process_improvement": summary,
+        "costs_traces": {
+            "window_days": 30,
+            "costs_by_source": [],
+            "trace_status_counts": [],
+            "traces_by_source": [],
+        },
+        "evidence": {
+            "window_days": 30,
+            "open_gaps_by_recurrence": [],
+            "proposals": [],
+            "evidence_types": {"counts_by_status": {}},
+        },
+        "dry_seams": {"overall": "pass", "checks": []},
+        "hypotheses": {"status_counts": {}, "hypotheses": []},
+    }
+    human = periodic_report.format_human(minimal_report)
+    assert "suppressed=55 suppressed_examples_omitted=5" in human, human
+
+    dash_process = observability_dashboard._process_improvement(minimal_report)
+    assert dash_process["suppressed_process_failure_count"] == 55, dash_process
+    assert len(dash_process["suppressed_process_failures"]) == 50, dash_process
+    assert dash_process["suppressed_process_failures_omitted"] == 5, dash_process
+
+    alerts = observability_dashboard._build_alerts(
+        {},
+        {"agents": []},
+        {"steps": []},
+        {},
+        {},
+        dash_process,
+        {},
+        minimal_report,
+    )
+    sync_alert = next(alert for alert in alerts if alert["key"] == "process_sync")
+    assert len(sync_alert["detail"]["examples"]) == 5, sync_alert
