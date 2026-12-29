@@ -224,7 +224,10 @@ beside it as `orch-sync-mirror.sh.bak-2026-10-01`.
 >     after names tests/test_ux_review_adversary.py; source=tests/test_ux_review_adversary.py
 >     (capture inlined, fixture removed #365); verified 2026-12-29:
 >     `python3 scripts/check_docs_drift.py --json --docs docs/MIRROR_SYNC_PATCH.md --only
->     tests/fixtures/ux_review_adversarial_2026_09_22.txt` → summary.drift=0. -->
+>     tests/fixtures/ux_review_adversarial_2026_09_22.txt` → summary.drift=0;
+>     `python3 -m py_compile scripts/check_docs_drift.py scripts/docs_drift_fix_agent.py`;
+>     `python3 scripts/docs_drift_fix_agent.py --repo-root . --json --docs
+>     docs/MIRROR_SYNC_PATCH.md` → finding_count=0 (no remaining batch findings). -->
 
 Under `tests/`, the sync ships exactly two things: the top-level `tests/*.py`, copied from the
 working tree, and `tests/rail_exercises/`, from `git archive HEAD`. PR #349 added a third kind of
