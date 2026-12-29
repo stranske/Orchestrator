@@ -113,19 +113,15 @@ def test_verify_py_reports_mirror_skip_ceiling_on_exec_mirror_shape():
     assert "22" in over[0] and "21" in over[0]
 
 
-PRE_FIX_ROOT_GUARD = "a3a4bd16^:tests/test_root_is_clean.py"
+PRE_FIX_ROOT_GUARD_FIXTURE = (
+    Path(__file__).resolve().parent / "fixtures" / "issue2256_pre_fix_test_root_is_clean.py"
+)
 
 
 @pytest.mark.checkout_only
 def test_pre_fix_require_git_made_root_guard_skip_in_built_exec_mirror(tmp_path):
     """Deliberate-break receipt for PR #2062: `require_git()` skipped the mirror test (+1 → 22/21)."""
-    old = subprocess.run(
-        ["git", "show", PRE_FIX_ROOT_GUARD],
-        cwd=paths.REPO_ROOT,
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout
+    old = PRE_FIX_ROOT_GUARD_FIXTURE.read_text(encoding="utf-8")
     assert "require_git()" in old
     mirror = tmp_path / "mirror"
     subprocess.run(
