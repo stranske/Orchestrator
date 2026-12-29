@@ -659,7 +659,8 @@ def test_a_refused_start_is_counted(profile_start, monkeypatch, writer):
     original = getattr(d.feedback, writer)
     deadlines = []
     monkeypatch.setattr(d, "START_SHORT_WAIT_S", 0.05)
-    monkeypatch.setattr(d, "START_TOTAL_WAIT_S", 0.2)
+    # Room for a slow disk: with 0.2 s a busy CI machine used the budget up before the second attempt.
+    monkeypatch.setattr(d, "START_TOTAL_WAIT_S", 1.5)
     assert d.claims.claim(plan["target"], plan["agent"])
 
     def write(*args, lock_deadline, **kwargs):
@@ -678,7 +679,7 @@ def test_a_refused_start_is_counted(profile_start, monkeypatch, writer):
             "by_program": {"cursor": {"refused": 1, "saved": 0}},
         }
     short_deadline, final_deadline = deadlines
-    assert 0 < final_deadline - short_deadline <= 0.151
+    assert 0 < final_deadline - short_deadline <= 1.451
     assert launched == []
     assert d.claims.holder(plan["target"]) is None
     with d.feedback._conn() as c:

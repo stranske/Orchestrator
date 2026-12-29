@@ -260,6 +260,8 @@ def test_read_is_short_then_freezes_at_n_on_the_first_n_and_withdraws_on_no_upli
 ):
     monkeypatch.setitem(pm.PBM_P1, "invoke_n", 3)
     monkeypatch.setitem(pm.PBM_P1, "hold_n", 2)
+    monkeypatch.setitem(pm.PBM_P1, "ceiling_n", 2)
+    monkeypatch.setitem(pm.PBM_P1, "ceiling_clean", 2)
     rows = [
         ("o/r#%d" % i, arm, False, ["pbm-a"])
         for i, arm in enumerate(["invoke", "hold", "invoke", "invoke", "hold", "invoke", "hold"])

@@ -347,6 +347,42 @@ def test_sandbox_network_success_leaves_the_command_unchanged(tmp_path, monkeypa
     assert all("sandbox_fallback" not in row for row in _ledger(tmp_path))
 
 
+def test_start_and_end_row_name_the_same_profile(tmp_path, monkeypatch):
+    """Start and complete ledger rows share the offload's effective profile (#2185)."""
+    _isolate(tmp_path, monkeypatch)
+    chosen = execution_profiles.get_profile("codex-6.1-sol-medium")
+    monkeypatch.setattr(dispatcher, "_select_offload_profile", lambda *args, **kwargs: chosen)
+    _install_run(monkeypatch, lambda cmd, kwargs: _completed(cmd, 0, "{}", ""))
+    dispatcher.offload("codex", "Summarise the file", cwd=str(tmp_path), mode="assess")
+    rows = _ledger(tmp_path)
+    assert [row["event"] for row in rows] == ["start", "complete"]
+    assert len({row["run_id"] for row in rows}) == 1
+    assert [row.get("selected_profile_id") for row in rows] == ["codex-6.1-sol-medium"] * 2
+
+
+def test_the_process_observation_names_the_profile_that_ran(tmp_path, monkeypatch):
+    """Records made from the process observation name the automatic profile too (#2185)."""
+    _isolate(tmp_path, monkeypatch)
+    chosen = execution_profiles.get_profile("codex-6.1-sol-medium")
+    monkeypatch.setattr(dispatcher, "_select_offload_profile", lambda *args, **kwargs: chosen)
+    _install_run(monkeypatch, lambda cmd, kwargs: _completed(cmd, 0, "{}", ""))
+    seen: list[dict] = []
+
+    def observed(command, *, observation, **kwargs):
+        seen.append(observation)
+        return _completed(command, 0, "answer\n", "")
+
+    monkeypatch.setattr(dispatcher, "run_observed_offload", observed)
+    dispatcher.offload(
+        "codex",
+        "Summarise the file",
+        cwd=str(tmp_path),
+        mode="assess",
+        process_started_callback=lambda observation: None,
+    )
+    assert [row["profile_id"] for row in seen] == ["codex-6.1-sol-medium"]
+
+
 def test_sandbox_failed_fallback_still_persists_the_ledger_flag(tmp_path, monkeypatch):
     _isolate(tmp_path, monkeypatch)
     _install_run(

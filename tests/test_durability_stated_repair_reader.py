@@ -632,6 +632,46 @@ def test_sweep_saves_reader_judgments_after_each_resolve(brain, monkeypatch):
     assert (brain / stated_repair_reader.JUDGMENTS_FILE).is_file()
 
 
+def test_a_long_loop_does_not_use_up_the_readers_time(monkeypatch):
+    mono = {"t": 0.0}
+
+    def monotonic() -> float:
+        return mono["t"]
+
+    monkeypatch.setattr(durability_sweep.time, "monotonic", monotonic)
+    budget = durability_sweep._ReaderOffloadBudget(max_offloads=10, wall_seconds=600)
+    mono["t"] = 9999.0
+    questions: list[str] = []
+
+    def reader(agent: str, _prompt: str) -> dict:
+        questions.append(agent)
+        return {"exit": 0, "output": '{"relation": "left_out"}'}
+
+    gated = durability_sweep._gated_reader_fn(reader, budget)
+    assert gated("gemini", "prompt") is not None
+    assert questions == ["gemini"]
+
+
+def test_the_limit_still_ends_the_readings(monkeypatch):
+    mono = {"t": 0.0}
+
+    def monotonic() -> float:
+        return mono["t"]
+
+    monkeypatch.setattr(durability_sweep.time, "monotonic", monotonic)
+    budget = durability_sweep._ReaderOffloadBudget(max_offloads=100, wall_seconds=10)
+
+    def reader(_agent: str, _prompt: str) -> dict:
+        mono["t"] += 5.0
+        return {"exit": 0, "output": '{"relation": "left_out"}'}
+
+    gated = durability_sweep._gated_reader_fn(reader, budget)
+    assert gated("gemini", "one") is not None
+    assert gated("cursor", "two") is not None
+    assert gated("gemini", "three") is None
+    assert budget.exhausted
+
+
 def test_reader_offload_budget_defers_remaining_backfill(brain, monkeypatch):
     monkeypatch.setattr(durability_sweep, "READER_OFFLOADS_PER_RUN", 2)
     merged_at = NOW - 40 * DAY
