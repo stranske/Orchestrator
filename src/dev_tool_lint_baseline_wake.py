@@ -441,69 +441,72 @@ def evaluate(*, gh_fn: Callable[[list[str]], Any] | None = None) -> dict[str, An
     }
     try:
         merge = first_pin_merge_after(gh_fn=gh)
+        if merge is None:
+            out["reason"] = f"no {PIN_PATH} change on main after {AFTER_MERGE_SHA}"
+            return out
+        head = merge["merge_sha"]
+        out["sync_merge"] = merge
+        ci = _run_for_head(CI_WORKFLOW, head, gh_fn=gh)
+        if ci is None:
+            out["reason"] = f"no CI run for merge head {head[:8]}"
+            return out
+        out["ci_run"] = {"databaseId": ci.get("databaseId"), "conclusion": ci.get("conclusion")}
+        if str(ci.get("conclusion") or "") != "success":
+            out["reason"] = f"CI conclusion {ci.get('conclusion')!r}"
+            return out
+        gate = _run_for_head(GATE_WORKFLOW, head, gh_fn=gh)
+        if gate is None:
+            out["reason"] = f"no Gate run for merge head {head[:8]}"
+            return out
+        out["gate_run"] = {
+            "databaseId": gate.get("databaseId"),
+            "conclusion": gate.get("conclusion"),
+        }
+        if str(gate.get("conclusion") or "") != "success":
+            out["reason"] = f"Gate conclusion {gate.get('conclusion')!r}"
+            return out
+        jobs_ok, jobs_note = _lint_baseline_jobs_ok(int(ci["databaseId"]), gh_fn=gh)
+        out["lint_baseline_jobs"] = jobs_note
+        if not jobs_ok:
+            out["reason"] = jobs_note
+            return out
+        merge_at = merge.get("committed_at")
+        docs = _automated_docs_pr(gh_fn=gh, after_merge_at=merge_at, merge_sha=head)
+        if docs is not None:
+            out["docs_pr"] = {
+                "number": docs.get("number"),
+                "title": docs.get("title"),
+                "isDraft": docs.get("isDraft"),
+                "state": docs.get("state"),
+            }
+            window_end = str(docs.get("createdAt") or docs.get("mergedAt") or "")
+            manual = _manual_baseline_pr_between(
+                gh_fn=gh,
+                merge_at=merge_at,
+                docs_created_at=window_end,
+            )
+            if manual is not None:
+                out["reason"] = (
+                    f"manual baseline PR #{manual.get('number')} between sync merge and docs PR"
+                )
+                out["manual_baseline_pr"] = manual.get("number")
+                return out
+            out["ready"] = True
+            out["reason"] = "evidence complete"
+            return out
+        if _recorder_noop_verified(head, gh_fn=gh):
+            out["recorder_outcome"] = "no_pr_needed"
+            out["ready"] = True
+            out["reason"] = "recorder no-op; baseline already records sync pins"
+            return out
+        out["reason"] = (
+            "no open, merged, or closed non-draft automated record-lint-baseline docs PR "
+            "and baseline doc at merge does not record sync pins"
+        )
+        return out
     except RuntimeError as exc:
         out["reason"] = f"github unavailable: {exc}"
         return out
-    if merge is None:
-        out["reason"] = f"no {PIN_PATH} change on main after {AFTER_MERGE_SHA}"
-        return out
-    head = merge["merge_sha"]
-    out["sync_merge"] = merge
-    ci = _run_for_head(CI_WORKFLOW, head, gh_fn=gh)
-    if ci is None:
-        out["reason"] = f"no CI run for merge head {head[:8]}"
-        return out
-    out["ci_run"] = {"databaseId": ci.get("databaseId"), "conclusion": ci.get("conclusion")}
-    if str(ci.get("conclusion") or "") != "success":
-        out["reason"] = f"CI conclusion {ci.get('conclusion')!r}"
-        return out
-    gate = _run_for_head(GATE_WORKFLOW, head, gh_fn=gh)
-    if gate is None:
-        out["reason"] = f"no Gate run for merge head {head[:8]}"
-        return out
-    out["gate_run"] = {"databaseId": gate.get("databaseId"), "conclusion": gate.get("conclusion")}
-    if str(gate.get("conclusion") or "") != "success":
-        out["reason"] = f"Gate conclusion {gate.get('conclusion')!r}"
-        return out
-    jobs_ok, jobs_note = _lint_baseline_jobs_ok(int(ci["databaseId"]), gh_fn=gh)
-    out["lint_baseline_jobs"] = jobs_note
-    if not jobs_ok:
-        out["reason"] = jobs_note
-        return out
-    merge_at = merge.get("committed_at")
-    docs = _automated_docs_pr(gh_fn=gh, after_merge_at=merge_at, merge_sha=head)
-    if docs is not None:
-        out["docs_pr"] = {
-            "number": docs.get("number"),
-            "title": docs.get("title"),
-            "isDraft": docs.get("isDraft"),
-            "state": docs.get("state"),
-        }
-        window_end = str(docs.get("createdAt") or docs.get("mergedAt") or "")
-        manual = _manual_baseline_pr_between(
-            gh_fn=gh,
-            merge_at=merge_at,
-            docs_created_at=window_end,
-        )
-        if manual is not None:
-            out["reason"] = (
-                f"manual baseline PR #{manual.get('number')} between sync merge and docs PR"
-            )
-            out["manual_baseline_pr"] = manual.get("number")
-            return out
-        out["ready"] = True
-        out["reason"] = "evidence complete"
-        return out
-    if _recorder_noop_verified(head, gh_fn=gh):
-        out["recorder_outcome"] = "no_pr_needed"
-        out["ready"] = True
-        out["reason"] = "recorder no-op; baseline already records sync pins"
-        return out
-    out["reason"] = (
-        "no open, merged, or closed non-draft automated record-lint-baseline docs PR "
-        "and baseline doc at merge does not record sync pins"
-    )
-    return out
 
 
 def state_path(state_dir: Path | None = None) -> Path:

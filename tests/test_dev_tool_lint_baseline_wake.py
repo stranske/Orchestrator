@@ -27,6 +27,90 @@ def test_evaluate_reports_github_unavailable():
     assert "github unavailable" in result["reason"]
 
 
+def test_run_for_head_ci_queries_commit_and_push_event():
+    head = "aabbccdd" + "0" * 32
+    seen: list[list[str]] = []
+
+    def gh(argv: list[str]):
+        seen.append(argv)
+        if argv[:2] == ["run", "list"] and wake.CI_WORKFLOW in argv:
+            assert "--commit" in argv
+            assert argv[argv.index("--commit") + 1] == head
+            assert "--event" in argv
+            assert argv[argv.index("--event") + 1] == "push"
+            return [{"databaseId": 1, "headSha": head, "conclusion": "success", "event": "push"}]
+        raise AssertionError(argv)
+
+    run = wake._run_for_head(wake.CI_WORKFLOW, head, gh_fn=gh)
+    assert run is not None and run["databaseId"] == 1
+    assert len(seen) == 1
+
+
+def test_run_for_head_ci_ignores_workflow_dispatch_on_same_sha():
+    head = "ddccbbaa" + "0" * 32
+
+    def gh(argv: list[str]):
+        if argv[:2] == ["run", "list"] and wake.CI_WORKFLOW in argv:
+            return [
+                {
+                    "databaseId": 9,
+                    "headSha": head,
+                    "conclusion": "success",
+                    "event": "workflow_dispatch",
+                },
+                {
+                    "databaseId": 10,
+                    "headSha": head,
+                    "conclusion": "success",
+                    "event": "push",
+                },
+            ]
+        raise AssertionError(argv)
+
+    run = wake._run_for_head(wake.CI_WORKFLOW, head, gh_fn=gh)
+    assert run is not None and run["databaseId"] == 10
+
+
+def test_evaluate_reports_github_unavailable_mid_chain():
+    head = "cafe0000" + "0" * 32
+    anchor = wake.AFTER_MERGE_SHA + "0" * 32
+
+    def gh(argv: list[str]):
+        if argv[0] == "api" and f"path={wake.PIN_PATH}" in argv[1]:
+            return [
+                {
+                    "sha": head,
+                    "commit": {"committer": {"date": "2026-12-30T12:00:00Z"}},
+                    "parents": [{"sha": anchor}],
+                }
+            ]
+        if argv[0] == "api" and "/compare/" in argv[1]:
+            return {"status": "ahead"}
+        if argv[0] == "api" and argv[1].startswith(f"repos/{wake.REPO}/commits?"):
+            return [
+                {
+                    "sha": head,
+                    "commit": {"committer": {"date": "2026-12-30T12:00:00Z"}},
+                    "parents": [{"sha": anchor}],
+                }
+            ]
+        if argv[0] == "api" and argv[1] == f"repos/{wake.REPO}/commits/{head}":
+            return {"files": [{"filename": wake.PIN_PATH}], "parents": [{"sha": anchor}]}
+        if argv[0] == "api" and argv[1].startswith(f"repos/{wake.REPO}/contents/{wake.PIN_PATH}"):
+            ref = head
+            if "?ref=" in argv[1]:
+                ref = argv[1].split("?ref=", 1)[1]
+            text = PARENT_PINS_TEXT if ref == anchor else SAMPLE_PINS_TEXT
+            return _b64(text)
+        if argv[:2] == ["run", "list"]:
+            raise RuntimeError("gh: rate limited")
+        raise AssertionError(argv)
+
+    result = wake.evaluate(gh_fn=gh)
+    assert result["ready"] is False
+    assert "github unavailable" in result["reason"]
+
+
 def test_park_triage_probe_points_at_ready_flag():
     assert wake.PARK_TRIAGE_WAKE_PROBE == {
         "kind": "state_json",
