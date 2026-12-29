@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -858,8 +859,14 @@ def test_issue_2273_regression_fails_on_main_dispatcher_passes_after_fix():
     )
     combined = proc.stdout + proc.stderr
     assert proc.returncode == 0, combined[-8000:]
-    assert "pre-fix dispatcher source: origin/main" in proc.stdout
-    assert "post-fix dispatcher source: branch head" in proc.stdout
+    sha_line = re.compile(
+        r"pre-fix dispatcher source: origin/main \(([0-9a-f]{40})\)\n"
+        r"post-fix dispatcher source: branch head \(([0-9a-f]{40})\)"
+    )
+    sha_match = sha_line.search(proc.stdout)
+    assert sha_match, "verify script must log full SHAs for both dispatcher revisions"
+    main_sha, fix_sha = sha_match.group(1), sha_match.group(2)
+    assert main_sha != fix_sha, "pre-fix and post-fix dispatcher sources must differ"
     assert "pre-fix dispatcher: regression failed as expected" in proc.stdout
     assert "pre-fix harvest AssertionError confirmed" in proc.stdout
     assert "post-fix dispatcher: regression passed" in proc.stdout
