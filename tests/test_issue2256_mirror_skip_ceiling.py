@@ -9,11 +9,20 @@ by `scripts/build_exec_mirror.sh`).
 
 from __future__ import annotations
 
+import json
+import subprocess
+import sys
 from pathlib import Path
 
+import pytest
+
+import env_prereq
+import paths
 import verify
 
 ROOT_GUARD = Path(__file__).resolve().parent / "test_root_is_clean.py"
+BUILDER = paths.REPO_ROOT / "scripts" / "build_exec_mirror.sh"
+FLOOR = paths.REPO_ROOT / ".verify-floor.json"
 
 
 def test_mirror_skipped_max_ceiling_is_twenty_one_for_exec_mirror_shape():
@@ -36,3 +45,44 @@ def test_root_report_guard_does_not_call_require_git():
     assert "def require_git" not in text
     assert "    require_git()" not in text
     assert "_root_report_offenders" in text
+
+
+def test_verify_floor_mirror_skipped_max_is_twenty_one():
+    """Same agreement `verify.py` enforces for `verify.EXEC_MIRROR` via `_ceiling_problems`."""
+    floor = json.loads(FLOOR.read_text(encoding="utf-8"))
+    assert floor["mirror_skipped_max"] == 21
+
+
+def test_no_generated_reports_passes_in_built_exec_mirror_not_skipped(tmp_path):
+    """`scripts/verify_before_sync.sh` runs verify.py on `build_exec_mirror.sh` output (#2062 skip)."""
+    absent = env_prereq.git_repo_absent()
+    if absent:
+        pytest.skip(absent)
+    mirror = tmp_path / "mirror"
+    subprocess.run(
+        ["bash", str(BUILDER), str(paths.REPO_ROOT), str(mirror)],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "tests/test_root_is_clean.py::test_no_generated_reports_in_the_root",
+            "-v",
+            "-p",
+            "no:cacheprovider",
+        ],
+        cwd=mirror,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    out = proc.stdout + proc.stderr
+    assert proc.returncode == 0, out
+    assert "test_no_generated_reports_in_the_root SKIPPED" not in out, out
+    assert "test_no_generated_reports_in_the_root PASSED" in out, out
