@@ -63,13 +63,6 @@ def test_issue1998_named_test_parsing() -> None:
     assert spec.test_file == "tests/test_product_contract.py"
 
 
-@pytest.mark.xfail(
-    strict=False,
-    reason=(
-        "stranske/Workflows#6392: the synced parser (template_sync: exact) picks the test file; "
-        "#2064 fixed this only in this repo's copy, which the template sync replaces"
-    ),
-)
 def test_issue1998_break_target_is_the_contract() -> None:
     spec = mod.parse_deliberate_break_spec(_ISSUE_1998_ACCEPTANCE)
     assert spec is not None
