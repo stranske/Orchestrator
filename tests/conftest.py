@@ -734,7 +734,11 @@ def pytest_configure(config: pytest.Config) -> None:
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     """Checkout-only regressions must not pytest-skip inside the exec mirror (#2256, PR #2062)."""
-    import env_prereq
+    try:
+        import env_prereq
+    except ModuleNotFoundError:
+        # Miniature checkouts (tests/test_tracked_test_inputs.py) copy this conftest without src/.
+        return
 
     if env_prereq.exec_mirror_shape() is None:
         return
