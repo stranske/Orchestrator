@@ -211,6 +211,52 @@ def test_live_claim_run_id_harvests_chat_id_from_dispatch_log(
     ), "Resumed old chat tied to a live claim must survive lowered retention age"
 
 
+def test_without_dispatch_log_harvest_pre_fix_prunes_resumed_session(
+    isolated_runtime_state, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Simulates origin/main before #2273: only orchestrator run_id is collected, so prune deletes the chat."""
+    monkeypatch.setattr(
+        disp_module,
+        "_resume_tokens_from_dispatch_log",
+        lambda _path: set(),
+    )
+    _parent, agent_runtime, _handoff, _db_path = isolated_runtime_state
+
+    chats_dir = agent_runtime / "cursor" / ".cursor" / "chats"
+    chats_dir.mkdir(parents=True)
+    chat_id = "prod-chat-abc12345"
+    session = chats_dir / chat_id
+    session.mkdir()
+    (session / "data.json").write_text('{"resumed": true}')
+
+    now = time.time()
+    _set_tree_mtime(session, now - (40 * 86400))
+
+    log_dir = tmp_path / "dispatch-logs"
+    log_dir.mkdir()
+    log_file = log_dir / "stranske__Orchestrator_2273.cursor.log"
+    log_file.write_text(
+        'agent output: {"chat_id": "' + chat_id + '", "status": "running"}\n',
+        encoding="utf-8",
+    )
+
+    target = "stranske/Orchestrator#2273"
+    assert claims.claim(target, "cursor", pid=os.getpid())
+    assert claims.update_metadata(
+        target,
+        "cursor",
+        run_id="stranske__Orchestrator_2273-cursor-1735512345678901234",
+        log=str(log_file),
+    )
+
+    harvested = _collect_active_agent_runtime_sessions(now)
+    assert chat_id not in harvested
+
+    report = prune_agent_runtime(retention_days=30.0, now=now, dry_run=False)
+    assert report["failed"] == 0
+    assert not session.exists(), "pre-fix path must prune the old resumed chat folder"
+
+
 def test_session_of_a_live_run_is_kept(isolated_runtime_state):
     """Named test: old sessions tied to a live claim or Brain resume hint are kept."""
     _tmp_path, agent_runtime, _handoff, _db_path = isolated_runtime_state

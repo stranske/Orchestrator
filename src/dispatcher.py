@@ -6473,6 +6473,11 @@ def _selftest() -> None:
 def _selftest_body() -> None:
     import inspect
 
+    chat_harvest = _resume_tokens_from_log_lines(
+        ['agent output: {"chat_id": "selftest-retention-chat", "status": "running"}']
+    )
+    assert "selftest-retention-chat" in chat_harvest
+
     # Wiring pin; behavioral stderr/log reset coverage also exercises offload in pytest.
     assert "combined_output.splitlines()" in inspect.getsource(offload)
     import tempfile
