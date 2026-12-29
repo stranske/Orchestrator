@@ -97,7 +97,7 @@ def test_install_steps_receive_no_secrets():
     for step in install_steps:
         step_name = step.get("name", "unnamed step")
         if _step_has_secret_in_env(step):
-            raise AssertionError(f"Install step '{step_name}' has secret in env. " f"Step: {step}")
+            raise AssertionError(f"Install step '{step_name}' has secret in env. Step: {step}")
 
 
 def test_cli_install_is_pinned():
@@ -129,9 +129,9 @@ def test_cli_install_is_pinned():
     assert isinstance(run_command, str), "Run command should be a string"
 
     assert "@anthropic-ai/claude-code@" in run_command, run_command
-    assert (
-        "env.CLAUDE_CODE_VERSION" in run_command
-    ), "npm install must read the pinned version from workflow env CLAUDE_CODE_VERSION"
+    assert "env.CLAUDE_CODE_VERSION" in run_command, (
+        "npm install must read the pinned version from workflow env CLAUDE_CODE_VERSION"
+    )
 
     workflow_env = _load_workflow().get("env") or {}
     version = workflow_env.get("CLAUDE_CODE_VERSION")
