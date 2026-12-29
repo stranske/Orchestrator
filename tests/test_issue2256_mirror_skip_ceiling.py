@@ -196,6 +196,33 @@ def test_pre_fix_require_git_made_root_guard_skip_in_built_exec_mirror(tmp_path)
 
 
 @pytest.mark.checkout_only
+def test_acceptance_pre_fix_skip_breaks_post_fix_contract_in_mirror(tmp_path):
+    """Acceptance #2256: pre-fix `require_git()` SKIPPED (+1 → 22/21); post-fix guard PASSED."""
+    mirror = tmp_path / "mirror"
+    subprocess.run(
+        ["bash", str(BUILDER), str(paths.REPO_ROOT), str(mirror)],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    shutil.copy2(
+        paths.REPO_ROOT / "tests" / "test_root_is_clean.py",
+        mirror / "tests" / "test_root_is_clean.py",
+    )
+    _assert_root_guard_passed_without_git_skip(_pytest_root_guard_in_mirror(mirror))
+
+    (mirror / "tests" / "test_root_is_clean.py").write_text(
+        PRE_FIX_ROOT_GUARD_FIXTURE.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    proc = _pytest_root_guard_in_mirror(mirror)
+    assert "test_no_generated_reports_in_the_root SKIPPED" in proc.stdout + proc.stderr
+    with pytest.raises(AssertionError):
+        _assert_root_guard_passed_without_git_skip(proc)
+
+
+@pytest.mark.checkout_only
 def test_no_generated_reports_passes_in_built_exec_mirror_not_skipped(tmp_path):
     """`scripts/verify_before_sync.sh` runs verify.py on `build_exec_mirror.sh` output (#2062 skip)."""
     mirror = tmp_path / "mirror"
