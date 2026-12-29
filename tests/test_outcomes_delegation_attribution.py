@@ -27,9 +27,11 @@ import subprocess
 
 import pytest
 
+import dispatcher
 import durability_sweep
 import feedback
 import outcomes
+import router
 
 LABEL = 1_790_000_000  # when the delegation's label was applied (runs.ts)
 NOT_A_PR = (1, "", "GraphQL: Could not resolve to a PullRequest with the number of 7.")
@@ -402,8 +404,7 @@ def test_only_a_delegation_reads_a_closed_issue_with_no_pr_as_not_its_failure(gh
 
 
 def _no_pr_on_every_branch(num: int) -> dict:
-    names = ["codex", "cursor", "claude", "gemini", "vibe", "orchestrator"]
-    return {f"list:{name}/issue-{num}": NO_PR for name in names}
+    return {f"list:{branch}": NO_PR for branch in outcomes._local_candidate_branches(num)}
 
 
 def test_a_labelled_pr_settled_before_the_label_is_not_its_work(gh):
@@ -567,3 +568,214 @@ def test_a_role_run_inherits_the_delegation_class(brain):
         notes="remote delegation's PR #5 merged, but gemini's runner completed 0 rounds",
     )
     assert _row("role:triage:gemini:9")[3] == feedback.UNATTRIBUTED_DELEGATION
+
+
+def test_every_branch_the_dispatcher_can_name_is_looked_for():
+    repos = (*sorted(dispatcher.INFRA_REPOS), "owner/product")
+    assert "owner/product" not in dispatcher.INFRA_REPOS
+    agents = sorted(router.agent_names())
+    assert agents
+    all_candidates = outcomes._local_candidate_branches(1866)
+    assert "orchestrator/issue-1866" in all_candidates
+    for agent in agents:
+        agent_candidates = outcomes._local_candidate_branches(1866, agent)
+        for repo in repos:
+            branch = dispatcher._dispatch_branch(f"{repo}#1866", "opener", agent, None)
+            assert branch in all_candidates, (repo, agent, branch, all_candidates)
+            assert branch in agent_candidates, (repo, agent, branch, agent_candidates)
+
+
+def test_shared_orch_branch_pr_opened_before_run_is_not_credited(brain, monkeypatch):
+    """Two agents share `orch/issue-N` on infra repos: a PR opened before the later run started
+    must not be credited to that later run when no push record exists."""
+    prior_pr = {
+        "number": 50,
+        "headRefName": "orch/issue-1866",
+        "state": "MERGED",
+        "createdAt": iso(-600),
+        "mergedAt": iso(-300),
+        "closedAt": iso(-300),
+    }
+    own_pr = {
+        "number": 51,
+        "headRefName": "orch/issue-1866",
+        "state": "MERGED",
+        "createdAt": iso(60),
+        "mergedAt": iso(300),
+        "closedAt": iso(300),
+    }
+    current_pr = {"pr": prior_pr}
+
+    def fake_run(argv, **_kw):
+        verb = tuple(argv[1:3])
+        if verb == ("pr", "view"):
+            return subprocess.CompletedProcess(argv, *NOT_A_PR)
+        if verb == ("pr", "list"):
+            branch = argv[argv.index("--head") + 1]
+            if branch == "orch/issue-1866":
+                return subprocess.CompletedProcess(argv, 0, json.dumps([current_pr["pr"]]), "")
+            return subprocess.CompletedProcess(argv, *NO_PR)
+        if verb == ("issue", "view"):
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"state": "OPEN"}), "")
+        raise AssertionError(f"unexpected gh call: {argv}")
+
+    monkeypatch.setattr(outcomes.subprocess, "run", fake_run)
+    earlier = outcomes._local_pr_state("stranske/Orchestrator#1866", "gemini", started_ts=LABEL)
+    assert earlier is not None and earlier["lookup_status"] == "no_pr_for_branch", earlier
+
+    current_pr["pr"] = own_pr
+    later = outcomes._local_pr_state(
+        "stranske/Orchestrator#1866", "gemini", started_ts=LABEL, ended_ts=LABEL + 600
+    )
+    assert later is not None and later["lookup_status"] == "found" and later["number"] == 51, later
+
+    # Missing createdAt on the shared branch cannot be checked against started_ts: stay unanswered.
+    current_pr["pr"] = {
+        "number": 52,
+        "headRefName": "orch/issue-1866",
+        "state": "MERGED",
+        "mergedAt": iso(300),
+        "closedAt": iso(300),
+    }
+    unknown = outcomes._local_pr_state("stranske/Orchestrator#1866", "gemini", started_ts=LABEL)
+    assert unknown is not None and unknown["lookup_status"] == "parse_failed", unknown
+    assert unknown["lookup_status"] in outcomes.UNANSWERED_LOOKUPS
+    assert outcomes.state_to_outcome(unknown) is None
+
+
+def test_backfill_triage_disagreements_passes_started_ts_for_shared_orch_branch(brain, monkeypatch):
+    """Triage disagreement backfill must enforce the shared-branch start window for local runs."""
+    feedback.record_role_run(
+        "role:triage:gemini:1866", "triage", "stranske/Orchestrator#1866", "gemini"
+    )
+    feedback.record_run(
+        "local:stranske/Orchestrator#1866:gemini",
+        "stranske/Orchestrator#1866",
+        "implement",
+        "gemini",
+        mode="local",
+    )
+    feedback.join_role_to_outcome(
+        "role:triage:gemini:1866",
+        "local:stranske/Orchestrator#1866:gemini",
+        accepted=False,
+    )
+    with feedback._conn() as conn:
+        conn.execute(
+            "UPDATE runs SET ts=? WHERE run_id=?",
+            (LABEL, "local:stranske/Orchestrator#1866:gemini"),
+        )
+
+    prior_pr = {
+        "number": 50,
+        "headRefName": "orch/issue-1866",
+        "state": "MERGED",
+        "createdAt": iso(-600),
+        "mergedAt": iso(-300),
+        "closedAt": iso(-300),
+    }
+
+    def fake_run(argv, **_kw):
+        verb = tuple(argv[1:3])
+        if verb == ("pr", "view"):
+            return subprocess.CompletedProcess(argv, *NOT_A_PR)
+        if verb == ("pr", "list"):
+            branch = argv[argv.index("--head") + 1]
+            if branch == "orch/issue-1866":
+                return subprocess.CompletedProcess(argv, 0, json.dumps([prior_pr]), "")
+            return subprocess.CompletedProcess(argv, *NO_PR)
+        if verb == ("issue", "view"):
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"state": "OPEN"}), "")
+        raise AssertionError(f"unexpected gh call: {argv}")
+
+    monkeypatch.setattr(outcomes.subprocess, "run", fake_run)
+    result = outcomes.backfill_triage_disagreements()
+    assert result["graded"] == [], result
+    assert len(result["pending"]) == 1, result
+    assert result["pending"][0]["state"]["lookup_status"] == "no_pr_for_branch", result
+
+
+def test_shared_orch_branch_pr_opened_after_run_window_end_is_not_credited(brain, monkeypatch):
+    """A PR on `orch/issue-N` created after the run's `run_pushes.window_end` is not credited."""
+    window_end = LABEL + 120
+    pushes = {
+        "status": "read",
+        "branches": [],
+        "window_start": LABEL,
+        "window_end": window_end,
+    }
+    in_window_pr = {
+        "number": 60,
+        "headRefName": "orch/issue-1866",
+        "state": "MERGED",
+        "createdAt": iso(60),
+        "mergedAt": iso(90),
+        "closedAt": iso(90),
+    }
+    late_pr = {
+        "number": 61,
+        "headRefName": "orch/issue-1866",
+        "state": "MERGED",
+        "createdAt": iso(200),
+        "mergedAt": iso(250),
+        "closedAt": iso(250),
+    }
+    current_pr = {"pr": late_pr}
+
+    def fake_run(argv, **_kw):
+        verb = tuple(argv[1:3])
+        if verb == ("pr", "view"):
+            return subprocess.CompletedProcess(argv, *NOT_A_PR)
+        if verb == ("pr", "list"):
+            branch = argv[argv.index("--head") + 1]
+            if branch == "orch/issue-1866":
+                return subprocess.CompletedProcess(argv, 0, json.dumps([current_pr["pr"]]), "")
+            return subprocess.CompletedProcess(argv, *NO_PR)
+        if verb == ("issue", "view"):
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"state": "OPEN"}), "")
+        raise AssertionError(f"unexpected gh call: {argv}")
+
+    monkeypatch.setattr(outcomes.subprocess, "run", fake_run)
+    skipped = outcomes._local_pr_state(
+        "stranske/Orchestrator#1866", "gemini", pushes=pushes, started_ts=LABEL
+    )
+    assert skipped is not None and skipped["lookup_status"] == "no_pr_for_branch", skipped
+
+    current_pr["pr"] = in_window_pr
+    found = outcomes._local_pr_state(
+        "stranske/Orchestrator#1866", "gemini", pushes=pushes, started_ts=LABEL
+    )
+    assert found is not None and found["lookup_status"] == "found" and found["number"] == 60, found
+
+
+def test_a_newer_pr_of_another_run_does_not_hide_this_runs_own(monkeypatch):
+    """Two runs, one `orch/issue-N`: the first run's merged PR is found behind the second run's."""
+    row = {"headRefName": "orch/issue-1866", "state": "MERGED", "mergedAt": None, "closedAt": None}
+    rows = [
+        {**row, "number": 61, "createdAt": iso(200)},
+        {**row, "number": 60, "createdAt": iso(60)},
+    ]
+
+    def fake_run(argv, **_kw):
+        limit = int(argv[argv.index("--limit") + 1])
+        return subprocess.CompletedProcess(argv, 0, json.dumps(rows[:limit]), "")
+
+    monkeypatch.setattr(outcomes.subprocess, "run", fake_run)
+
+    def look(ended: int | None) -> dict | None:
+        return outcomes._branch_pr_lookup(
+            "o/r",
+            ["orch/issue-1866"],
+            window_branches={"orch/issue-1866"},
+            started_ts=LABEL,
+            ended_ts=ended,
+        )
+
+    found = look(LABEL + 120)
+    assert found is not None and found["number"] == 60, found
+    assert look(LABEL + 30) is None  # both PRs were read and neither is this run's
+    unsure = look(None)  # its end is not recorded: a later run's PR must not be credited to it
+    assert unsure is not None and unsure["lookup_status"] in outcomes.UNANSWERED_LOOKUPS, unsure
+    rows[:] = [{**rows[0], "number": n} for n in range(100, 100 + outcomes.SHARED_BRANCH_PR_LIMIT)]
+    cut = look(LABEL + 120)  # the list may go on: that is unknown, not "no PR"
+    assert cut is not None and cut["lookup_status"] in outcomes.UNANSWERED_LOOKUPS, cut
