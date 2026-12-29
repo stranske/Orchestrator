@@ -2935,11 +2935,34 @@ def _descendant_start_from_row(
     return f"lstart:{lstart}"
 
 
-def _proc_still_matches(pid: int, expected_start: str) -> bool:
+def _ps_lstart_token(pid: int) -> str | None:
+    """Independent per-pid start-time lookup (`ps -p`); None when unreadable or gone."""
+    try:
+        sample = subprocess.run(
+            ["ps", "-o", "lstart=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            stdin=subprocess.DEVNULL,
+            env={**os.environ, "LC_ALL": "C"},
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    lstart = " ".join(sample.stdout.split())
+    if sample.returncode or not lstart:
+        return None
+    return f"lstart:{lstart}"
+
+
+def _current_start_token(pid: int, expected_start: str) -> str | None:
+    """The pid's start token read from the live process, never from the recorded value."""
     if expected_start.startswith("lstart:"):
-        current = _proc_start_token(pid, expected_start[7:])
-    else:
-        current = _proc_start_token(pid, "")
+        return _ps_lstart_token(pid)
+    return _proc_start_token(pid, "")
+
+
+def _proc_still_matches(pid: int, expected_start: str) -> bool:
+    current = _current_start_token(pid, expected_start)
     return current is not None and current == expected_start
 
 
@@ -3038,11 +3061,17 @@ def _live_recorded_descendants(
 
 
 def _signal_verified_pid(pid: int, expected_start: str, sig: int) -> None:
-    """Signal `pid` only when its start-clock still matches (microsecond re-check on Linux)."""
-    if sys.platform == "linux" and expected_start.startswith("ticks:"):
-        current = _proc_start_token(pid, "")
-        if current != expected_start:
-            return
+    """Signal `pid` only when a fresh read of its start-clock or start-time still matches."""
+    current = _current_start_token(pid, expected_start)
+    if current is None:
+        if expected_start.startswith("lstart:"):
+            print(
+                f"[orchestrator] cannot verify identity of pid {pid}; not signalling it",
+                flush=True,
+            )
+        return
+    if current != expected_start:
+        return
     try:
         os.kill(pid, sig)
     except ProcessLookupError:
@@ -3108,39 +3137,37 @@ def _stop_local_group(
         "[orchestrator] warning: process table unreadable during descendant cleanup; "
         "using /proc identity for recorded descendants"
     )
-    live = _live_recorded_or_proc(recorded, unreadable_msg=ps_unreadable)
-    for pid, start in live.items():
-        tracked.setdefault(pid, start)
-        _signal_verified_pid(pid, start, signal.SIGTERM)
-
-    deadline = time.monotonic() + 2
-    while time.monotonic() < deadline:
-        still_alive = _live_recorded_descendants(recorded)
-        if still_alive is None:
-            print(ps_unreadable, flush=True)
-            still_alive = _live_by_proc_identity(recorded)
-        for pid, start in still_alive.items():
-            if pid not in tracked:
-                tracked[pid] = start
+    # Every recorded identity gets SIGTERM, a grace period, then SIGKILL, timed from when it
+    # was first seen alive here; one discovered late gets its own grace, never a bare SIGKILL.
+    termed_at: dict[tuple[int, str], float] = {}
+    killed_at: dict[tuple[int, str], float] = {}
+    hard_deadline = time.monotonic() + 10
+    warned = False
+    while True:
+        alive = _live_recorded_descendants(recorded)
+        if alive is None:
+            if not warned:
+                print(ps_unreadable, flush=True)
+                warned = True
+            alive = _live_by_proc_identity(recorded)
+        now = time.monotonic()
+        for pid, start in alive.items():
+            tracked.setdefault(pid, start)
+            ident = (pid, start)
+            if ident not in termed_at:
+                termed_at[ident] = now
                 _signal_verified_pid(pid, start, signal.SIGTERM)
-        if not still_alive:
-            break
-        time.sleep(0.1)
-    else:
-        still_alive = _live_recorded_or_proc(recorded, unreadable_msg=ps_unreadable)
-        if still_alive:
-            for pid, start in list(still_alive.items()):
-                tracked.setdefault(pid, start)
+            elif ident not in killed_at and now - termed_at[ident] >= 2:
+                killed_at[ident] = now
                 _signal_verified_pid(pid, start, signal.SIGKILL)
-            kill_deadline = time.monotonic() + 1
-            while time.monotonic() < kill_deadline:
-                still_alive = _live_recorded_descendants(recorded)
-                if still_alive is None:
-                    print(ps_unreadable, flush=True)
-                    still_alive = _live_by_proc_identity(recorded)
-                if not still_alive:
-                    break
-                time.sleep(0.05)
+        if not alive or now >= hard_deadline:
+            break
+        if all(
+            (pid, start) in killed_at and now - killed_at[(pid, start)] >= 1
+            for pid, start in alive.items()
+        ):
+            break
+        time.sleep(0.1 if not killed_at else 0.05)
 
     remaining = _live_recorded_or_proc(recorded, unreadable_msg=ps_unreadable)
     stopped = sum(1 for pid in tracked if pid not in remaining)

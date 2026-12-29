@@ -468,3 +468,67 @@ def test_reused_pid_with_different_start_is_never_signalled(tmp_path):
             except subprocess.TimeoutExpired:
                 unrelated.kill()
                 unrelated.wait(timeout=5)
+
+
+def test_lstart_identity_is_not_signalled_when_ps_cannot_confirm_it(tmp_path, monkeypatch, capsys):
+    unrelated = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        cwd=str(tmp_path),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    try:
+        # A recorded start-time must be checked against the live process, never against itself.
+        monkeypatch.setattr(dispatcher, "_ps_lstart_token", lambda pid: None)
+        recorded = (unrelated.pid, "lstart:Mon Dec 29 00:00:00 2026")
+        assert dispatcher._live_by_proc_identity({recorded}) == {}
+        dispatcher._signal_verified_pid(*recorded, signal.SIGTERM)
+        time.sleep(0.2)
+        assert unrelated.poll() is None
+        assert f"cannot verify identity of pid {unrelated.pid}" in capsys.readouterr().out
+    finally:
+        if unrelated.poll() is None:
+            unrelated.kill()
+            unrelated.wait(timeout=5)
+
+
+def test_descendant_discovered_at_escalation_gets_sigterm_and_grace_first(tmp_path, monkeypatch):
+    class _Clock:
+        now = 0.0
+
+        def monotonic(self):
+            return self.now
+
+        def sleep(self, seconds):
+            self.now += seconds
+
+    clock = _Clock()
+    monkeypatch.setattr(dispatcher, "time", clock)
+    early, late = (101, "ticks:1"), (202, "ticks:2")
+
+    def _alive(recorded, *, table=None):
+        # Neither process exits on a signal; the late one first appears as the early one's
+        # grace runs out, which is when the old code escalated straight to SIGKILL.
+        live = dict([early])
+        if clock.now >= 1.95:
+            live.update([late])
+        return live
+
+    signals: list[tuple[int, int, float]] = []
+    monkeypatch.setattr(dispatcher, "_live_recorded_descendants", _alive)
+    monkeypatch.setattr(
+        dispatcher,
+        "_signal_verified_pid",
+        lambda pid, start, sig: signals.append((pid, sig, clock.now)),
+    )
+    done = subprocess.Popen([sys.executable, "-c", "pass"], cwd=str(tmp_path))
+    done.wait(timeout=5)
+
+    dispatcher._stop_local_group(done, {early})
+
+    late_signals = [(sig, at) for pid, sig, at in signals if pid == late[0]]
+    assert late_signals[0][0] == signal.SIGTERM, late_signals
+    kills = [at for sig, at in late_signals if sig == signal.SIGKILL]
+    assert kills and kills[0] - late_signals[0][1] >= 2, late_signals
