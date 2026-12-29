@@ -3443,6 +3443,7 @@ def review(
         value_chain["total"] = len(shown)
     import adjudicator_live
     import adjudicator_retro
+    import playbook_miner
 
     rep = {
         "auto_renew": auto_renew,
@@ -3452,6 +3453,7 @@ def review(
         "adjudicator_shadow": adjudicator_retro.weekly_line(),
         # The live arm (M2 live, #643): new disputes certified and advised once, graded on truth.
         "adjudicator_live": adjudicator_live.weekly_line(),
+        "playbook_production_read": playbook_miner.stored_production_read_line(now=now),
         "adversarial_shape": adversarial_shape_population(now=now),
         "value_chain": value_chain,
         "runtime_ac_shadow": runtime_ac_shadow,
@@ -4151,9 +4153,15 @@ def format_report(rep: dict) -> str:
         lines += ["; ".join(adjudicator), ""]
     lines += [adversarial_shape_line(rep.get("adversarial_shape", {})), ""]
     lines += [*main_model_lines(now=rep.get("generated_at")), ""]
+    import playbook_miner
     import triage_shadow
 
     lines += [triage_shadow.summary_line(), ""]
+    pbm_line = rep.get("playbook_production_read")
+    if pbm_line is None:
+        pbm_line = playbook_miner.stored_production_read_line(now=rep.get("generated_at"))
+    if pbm_line:
+        lines += [pbm_line, ""]
     if rep.get("value_chain") and not rep["value_chain"].get("disabled"):
         import value_chain_monitor
 
