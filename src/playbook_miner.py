@@ -923,17 +923,22 @@ def production_read(
     ceiling_checked = False
 
     def _hold_prefix_cleans() -> list[bool] | None:
-        """The first ceiling_n control targets in push order, each with a scored clean flag."""
-        if len(hold_units) < ceiling_n:
-            return None
+        """The first ceiling_n control targets in push order that can be scored.
+
+        One still waiting for its result stops the count. One whose stored result says it can never be
+        scored is passed over: counting it would hold back every verdict until the stop date.
+        """
         flags: list[bool] = []
-        for unit in hold_units[:ceiling_n]:
-            key = f"{unit['repo']}@{unit['sha']}"
-            got = cache.get(key)
-            if got is None or got.get("clean") is None:
+        for unit in hold_units:
+            got = cache.get(f"{unit['repo']}@{unit['sha']}")
+            if got is None:
                 return None
+            if got.get("clean") is None:
+                continue
             flags.append(bool(got["clean"]))
-        return flags
+            if len(flags) == ceiling_n:
+                return flags
+        return None
 
     for unit in hold_units:
         _judge("hold", unit)

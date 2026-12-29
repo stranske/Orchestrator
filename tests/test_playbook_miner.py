@@ -1434,3 +1434,25 @@ def test_pending_first_control_blocks_ordinary_scoring(tmp_path, monkeypatch):
     assert later["frozen"]["verdict"] == "cannot decide"
     assert later["frozen"]["reason"] == "ceiling"
     assert later["frozen"]["hold"] == [19, 20]
+
+
+def test_a_control_that_can_never_be_scored_does_not_hold_back_the_verdict(tmp_path, monkeypatch):
+    epoch = pm.PBM_P1["epoch"]
+    read_now = epoch + 2 * DAY
+    _write_admitted_rule(tmp_path, monkeypatch, expires_at=read_now + 30 * DAY)
+    hold_shas = [f"c{h:039d}" for h in range(41)]
+    con = _pbm_brain(
+        [(f"o/r#hold-{h}", "hold", epoch + 60 + h, sha) for h, sha in enumerate(hold_shas)]
+        + [(f"o/r#inv-{i}", "invoke", epoch + 60 + i, f"d{i:039d}") for i in range(160)]
+    )
+
+    def score(repo, sha, runner=None):
+        if sha == hold_shas[0]:
+            return {"clean": None}
+        return {"clean": sha not in hold_shas[:10]}
+
+    monkeypatch.setattr(pm, "score_push", score)
+    reading = pm.production_read(now=read_now, con=con)
+
+    assert reading["tally"]["hold"]["unscored"] == 1
+    assert reading["frozen"]["verdict"] in {"PASS", "NOT MET"}
