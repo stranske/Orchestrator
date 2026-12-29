@@ -7869,7 +7869,10 @@ def record_cost(run_id, tokens_in=0, tokens_out=0, cost_usd=0.0, latency_s=0.0, 
             "latency_s=CASE WHEN costs.source IN (?,?,?) "
             "THEN MAX(COALESCE(costs.latency_s,0),excluded.latency_s) ELSE excluded.latency_s END, "
             "source=excluded.source, pulled_ts=excluded.pulled_ts "
-            "WHERE COALESCE(costs.source,'') NOT IN (?,?,?) OR excluded.source=?",
+            "WHERE (COALESCE(costs.source,'') NOT IN (?,?,?) OR excluded.source=?) "
+            # One traced call never stands for the whole run (#2281).
+            "AND NOT (excluded.source='langsmith' "
+            f"AND COALESCE(costs.source,'') IN ({','.join('?' for _ in COMPLETE_COST_SOURCES)}))",
             (
                 run_id,
                 tokens_in,
@@ -7881,6 +7884,7 @@ def record_cost(run_id, tokens_in=0, tokens_out=0, cost_usd=0.0, latency_s=0.0, 
                 *CURSOR_CLI_COST_SOURCES,
                 *CURSOR_CLI_COST_SOURCES,
                 CURSOR_CLI_COST_SOURCE,
+                *sorted(COMPLETE_COST_SOURCES),
             ),
         )
 
