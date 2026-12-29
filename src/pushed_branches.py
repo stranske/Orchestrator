@@ -205,16 +205,23 @@ def _parse_ts(value) -> int | None:
         return None
 
 
-def pr_opened_in_window(pr: dict, branch: str, start_ts: int) -> bool | None:
+def pr_opened_in_window(
+    pr: dict, branch: str, start_ts: int, end_ts: int | None = None
+) -> bool | None:
     """Is `pr` the PR this run opened on `branch`: its head IS the branch and it was created at or
-    after the run started? None when the PR record cannot say (no head or no creation time)."""
+    after the run started (and at or before `end_ts` when that is known)? None when the PR record
+    cannot say (no head or no creation time)."""
     head = pr.get("headRefName")
     if isinstance(head, str) and head != branch:
         return False
     created = _parse_ts(pr.get("createdAt"))
     if not isinstance(head, str) or created is None:
         return None
-    return created >= int(start_ts)
+    if created < int(start_ts):
+        return False
+    if end_ts is not None and created > int(end_ts):
+        return False
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -338,6 +345,8 @@ def _selftest() -> None:
         pr = {"headRefName": "fix/1-thing", "createdAt": "1970-01-01T00:22:00Z"}  # ts 1320
         assert pr_opened_in_window(pr, "fix/1-thing", 1250) is True
         assert pr_opened_in_window(pr, "fix/1-thing", 1321) is False
+        assert pr_opened_in_window(pr, "fix/1-thing", 1250, end_ts=1400) is True
+        assert pr_opened_in_window(pr, "fix/1-thing", 1250, end_ts=1310) is False
         assert pr_opened_in_window(pr, "other", 1250) is False
         assert pr_opened_in_window({"headRefName": "fix/1-thing"}, "fix/1-thing", 1250) is None
     finally:
