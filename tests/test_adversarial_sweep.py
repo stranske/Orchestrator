@@ -36,14 +36,24 @@ def fact(age_h=5, lines=600, labels=(), path="src/x.py"):
 class GitHub:
     """The search and `gh pr view`, over {ref: (branch, author[, merge_commit])}."""
 
-    def __init__(self, rows, *, total=None, down=False):
+    def __init__(self, rows, *, total=None, down=False, followups=0):
         self.rows, self.total, self.down, self.queries = rows, total, down, []
+        self.followups = followups
+        self.followup_queries = []
 
     def __call__(self, args):
         if args[:3] == ["gh", "pr", "view"]:
             branch = self.rows[f"{args[5]}#{args[3]}"][0]
             return {"headRefOid": HEAD, "headRefName": branch}
-        self.queries.append(next(a for a in args if a.startswith("q=")))
+        query = next(a for a in args if a.startswith("q="))
+        if "is:issue is:open" in query:
+            self.followup_queries.append(query)
+            if self.followups is None:
+                return None
+            nodes = [{"title": f"Adversarial review follow-up: {n}"} for n in range(self.followups)]
+            nodes.append({"title": "Discuss Adversarial review follow-up ownership"})
+            return {"data": {"search": {"issueCount": len(nodes), "nodes": nodes}}}
+        self.queries.append(query)
         if self.down:
             return None
         nodes = []
@@ -106,6 +116,7 @@ def record(
     evaluated_head=MERGE,
     reviewed_by=("gemini",),
     name=None,
+    recorded_at=NOW,
 ):
     folder = tmp_path / adversarial.PANEL_ARTIFACT_DIR
     folder.mkdir(parents=True, exist_ok=True)
@@ -116,12 +127,123 @@ def record(
     if reviewed_by is not None:
         result["reviewed_by"] = list(reviewed_by)
     (folder / f"{key}.json").write_text(
-        json.dumps({"target": target, "head": head, "result": result})
+        json.dumps({"target": target, "head": head, "recorded_at": recorded_at, "result": result})
     )
     (folder / f"{key}.followup.json").write_text(json.dumps({"issue": 1}))
 
 
 R = "stranske/Ready"
+
+
+def test_a_backlog_fills_every_free_place(tmp_path):
+    facts = {f"{R}#{n}": fact() for n in range(1, 31)}
+    rows = {ref: ("codex/x", "stranske") for ref in facts}
+    report, panels = go(tmp_path, rows, facts)
+    assert report["counts"]["drainable"] == 30
+    assert report["counts"]["running"] == 0
+    assert len(panels.calls) == len(report["started"]) == 2
+    assert report["waiting"] == 28 and report["can_start_now"] == 2
+    assert report["last_24h"]["first_starts"] == 2
+    report, panels = go(tmp_path, rows, facts, now=NOW + 1, alive=lambda pid: pid == 1001)
+    assert report["counts"]["running"] == 1 and len(panels.calls) == 1
+
+    # A retry spends one of the 48 slots even though it does not count as a first start.
+    state_path = tmp_path / sweep.STATE_FILE
+    state = json.loads(state_path.read_text())
+    cap_now = NOW + 3600
+    first = cap_now - sweep.DAY_S + 1
+    state["starts"] = {
+        f"{R}#{n}": [{"ts": first}, {"ts": first + sweep.RETRY_AFTER_S}] for n in range(1, 25)
+    }
+    state_path.write_text(json.dumps(state))
+    report, panels = go(tmp_path, rows, facts, now=cap_now)
+    assert report["can_start_now"] == 0 and panels.calls == []
+    report, panels = go(tmp_path, rows, facts, now=cap_now + 1)
+    assert report["can_start_now"] == 2 and len(panels.calls) == 2
+
+
+@pytest.mark.parametrize("file_total", [4, 101, None], ids=["complete", "truncated", "legacy"])
+def test_the_largest_product_change_goes_first(tmp_path, file_total):
+    def from_files(files, total):
+        return sweep.fleet_shapes._fact_from_graphql(
+            {"mergedAt": sweep._iso(NOW - 5 * 3600), "files": {"nodes": files, "totalCount": total}}
+        )
+
+    files = [
+        {"path": "src/x.py", "additions": 99, "deletions": 1},
+        {"path": "tests/test_x.py", "additions": 800, "deletions": 0},
+        {"path": "docs/x.md", "additions": 700, "deletions": 0},
+        {"path": "src/generated/x.py", "additions": 600, "deletions": 0},
+    ]
+    large_total = from_files(files, file_total)
+    if file_total is None:
+        del large_total["file_changes"]
+    large_product = from_files([{"path": "src/y.py", "additions": 400, "deletions": 200}], 1)
+    facts = {f"{R}#1": large_total, f"{R}#2": large_product}
+    rows = {ref: ("codex/x", "stranske") for ref in facts}
+    _, panels = go(tmp_path, rows, facts)
+    ordered = [f"{R}#2", f"{R}#1"] if file_total == 4 else [f"{R}#1", f"{R}#2"]
+    assert [call[0] for call in panels.calls] == ordered
+
+
+def test_a_merge_leaves_the_list_after_three_days_and_is_counted(tmp_path):
+    target = f"{R}#1"
+    facts = {target: fact(age_h=5 * 24)}
+    rows = {target: ("codex/x", "stranske")}
+    state_path = tmp_path / sweep.STATE_FILE
+    state_path.write_text(json.dumps({"starts": {}}))
+    # The first pass after upgrade cannot start the panel. The old merge gets a fresh three days.
+    report, panels = go(tmp_path, rows, facts, panels=Panels("spawn_failed"))
+    assert len(panels.calls) == 1 and report["waiting"] == 1
+    assert json.loads(state_path.read_text())["first_seen"] == {target: NOW}
+    assert report["last_24h"]["arrived"] == 1
+    cutoff = NOW + 3 * 86400
+    report, _ = go(tmp_path, rows, facts, now=cutoff - 1, panels=Panels("spawn_failed"))
+    assert report["waiting"] == 1 and report["last_24h"]["dropped"] == 0
+
+    report, panels = go(tmp_path, rows, facts, now=cutoff)
+    assert panels.calls == []
+    assert json.loads(state_path.read_text())["not_read"] == {target: cutoff}
+    assert report["counts"]["not_read"] == 1 and report["waiting"] == 0
+    assert report["last_24h"]["dropped"] == 1
+    assert "dropped as not read 1" in sweep.summary_line(report)
+    demand = vcm._merged_pr_populations(cutoff, tmp_path / "fleet-shapes-facts.json")
+    assert demand[vcm.ADVERSARIAL_CAPABILITY]["demand"] == 1
+
+    report, panels = go(tmp_path, rows, facts, now=cutoff + 86400)
+    assert panels.calls == []
+    assert report["counts"]["not_read"] == 1 and report["last_24h"]["dropped"] == 0
+
+
+def test_many_open_followups_slow_the_reviews(tmp_path):
+    facts = {f"{R}#{n}": fact() for n in range(1, 6)}
+    rows = {ref: ("codex/x", "stranske") for ref in facts}
+    for hours, count, expected in ((0, 31, 1), (1, 30, 2), (2, None, 1)):
+        github = GitHub(rows, followups=count)
+        report, panels = go(tmp_path, rows, facts, now=NOW + hours * 3600, github=github)
+        assert len(github.followup_queries) == 1
+        assert report["open_followups"] == count
+        assert len(panels.calls) == report["can_start_now"] == expected
+
+
+def test_an_empty_backlog_prints_zero(tmp_path):
+    report, _ = go(tmp_path, {}, {})
+    line = sweep.summary_line(report)
+    assert "waiting 0, can start now 0, open follow-ups 0 (limit 30)" in line
+    assert (
+        "last 24h: arrived 0, started for the first time 0, reviewed without a sweep start 0, "
+        "dropped as not read 0" in line
+    )
+
+    target = f"{R}#1"
+    record(tmp_path, target, "PASS", recorded_at=NOW + 3600)
+    report, panels = go(
+        tmp_path, {target: ("codex/x", "stranske")}, {target: fact()}, now=NOW + 3600
+    )
+    assert panels.calls == []
+    assert report["last_24h"]["arrived"] == report["last_24h"]["reviewed_elsewhere"] == 1
+    report, _ = go(tmp_path, {}, {}, now=NOW + 3600 + 86400)
+    assert report["last_24h"]["arrived"] == report["last_24h"]["reviewed_elsewhere"] == 0
 
 
 def test_a_closer_merge_nobody_asked_a_panel_for_gets_one(tmp_path):
@@ -148,14 +270,12 @@ def test_the_backlog_is_the_monitors_own_demand(tmp_path):
     assert report["drainable"] == [f"{R}#1", f"{R}#3"]
 
 
-def test_newest_first_one_per_run_and_a_verdict_drains_to_zero(tmp_path):
+def test_newest_breaks_product_size_ties_and_verdicts_drain_to_zero(tmp_path):
     facts = {f"{R}#1": fact(age_h=30), f"{R}#2": fact(age_h=4)}
     rows = {ref: ("codex/x", "stranske") for ref in facts}
     _, panels = go(tmp_path, rows, facts)
-    assert [c[0] for c in panels.calls] == [f"{R}#2"]
+    assert [c[0] for c in panels.calls] == [f"{R}#2", f"{R}#1"]
     record(tmp_path, f"{R}#2", "BLOCKED")
-    _, panels = go(tmp_path, rows, facts)
-    assert [c[0] for c in panels.calls] == [f"{R}#1"]
     record(tmp_path, f"{R}#1", "PASS")
     report, panels = go(tmp_path, rows, facts)
     assert panels.calls == [] and report["counts"]["reviewed"] == 2
@@ -165,7 +285,7 @@ def test_newest_first_one_per_run_and_a_verdict_drains_to_zero(tmp_path):
 def test_running_and_waiting_merges_are_not_started_twice(tmp_path):
     facts = {f"{R}#{n}": fact(age_h=3 + n) for n in range(1, 5)}
     rows = {ref: ("codex/x", "stranske") for ref in facts}
-    for expected in (1, 1, 0):  # MAX_RUNNING panels at once
+    for expected in (2, 0):  # MAX_RUNNING panels at once
         report, panels = go(tmp_path, rows, facts, alive=lambda pid: True)
         assert len(panels.calls) == expected
     assert report["counts"]["running"] == sweep.MAX_RUNNING
@@ -205,7 +325,7 @@ def test_an_outage_stops_after_three_starts_is_named_and_does_not_hold_the_front
     assert [c[0] for c in panels.calls] == [f"{R}#1", f"{R}#2", f"{R}#3"]
     assert f"could not start {R}#1 (spawn_failed)" in sweep.summary_line(report)
     report, _ = go(tmp_path, rows, facts, now=NOW + 3600)
-    assert [s["target"] for s in report["started"]] == [f"{R}#4"]
+    assert [s["target"] for s in report["started"]] == [f"{R}#4", f"{R}#5"]
 
 
 def test_an_unread_merge_list_holds_the_watermark_and_still_drains(tmp_path):
@@ -371,7 +491,9 @@ def test_pr_head_pass_and_author_verdict_do_not_suppress_merge_commit_review(tmp
     )
     report, panels = go(tmp_path, rows, facts)
     assert report["counts"]["reviewed"] == 0 and len(panels.calls) == 1
-    assert sweep.panel_verdicts(tmp_path, {target: merge_sha}, {target: {"codex", "claude"}}) == {}
+    assert (
+        sweep.panel_review_times(tmp_path, {target: merge_sha}, {target: {"codex", "claude"}}) == {}
+    )
 
     # 2. Verdict missing evaluated_head must not count.
     record(
@@ -405,7 +527,9 @@ def test_pr_head_pass_and_author_verdict_do_not_suppress_merge_commit_review(tmp
     # Unlisted run must also retain branch/author exclusion from saved state.
     report, _ = go(tmp_path, {}, facts, now=NOW + 10 * 86400, dry_run=True)
     assert report["counts"]["reviewed"] == 0
-    assert sweep.panel_verdicts(tmp_path, {target: merge_sha}, {target: {"codex", "claude"}}) == {}
+    assert (
+        sweep.panel_review_times(tmp_path, {target: merge_sha}, {target: {"codex", "claude"}}) == {}
+    )
 
     # 4. Null mergeCommit must not fall back to headRefOid and accept the pre-merge PR-head PASS.
     null_dir = tmp_path / "null_merge"
@@ -425,9 +549,9 @@ def test_pr_head_pass_and_author_verdict_do_not_suppress_merge_commit_review(tmp
         reviewed_by=("gemini",),
         name="postmerge_pass",
     )
-    assert sweep.panel_verdicts(tmp_path, {target: merge_sha}, {target: {"codex", "claude"}}) == {
-        target: {"PASS"}
-    }
+    assert sweep.panel_review_times(
+        tmp_path, {target: merge_sha}, {target: {"codex", "claude"}}
+    ) == {target: NOW}
     report, _ = go(tmp_path, rows, facts, dry_run=True)
     assert report["counts"]["reviewed"] == 1
 

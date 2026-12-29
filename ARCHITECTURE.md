@@ -125,21 +125,23 @@ Owner decision 2026-11-08: mirror the hosted keepalive loop for local agents, ro
 offload to GitHub when local load would hurt performance. Two rails, no role:
 
 - **`router.choose_mode(task_type, cap, tried=, needs_local=)`** — the mode is the router's output, like
-  the agent. Local while `router.local_capacity()` is ok: fewer than `LOCAL_AGENT_CAP` (3) live local
-  delegate claims AND 1-minute load < 2 x cores. Offload to hosted keepalive (`select_remote_agent`)
-  when local is full, loaded, or no untried agent can run locally; work that needs local (a
-  workflow-file edit a hosted token cannot push) waits for a slot instead. The cap is measured: merge
-  rate of 905 local delegations (14 days) by OTHER local agents running at start was 71% (0), 74% (1),
-  68% (2), 57% (3), 65% (4+). The answer carries a reason, and `dispatcher.delegate(rationale=)` /
+  the agent. Local while `router.local_capacity()` is ok, which follows what the machine has left (owner
+  decision 2026-12-28; a fixed three before): 1-minute load, plus the load held for agents started in the last
+  5 minutes, under 2 x cores; macOS memory pressure normal; free disk above `storage_lifecycle`'s floor; no
+  GitHub budget measured as spent (`gh_capacity`). `LOCAL_AGENT_CAP` (10) is a fuse for a blind reading, not a
+  target. Offload to hosted keepalive (`select_remote_agent`) when something is short or no untried agent can
+  run locally; work that needs local (a workflow-file edit a hosted token cannot push) waits instead. Which
+  AGENT has subscription room is the router's pacing, not this gate. The answer carries a reason, and `dispatcher.delegate(rationale=)` /
   `delegate_remote(rationale=)` record it on the run row, so durability compares by mode and by why.
-  `local_capacity` prints blocking and drainable together (`local agents 3/3 (drainable 3)`); the claims
-  it counts are the claims that drain it (released by each agent's wrapper on exit).
+  `local_capacity` names each short resource and what clears it, and prints the count with its drainable
+  part (`local agents 10/10 (drainable 10)`); the claims it counts are the claims that drain it (released by
+  each agent's wrapper on exit).
   A host with no local agents says so with `ORCH_LOCAL_AGENT_CAP=0` (`router.local_agent_cap`; the hosted
   GitHub seat, `lane-seat.yml`, owner decision 2026-11-24): every start offloads to hosted keepalive,
   local-only work waits for a seat that has local agents, and closer-core gives its repairs to hosted
   keepalive too (owner decision 2026-12-23), deferring only a workflow-file repair. That
   line prints `local agents 0/0, drainable 0 here` and names the setting, because nothing on that host drains
-  it. Unset or unparseable keeps the measured cap of 3. Without it a runner's absent claims file read as
+  it. Unset or unparseable keeps the fuse of 10. Without it a runner's absent claims file read as
   unknown and failed toward LOCAL mode.
 - **`local_loop.py tick`** (controller pass, ~15 min) — a paginated GraphQL search for open PRs labelled
   `agents:local-loop`. The loop reads all check pages for a red head before deciding and defers the PR
