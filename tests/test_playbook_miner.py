@@ -773,3 +773,686 @@ def test_the_detail_path_pages_commits_and_stops_at_the_heavy_paths_hundred(monk
     assert calls == [f"after=c{n}" for n in range(page, 100, page)]
     assert nodes[99]["commit"]["messageHeadline"] == "chore: autofix formatting"
     assert len({n["commit"]["oid"] for n in nodes}) == 100
+
+
+def test_a_control_group_at_the_ceiling_ends_the_test_and_keeps_the_rules(tmp_path, monkeypatch):
+    import sqlite3
+
+    read_now = pm.PBM_P1["epoch"] + 2 * DAY
+    admit_path = tmp_path / "admitted.json"
+    admit_path.write_text(
+        json.dumps(
+            {
+                "candidates": [
+                    {
+                        "repo": "o/r",
+                        "rule_id": "pbm-a",
+                        "source": "autofix",
+                        "signature": "autofix:o/r",
+                        "counted_for_gate0": True,
+                        "admissible_30d": True,
+                        "expires_at": read_now + DAY,
+                        "prs": 4,
+                        "candidate_text": "Run black with line-length 100 before pushing changes.",
+                    }
+                ]
+            }
+        )
+    )
+    monkeypatch.setattr(pm, "ADMIT_FROM", str(admit_path))
+
+    con = sqlite3.connect(":memory:")
+    con.execute(
+        "CREATE TABLE runs (run_id TEXT, ts INTEGER, target TEXT, mode TEXT, source TEXT, "
+        "routing_metadata TEXT)"
+    )
+    con.execute("CREATE TABLE run_pushes (run_id TEXT, branches_json TEXT)")
+
+    arm_by_sha: dict[str, str] = {}
+    clean_by_sha: dict[str, bool] = {}
+    idx = 0
+    for h in range(23):
+        # Interleave invoke targets earlier than later hold targets to verify control-first order.
+        if h < 10:
+            inv_sha = f"{idx:040d}"
+            arm_by_sha[inv_sha] = "invoke"
+            clean_by_sha[inv_sha] = True
+            con.execute(
+                "INSERT INTO runs VALUES (?,?,?,?,?,?)",
+                (
+                    f"r{idx}",
+                    pm.PBM_P1["epoch"] + idx,
+                    f"o/r#inv-{h}",
+                    "local",
+                    "orchestrator_local",
+                    json.dumps(
+                        {
+                            "repo_playbook": {
+                                "injected": True,
+                                "held": False,
+                                "mined": {"arm": "invoke", "rules": ["pbm-a"]},
+                            }
+                        }
+                    ),
+                ),
+            )
+            con.execute(
+                "INSERT INTO run_pushes VALUES (?,?)",
+                (
+                    f"r{idx}",
+                    json.dumps(
+                        [
+                            {
+                                "branch": "b",
+                                "pushed_ts": pm.PBM_P1["epoch"] + idx + 60,
+                                "sha": inv_sha,
+                            }
+                        ]
+                    ),
+                ),
+            )
+            idx += 1
+
+        hold_sha = f"{idx:040d}"
+        arm_by_sha[hold_sha] = "hold"
+        clean_by_sha[hold_sha] = h != 5  # 19 of first 20 control targets clean, 1 dirty
+        con.execute(
+            "INSERT INTO runs VALUES (?,?,?,?,?,?)",
+            (
+                f"r{idx}",
+                pm.PBM_P1["epoch"] + idx,
+                f"o/r#hold-{h}",
+                "local",
+                "orchestrator_local",
+                json.dumps(
+                    {
+                        "repo_playbook": {
+                            "injected": True,
+                            "held": False,
+                            "mined": {"arm": "hold", "rules": ["pbm-a"]},
+                        }
+                    }
+                ),
+            ),
+        )
+        con.execute(
+            "INSERT INTO run_pushes VALUES (?,?)",
+            (
+                f"r{idx}",
+                json.dumps(
+                    [{"branch": "b", "pushed_ts": pm.PBM_P1["epoch"] + idx + 60, "sha": hold_sha}]
+                ),
+            ),
+        )
+        idx += 1
+
+    seen_shas: list[str] = []
+
+    def fake_score(repo, sha, runner=None):
+        seen_shas.append(sha)
+        return {"clean": clean_by_sha[sha]}
+
+    monkeypatch.setattr(pm, "score_push", fake_score)
+
+    reading = pm.production_read(now=read_now, con=con)
+    frozen = reading["frozen"]
+    assert isinstance(frozen, dict)
+    assert frozen["verdict"] == "cannot decide"
+    assert frozen["hold"] == [19, 20]
+    assert len(seen_shas) == 20
+    assert all(arm_by_sha[sha] == "hold" for sha in seen_shas)
+    assert len(pm.admitted_rules("o/r", now=read_now)) == 1
+
+    line = pm.format_production_read(reading)
+    assert "cannot decide" in line
+    assert "a replacement measure is owed" in line
+    assert "withdrawn" not in line
+
+    # A subsequent read returns the stored verdict without touching GitHub or the database.
+    def fail_score(*a, **k):
+        raise AssertionError("score_push must not be called once a verdict is stored")
+
+    monkeypatch.setattr(pm, "score_push", fail_score)
+    again = pm.production_read(now=read_now + DAY, con=None)
+    assert again["frozen"] == frozen
+
+
+def _pbm_brain(rows: list[tuple[str, str, int, str]]):
+    import sqlite3
+
+    con = sqlite3.connect(":memory:")
+    con.execute(
+        "CREATE TABLE runs (run_id TEXT, ts INTEGER, target TEXT, mode TEXT, source TEXT, "
+        "routing_metadata TEXT)"
+    )
+    con.execute("CREATE TABLE run_pushes (run_id TEXT, branches_json TEXT)")
+    for idx, (target, arm, pushed_ts, sha) in enumerate(rows):
+        con.execute(
+            "INSERT INTO runs VALUES (?,?,?,?,?,?)",
+            (
+                f"r{idx}",
+                pushed_ts - 60,
+                target,
+                "local",
+                "orchestrator_local",
+                json.dumps(
+                    {
+                        "repo_playbook": {
+                            "injected": True,
+                            "held": False,
+                            "mined": {"arm": arm, "rules": ["pbm-a"]},
+                        }
+                    }
+                ),
+            ),
+        )
+        con.execute(
+            "INSERT INTO run_pushes VALUES (?,?)",
+            (f"r{idx}", json.dumps([{"branch": "b", "pushed_ts": pushed_ts, "sha": sha}])),
+        )
+    return con
+
+
+def _write_admitted_rule(tmp_path: Path, monkeypatch, *, expires_at: int) -> Path:
+    admit_path = tmp_path / "admitted.json"
+    admit_path.write_text(
+        json.dumps(
+            {
+                "generated_at": expires_at - 60 * DAY,
+                "meta": {"repos": 1, "days": 90},
+                "candidates": [
+                    {
+                        "repo": "o/r",
+                        "rule_id": "pbm-a",
+                        "source": "autofix",
+                        "signature": "autofix:o/r",
+                        "counted_for_gate0": True,
+                        "admissible_30d": True,
+                        "expires_at": expires_at,
+                        "prs": 4,
+                        "candidate_text": "Run black with line-length 100 before pushing changes.",
+                    }
+                ],
+            }
+        )
+    )
+    monkeypatch.setattr(pm, "ADMIT_FROM", str(admit_path))
+    monkeypatch.setattr(pm, "CANDIDATES_PATH", admit_path)
+    pm._CANDIDATE_CACHE.clear()
+    return admit_path
+
+
+def test_seventeen_of_twenty_goes_on(tmp_path, monkeypatch):
+    read_now = pm.PBM_P1["epoch"] + 2 * DAY
+    _write_admitted_rule(tmp_path, monkeypatch, expires_at=read_now + 30 * DAY)
+
+    rows: list[tuple[str, str, int, str]] = []
+    clean_by_sha: dict[str, bool] = {}
+    arm_by_sha: dict[str, str] = {}
+    idx = 0
+    for h in range(22):
+        sha = f"{idx:040d}"
+        rows.append((f"o/r#hold-{h}", "hold", pm.PBM_P1["epoch"] + 60 + idx, sha))
+        # 17 of first 20 control targets clean, 3 dirty -> below the 18/20 ceiling.
+        clean_by_sha[sha] = h not in (2, 7, 14)
+        arm_by_sha[sha] = "hold"
+        idx += 1
+    for inv in range(10):
+        sha = f"{idx:040d}"
+        rows.append((f"o/r#inv-{inv}", "invoke", pm.PBM_P1["epoch"] + 60 + idx, sha))
+        clean_by_sha[sha] = True
+        arm_by_sha[sha] = "invoke"
+        idx += 1
+
+    con = _pbm_brain(rows)
+    seen_shas: list[str] = []
+
+    def fake_score(repo, sha, runner=None):
+        seen_shas.append(sha)
+        return {"clean": clean_by_sha[sha]}
+
+    monkeypatch.setattr(pm, "score_push", fake_score)
+
+    reading = pm.production_read(now=read_now, con=con)
+    assert reading["frozen"] is None
+    assert reading["tally"]["hold"]["judged"] == 22
+    assert reading["tally"]["hold"]["clean"] == 19
+    assert reading["tally"]["invoke"]["judged"] == 10
+    assert len(seen_shas) == 32
+    assert [arm_by_sha[s] for s in seen_shas[:22]] == ["hold"] * 22
+    assert [arm_by_sha[s] for s in seen_shas[22:]] == ["invoke"] * 10
+
+    line = pm.format_production_read(reading)
+    assert "short (10 of 160 and 22 of 40 judged)" in line
+    assert "0 targets still to be judged" in line
+    assert "cannot decide" not in line
+
+
+def test_the_daily_step_reads_forty_and_remembers_them(tmp_path, monkeypatch):
+    read_now = pm.PBM_P1["epoch"] + 2 * DAY
+    _write_admitted_rule(tmp_path, monkeypatch, expires_at=read_now + 30 * DAY)
+    monkeypatch.setattr(pm, "REMINE_STATE_PATH", tmp_path / "remine-state.json")
+
+    rows: list[tuple[str, str, int, str]] = []
+    clean_by_sha: dict[str, bool] = {}
+    hold_shas: list[str] = []
+    invoke_shas: list[str] = []
+    idx = 0
+    # 20 control targets (17 clean, 3 dirty -> ceiling does not end the test) + 75 invoke targets.
+    for h in range(20):
+        sha = f"1{idx:039d}"
+        rows.append((f"o/r#hold-{h}", "hold", pm.PBM_P1["epoch"] + 60 + idx, sha))
+        clean_by_sha[sha] = h not in (3, 9, 15)
+        hold_shas.append(sha)
+        idx += 1
+    for inv in range(75):
+        sha = f"2{idx:039d}"
+        rows.append((f"o/r#inv-{inv}", "invoke", pm.PBM_P1["epoch"] + 60 + idx, sha))
+        clean_by_sha[sha] = True
+        invoke_shas.append(sha)
+        idx += 1
+
+    con = _pbm_brain(rows)
+    fetched_shas: list[str] = []
+
+    def fake_gh(args, **kw):
+        path = args[-1]
+        if "/check-runs" in path:
+            sha = path.split("/commits/", 1)[1].split("/", 1)[0]
+            fetched_shas.append(sha)
+            conclusion = "success" if clean_by_sha[sha] else "failure"
+            return _Res(
+                {
+                    "check_runs": [
+                        {"name": "lint-format", "status": "completed", "conclusion": conclusion}
+                    ]
+                }
+            )
+        if path.endswith("/pulls"):
+            return _Res([])
+        raise AssertionError(f"unexpected gh call: {args}")
+
+    # Day 1: reads 40 new targets (all 20 hold first, then first 20 invoke).
+    first = pm.remine(now=read_now, con=con, runner=fake_gh)
+    assert first.get("production_read") is not None
+    assert len(fetched_shas) == 40
+    assert fetched_shas == hold_shas + invoke_shas[:20]
+    assert first["production_read"]["tally"]["hold"]["judged"] == 20
+    assert first["production_read"]["tally"]["invoke"]["judged"] == 20
+    assert first["production_read"]["unjudged"] == 55
+    assert "55 targets still to be judged" in pm.format_production_read(first["production_read"])
+
+    # Same day an hour later: already read today, so zero new GitHub calls.
+    same_day = pm.remine(now=read_now + 3600, con=con, runner=fake_gh)
+    assert same_day.get("production_read") is None
+    assert len(fetched_shas) == 40
+
+    # Next day while GitHub reads are put off: zero new GitHub calls, stamp untouched.
+    deferred = pm.remine(now=read_now + DAY, fetch=False, con=con, runner=fake_gh)
+    assert deferred.get("production_read") is None
+    assert len(fetched_shas) == 40
+
+    # Next hour when GitHub reads resume: remembers first 40, reads the NEXT 40.
+    second = pm.remine(now=read_now + DAY + 3600, fetch=True, con=con, runner=fake_gh)
+    assert second.get("production_read") is not None
+    assert len(fetched_shas) == 80
+    assert fetched_shas[40:] == invoke_shas[20:60]
+    assert second["production_read"]["tally"]["hold"]["judged"] == 20
+    assert second["production_read"]["tally"]["invoke"]["judged"] == 60
+    assert second["production_read"]["unjudged"] == 15
+    assert "15 targets still to be judged" in pm.format_production_read(second["production_read"])
+
+
+def test_stored_verdict_stops_holding_rules_back_in_prompt_and_dispatch_record(
+    tmp_path, monkeypatch
+):
+    import repo_knowledge as rk
+
+    read_now = pm.PBM_P1["epoch"] + 2 * DAY
+    _write_admitted_rule(tmp_path, monkeypatch, expires_at=read_now + 30 * DAY)
+    reg = tmp_path / "reg.json"
+    reg.write_text(json.dumps({"repos": {}, "schema_version": rk.SEED_SCHEMA_VERSION}))
+
+    hold_target = next(f"o/r#{n}" for n in range(1, 200) if pm.production_arm(f"o/r#{n}") == "hold")
+    assert rk.append_context("brief", hold_target, path=reg, now=read_now) == "brief"
+    before_rec = pm.dispatch_record(hold_target, now=read_now)
+    assert before_rec == {"arm": "hold", "rules": ["pbm-a"]}
+
+    pm._write_atomic(
+        pm.READ_STATE_PATH,
+        {
+            "frozen": {
+                "verdict": "cannot decide",
+                "reason": "ceiling",
+                "invoke": [None, 0],
+                "hold": [19, 20],
+                "decided_at": read_now,
+            }
+        },
+    )
+
+    assert pm.production_arm(hold_target) == "invoke"
+    after_prompt = rk.append_context("brief", hold_target, path=reg, now=read_now)
+    assert "Run black with line-length 100 before pushing changes." in after_prompt
+    after_rec = pm.dispatch_record(hold_target, now=read_now)
+    assert after_rec == {"arm": "invoke", "rules": ["pbm-a"]}
+
+
+def test_daily_step_stops_once_a_verdict_is_stored(tmp_path, monkeypatch):
+    read_now = pm.PBM_P1["epoch"] + 2 * DAY
+    _write_admitted_rule(tmp_path, monkeypatch, expires_at=read_now + 30 * DAY)
+    monkeypatch.setattr(pm, "REMINE_STATE_PATH", tmp_path / "remine-state.json")
+
+    rows: list[tuple[str, str, int, str]] = []
+    clean_by_sha: dict[str, bool] = {}
+    for h in range(25):
+        sha = f"3{h:039d}"
+        rows.append((f"o/r#hold-{h}", "hold", pm.PBM_P1["epoch"] + 60 + h, sha))
+        clean_by_sha[sha] = h != 4  # 19 of first 20 clean -> hits ceiling
+    for inv in range(15):
+        sha = f"4{inv:039d}"
+        rows.append((f"o/r#inv-{inv}", "invoke", pm.PBM_P1["epoch"] + 100 + inv, sha))
+        clean_by_sha[sha] = True
+    con = _pbm_brain(rows)
+
+    fetched: list[str] = []
+
+    def fake_gh(args, **kw):
+        path = args[-1]
+        if "/check-runs" in path:
+            sha = path.split("/commits/", 1)[1].split("/", 1)[0]
+            fetched.append(sha)
+            conclusion = "success" if clean_by_sha[sha] else "failure"
+            return _Res(
+                {
+                    "check_runs": [
+                        {"name": "lint-format", "status": "completed", "conclusion": conclusion}
+                    ]
+                }
+            )
+        if path.endswith("/pulls"):
+            return _Res([])
+        raise AssertionError(f"unexpected gh call: {args}")
+
+    first = pm.remine(now=read_now, con=con, runner=fake_gh)
+    assert first["production_read"]["frozen"]["verdict"] == "cannot decide"
+    assert len(fetched) == 20
+    assert all(s.startswith("3") for s in fetched)
+
+    def fail_gh(*a, **k):
+        raise AssertionError("GitHub must not be called once a verdict is stored")
+
+    later = pm.remine(now=read_now + 2 * DAY, con=con, runner=fail_gh)
+    assert later.get("production_read") is None
+
+
+def test_weekly_switch_review_prints_stored_production_read_without_github(tmp_path, monkeypatch):
+    import strategy_experiment
+    import switch_review
+
+    read_now = pm.PBM_P1["epoch"] + 2 * DAY
+    _write_admitted_rule(tmp_path, monkeypatch, expires_at=read_now + 30 * DAY)
+    receipt = tmp_path / "strategy-receipt.json"
+    receipt.write_text(json.dumps({"status": "incomplete"}))
+    monkeypatch.setattr(strategy_experiment, "strategy_result_path", lambda: receipt)
+
+    def fail_github(*a, **k):
+        raise AssertionError("weekly page must not call GitHub for PBM-P1")
+
+    monkeypatch.setattr(pm, "score_push", fail_github)
+    monkeypatch.setattr(pm, "_gh_rest", fail_github)
+
+    minimal_report = {
+        "review_days": 7,
+        "raise_count": 0,
+        "held_off": [],
+        "on_but_idle": [],
+        "unconditioned": [],
+        "mirror_drift": {"status": "ok"},
+        "generated_at": read_now,
+    }
+
+    # Short stored reading: prints the line with the number of targets still to be judged.
+    pm._write_atomic(
+        pm.READ_STATE_PATH,
+        {
+            "last_read": {
+                "at": read_now,
+                "units": 95,
+                "errors": 0,
+                "tally": {
+                    "invoke": {
+                        "assigned": 75,
+                        "judged": 20,
+                        "clean": 18,
+                        "maturing": 0,
+                        "unscored": 0,
+                    },
+                    "hold": {
+                        "assigned": 20,
+                        "judged": 20,
+                        "clean": 17,
+                        "maturing": 0,
+                        "unscored": 0,
+                    },
+                },
+            }
+        },
+    )
+    rendered_short = switch_review.format_report(dict(minimal_report))
+    pbm_short = [
+        line
+        for line in rendered_short.splitlines()
+        if line.startswith("PBM-P1 mined repo-playbook")
+    ]
+    assert len(pbm_short) == 1
+    assert "short (20 of 160 and 20 of 40 judged)" in pbm_short[0]
+    assert "55 targets still to be judged" in pbm_short[0]
+
+    # Frozen "cannot decide" verdict: prints "a replacement measure is owed".
+    pm._write_atomic(
+        pm.READ_STATE_PATH,
+        {
+            "frozen": {
+                "verdict": "cannot decide",
+                "reason": "ceiling",
+                "invoke": [None, 0],
+                "hold": [19, 20],
+                "decided_at": read_now,
+            },
+            "last_read": {
+                "at": read_now,
+                "units": 33,
+                "errors": 0,
+                "tally": {
+                    "invoke": {
+                        "assigned": 10,
+                        "judged": 0,
+                        "clean": 0,
+                        "maturing": 0,
+                        "unscored": 0,
+                    },
+                    "hold": {
+                        "assigned": 23,
+                        "judged": 20,
+                        "clean": 19,
+                        "maturing": 0,
+                        "unscored": 0,
+                    },
+                },
+            },
+        },
+    )
+    rendered_verdict = switch_review.format_report(dict(minimal_report))
+    pbm_verdict = [
+        line
+        for line in rendered_verdict.splitlines()
+        if line.startswith("PBM-P1 mined repo-playbook")
+    ]
+    assert len(pbm_verdict) == 1
+    assert "cannot decide (ceiling: 19/20 hold judged clean)" in pbm_verdict[0]
+    assert "a replacement measure is owed" in pbm_verdict[0]
+
+
+def test_eighteen_of_twenty_hits_the_ceiling(tmp_path, monkeypatch):
+    read_now = pm.PBM_P1["epoch"] + 2 * DAY
+    _write_admitted_rule(tmp_path, monkeypatch, expires_at=read_now + 30 * DAY)
+    rows: list[tuple[str, str, int, str]] = []
+    clean_by_sha: dict[str, bool] = {}
+    for h in range(21):
+        sha = f"5{h:039d}"
+        rows.append((f"o/r#hold-{h}", "hold", pm.PBM_P1["epoch"] + 60 + h, sha))
+        clean_by_sha[sha] = h not in (1, 10)  # exactly 18 of first 20 clean
+    rows.append(("o/r#inv-0", "invoke", pm.PBM_P1["epoch"] + 60, f"6{0:039d}"))
+    clean_by_sha[f"6{0:039d}"] = True
+    con = _pbm_brain(rows)
+
+    seen: list[str] = []
+    monkeypatch.setattr(
+        pm,
+        "score_push",
+        lambda repo, sha, runner=None: (seen.append(sha) or {"clean": clean_by_sha[sha]}),
+    )
+    reading = pm.production_read(now=read_now, con=con)
+    assert reading["frozen"]["verdict"] == "cannot decide"
+    assert reading["frozen"]["hold"] == [18, 20]
+    assert len(seen) == 20
+    assert all(s.startswith("5") for s in seen)
+
+
+def test_the_ceiling_waits_for_the_first_twenty_in_order(tmp_path, monkeypatch):
+    """An early control target that cannot be read yet is not replaced by a later one (#2190)."""
+    read_now = pm.PBM_P1["epoch"] + 2 * DAY
+    _write_admitted_rule(tmp_path, monkeypatch, expires_at=read_now + 30 * DAY)
+    shas = [f"7{h:039d}" for h in range(25)]
+    con = _pbm_brain(
+        [(f"o/r#hold-{h}", "hold", pm.PBM_P1["epoch"] + 60 + h, sha) for h, sha in enumerate(shas)]
+    )
+    late = {shas[0], shas[1], shas[2]}
+
+    def score(repo, sha, runner=None):
+        if unreadable and sha in late:
+            raise RuntimeError("HTTP 502")
+        return {"clean": sha not in late}
+
+    monkeypatch.setattr(pm, "score_push", score)
+    unreadable = True
+    first = pm.production_read(now=read_now, con=con)
+    assert first["frozen"] is None and first["tally"]["hold"]["judged"] == 22
+    unreadable = False
+    second = pm.production_read(now=read_now + DAY, con=con)
+    assert second["frozen"] is None, "17 of the first 20 are clean: below the ceiling"
+
+
+def test_the_ceiling_waits_for_a_young_first_control_target(tmp_path, monkeypatch):
+    """While hold-0 is inside JUDGE_AFTER_S, later cached scores must not end the test (#2190)."""
+    read_now = pm.PBM_P1["epoch"] + 2 * DAY
+    _write_admitted_rule(tmp_path, monkeypatch, expires_at=read_now + 30 * DAY)
+    outcomes_path = tmp_path / "push-outcomes.json"
+    shas = [f"8{h:039d}" for h in range(22)]
+    first_pushed = read_now - 1000
+    con = _pbm_brain(
+        [
+            (
+                f"o/r#hold-{h}",
+                "hold",
+                first_pushed if h == 0 else first_pushed + 100 + h,
+                sha,
+            )
+            for h, sha in enumerate(shas)
+        ]
+    )
+    cache: dict[str, dict] = {}
+    for sha in shas[1:20]:
+        cache[f"o/r@{sha}"] = {"clean": sha not in {shas[18], shas[19]}}
+    outcomes_path.write_text(json.dumps(cache))
+
+    def score(repo, sha, runner=None):
+        return {"clean": sha not in {shas[0], shas[18], shas[19]}}
+
+    monkeypatch.setattr(pm, "score_push", score)
+    early = pm.production_read(now=read_now, con=con, outcomes_path=outcomes_path)
+    assert early["frozen"] is None
+
+    mature_now = read_now + pm.JUDGE_AFTER_S + 100
+    mid = pm.production_read(now=mature_now, con=con, outcomes_path=outcomes_path)
+    assert mid["frozen"] is None, "17 of the first 20 prefix targets are clean"
+
+    cache[f"o/r@{shas[18]}"] = {"clean": True}
+    outcomes_path.write_text(json.dumps(cache))
+    late = pm.production_read(now=mature_now, con=con, outcomes_path=outcomes_path)
+    assert late["frozen"]["verdict"] == "cannot decide"
+    assert late["frozen"]["hold"] == [18, 20]
+
+
+@pytest.mark.parametrize("count", [18, 19])
+def test_the_ceiling_requires_twenty_control_targets(tmp_path, monkeypatch, count):
+    epoch = pm.PBM_P1["epoch"]
+    read_now = epoch + 2 * DAY
+    _write_admitted_rule(tmp_path, monkeypatch, expires_at=read_now + 30 * DAY)
+    con = _pbm_brain(
+        [(f"o/r#hold-{h}", "hold", epoch + 60 + h, f"9{h:039d}") for h in range(count)]
+    )
+    monkeypatch.setattr(pm, "score_push", lambda repo, sha, runner=None: {"clean": True})
+
+    reading = pm.production_read(now=read_now, con=con)
+
+    assert reading["tally"]["hold"]["clean"] == count
+    assert reading["frozen"] is None
+
+
+def test_pending_first_control_blocks_ordinary_scoring(tmp_path, monkeypatch):
+    epoch = pm.PBM_P1["epoch"]
+    read_now = epoch + 2 * DAY
+    _write_admitted_rule(tmp_path, monkeypatch, expires_at=read_now + 30 * DAY)
+    hold_shas = [f"a{h:039d}" for h in range(41)]
+    con = _pbm_brain(
+        [(f"o/r#hold-{h}", "hold", epoch + 60 + h, sha) for h, sha in enumerate(hold_shas)]
+        + [(f"o/r#inv-{i}", "invoke", epoch + 60 + i, f"b{i:039d}") for i in range(160)]
+    )
+    pending = True
+
+    def score(repo, sha, runner=None):
+        if pending and sha == hold_shas[0]:
+            return None
+        return {"clean": sha != hold_shas[19]}
+
+    monkeypatch.setattr(pm, "score_push", score)
+    early = pm.production_read(now=read_now, con=con)
+    assert early["tally"]["hold"]["judged"] == 40
+    assert early["tally"]["invoke"]["judged"] == 160
+    assert early["frozen"] is None
+
+    stop = datetime.fromisoformat(pm.PBM_P1["stop"]).replace(tzinfo=timezone.utc)
+    expired = pm.production_read(
+        now=int(stop.timestamp()) + 1, con=con, state_path=tmp_path / "expired.json"
+    )
+    assert expired["frozen"]["verdict"] == "never_arrived"
+
+    pending = False
+    later = pm.production_read(now=read_now + DAY, con=con)
+    assert later["frozen"]["verdict"] == "cannot decide"
+    assert later["frozen"]["reason"] == "ceiling"
+    assert later["frozen"]["hold"] == [19, 20]
+
+
+def test_a_control_that_can_never_be_scored_does_not_hold_back_the_verdict(tmp_path, monkeypatch):
+    epoch = pm.PBM_P1["epoch"]
+    read_now = epoch + 2 * DAY
+    _write_admitted_rule(tmp_path, monkeypatch, expires_at=read_now + 30 * DAY)
+    hold_shas = [f"c{h:039d}" for h in range(41)]
+    con = _pbm_brain(
+        [(f"o/r#hold-{h}", "hold", epoch + 60 + h, sha) for h, sha in enumerate(hold_shas)]
+        + [(f"o/r#inv-{i}", "invoke", epoch + 60 + i, f"d{i:039d}") for i in range(160)]
+    )
+
+    def score(repo, sha, runner=None):
+        if sha == hold_shas[0]:
+            return {"clean": None}
+        return {"clean": sha not in hold_shas[:10]}
+
+    monkeypatch.setattr(pm, "score_push", score)
+    reading = pm.production_read(now=read_now, con=con)
+
+    assert reading["tally"]["hold"]["unscored"] == 1
+    assert reading["frozen"]["verdict"] in {"PASS", "NOT MET"}
