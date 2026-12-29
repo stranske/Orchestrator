@@ -1329,6 +1329,21 @@ def test_no_other_agent_hands_off_with_the_hold_named():
     assert _HOLD_MSG in tick.items[0]["reason"]
 
 
+def test_treating_capacity_shed_like_start_error_fails_hold_rotation(monkeypatch):
+    """Deliberate-break guard: hold rotation requires _launch_result_is_capacity_hold."""
+    monkeypatch.setattr(ll, "_launch_result_is_capacity_hold", lambda _res: False)
+    gh = FakeGH([pr_node(labels=("agent:codex", ll.LABEL))])
+    tick, _launches, _clock = make_tick(
+        gh,
+        rotate=lambda _task, tried: next((a for a in _HOLD_AGENTS if a not in tried), None),
+    )
+    tick.launch = lambda *a, **_k: {**_HOLD_REFUSAL, "error": _HOLD_MSG}
+    tick.run()
+    assert tick.items[0]["action"] == "start-error"
+    state = ll.load_state("o/r#3")
+    assert state["start_errors"] == 1
+
+
 def _hold_pass(held, *, agents=_HOLD_AGENTS, **state):
     """One pass over a PR whose agents in `held` refuse: (item, agents asked)."""
     gh = FakeGH([pr_node(labels=("agent:codex", ll.LABEL))])

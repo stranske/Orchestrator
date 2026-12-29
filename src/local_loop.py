@@ -533,6 +533,11 @@ def _waiting_since(state: dict | None) -> float | None:
     return None
 
 
+def _launch_result_is_capacity_hold(res: dict) -> bool:
+    """True when launch refused because the seat is on hold (dispatcher capacity_shed)."""
+    return res.get("refused") == "capacity_shed"
+
+
 def _wake_if_waiting() -> None:
     """Request a single applied pass if any active PR is waiting for a slot."""
     for path in STATE_DIR.glob("*.json"):
@@ -1359,7 +1364,7 @@ class Tick:
                 rationale,
                 **({"route_decision": decision} if decision else {}),
             )
-            if res.get("refused") != "capacity_shed":
+            if not _launch_result_is_capacity_hold(res):
                 break
             # On hold: not a failed start (#2180). The next agent starts in this pass; each launch adds
             # one of the at most MAX_AGENTS tried agents to `held`, so this ends.
