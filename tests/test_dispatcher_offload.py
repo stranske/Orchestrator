@@ -360,6 +360,29 @@ def test_start_and_end_row_name_the_same_profile(tmp_path, monkeypatch):
     assert [row.get("selected_profile_id") for row in rows] == ["codex-6.1-sol-medium"] * 2
 
 
+def test_the_process_observation_names_the_profile_that_ran(tmp_path, monkeypatch):
+    """Records made from the process observation name the automatic profile too (#2185)."""
+    _isolate(tmp_path, monkeypatch)
+    chosen = execution_profiles.get_profile("codex-6.1-sol-medium")
+    monkeypatch.setattr(dispatcher, "_select_offload_profile", lambda *args, **kwargs: chosen)
+    _install_run(monkeypatch, lambda cmd, kwargs: _completed(cmd, 0, "{}", ""))
+    seen: list[dict] = []
+
+    def observed(command, *, observation, **kwargs):
+        seen.append(observation)
+        return _completed(command, 0, "answer\n", "")
+
+    monkeypatch.setattr(dispatcher, "run_observed_offload", observed)
+    dispatcher.offload(
+        "codex",
+        "Summarise the file",
+        cwd=str(tmp_path),
+        mode="assess",
+        process_started_callback=lambda observation: None,
+    )
+    assert [row["profile_id"] for row in seen] == ["codex-6.1-sol-medium"]
+
+
 def test_sandbox_failed_fallback_still_persists_the_ledger_flag(tmp_path, monkeypatch):
     _isolate(tmp_path, monkeypatch)
     _install_run(

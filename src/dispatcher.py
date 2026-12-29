@@ -5225,7 +5225,7 @@ def offload(
                     observation={
                         "run_id": run_id,
                         "agent": agent,
-                        "profile_id": profile_id,
+                        "profile_id": effective_profile_id,
                         "provider_argv": list(argv),
                         **(
                             {"finite_frontier_id": finite_frontier_id} if finite_frontier_id else {}
