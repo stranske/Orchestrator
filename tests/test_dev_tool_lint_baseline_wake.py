@@ -4,6 +4,7 @@ import base64
 import json
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -745,6 +746,22 @@ def test_read_previous_state_warns_on_bad_json(tmp_path, capsys):
     assert wake._read_previous_state(tmp_path) is None
     err = capsys.readouterr().err
     assert "unreadable state" in err
+
+
+def test_read_previous_state_warns_on_read_failure(tmp_path, capsys, monkeypatch):
+    path = wake.state_path(tmp_path)
+    path.parent.mkdir(parents=True)
+    path.write_text('{"ready": true}', encoding="utf-8")
+    real_read_text = Path.read_text
+
+    def read_text(self, *args, **kwargs):
+        if self == path:
+            raise OSError(13, "Permission denied")
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+    assert wake._read_previous_state(tmp_path) is None
+    assert "unreadable state" in capsys.readouterr().err
 
 
 def test_refresh_writes_state_json(tmp_path):
