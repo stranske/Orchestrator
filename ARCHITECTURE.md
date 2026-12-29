@@ -580,8 +580,9 @@ falls back to the earlier "ok, 429-shed authoritative"; a 429 shed file still wi
 
 Muse's capacity seat is `metered` (`capacity.AGENTS["muse"]`) because the subscription is a constrained
 allowance, while its immutable execution-profile pool remains `flat`; the latter is a pool classification,
-not a price claim. There is no usage API, so observed local accounting never claims Meta's reset epoch and
-429-shed is authoritative. **The credential is the CLI LOGIN, never an API key.** `META_API_KEY` always overrides that login, and a
+not a price claim. `capacity.py` has no live poll API for Muse, so it does not claim Meta's reset epoch from a poll;
+`dispatcher._record_muse_meter` (in `src/dispatcher.py`) stores `resets_at` from the `muse exec --json`
+`run.usage` allowance fields when present, and 429-shed remains authoritative. **The credential is the CLI LOGIN, never an API key.** `META_API_KEY` always overrides that login, and a
 Default-Project key metered pay-as-you-go: measured on the live console, two capped execs under it put 8
 requests and 81.5k input tokens in the pay-as-you-go ledger (the key the login itself mints, in the
 `Muse Code` project, is untested), while a 30-request keychain-login run moved only the

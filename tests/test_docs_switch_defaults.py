@@ -37,7 +37,10 @@ def _tick_default(flag: str) -> str:
     return value
 
 
-_WORDS = {3: "three", 10: "ten", 12: "twelve"}
+_WORDS = {0:"zero",1:"one",2:"two",3:"three",4:"four",5:"five",6:"six",7:"seven",8:"eight",9:"nine",10:"ten",11:"eleven",12:"twelve",13:"thirteen",14:"fourteen",15:"fifteen",16:"sixteen",17:"seventeen",18:"eighteen",19:"nineteen",20:"twenty"}
+
+def _word(n: int) -> str:
+    return _WORDS[n]
 
 
 def _documents() -> dict[str, str]:
@@ -56,8 +59,8 @@ def _required() -> list[tuple[str, str]]:
     assert runtime_ac_gate.reopen_policy({})["mode"] == "auto"
     lane = _tick_default("ORCH_DISPATCH_LANE")
     shadow = _tick_default("ORCH_RUNTIME_AC_SHADOW_BUDGET")
-    floor = _WORDS[runtime_ac_gate.REOPEN_EXECUTED_FLOOR]
-    sweep = _WORDS[runtime_ac_gate.DEFAULT_EXECUTION_BUDGET]
+    floor = _word(runtime_ac_gate.REOPEN_EXECUTED_FLOOR)
+    sweep = _word(runtime_ac_gate.DEFAULT_EXECUTION_BUDGET)
     return [
         (
             "ARCHITECTURE.md",
@@ -85,6 +88,8 @@ def _required() -> list[tuple[str, str]]:
 
 _STALE = (
     "(three per sweep)",
+    "defaults OFF",
+    "2026-10-27",
     "reopen` defaults OFF",
     "expires after 2026-10-27",
     "free/unlimited",
@@ -125,3 +130,11 @@ def test_a_changed_default_fails_until_the_documents_follow(monkeypatch) -> None
     monkeypatch.setattr(adapters, "DEFAULT_OFFLOAD_TIER", "full")
     faults = _faults(_documents(), _required())
     assert {f.split(":")[0] for f in faults} == {"ARCHITECTURE.md", "README.md", "ORCHESTRATOR.md"}
+
+
+def test_deliberate_break_reopen_defaults_off_fails_the_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    documents = _documents()
+    assert _faults(documents, _required()) == []
+    broken = dict(documents)
+    broken["ARCHITECTURE.md"] = documents["ARCHITECTURE.md"] + " reopen defaults OFF"
+    assert any("defaults OFF" in fault for fault in _faults(broken, _required()))
