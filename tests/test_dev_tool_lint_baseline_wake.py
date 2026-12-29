@@ -224,6 +224,19 @@ def test_evaluate_rejects_failed_ci():
     assert "CI conclusion" in result["reason"]
 
 
+def test_evaluate_rejects_missing_ci_run_for_merge_head():
+    head = "c1c1c1c1" + "0" * 32
+
+    def gh(argv: list[str]):
+        if argv[:2] == ["run", "list"] and wake.CI_WORKFLOW in argv:
+            return []
+        return _happy_gh(head)(argv)
+
+    result = wake.evaluate(gh_fn=gh)
+    assert result["ready"] is False
+    assert "no CI run for merge head" in result["reason"]
+
+
 def test_evaluate_rejects_failed_gate():
     head = "deadfa11" + "0" * 32
 
@@ -235,6 +248,44 @@ def test_evaluate_rejects_failed_gate():
     result = wake.evaluate(gh_fn=gh)
     assert result["ready"] is False
     assert "Gate conclusion" in result["reason"]
+
+
+def test_evaluate_rejects_missing_gate_run_for_merge_head():
+    head = "g4te0000" + "0" * 32
+
+    def gh(argv: list[str]):
+        if argv[:2] == ["run", "list"] and wake.GATE_WORKFLOW in argv:
+            return []
+        return _happy_gh(head)(argv)
+
+    result = wake.evaluate(gh_fn=gh)
+    assert result["ready"] is False
+    assert "no Gate run for merge head" in result["reason"]
+
+
+def test_evaluate_rejects_docs_pr_created_before_sync_merge():
+    head = "da7e0001" + "0" * 32
+
+    def gh(argv: list[str]):
+        if argv[:2] == ["pr", "list"] and "--state" in argv:
+            state = argv[argv.index("--state") + 1]
+            if state != "open":
+                return []
+            return [
+                {
+                    "number": 44,
+                    "title": wake.DOCS_PR_SEARCH,
+                    "isDraft": False,
+                    "state": "OPEN",
+                    "createdAt": "2026-12-29T12:00:00Z",
+                    "body": f"`{head}` `{wake.RECORDER_MARKER}`",
+                }
+            ]
+        return _happy_gh(head)(argv)
+
+    result = wake.evaluate(gh_fn=gh)
+    assert result["ready"] is False
+    assert "does not record sync pins" in result["reason"]
 
 
 def test_evaluate_rejects_missing_lint_jobs():
