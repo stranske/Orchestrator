@@ -10,6 +10,7 @@ by `scripts/build_exec_mirror.sh`).
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -53,6 +54,50 @@ def test_verify_floor_mirror_skipped_max_is_twenty_one():
     assert floor["mirror_skipped_max"] == 21
 
 
+@pytest.mark.checkout_only
+def test_checkout_only_regressions_not_collected_in_built_exec_mirror(tmp_path):
+    """verify.py must not see checkout-only skips (+1 git-family) inside the flat copy (#2256)."""
+    mirror = tmp_path / "mirror"
+    subprocess.run(
+        ["bash", str(BUILDER), str(paths.REPO_ROOT), str(mirror)],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    # `git archive` ships tests/ at HEAD; this checkout may be ahead until committed.
+    for rel in (
+        "tests/conftest.py",
+        "tests/test_root_is_clean.py",
+        "tests/test_issue2256_mirror_skip_ceiling.py",
+    ):
+        shutil.copy2(paths.REPO_ROOT / rel, mirror / rel)
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "tests/test_root_is_clean.py",
+            "tests/test_issue2256_mirror_skip_ceiling.py",
+            "--collect-only",
+            "-q",
+        ],
+        cwd=mirror,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    out = proc.stdout + proc.stderr
+    assert proc.returncode == 0, out
+    for name in (
+        "test_root_report_guard_pytest_passes_in_built_exec_mirror",
+        "test_pre_fix_require_git_made_root_guard_skip_in_built_exec_mirror",
+        "test_no_generated_reports_passes_in_built_exec_mirror_not_skipped",
+    ):
+        assert name not in out, out
+
+
 def test_verify_py_reports_mirror_skip_ceiling_on_exec_mirror_shape():
     """Code path `verify_before_sync.sh` uses: shape EXEC MIRROR → `_ceiling_report` / `mirror_skipped_max`."""
     floor = json.loads(FLOOR.read_text(encoding="utf-8"))
@@ -69,11 +114,53 @@ def test_verify_py_reports_mirror_skip_ceiling_on_exec_mirror_shape():
     assert "22" in over[0] and "21" in over[0]
 
 
+PRE_FIX_ROOT_GUARD = "a3a4bd16^:tests/test_root_is_clean.py"
+
+
+@pytest.mark.checkout_only
+def test_pre_fix_require_git_made_root_guard_skip_in_built_exec_mirror(tmp_path):
+    """Deliberate-break receipt for PR #2062: `require_git()` skipped the mirror test (+1 → 22/21)."""
+    old = subprocess.run(
+        ["git", "show", PRE_FIX_ROOT_GUARD],
+        cwd=paths.REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert "require_git()" in old
+    mirror = tmp_path / "mirror"
+    subprocess.run(
+        ["bash", str(BUILDER), str(paths.REPO_ROOT), str(mirror)],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    (mirror / "tests" / "test_root_is_clean.py").write_text(old, encoding="utf-8")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "tests/test_root_is_clean.py::test_no_generated_reports_in_the_root",
+            "-v",
+            "-p",
+            "no:cacheprovider",
+        ],
+        cwd=mirror,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    out = proc.stdout + proc.stderr
+    assert proc.returncode == 0, out
+    assert "test_no_generated_reports_in_the_root SKIPPED" in out, out
+
+
+@pytest.mark.checkout_only
 def test_no_generated_reports_passes_in_built_exec_mirror_not_skipped(tmp_path):
     """`scripts/verify_before_sync.sh` runs verify.py on `build_exec_mirror.sh` output (#2062 skip)."""
-    absent = env_prereq.git_repo_absent()
-    if absent:
-        pytest.skip(absent)
     mirror = tmp_path / "mirror"
     subprocess.run(
         ["bash", str(BUILDER), str(paths.REPO_ROOT), str(mirror)],

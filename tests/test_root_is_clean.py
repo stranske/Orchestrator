@@ -86,6 +86,7 @@ def test_the_root_report_check_runs_in_the_exec_mirror(tmp_path, monkeypatch):
         mod.test_no_generated_reports_in_the_root()
 
 
+@pytest.mark.checkout_only
 def test_root_report_guard_pytest_passes_in_built_exec_mirror(tmp_path):
     """Flat mirror built by CI's copier must PASS this module, not charge `mirror_skipped_max`.
 
@@ -93,9 +94,6 @@ def test_root_report_guard_pytest_passes_in_built_exec_mirror(tmp_path):
     PR #2062 failure mode: 22 skipped tests vs `mirror_skipped_max` 21 when one extra git-family skip
     appears). Building with `scripts/build_exec_mirror.sh` matches `scripts/verify_before_sync.sh`.
     """
-    absent = env_prereq.git_repo_absent()
-    if absent:
-        pytest.skip(absent)
     mirror = tmp_path / "mirror"
     subprocess.run(
         ["bash", str(BUILDER), str(HERE), str(mirror)],

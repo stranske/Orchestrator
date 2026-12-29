@@ -40,6 +40,7 @@ markers = [
     "quarantine: excluded from the PR gate by the fleet's marker expression",
     "slow: excluded from the PR gate by the fleet's marker expression",
     "xdist_group(name): serialize tests that mutate shared files under pytest-xdist",
+    "checkout_only: builds from a git checkout; deselected in the flat exec mirror (#2256)",
 ]
 
 # --------------------------------------------------------------------------------- coverage
