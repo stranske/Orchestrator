@@ -909,10 +909,11 @@ def test_answering_canonical_with_repeats_counts_as_one_weekly_ask_and_covers_un
     )
 
 
-def test_repeat_of_deferred_or_settled_question_is_never_reoffered(brain):
-    """A new repeat arriving for an already-deferred or already-settled question must never cause
-    that question to be shown a second time, and settled repeats stay counted in repeats_dropped."""
-    # Case 1: deferred question + higher-priority repeat arrives later.
+def test_concurrent_repeat_of_deferred_or_settled_is_dropped_while_later_repo_stays_open(brain):
+    """A concurrent repeat waiting alongside an already-deferred or settling question is dropped
+    without being re-offered, while a later open question in another repo after settlement stays
+    open and eligible."""
+    # Case 1: deferred question (still live/non-expired) + concurrent higher-priority repeat.
     _insert_question(
         brain,
         "q-def-orig",
@@ -935,12 +936,21 @@ def test_repeat_of_deferred_or_settled_question_is_never_reoffered(brain):
     assert view["eligible"] == []
     assert view["repeats_dropped"] == 1
 
-    # Case 2: settled question + repeat arrives later (and existing repeat after settlement).
+    # Case 2: concurrent repeat waiting when q-set-orig settles is also closed as settled and
+    # counted in repeats_dropped; a later question under another repo is NOT auto-settled.
     _insert_question(
         brain,
         "q-set-orig",
         "Drop deprecated v1 metrics table?",
         target="stranske/Orchestrator#950",
+        expires=NOW + 5 * DAY,
+    )
+    _insert_question(
+        brain,
+        "q-set-concurrent",
+        "  DROP DEPRECATED V1 METRICS TABLE? ",
+        target="stranske/Orchestrator#951",
+        repo="stranske/Orchestrator",
         expires=NOW + 5 * DAY,
     )
     feedback.record_owner_question_check(
@@ -951,26 +961,32 @@ def test_repeat_of_deferred_or_settled_question_is_never_reoffered(brain):
     )
     _insert_question(
         brain,
-        "q-set-repeat",
+        "q-set-later-other",
         "  DROP DEPRECATED V1 METRICS TABLE? ",
         target="stranske/Other#950",
         repo="stranske/Other",
+        ts=NOW + 60,
         expires=NOW + 5 * DAY,
     )
     view2 = feedback.owner_questions_for_session(NOW + 120)
-    assert view2["selected"] == []
+    assert [r["question_id"] for r in view2["selected"]] == ["q-set-later-other"]
     assert view2["settled"] == 1
-    # 1 deferred repeat + 1 settled repeat = 2 repeats dropped.
+    # 1 deferred repeat + 1 concurrent settled repeat = 2 repeats dropped.
     assert view2["repeats_dropped"] == 2
     with feedback._conn() as c:
-        rep_row = c.execute(
+        conc_row = c.execute(
             "SELECT status, duplicate_of, settled_evidence FROM owner_questions "
-            "WHERE question_id='q-set-repeat'"
+            "WHERE question_id='q-set-concurrent'"
         ).fetchone()
-    assert rep_row is not None
-    assert rep_row[0] == "settled"
-    assert rep_row[1] == "q-set-orig"
-    assert "PR #951 merged" in str(rep_row[2])
+        later_row = c.execute(
+            "SELECT status, duplicate_of, settled_evidence FROM owner_questions "
+            "WHERE question_id='q-set-later-other'"
+        ).fetchone()
+    assert conc_row is not None
+    assert conc_row[0] == "settled"
+    assert conc_row[1] == "q-set-orig"
+    assert "PR #951 merged" in str(conc_row[2])
+    assert later_row == ("open", None, None)
 
 
 def test_queued_surfaced_event_flushed_after_answer_retains_still_open_when_shown(brain):
@@ -1143,9 +1159,9 @@ def test_partial_model_failure_avoids_retry_storm_skips_fresh_model_and_falls_ba
     assert s4["checked"] == 1 and s4["settled"] == 1 and s4["model_errors"] == 1
 
 
-def test_settling_question_closes_unmarked_peer_and_expired_settled_still_blocks_repeats(brain):
-    """Evaluating settlement closes unmarked peers with identical normalised text, and even after
-    the settled row's expiry passes, a new repeat with the same text is still dropped."""
+def test_settling_question_closes_unmarked_peer_without_auto_settling_later_repo(brain):
+    """Evaluating settlement closes unmarked concurrent peers with identical normalised text,
+    while a later question arriving for another repo after settlement stays open and eligible."""
     _insert_question(
         brain,
         "q-set-a",
@@ -1180,7 +1196,7 @@ def test_settling_question_closes_unmarked_peer_and_expired_settled_still_blocks
     assert b_row[1] == "q-set-a"
     assert "PR #9801 merged" in str(b_row[2])
 
-    # After q-set-a expires, a new repeat arrives under RepoC: it must still be dropped as settled.
+    # After q-set-a settles and expires, a new open question arrives under RepoC: it must stay open.
     later = NOW + 2 * DAY
     _insert_question(
         brain,
@@ -1192,14 +1208,13 @@ def test_settling_question_closes_unmarked_peer_and_expired_settled_still_blocks
         expires=later + 5 * DAY,
     )
     view = feedback.owner_questions_for_session(later)
-    assert view["selected"] == []
-    assert view["eligible"] == []
-    assert view["repeats_dropped"] >= 1
+    assert [r["question_id"] for r in view["selected"]] == ["q-set-c"]
+    assert [r["question_id"] for r in view["eligible"]] == ["q-set-c"]
     with feedback._conn() as c:
         c_row = c.execute(
             "SELECT status, duplicate_of FROM owner_questions WHERE question_id='q-set-c'"
         ).fetchone()
-    assert c_row == ("settled", "q-set-a")
+    assert c_row == ("open", None)
 
 
 def test_session_start_retains_fresh_snapshot_after_marking_repeats(brain, monkeypatch):
@@ -1244,9 +1259,10 @@ def test_session_start_retains_fresh_snapshot_after_marking_repeats(brain, monke
     assert "Brain was busy" in out2
 
 
-def test_late_repeat_of_already_answered_question_is_dropped_and_inherits_answer(brain):
-    """A repeat arriving under another scope AFTER the canonical question was already answered must
-    not be offered a second time, must receive the owner's answer, and must not add a weekly ask."""
+def test_concurrent_repeat_link_inherits_canonical_answer_without_extra_weekly_ask(brain):
+    """When two rows are waiting concurrently and linked via `owner_questions_for_session`, if the
+    canonical row is answered before `mark_owner_question_repeats` runs, marking the concurrent
+    link propagates the owner's answer without consuming a second weekly ask."""
     _insert_question(
         brain,
         "q-ans-orig",
@@ -1254,17 +1270,11 @@ def test_late_repeat_of_already_answered_question_is_dropped_and_inherits_answer
         target="stranske/RepoA#11",
         repo="stranske/RepoA",
         ts=NOW - 2 * DAY,
-        expires=NOW + 5 * DAY,
+        expires=NOW + 4 * DAY,
     )
-    with feedback._conn() as c:
-        c.execute(
-            "UPDATE owner_questions SET status='answered', answer='keep strict', answered_ts=? "
-            "WHERE question_id='q-ans-orig'",
-            (NOW - 3600,),
-        )
     _insert_question(
         brain,
-        "q-ans-late",
+        "q-ans-peer",
         "  keep  strict json schema checks enabled? ",
         target="stranske/RepoB#11",
         repo="stranske/RepoB",
@@ -1272,22 +1282,28 @@ def test_late_repeat_of_already_answered_question_is_dropped_and_inherits_answer
         expires=NOW + 5 * DAY,
     )
 
-    view = feedback.owner_questions_for_session(NOW)
-    assert view["selected"] == []
-    assert view["eligible"] == []
-    assert view["open"] == 0
-    assert view["repeats_dropped"] == 1
-    assert view["asks"] == 1  # inherited answer does not consume a second weekly ask
+    view_ro = feedback.owner_questions_for_session(NOW, mark_repeats=False)
+    assert [r["question_id"] for r in view_ro["selected"]] == ["q-ans-orig"]
+    assert view_ro["repeat_links"] == [("q-ans-peer", "q-ans-orig")]
+
+    # Canonical is answered before mark_owner_question_repeats writes the concurrent link.
+    with feedback._conn() as c:
+        c.execute(
+            "UPDATE owner_questions SET status='answered', answer='keep strict', answered_ts=? "
+            "WHERE question_id='q-ans-orig'",
+            (NOW - 30,),
+        )
+    assert feedback.mark_owner_question_repeats(view_ro["repeat_links"]) == 1
 
     with feedback._conn() as c:
         row = c.execute(
             "SELECT status, answer, answered_ts, duplicate_of "
-            "FROM owner_questions WHERE question_id='q-ans-late'"
+            "FROM owner_questions WHERE question_id='q-ans-peer'"
         ).fetchone()
-    assert row == ("answered", "keep strict", NOW - 3600, "q-ans-orig")
+    assert row == ("answered", "keep strict", NOW - 30, "q-ans-orig")
     assert feedback.owner_decisions_for(repo="stranske/RepoB")[0]["decision"] == "keep strict"
 
-    # Follow-up read still reports 1 weekly ask and offers nothing.
+    # Follow-up read reports 1 weekly ask (inherited concurrent answer adds no second ask).
     view2 = feedback.owner_questions_for_session(NOW + 60)
     assert view2["selected"] == []
     assert view2["asks"] == 1
@@ -1448,3 +1464,214 @@ def test_classify_settlement_evidence_rejects_contradicting_and_absent_prose():
         feedback.classify_settlement_evidence("2026-12-23 ARCHITECTURE.md", "recorded_decision")
         == "recorded_decision"
     )
+
+
+def test_cross_repo_late_open_question_not_answered_by_prior_repo_answer(brain):
+    """An earlier answered question for RepoA must not auto-answer or hide a later open question
+    with the same normalised text for RepoB."""
+    _insert_question(
+        brain,
+        "q-repo-a-answered",
+        "Keep strict JSON schema checks enabled?",
+        target="stranske/RepoA#11",
+        repo="stranske/RepoA",
+        ts=NOW - 2 * DAY,
+        expires=NOW + 5 * DAY,
+    )
+    with feedback._conn() as c:
+        c.execute(
+            "UPDATE owner_questions SET status='answered', answer='keep strict', answered_ts=? "
+            "WHERE question_id='q-repo-a-answered'",
+            (NOW - 3600,),
+        )
+    _insert_question(
+        brain,
+        "q-repo-b-open",
+        "  keep  strict json schema checks enabled? ",
+        target="stranske/RepoB#11",
+        repo="stranske/RepoB",
+        ts=NOW - 60,
+        expires=NOW + 5 * DAY,
+    )
+
+    view = feedback.owner_questions_for_session(NOW)
+    assert [r["question_id"] for r in view["selected"]] == ["q-repo-b-open"]
+    assert [r["question_id"] for r in view["eligible"]] == ["q-repo-b-open"]
+    assert view["open"] == 1
+    assert view["repeats_dropped"] == 0
+
+    with feedback._conn() as c:
+        row = c.execute(
+            "SELECT status, answer, answered_ts, duplicate_of "
+            "FROM owner_questions WHERE question_id='q-repo-b-open'"
+        ).fetchone()
+    assert row == ("open", None, None, None)
+    assert feedback.owner_decisions_for(repo="stranske/RepoB") == []
+    assert feedback.owner_decisions_for(repo="stranske/RepoA")[0]["decision"] == "keep strict"
+
+
+def test_record_owner_question_allows_cross_scope_reask_after_settlement_and_preserves_same_scope_dedupe(
+    brain,
+):
+    """A settled question under RepoA still dedupes same-scope re-asks in RepoA, while
+    `record_owner_question` and `owner_questions_for_session` allow identical text to be asked and
+    offered under RepoB or another target scope."""
+    q_a = feedback.record_owner_question(
+        "Enable nightly backup compression?",
+        "keep disabled",
+        repo="stranske/RepoA",
+        target="stranske/RepoA#5",
+        expires_days=7,
+    )
+    assert q_a["deduped"] is False
+    feedback.record_owner_question_check(
+        q_a["question_id"], "codex", "settled", "PR #501 merged", evaluate=False
+    )
+    res = feedback.record_owner_question_check(
+        q_a["question_id"], "gemini", "settled", "commit 1769d98a landed", evaluate=True
+    )
+    assert res["settled"] is True
+
+    # Same-scope re-ask in RepoA stays deduped.
+    q_a_again = feedback.record_owner_question(
+        "Enable nightly backup compression?",
+        "keep disabled",
+        repo="stranske/RepoA",
+        target="stranske/RepoA#5",
+        expires_days=7,
+    )
+    assert q_a_again == {"question_id": q_a["question_id"], "status": "settled", "deduped": True}
+
+    # Cross-repo re-ask in RepoB succeeds and is offered normally.
+    q_b = feedback.record_owner_question(
+        "Enable nightly backup compression?",
+        "keep disabled",
+        repo="stranske/RepoB",
+        target="stranske/RepoB#9",
+        expires_days=7,
+    )
+    assert q_b["deduped"] is False
+    assert q_b["status"] == "open"
+    assert q_b["question_id"] != q_a["question_id"]
+
+    # Cross-target re-ask without repo also succeeds independently of a prior settled target.
+    q_t1 = feedback.record_owner_question(
+        "Archive old telemetry snapshots?",
+        "keep",
+        target="stranske/A#5",
+        expires_days=7,
+    )
+    feedback.record_owner_question_check(
+        q_t1["question_id"], "codex", "settled", "issue #5 closed", evaluate=False
+    )
+    feedback.record_owner_question_check(
+        q_t1["question_id"], "gemini", "settled", "PR #6 merged", evaluate=True
+    )
+    q_t2 = feedback.record_owner_question(
+        "Archive old telemetry snapshots?",
+        "keep",
+        target="stranske/B#9",
+        expires_days=7,
+    )
+    assert q_t2["deduped"] is False
+    assert q_t2["status"] == "open"
+
+    view = feedback.owner_questions_for_session()
+    selected_ids = {r["question_id"] for r in view["selected"]}
+    assert {q_b["question_id"], q_t2["question_id"]}.issubset(selected_ids)
+    assert q_a["question_id"] not in selected_ids
+    assert q_t1["question_id"] not in selected_ids
+
+
+def test_record_owner_question_cross_scope_after_answer_expiry_and_capability_attach(
+    brain, tmp_path
+):
+    """End-to-end `record_owner_question` contract:
+    1. Answering a question for RepoA does not block or auto-answer a later identical question for
+       RepoB, nor inject RepoA's owner decision into `owner_decisions_for(repo='stranske/B')`.
+    2. An `expired_default` row in the same scope can still be re-asked per docstring.
+    3. Settling a question in one scope does not prevent another target scope from recording an
+       `open` question and attaching it via `capabilities.attach_owner_question`.
+    """
+    import capabilities
+
+    q_a = feedback.record_owner_question(
+        "Should this PR be merged now?",
+        "hold merge",
+        repo="stranske/A",
+        target="stranske/A#5",
+        expires_days=7,
+    )
+    assert q_a["deduped"] is False
+    assert feedback.answer_owner_question(q_a["question_id"], "no, revert it") is True
+
+    q_b = feedback.record_owner_question(
+        "Should this PR be merged now?",
+        "hold merge",
+        repo="stranske/B",
+        target="stranske/B#9",
+        expires_days=7,
+    )
+    assert q_b["deduped"] is False
+    assert q_b["status"] == "open"
+    assert q_b["question_id"] != q_a["question_id"]
+
+    view = feedback.owner_questions_for_session()
+    assert [r["question_id"] for r in view["selected"]] == [q_b["question_id"]]
+    assert feedback.owner_decisions_for(repo="stranske/B") == []
+    assert feedback.owner_decisions_for(repo="stranske/A")[0]["decision"] == "no, revert it"
+
+    # Same-scope re-ask after expiry succeeds.
+    q_exp = feedback.record_owner_question(
+        "Re-enable strict lint cache?",
+        "keep disabled",
+        repo="stranske/A",
+        expires_days=-1,
+    )
+    assert q_exp["deduped"] is False
+    assert feedback.expire_owner_questions() >= 1
+    q_reasked = feedback.record_owner_question(
+        "Re-enable strict lint cache?",
+        "keep disabled",
+        repo="stranske/A",
+        expires_days=7,
+    )
+    assert q_reasked == {"question_id": q_exp["question_id"], "status": "open", "deduped": False}
+
+    # Cross-scope re-ask after settlement stays `open` and attaches cleanly to a capability record.
+    q_cap_a = feedback.record_owner_question(
+        "Allow a supervised canary for compiled policy?",
+        "keep_shadow_unexported",
+        target="cap-a",
+        expires_days=7,
+    )
+    feedback.record_owner_question_check(
+        q_cap_a["question_id"], "codex", "settled", "PR #700 merged", evaluate=False
+    )
+    settled = feedback.record_owner_question_check(
+        q_cap_a["question_id"], "gemini", "settled", "commit 1769d98a landed", evaluate=True
+    )
+    assert settled["settled"] is True
+
+    q_cap_b = feedback.record_owner_question(
+        "  allow  a supervised canary for compiled policy? ",
+        "keep_shadow_unexported",
+        target="cap-b",
+        expires_days=7,
+    )
+    assert q_cap_b["deduped"] is False
+    assert q_cap_b["status"] == "open"
+    feedback.owner_questions_for_session()
+    with feedback._conn() as c:
+        cap_b_status = c.execute(
+            "SELECT status FROM owner_questions WHERE question_id=?", (q_cap_b["question_id"],)
+        ).fetchone()[0]
+    assert cap_b_status == "open"
+
+    ledger_path = tmp_path / "capabilities.json"
+    cap = capabilities._blank_capability("cap-b")
+    cap["status"] = "retired"
+    capabilities._write_ledger_unlocked(ledger_path, {"cap-b": cap})
+    attached = capabilities.attach_owner_question("cap-b", q_cap_b, path=ledger_path, timestamp=NOW)
+    assert attached["owner_question"]["question_id"] == q_cap_b["question_id"]
+    assert attached["owner_question"]["status"] == "open"
