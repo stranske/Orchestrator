@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 # Verify issue #2273 regression: harvest test fails on origin/main's dispatcher, passes with the fix.
+#
+# CI also runs tests/test_agent_runtime_retention.py::test_issue_2273_regression_fails_on_main_dispatcher_passes_after_fix
+# which invokes this script and checks both dispatcher SHAs and expected pre/post messages.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
