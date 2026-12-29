@@ -113,6 +113,10 @@ def test_root_report_guard_pytest_passes_in_built_exec_mirror(tmp_path):
             "-q",
             "-p",
             "no:cacheprovider",
+            # This module's third test requires a git checkout; exclude it so the mirror run
+            # measures only the root-report guards that must execute there (zero skips).
+            "-k",
+            "not test_root_report_guard_pytest_passes_in_built_exec_mirror",
         ],
         cwd=mirror,
         capture_output=True,
@@ -122,7 +126,11 @@ def test_root_report_guard_pytest_passes_in_built_exec_mirror(tmp_path):
     )
     out = proc.stdout + proc.stderr
     assert proc.returncode == 0, out
-    tally = re.search(r"(?P<n>\d+) passed(?:, (?P<skipped>\d+) skipped)? in ", out)
+    tally = re.search(
+        r"(?P<n>\d+) passed(?:, (?P<skipped>\d+) skipped)?"
+        r"(?:, (?P<deselected>\d+) deselected)? in ",
+        out,
+    )
     assert tally, f"pytest pass tally missing from:\n{out}"
     assert tally.group("n") == "2", out
     assert tally.group("skipped") is None, out
