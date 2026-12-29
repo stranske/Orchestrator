@@ -5,12 +5,13 @@ Nearest: ci_tested_merge.py - reads GitHub CI/Gate runs for a specific ``main`` 
 waits for one pin-changing sync merge and lint-baseline recorder evidence, then writes a
 ``state_json`` file for closer-core park triage.
 
-After merge commit ``0a106fae`` (#2069), detect the first ``main`` merge that changes
+After merge commit ``0a106fae`` (#2069), detect the first first-parent ``main`` merge that changes
 ``.github/workflows/autofix-versions.env``, require green CI and Gate on that head, successful
 ``measure lint baseline`` and ``record lint baseline PR (main only)`` jobs on the push CI run, an
-an automated ``chore(ci): record lint baseline`` PR from ``record-lint-baseline`` (open, or
-merged/closed after review), or a recorder no-op when ``docs/CI_LINT_BASELINE.md`` on ``main`` already
-records the sync merge, and no separately merged manual baseline-only PR in the evidence window.
+automated non-draft ``chore(ci): record lint baseline`` PR from ``record-lint-baseline`` (open,
+merged, or closed after review) or a recorder no-op when ``docs/CI_LINT_BASELINE.md`` at the sync
+merge already records all nine measured pins, and no separately merged manual baseline-only PR in
+the evidence window.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ import argparse
 import base64
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -36,6 +38,18 @@ RECORD_JOB = "record lint baseline PR (main only)"
 DOCS_PR_SEARCH = "chore(ci): record lint baseline"
 RECORDER_MARKER = "record-lint-baseline"
 STATE_REL = "park-wake/dev-tool-lint-baseline-2072.json"
+REQUIRED_TOOLS = (
+    "black",
+    "ruff",
+    "isort",
+    "docformatter",
+    "mypy",
+    "pytest",
+    "pytest-cov",
+    "pytest-xdist",
+    "coverage",
+)
+REQUIRED_PIN_KEYS = tuple(f"{tool.upper().replace('-', '_')}_VERSION" for tool in REQUIRED_TOOLS)
 
 # Installed by closer-core park triage after the probe implementation PR (citing #2072) merges.
 PARK_TRIAGE_WAKE_PROBE: dict[str, Any] = {
@@ -66,19 +80,58 @@ def default_gh_json(argv: list[str]) -> Any:
     return json.loads(proc.stdout or "null")
 
 
-def _main_commits(*, gh_fn: Callable[[list[str]], Any]) -> list[dict[str, Any]]:
-    commits: list[dict[str, Any]] = []
-    page = 1
-    while page <= 10:
-        query = f"repos/{REPO}/commits?sha=main&per_page=100&page={page}"
-        batch = _gh_json(["api", query], gh_fn=gh_fn)
-        if not isinstance(batch, list) or not batch:
-            break
-        commits.extend(batch)
-        if len(batch) < 100:
-            break
-        page += 1
-    return commits
+def _pin_commits_on_main(*, gh_fn: Callable[[list[str]], Any]) -> list[dict[str, Any]]:
+    query = f"repos/{REPO}/commits?sha=main&path={PIN_PATH}&per_page=100"
+    batch = _gh_json(["api", query], gh_fn=gh_fn)
+    return batch if isinstance(batch, list) else []
+
+
+def _first_parent_commits_after(
+    after_sha: str, *, gh_fn: Callable[[list[str]], Any]
+) -> list[dict[str, Any]]:
+    """First-parent commits on ``main`` strictly after ``after_sha``, oldest first."""
+    chain: list[dict[str, Any]] = []
+    by_sha: dict[str, dict[str, Any]] = {}
+    seen: set[str] = set()
+    cursor = "main"
+    pages = 0
+    cur_sha: str | None = None
+    while pages < 20:
+        if cur_sha is not None and cur_sha.startswith(after_sha):
+            chain.reverse()
+            return chain
+        if cur_sha is None or cur_sha not in by_sha:
+            pages += 1
+            batch = _gh_json(
+                ["api", f"repos/{REPO}/commits?sha={cursor}&per_page=100"],
+                gh_fn=gh_fn,
+            )
+            if not isinstance(batch, list) or not batch:
+                return []
+            for item in batch:
+                sha = str(item.get("sha") or "")[:40]
+                if sha and sha not in by_sha:
+                    by_sha[sha] = item
+            if cur_sha is None:
+                cur_sha = str(batch[0].get("sha") or "")[:40]
+                if cur_sha.startswith(after_sha):
+                    return []
+        if not cur_sha or cur_sha in seen:
+            return []
+        row = by_sha.get(cur_sha)
+        if row is None:
+            return []
+        seen.add(cur_sha)
+        chain.append(row)
+        parents = row.get("parents")
+        if not isinstance(parents, list) or not parents:
+            return []
+        next_sha = str(parents[0].get("sha") or "")[:40]
+        if not next_sha:
+            return []
+        cur_sha = next_sha
+        cursor = next_sha
+    return []
 
 
 def _commit_touches_pin(commit_sha: str, *, gh_fn: Callable[[list[str]], Any]) -> bool:
@@ -89,55 +142,41 @@ def _commit_touches_pin(commit_sha: str, *, gh_fn: Callable[[list[str]], Any]) -
     return any(str(row.get("filename") or "") == PIN_PATH for row in files)
 
 
-def _compare_touches_pin(compared: dict[str, Any]) -> bool:
-    files = compared.get("files")
-    if not isinstance(files, list):
-        return False
-    return any(str(row.get("filename") or "") == PIN_PATH for row in files)
-
-
 def first_pin_merge_after(
     after_sha: str = AFTER_MERGE_SHA, *, gh_fn: Callable[[list[str]], Any]
 ) -> dict[str, Any] | None:
-    """Oldest ``main`` commit after ``after_sha`` that changed ``PIN_PATH``, or None.
+    """Oldest first-parent ``main`` commit after ``after_sha`` that changed ``PIN_PATH``, or None.
 
-    Uses one ``compare`` from ``after_sha`` to ``main``; if the pin file never changed in
-    that range, returns without per-commit history walks.
+    Checks path-filtered commits on ``main`` first and compares the latest against ``after_sha``:
+    when no post-anchor pin change exists, returns in two API calls without walking ``main``.
+    When a pin change exists (including a merge-commit merge or a change later reverted on ``main``),
+    walks ``main``'s first-parent chain oldest-first so the returned SHA always matches the ``main``
+    push head that triggered CI/Gate.
     """
-    on_main = _main_commits(gh_fn=gh_fn)
-    if not on_main:
+    pin_commits = _pin_commits_on_main(gh_fn=gh_fn)
+    if not pin_commits:
         return None
-    head_row = on_main[0]
-    head = str((head_row.get("sha") or ""))[:40]
-    if not head or head.startswith(after_sha):
+    latest_pin_sha = str(pin_commits[0].get("sha") or "")[:40]
+    if not latest_pin_sha or latest_pin_sha.startswith(after_sha):
         return None
     compared = _gh_json(
-        ["api", f"repos/{REPO}/compare/{after_sha}...{head}"],
+        ["api", f"repos/{REPO}/compare/{after_sha}...{latest_pin_sha}"],
         gh_fn=gh_fn,
     )
     status = str(compared.get("status") or "")
-    if status not in {"ahead", "identical"}:
+    if status not in {"ahead", "diverged"}:
         return None
-    # Net compare files omit PIN_PATH when a pin change was reverted; walk compare commits anyway.
-    commits = compared.get("commits")
-    if not isinstance(commits, list):
-        commits = []
-    for row in commits:
-        sha = str((row.get("sha") or ""))[:40]
+    first_parents = _first_parent_commits_after(after_sha, gh_fn=gh_fn)
+    if not first_parents:
+        return None
+    pin_shas = {str(row.get("sha") or "")[:40] for row in pin_commits if row.get("sha")}
+    for row in first_parents:
+        sha = str(row.get("sha") or "")[:40]
         if not sha or sha.startswith(after_sha):
             continue
-        if _commit_touches_pin(sha, gh_fn=gh_fn):
-            return {
-                "merge_sha": sha,
-                "committed_at": row.get("commit", {}).get("committer", {}).get("date"),
-            }
-    if commits or not _compare_touches_pin(compared):
-        return None
-    for row in reversed(on_main):
-        sha = str((row.get("sha") or ""))[:40]
-        if not sha or sha.startswith(after_sha):
-            continue
-        if _commit_touches_pin(sha, gh_fn=gh_fn):
+        parents = row.get("parents")
+        is_merge = isinstance(parents, list) and len(parents) >= 2
+        if sha in pin_shas or (is_merge and _commit_touches_pin(sha, gh_fn=gh_fn)):
             return {
                 "merge_sha": sha,
                 "committed_at": row.get("commit", {}).get("committer", {}).get("date"),
@@ -203,15 +242,11 @@ def _docs_pr_matches_merge(
     *,
     after_merge_at: str | None,
     merge_sha: str,
-    require_open: bool,
 ) -> bool:
-    state = str(row.get("state") or "").upper()
-    if require_open:
-        if row.get("isDraft") or state != "OPEN":
-            return False
-    elif state not in {"MERGED", "CLOSED", "OPEN"}:
+    if row.get("isDraft"):
         return False
-    if state == "CLOSED" and not row.get("mergedAt"):
+    state = str(row.get("state") or "").upper()
+    if state not in {"OPEN", "MERGED", "CLOSED"}:
         return False
     body = str(row.get("body") or "")
     if RECORDER_MARKER not in body or merge_sha not in body:
@@ -252,15 +287,14 @@ def _automated_docs_pr(
                 row,
                 after_merge_at=after_merge_at,
                 merge_sha=merge_sha,
-                require_open=state == "open",
             ):
                 return row
     return None
 
 
-def _baseline_doc_on_main(*, gh_fn: Callable[[list[str]], Any]) -> str:
-    path = BASELINE_DOC.replace("\\", "/")
-    payload = _gh_json(["api", f"repos/{REPO}/contents/{path}?ref=main"], gh_fn=gh_fn)
+def _repo_file_at_ref(path: str, ref: str, *, gh_fn: Callable[[list[str]], Any]) -> str:
+    norm = path.replace("\\", "/")
+    payload = _gh_json(["api", f"repos/{REPO}/contents/{norm}?ref={ref}"], gh_fn=gh_fn)
     if not isinstance(payload, dict):
         return ""
     encoded = payload.get("content")
@@ -269,10 +303,41 @@ def _baseline_doc_on_main(*, gh_fn: Callable[[list[str]], Any]) -> str:
     return base64.b64decode(encoded).decode("utf-8", errors="replace")
 
 
-def _baseline_doc_records_merge(merge_sha: str, doc: str) -> bool:
-    if not merge_sha or not doc:
+def _parse_pins(text: str) -> dict[str, str]:
+    pins: dict[str, str] = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        pins[key.strip()] = value.strip()
+    return pins
+
+
+def _doc_matches_pins(doc: str, pins: dict[str, str]) -> bool:
+    """True when ``doc`` contains a complete nine-tool ``measured-with`` marker matching ``pins``."""
+    if not doc or any(not pins.get(key) for key in REQUIRED_PIN_KEYS):
         return False
-    return f"`{merge_sha}`" in doc or merge_sha in doc
+    required = set(REQUIRED_TOOLS)
+    for marker in re.findall(r"<!--\s*measured-with:\s*(.*?)\s*-->", doc):
+        measured = dict(pair.split("=", 1) for pair in marker.split() if "=" in pair)
+        if not required <= measured.keys():
+            continue
+        if all(
+            pins.get(f"{tool.upper().replace('-', '_')}_VERSION") == version
+            for tool, version in measured.items()
+        ):
+            return True
+    return False
+
+
+def _recorder_noop_verified(merge_sha: str, *, gh_fn: Callable[[list[str]], Any]) -> bool:
+    """Verify ci.yml's no-op exit path: baseline doc at ``merge_sha`` already matches its pins."""
+    pins = _parse_pins(_repo_file_at_ref(PIN_PATH, merge_sha, gh_fn=gh_fn))
+    if not pins:
+        return False
+    doc = _repo_file_at_ref(BASELINE_DOC, merge_sha, gh_fn=gh_fn)
+    return _doc_matches_pins(doc, pins)
 
 
 def _manual_baseline_pr_between(
@@ -358,7 +423,6 @@ def evaluate(*, gh_fn: Callable[[list[str]], Any] | None = None) -> dict[str, An
         return out
     merge_at = merge.get("committed_at")
     docs = _automated_docs_pr(gh_fn=gh, after_merge_at=merge_at, merge_sha=head)
-    window_end: str | None = None
     if docs is not None:
         out["docs_pr"] = {
             "number": docs.get("number"),
@@ -367,30 +431,27 @@ def evaluate(*, gh_fn: Callable[[list[str]], Any] | None = None) -> dict[str, An
             "state": docs.get("state"),
         }
         window_end = str(docs.get("createdAt") or docs.get("mergedAt") or "")
-    else:
-        doc = _baseline_doc_on_main(gh_fn=gh)
-        if _baseline_doc_records_merge(head, doc):
-            out["recorder_outcome"] = "no_pr_needed"
-            window_end = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
-        else:
+        manual = _manual_baseline_pr_between(
+            gh_fn=gh,
+            merge_at=merge_at,
+            docs_created_at=window_end,
+        )
+        if manual is not None:
             out["reason"] = (
-                "no automated record-lint-baseline docs PR or on-main baseline for merge"
+                f"manual baseline PR #{manual.get('number')} between sync merge and docs PR"
             )
+            out["manual_baseline_pr"] = manual.get("number")
             return out
-    manual = _manual_baseline_pr_between(
-        gh_fn=gh,
-        merge_at=merge_at,
-        docs_created_at=window_end,
-    )
-    if manual is not None:
-        out["reason"] = f"manual baseline PR #{manual.get('number')} between sync merge and docs PR"
-        out["manual_baseline_pr"] = manual.get("number")
+        out["ready"] = True
+        out["reason"] = "evidence complete"
         return out
-    out["ready"] = True
+    if _recorder_noop_verified(head, gh_fn=gh):
+        out["recorder_outcome"] = "no_pr_needed"
+        out["ready"] = True
+        out["reason"] = "recorder no-op; baseline already records sync pins"
+        return out
     out["reason"] = (
-        "evidence complete"
-        if docs is not None
-        else "recorder no-op; baseline already records merge"
+        "no automated record-lint-baseline docs PR and baseline doc at merge does not record sync pins"
     )
     return out
 
@@ -437,12 +498,16 @@ def refresh(
         and prev_merge.get("merge_sha")
         and prev_merge.get("merge_sha") == eval_merge.get("merge_sha")
     ):
-        evaluation = {
+        latched = {
             **evaluation,
             "ready": True,
             "reason": "evidence latched",
             "latched_from_evaluated_at": prev.get("evaluated_at"),
         }
+        for key in ("docs_pr", "recorder_outcome"):
+            if key not in latched and key in prev:
+                latched[key] = prev[key]
+        evaluation = latched
     write_state(evaluation, state_dir=state_dir)
     return evaluation
 
@@ -451,33 +516,39 @@ def _selftest() -> None:
     calls: list[list[str]] = []
 
     head = "bbbb" + "0" * 36
+    anchor = AFTER_MERGE_SHA + "0" * 32
+    sample_pins = "\n".join(f"{key}=1.0.0" for key in REQUIRED_PIN_KEYS) + "\n"
+    sample_marker = (
+        "<!-- measured-with: " + " ".join(f"{tool}=1.0.0" for tool in REQUIRED_TOOLS) + " -->"
+    )
 
     def gh(argv: list[str]) -> Any:
         calls.append(argv)
+        if argv[0] == "api" and f"path={PIN_PATH}" in argv[1]:
+            return [
+                {
+                    "sha": head,
+                    "commit": {"committer": {"date": "2026-12-30T00:00:00Z"}},
+                    "parents": [{"sha": anchor}],
+                }
+            ]
         if argv[0] == "api" and argv[1].startswith(f"repos/{REPO}/commits?"):
             return [
                 {
                     "sha": head,
                     "commit": {"committer": {"date": "2026-12-30T00:00:00Z"}},
+                    "parents": [{"sha": anchor}],
                 },
                 {
-                    "sha": AFTER_MERGE_SHA + "0" * 32,
+                    "sha": anchor,
                     "commit": {"committer": {"date": "2026-12-24T00:00:00Z"}},
+                    "parents": [],
                 },
             ]
         if argv[0] == "api" and argv[1].startswith(f"repos/{REPO}/commits/{head}"):
             return {"files": [{"filename": PIN_PATH}]}
         if argv[0] == "api" and argv[1].startswith(f"repos/{REPO}/compare/"):
-            return {
-                "status": "ahead",
-                "files": [{"filename": PIN_PATH}],
-                "commits": [
-                    {
-                        "sha": head,
-                        "commit": {"committer": {"date": "2026-12-30T00:00:00Z"}},
-                    }
-                ],
-            }
+            return {"status": "ahead"}
         if argv[:2] == ["run", "list"]:
             return [
                 {
@@ -512,8 +583,10 @@ def _selftest() -> None:
                     }
                 ]
             return []
-        if argv[:2] == ["pr", "list"] and "merged" in argv:
-            return []
+        if argv[0] == "api" and argv[1].startswith(f"repos/{REPO}/contents/{PIN_PATH}"):
+            return {"content": base64.b64encode(sample_pins.encode()).decode()}
+        if argv[0] == "api" and argv[1].startswith(f"repos/{REPO}/contents/{BASELINE_DOC}"):
+            return {"content": base64.b64encode(b"# outdated baseline\n").decode()}
         raise AssertionError(f"unexpected gh call: {argv}")
 
     good = evaluate(gh_fn=gh)
@@ -548,59 +621,80 @@ def _selftest() -> None:
     assert broken["ready"] is False
     assert "missing jobs" in broken["reason"]
 
+    # Idle fast path: latest pin commit is behind anchor -> 2 API calls, zero history walk.
     bounded_calls: list[list[str]] = []
 
     def gh_no_pin_in_range(argv: list[str]) -> Any:
         bounded_calls.append(argv)
-        if argv[0] == "api" and argv[1].startswith(f"repos/{REPO}/commits?"):
-            return [
-                {
-                    "sha": "dddd" + "0" * 36,
-                    "commit": {"committer": {"date": "2026-12-30T00:00:00Z"}},
-                }
-            ]
+        if argv[0] == "api" and f"path={PIN_PATH}" in argv[1]:
+            return [{"sha": "ebfba022" + "0" * 32}]
         if argv[0] == "api" and "/compare/" in argv[1]:
-            return {"status": "ahead", "files": [], "commits": []}
+            return {"status": "behind"}
         raise AssertionError(argv)
 
     assert first_pin_merge_after(gh_fn=gh_no_pin_in_range) is None
-    compare_hits = [c for c in bounded_calls if "/compare/" in c[1]]
-    detail_hits = [
-        c
-        for c in bounded_calls
-        if c[0] == "api" and c[1].startswith(f"repos/{REPO}/commits/") and "?" not in c[1]
-    ]
-    assert len(compare_hits) == 1
-    assert detail_hits == []
+    assert len(bounded_calls) == 2
 
+    # Merge-commit sync: side-branch commit touched PIN_PATH; first-parent merge commit must be chosen.
+    branch_commit = "51de" + "0" * 36
+    merge_commit = "9e9e" + "0" * 36
+
+    def gh_merge_commit(argv: list[str]) -> Any:
+        if argv[0] == "api" and f"path={PIN_PATH}" in argv[1]:
+            return [
+                {
+                    "sha": branch_commit,
+                    "commit": {"committer": {"date": "2026-12-30T11:00:00Z"}},
+                    "parents": [{"sha": anchor}],
+                }
+            ]
+        if argv[0] == "api" and "/compare/" in argv[1]:
+            return {"status": "ahead"}
+        if argv[0] == "api" and argv[1].startswith(f"repos/{REPO}/commits?"):
+            return [
+                {
+                    "sha": merge_commit,
+                    "commit": {"committer": {"date": "2026-12-30T12:00:00Z"}},
+                    "parents": [{"sha": anchor}, {"sha": branch_commit}],
+                },
+                {
+                    "sha": branch_commit,
+                    "commit": {"committer": {"date": "2026-12-30T11:00:00Z"}},
+                    "parents": [{"sha": anchor}],
+                },
+            ]
+        if argv[0] == "api" and argv[1] == f"repos/{REPO}/commits/{merge_commit}":
+            return {"files": [{"filename": PIN_PATH}]}
+        raise AssertionError(argv)
+
+    merged_sync = first_pin_merge_after(gh_fn=gh_merge_commit)
+    assert merged_sync is not None and merged_sync["merge_sha"] == merge_commit, merged_sync
+
+    # Reverted pin change: oldest post-anchor pin change is still returned.
     revert_head = "eeee" + "0" * 36
     pin_merge = "cccc" + "0" * 36
 
     def gh_pin_reverted(argv: list[str]) -> Any:
-        if argv[0] == "api" and argv[1].startswith(f"repos/{REPO}/commits?"):
+        if argv[0] == "api" and f"path={PIN_PATH}" in argv[1]:
             return [
                 {"sha": revert_head, "commit": {"committer": {"date": "2026-12-31T00:00:00Z"}}},
                 {"sha": pin_merge, "commit": {"committer": {"date": "2026-12-30T12:00:00Z"}}},
             ]
-        if argv[0] == "api" and argv[1].startswith(f"repos/{REPO}/commits/{pin_merge}"):
-            return {"files": [{"filename": PIN_PATH}]}
-        if argv[0] == "api" and argv[1].startswith(f"repos/{REPO}/commits/{revert_head}"):
-            return {"files": []}
         if argv[0] == "api" and "/compare/" in argv[1]:
-            return {
-                "status": "ahead",
-                "files": [],
-                "commits": [
-                    {
-                        "sha": pin_merge,
-                        "commit": {"committer": {"date": "2026-12-30T12:00:00Z"}},
-                    },
-                    {
-                        "sha": revert_head,
-                        "commit": {"committer": {"date": "2026-12-31T00:00:00Z"}},
-                    },
-                ],
-            }
+            return {"status": "ahead"}
+        if argv[0] == "api" and argv[1].startswith(f"repos/{REPO}/commits?"):
+            return [
+                {
+                    "sha": revert_head,
+                    "commit": {"committer": {"date": "2026-12-31T00:00:00Z"}},
+                    "parents": [{"sha": pin_merge}],
+                },
+                {
+                    "sha": pin_merge,
+                    "commit": {"committer": {"date": "2026-12-30T12:00:00Z"}},
+                    "parents": [{"sha": anchor}],
+                },
+            ]
         raise AssertionError(argv)
 
     found = first_pin_merge_after(gh_fn=gh_pin_reverted)
@@ -628,19 +722,13 @@ def _selftest() -> None:
     assert merged_ready["ready"] is True, merged_ready
     assert merged_ready["docs_pr"]["state"] == "MERGED"
 
-    # Recorder no-op: baseline on main already names merge; no PR lists needed.
-    calls_no_pr: list[list[str]] = []
-
+    # Recorder no-op: baseline at merge_sha already records the nine pins (without mentioning merge_sha).
     def gh_no_pr(argv: list[str]) -> Any:
-        calls_no_pr.append(argv)
-        if argv[:2] == ["pr", "list"] and "open" in argv:
-            return []
         if argv[:2] == ["pr", "list"]:
             return []
-        if argv[0] == "api" and argv[1].startswith(f"repos/{REPO}/contents/"):
-            text = f"Measured automatically on `main` commit `{head}` (Python 3.14) using"
-            payload = {"content": base64.b64encode(text.encode()).decode()}
-            return payload
+        if argv[0] == "api" and argv[1].startswith(f"repos/{REPO}/contents/{BASELINE_DOC}"):
+            doc = f"# Prior measurement\n\n{sample_marker}\n"
+            return {"content": base64.b64encode(doc.encode()).decode()}
         return gh(argv)
 
     noop = evaluate(gh_fn=gh_no_pr)
