@@ -68,12 +68,21 @@ def _gh_json(argv: list[str], *, gh_fn: Callable[[list[str]], Any]) -> Any:
     raise RuntimeError(f"gh unreadable: {argv!r}")
 
 
+def _gh_subprocess_env() -> dict[str, str]:
+    """Environment for ``gh`` subprocesses (Actions set ``GITHUB_TOKEN``, gh reads ``GH_TOKEN``)."""
+    env = dict(os.environ)
+    if env.get("GITHUB_TOKEN") and not env.get("GH_TOKEN"):
+        env["GH_TOKEN"] = env["GITHUB_TOKEN"]
+    return env
+
+
 def default_gh_json(argv: list[str]) -> Any:
     proc = subprocess.run(
         ["gh", *argv],
         capture_output=True,
         text=True,
         timeout=120,
+        env=_gh_subprocess_env(),
     )
     if proc.returncode != 0:
         raise RuntimeError((proc.stderr or proc.stdout or "gh failed").strip()[:240])
@@ -181,7 +190,7 @@ def _candidate_pin_merge_on_chain(
             ["api", f"repos/{REPO}/compare/{after_sha}...{sha}"],
             gh_fn=gh_fn,
         )
-        if str(compared.get("status") or "") not in {"ahead", "identical"}:
+        if str(compared.get("status") or "") not in {"ahead", "identical", "diverged"}:
             continue
         parents = row.get("parents")
         is_merge = isinstance(parents, list) and len(parents) >= 2

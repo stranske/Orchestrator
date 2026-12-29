@@ -1187,6 +1187,60 @@ def test_default_gh_json_parses_success_and_raises_on_failure(monkeypatch):
         wake.default_gh_json(["api", "x"])
 
 
+def test_default_gh_json_maps_github_token_to_gh_token(monkeypatch):
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    monkeypatch.setenv("GITHUB_TOKEN", "fixture-token")
+    seen: dict[str, str] = {}
+
+    def capture(*_cmd, env=None, **_kw):
+        seen.update(env or {})
+        return subprocess.CompletedProcess([], 0, stdout="null", stderr="")
+
+    monkeypatch.setattr(wake.subprocess, "run", capture)
+    wake.default_gh_json(["api", "x"])
+    assert seen.get("GH_TOKEN") == "fixture-token"
+
+
+def test_first_pin_merge_after_accepts_diverged_compare_status():
+    head = "diverg01" + "0" * 32
+
+    def gh(argv: list[str]):
+        if argv[0] == "api" and f"path={wake.PIN_PATH}" in argv[1]:
+            return [
+                {
+                    "sha": head,
+                    "commit": {"committer": {"date": "2026-12-30T12:00:00Z"}},
+                    "parents": [{"sha": ANCHOR}],
+                }
+            ]
+        if argv[0] == "api" and "/compare/" in argv[1]:
+            return {"status": "diverged"}
+        if argv[0] == "api" and argv[1].startswith(f"repos/{wake.REPO}/commits?"):
+            return [
+                {
+                    "sha": head,
+                    "commit": {"committer": {"date": "2026-12-30T12:00:00Z"}},
+                    "parents": [{"sha": ANCHOR}],
+                },
+                {
+                    "sha": ANCHOR,
+                    "commit": {"committer": {"date": "2026-12-24T12:00:00Z"}},
+                    "parents": [],
+                },
+            ]
+        if argv[0] == "api" and argv[1] == f"repos/{wake.REPO}/commits/{head}":
+            return {"files": [{"filename": wake.PIN_PATH}], "parents": [{"sha": ANCHOR}]}
+        if argv[0] == "api" and argv[1].startswith(f"repos/{wake.REPO}/contents/{wake.PIN_PATH}"):
+            ref = head
+            if "?ref=" in argv[1]:
+                ref = argv[1].split("?ref=", 1)[1]
+            return _pin_file_b64(ref, head)
+        raise AssertionError(argv)
+
+    found = wake.first_pin_merge_after(gh_fn=gh)
+    assert found is not None and found["merge_sha"] == head
+
+
 def test_first_pin_merge_returns_none_when_pin_path_has_no_commits():
     assert wake.first_pin_merge_after(gh_fn=lambda _a: []) is None
 
