@@ -2852,7 +2852,149 @@ def _local_group_cpu(pgid: int) -> dict[int, str] | None:
         return None
 
 
-def _stop_local_group(proc: subprocess.Popen) -> None:
+def _local_process_table() -> dict[int, tuple[int, int, str]] | None:
+    """Live non-zombie processes as {pid: (ppid, pgid, lstart)}, or None if unreadable."""
+    try:
+        sample = subprocess.run(
+            ["ps", "-axo", "pid=,ppid=,pgid=,stat=,lstart="],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=5,
+            stdin=subprocess.DEVNULL,
+            env={**os.environ, "LC_ALL": "C"},
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    table: dict[int, tuple[int, int, str]] = {}
+    for row in sample.stdout.splitlines():
+        parts = row.split(None, 4)
+        if len(parts) < 5:
+            continue
+        try:
+            pid = int(parts[0])
+            ppid = int(parts[1])
+            pgid = int(parts[2])
+        except ValueError:
+            continue
+        if parts[3].startswith("Z"):
+            continue
+        table[pid] = (ppid, pgid, " ".join(parts[4].split()))
+    return table
+
+
+def _proc_start_token(pid: int, lstart: str) -> str | None:
+    """Start-clock (Linux /proc starttime) or start-time (ps lstart) to guard against pid reuse."""
+    if sys.platform == "linux":
+        try:
+            fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+            if len(fields) > 19:
+                if fields[0] == "Z":
+                    return None
+                return f"ticks:{fields[19]}"
+        except (FileNotFoundError, ProcessLookupError):
+            return None
+        except OSError:
+            pass
+    return f"lstart:{lstart}"
+
+
+def _proc_matches_start(
+    pid: int, expected_start: str, table: dict[int, tuple[int, int, str]]
+) -> bool:
+    row = table.get(pid)
+    if row is None:
+        return False
+    current = _proc_start_token(pid, row[2])
+    return current is not None and current == expected_start
+
+
+def _record_local_descendants(
+    root_pid: int | None,
+    descendants: set[tuple[int, str]],
+    *,
+    table: dict[int, tuple[int, int, str]] | None = None,
+) -> dict[int, tuple[int, int, str]] | None:
+    """Record live descendants of `root_pid` (and of live recorded descendants) as (pid, start)."""
+    if table is None:
+        table = _local_process_table()
+    if table is None:
+        return None
+    self_pid = os.getpid()
+    children_by_ppid: dict[int, list[int]] = {}
+    for pid, (ppid, _pgid, _lstart) in table.items():
+        if pid != ppid:
+            children_by_ppid.setdefault(ppid, []).append(pid)
+
+    queue: list[int] = []
+    seen: set[int] = set()
+    if root_pid is not None:
+        seen.add(root_pid)
+        queue.append(root_pid)
+        for pid, (_ppid, pgid, lstart) in table.items():
+            if pgid == root_pid and pid not in seen and pid != self_pid:
+                seen.add(pid)
+                start = _proc_start_token(pid, lstart)
+                if start is not None:
+                    descendants.add((pid, start))
+                    queue.append(pid)
+
+    for pid, expected_start in list(descendants):
+        if pid not in seen and pid != self_pid and _proc_matches_start(pid, expected_start, table):
+            seen.add(pid)
+            queue.append(pid)
+
+    while queue:
+        parent = queue.pop()
+        for child in children_by_ppid.get(parent, ()):
+            if child in seen or child == self_pid or child == root_pid:
+                continue
+            seen.add(child)
+            start = _proc_start_token(child, table[child][2])
+            if start is not None:
+                descendants.add((child, start))
+                queue.append(child)
+    return table
+
+
+def _live_recorded_descendants(
+    descendants: set[tuple[int, str]],
+    *,
+    table: dict[int, tuple[int, int, str]] | None = None,
+) -> dict[int, str] | None:
+    """Live recorded descendants (plus any live children they spawned) as {pid: start}."""
+    if not descendants:
+        return {}
+    snapshot = _record_local_descendants(None, descendants, table=table)
+    if snapshot is None:
+        return None
+    self_pid = os.getpid()
+    live: dict[int, str] = {}
+    for pid, start in descendants:
+        if pid == self_pid:
+            continue
+        if _proc_matches_start(pid, start, snapshot):
+            live[pid] = start
+    return live
+
+
+def _signal_verified_pid(pid: int, expected_start: str, sig: int) -> None:
+    """Signal `pid` only when its start-clock still matches (microsecond re-check on Linux)."""
+    if sys.platform == "linux" and expected_start.startswith("ticks:"):
+        current = _proc_start_token(pid, "")
+        if current != expected_start:
+            return
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.kill(pid, sig)
+
+
+def _stop_local_group(
+    proc: subprocess.Popen,
+    descendants: set[tuple[int, str]] | None = None,
+) -> None:
+    recorded: set[tuple[int, str]] = set(descendants) if descendants is not None else set()
+    if proc.returncode is None:
+        _record_local_descendants(proc.pid, recorded)
     if proc.returncode is None or _local_group_cpu(proc.pid) != {}:
         with contextlib.suppress(ProcessLookupError):
             os.killpg(proc.pid, signal.SIGTERM)
@@ -2869,6 +3011,44 @@ def _stop_local_group(proc: subprocess.Popen) -> None:
                         break
                     time.sleep(0.05)
     proc.wait()
+
+    if not recorded:
+        return
+    live = _live_recorded_descendants(recorded)
+    if not live:
+        return
+    tracked = dict(live)
+    for pid, start in list(tracked.items()):
+        _signal_verified_pid(pid, start, signal.SIGTERM)
+    deadline = time.monotonic() + 2
+    still_alive: dict[int, str] | None = None
+    while time.monotonic() < deadline:
+        still_alive = _live_recorded_descendants(recorded)
+        if still_alive is not None:
+            for pid, start in still_alive.items():
+                if pid not in tracked:
+                    tracked[pid] = start
+                    _signal_verified_pid(pid, start, signal.SIGTERM)
+            if not still_alive:
+                break
+        time.sleep(0.1)
+    else:
+        still_alive = _live_recorded_descendants(recorded)
+        if still_alive:
+            for pid, start in list(still_alive.items()):
+                tracked.setdefault(pid, start)
+                _signal_verified_pid(pid, start, signal.SIGKILL)
+            kill_deadline = time.monotonic() + 1
+            while time.monotonic() < kill_deadline:
+                still_alive = _live_recorded_descendants(recorded)
+                if still_alive is not None and not still_alive:
+                    break
+                time.sleep(0.05)
+    if still_alive is None or still_alive:
+        still_alive = _live_recorded_descendants(recorded)
+    remaining_count = len(still_alive) if still_alive is not None else len(tracked)
+    stopped = max(0, len(tracked) - remaining_count)
+    print(f"[orchestrator] stopped {stopped} recorded descendant(s)", flush=True)
 
 
 def _local_work_pushed(workspace: Path, started_ts: int, deadline: float) -> bool:
@@ -2916,8 +3096,10 @@ def _supervise_local(target: str, run_id: str, started_ts: int, command: str) ->
     last_activity = time.monotonic()
     next_push_check = 0.0
     previous = None
+    descendants: set[tuple[int, str]] = set()
 
     def activity() -> tuple[dict[int, str], int, int] | None:
+        _record_local_descendants(proc.pid, descendants)
         cpu = _local_group_cpu(proc.pid)
         if cpu is None:
             return None
@@ -2974,7 +3156,7 @@ def _supervise_local(target: str, run_id: str, started_ts: int, command: str) ->
             previous = current
         return 128 + stopped_by
     finally:
-        _stop_local_group(proc)
+        _stop_local_group(proc, descendants)
 
 
 def _spawn(d: dict) -> int:
