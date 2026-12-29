@@ -36,7 +36,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote
 
 import adversarial
@@ -1128,8 +1128,17 @@ def _fix_covers(entry: dict | None, merged_ts: int) -> bool:
     return covered_from is not None and covered_from <= merged_ts
 
 
-def _repository_name_with_owner(where: dict | str | None, *, default_repo: str) -> str | None:
-    """`owner/repo` from GitHub's repository ref, or None when the short name has no owner login."""
+def _repository_name_with_owner(
+    where: dict | str | None,
+    *,
+    default_repo: str,
+    name_without_owner: Literal["unread", "assume_default"] = "unread",
+) -> str | None:
+    """`owner/repo` from GitHub's repository ref.
+
+    When only `name` is present with no `owner.login`, ``unread`` returns None (repair matching);
+    ``assume_default`` returns ``default_repo`` (closing-issue refs on the run's own repo).
+    """
     if where is None:
         return default_repo
     if isinstance(where, str):
@@ -1141,7 +1150,9 @@ def _repository_name_with_owner(where: dict | str | None, *, default_repo: str) 
     name = where.get("name")
     login = (where.get("owner") or {}).get("login")
     if name:
-        return f"{login}/{name}" if login else None
+        if login:
+            return f"{login}/{name}"
+        return default_repo if name_without_owner == "assume_default" else None
     return default_repo
 
 
@@ -1156,7 +1167,12 @@ def _closed_issues(pr: dict, repo: str) -> set[int]:
         # `gh pr view/list --json closingIssuesReferences` names the repository as
         # {name, owner: {login}}; GraphQL proper may give nameWithOwner. No repository: this one.
         # A name without an owner counts as this one too, as before.
-        owner = _repository_name_with_owner(node.get("repository"), default_repo=repo) or repo
+        owner = (
+            _repository_name_with_owner(
+                node.get("repository"), default_repo=repo, name_without_owner="assume_default"
+            )
+            or repo
+        )
         if owner.lower() == repo.lower():
             found.add(node["number"])
     return found
@@ -4743,6 +4759,14 @@ def _selftest():
             == "stranske/Orchestrator"
         )
         assert _repository_name_with_owner({"name": "Orchestrator"}, default_repo="x/y") is None
+        assert (
+            _repository_name_with_owner(
+                {"name": "Orchestrator"},
+                default_repo="x/y",
+                name_without_owner="assume_default",
+            )
+            == "x/y"
+        )
         assert _closed_issues(
             {
                 "closingIssuesReferences": [
