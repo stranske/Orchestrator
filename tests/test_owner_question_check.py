@@ -1581,3 +1581,97 @@ def test_record_owner_question_allows_cross_scope_reask_after_settlement_and_pre
     assert {q_b["question_id"], q_t2["question_id"]}.issubset(selected_ids)
     assert q_a["question_id"] not in selected_ids
     assert q_t1["question_id"] not in selected_ids
+
+
+def test_record_owner_question_cross_scope_after_answer_expiry_and_capability_attach(
+    brain, tmp_path
+):
+    """End-to-end `record_owner_question` contract:
+    1. Answering a question for RepoA does not block or auto-answer a later identical question for
+       RepoB, nor inject RepoA's owner decision into `owner_decisions_for(repo='stranske/B')`.
+    2. An `expired_default` row in the same scope can still be re-asked per docstring.
+    3. Settling a question in one scope does not prevent another target scope from recording an
+       `open` question and attaching it via `capabilities.attach_owner_question`.
+    """
+    import capabilities
+
+    q_a = feedback.record_owner_question(
+        "Should this PR be merged now?",
+        "hold merge",
+        repo="stranske/A",
+        target="stranske/A#5",
+        expires_days=7,
+    )
+    assert q_a["deduped"] is False
+    assert feedback.answer_owner_question(q_a["question_id"], "no, revert it") is True
+
+    q_b = feedback.record_owner_question(
+        "Should this PR be merged now?",
+        "hold merge",
+        repo="stranske/B",
+        target="stranske/B#9",
+        expires_days=7,
+    )
+    assert q_b["deduped"] is False
+    assert q_b["status"] == "open"
+    assert q_b["question_id"] != q_a["question_id"]
+
+    view = feedback.owner_questions_for_session()
+    assert [r["question_id"] for r in view["selected"]] == [q_b["question_id"]]
+    assert feedback.owner_decisions_for(repo="stranske/B") == []
+    assert feedback.owner_decisions_for(repo="stranske/A")[0]["decision"] == "no, revert it"
+
+    # Same-scope re-ask after expiry succeeds.
+    q_exp = feedback.record_owner_question(
+        "Re-enable strict lint cache?",
+        "keep disabled",
+        repo="stranske/A",
+        expires_days=-1,
+    )
+    assert q_exp["deduped"] is False
+    assert feedback.expire_owner_questions() >= 1
+    q_reasked = feedback.record_owner_question(
+        "Re-enable strict lint cache?",
+        "keep disabled",
+        repo="stranske/A",
+        expires_days=7,
+    )
+    assert q_reasked == {"question_id": q_exp["question_id"], "status": "open", "deduped": False}
+
+    # Cross-scope re-ask after settlement stays `open` and attaches cleanly to a capability record.
+    q_cap_a = feedback.record_owner_question(
+        "Allow a supervised canary for compiled policy?",
+        "keep_shadow_unexported",
+        target="cap-a",
+        expires_days=7,
+    )
+    feedback.record_owner_question_check(
+        q_cap_a["question_id"], "codex", "settled", "PR #700 merged", evaluate=False
+    )
+    settled = feedback.record_owner_question_check(
+        q_cap_a["question_id"], "gemini", "settled", "commit 1769d98a landed", evaluate=True
+    )
+    assert settled["settled"] is True
+
+    q_cap_b = feedback.record_owner_question(
+        "  allow  a supervised canary for compiled policy? ",
+        "keep_shadow_unexported",
+        target="cap-b",
+        expires_days=7,
+    )
+    assert q_cap_b["deduped"] is False
+    assert q_cap_b["status"] == "open"
+    feedback.owner_questions_for_session()
+    with feedback._conn() as c:
+        cap_b_status = c.execute(
+            "SELECT status FROM owner_questions WHERE question_id=?", (q_cap_b["question_id"],)
+        ).fetchone()[0]
+    assert cap_b_status == "open"
+
+    ledger_path = tmp_path / "capabilities.json"
+    cap = capabilities._blank_capability("cap-b")
+    cap["status"] = "retired"
+    capabilities._write_ledger_unlocked(ledger_path, {"cap-b": cap})
+    attached = capabilities.attach_owner_question("cap-b", q_cap_b, path=ledger_path, timestamp=NOW)
+    assert attached["owner_question"]["question_id"] == q_cap_b["question_id"]
+    assert attached["owner_question"]["status"] == "open"

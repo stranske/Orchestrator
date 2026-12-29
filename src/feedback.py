@@ -4767,7 +4767,9 @@ def record_owner_question(
     """Record a product-level owner question WITH the default the agent is proceeding on.
     Non-blocking by contract: work continues with the default; an unanswered question is
     auto-ratified at expiry (expire_owner_questions). Dedupe: the same question in the same
-    scope stays a single row while open/answered; an expired question may be re-asked."""
+    scope (`repo or target or 'fleet'`) stays a single row while open, informational, answered,
+    settled, or duplicate; an expired question (`expired_default`) or a different scope may be
+    asked independently."""
     question = str(question or "").strip()
     default_action = str(default_action or "").strip()
     if not question or not default_action or " " not in question:
@@ -10920,6 +10922,17 @@ def _selftest():
             d["decision"] == "keep it for now" and d["source"] == "default_ratified" for d in dec2
         ), dec2
         assert not open_owner_questions(), "expiry must leave no open backlog"
+        # Cross-repo isolation: an answered question in o/r must not auto-answer a later open
+        # question with identical normalised text in o/r2.
+        q_other_repo = record_owner_question(
+            "  keep   csv export default on? ", "yes, keep ON", repo="o/r2", expires_days=7
+        )
+        assert q_other_repo["status"] == "open" and not q_other_repo["deduped"], q_other_repo
+        sess_other = owner_questions_for_session()
+        assert [r["question_id"] for r in sess_other["selected"]] == [
+            q_other_repo["question_id"]
+        ], sess_other
+        assert not owner_decisions_for(repo="o/r2"), "must not inherit o/r answer into o/r2"
         assert owner_question_reachable(repo="o/r", target="o/r#1")
         assert not owner_question_reachable(repo=None, target="offload:/tmp")
         unreachable = record_owner_question(
