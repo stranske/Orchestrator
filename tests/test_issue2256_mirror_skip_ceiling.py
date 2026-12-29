@@ -91,6 +91,7 @@ def test_checkout_only_regressions_not_collected_in_built_exec_mirror(tmp_path):
     assert proc.returncode == 0, out
     for name in (
         "test_root_report_guard_pytest_passes_in_built_exec_mirror",
+        "test_regression_root_guard_fails_pre_fix_skip_in_built_exec_mirror",
         "test_pre_fix_require_git_made_root_guard_skip_in_built_exec_mirror",
         "test_no_generated_reports_passes_in_built_exec_mirror_not_skipped",
     ):
@@ -118,21 +119,8 @@ PRE_FIX_ROOT_GUARD_FIXTURE = (
 )
 
 
-@pytest.mark.checkout_only
-def test_pre_fix_require_git_made_root_guard_skip_in_built_exec_mirror(tmp_path):
-    """Deliberate-break receipt for PR #2062: `require_git()` skipped the mirror test (+1 → 22/21)."""
-    old = PRE_FIX_ROOT_GUARD_FIXTURE.read_text(encoding="utf-8")
-    assert "require_git()" in old
-    mirror = tmp_path / "mirror"
-    subprocess.run(
-        ["bash", str(BUILDER), str(paths.REPO_ROOT), str(mirror)],
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=180,
-    )
-    (mirror / "tests" / "test_root_is_clean.py").write_text(old, encoding="utf-8")
-    proc = subprocess.run(
+def _pytest_root_guard_in_mirror(mirror: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
         [
             sys.executable,
             "-m",
@@ -148,8 +136,54 @@ def test_pre_fix_require_git_made_root_guard_skip_in_built_exec_mirror(tmp_path)
         timeout=120,
         check=False,
     )
+
+
+def _assert_root_guard_passed_without_git_skip(proc: subprocess.CompletedProcess[str]) -> None:
     out = proc.stdout + proc.stderr
     assert proc.returncode == 0, out
+    assert "test_no_generated_reports_in_the_root SKIPPED" not in out, out
+    assert "test_no_generated_reports_in_the_root PASSED" in out, out
+
+
+@pytest.mark.checkout_only
+def test_regression_root_guard_fails_pre_fix_skip_in_built_exec_mirror(tmp_path):
+    """Post-fix regression: restoring `require_git()` skips the mirror test (would fail 22/21)."""
+    mirror = tmp_path / "mirror"
+    subprocess.run(
+        ["bash", str(BUILDER), str(paths.REPO_ROOT), str(mirror)],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    (mirror / "tests" / "test_root_is_clean.py").write_text(
+        PRE_FIX_ROOT_GUARD_FIXTURE.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    proc = _pytest_root_guard_in_mirror(mirror)
+    out = proc.stdout + proc.stderr
+    assert proc.returncode == 0, out
+    assert "test_no_generated_reports_in_the_root SKIPPED" in out, out
+    with pytest.raises(AssertionError):
+        _assert_root_guard_passed_without_git_skip(proc)
+
+
+@pytest.mark.checkout_only
+def test_pre_fix_require_git_made_root_guard_skip_in_built_exec_mirror(tmp_path):
+    """Deliberate-break receipt for PR #2062: `require_git()` skipped the mirror test (+1 → 22/21)."""
+    old = PRE_FIX_ROOT_GUARD_FIXTURE.read_text(encoding="utf-8")
+    assert "require_git()" in old
+    mirror = tmp_path / "mirror"
+    subprocess.run(
+        ["bash", str(BUILDER), str(paths.REPO_ROOT), str(mirror)],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    (mirror / "tests" / "test_root_is_clean.py").write_text(old, encoding="utf-8")
+    proc = _pytest_root_guard_in_mirror(mirror)
+    out = proc.stdout + proc.stderr
     assert "test_no_generated_reports_in_the_root SKIPPED" in out, out
     # One counted git-family skip at the mirror ceiling is exactly the advisory 22/21 finding.
     floor = json.loads(FLOOR.read_text(encoding="utf-8"))
@@ -172,23 +206,4 @@ def test_no_generated_reports_passes_in_built_exec_mirror_not_skipped(tmp_path):
         text=True,
         timeout=180,
     )
-    proc = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pytest",
-            "tests/test_root_is_clean.py::test_no_generated_reports_in_the_root",
-            "-v",
-            "-p",
-            "no:cacheprovider",
-        ],
-        cwd=mirror,
-        capture_output=True,
-        text=True,
-        timeout=120,
-        check=False,
-    )
-    out = proc.stdout + proc.stderr
-    assert proc.returncode == 0, out
-    assert "test_no_generated_reports_in_the_root SKIPPED" not in out, out
-    assert "test_no_generated_reports_in_the_root PASSED" in out, out
+    _assert_root_guard_passed_without_git_skip(_pytest_root_guard_in_mirror(mirror))
