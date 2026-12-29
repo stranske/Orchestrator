@@ -17,14 +17,20 @@ trap cleanup EXIT
 git fetch origin main
 git show origin/main:src/dispatcher.py >src/dispatcher.py
 set +e
-python3 -m pytest "$TEST" -m "not slow" -q
+pre_out="$(python3 -m pytest "$TEST" -m "not slow" -q 2>&1)"
 pre_rc=$?
 set -e
 if [ "$pre_rc" -eq 0 ]; then
   echo "expected regression test to FAIL on origin/main dispatcher" >&2
   exit 1
 fi
+if ! printf '%s' "$pre_out" | grep -q 'dispatch log must supply the chat id'; then
+  echo "pre-fix pytest output did not show the harvest AssertionError" >&2
+  printf '%s\n' "$pre_out" | tail -40 >&2
+  exit 1
+fi
 echo "pre-fix dispatcher: regression failed as expected (exit $pre_rc)"
+echo "pre-fix harvest AssertionError confirmed"
 
 mv "$FIXED" src/dispatcher.py
 trap - EXIT

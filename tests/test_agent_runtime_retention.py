@@ -856,6 +856,8 @@ def test_issue_2273_regression_fails_on_main_dispatcher_passes_after_fix():
         timeout=180,
         check=False,
     )
-    assert proc.returncode == 0, (proc.stdout + proc.stderr)[-8000:]
+    combined = proc.stdout + proc.stderr
+    assert proc.returncode == 0, combined[-8000:]
     assert "pre-fix dispatcher: regression failed as expected" in proc.stdout
+    assert "pre-fix harvest AssertionError confirmed" in proc.stdout
     assert "post-fix dispatcher: regression passed" in proc.stdout
