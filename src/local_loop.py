@@ -434,7 +434,8 @@ def rollup(pr: dict, contexts: list[dict] | None = None) -> dict:
     failing = []
     cancelled = []
     running = False
-    latest: dict[tuple, tuple[tuple[str, str], object, list[dict]]] = {}
+    runs: dict[tuple, dict[object, list[dict]]] = {}
+    latest: dict[tuple, tuple[tuple[str, str], object]] = {}
     for check in contexts:
         if not isinstance(check, dict):
             continue
@@ -453,18 +454,18 @@ def rollup(pr: dict, contexts: list[dict] | None = None) -> dict:
             run_id = run.get("databaseId") or id(
                 check
             )  # unknown run: each check stands for its own
-            newest, newest_run, checks = latest.get(key, (finished, run_id, []))
-            if run_id == newest_run:
-                latest[key] = max(newest, finished), run_id, [*checks, check]
-            elif finished >= newest:
-                latest[key] = finished, run_id, [check]
+            # Keep every leg until the winning run is known. Legs of different runs can
+            # finish in between one another and arrive on different pages.
+            runs.setdefault(key, {}).setdefault(run_id, []).append(check)
+            if key not in latest or finished >= latest[key][0]:
+                latest[key] = finished, run_id
         elif check.get("__typename") == "StatusContext":
             if check.get("state") in {"FAILURE", "ERROR"}:
                 failing.append({"name": check.get("context"), "url": check.get("targetUrl") or ""})
             elif check.get("state") in PENDING:
                 running = True
-    for _, _, checks in latest.values():
-        for check in checks:
+    for key, (_, run_id) in latest.items():
+        for check in runs[key][run_id]:
             if check.get("conclusion") in FAILED_CONCLUSIONS:
                 failing.append({"name": check["name"], "url": check.get("detailsUrl") or ""})
     return {

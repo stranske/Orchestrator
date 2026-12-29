@@ -431,6 +431,11 @@ def test_only_a_newer_run_of_the_same_workflow_replaces_a_failure():
     assert failing((1, 12, "SUCCESS", late), (1, 11, "FAILURE", early)) == []
     # Two legs of one run share the name: the failed one stays.
     assert failing((1, 11, "FAILURE", early), (1, 11, "SUCCESS", late)) == ["run-11"]
+    # The newest run's failed leg still counts if it finished before an older run's leg.
+    latest = "2026-12-27T10:02:00Z"
+    assert failing(
+        (1, 11, "SUCCESS", late), (1, 12, "FAILURE", early), (1, 12, "SUCCESS", latest)
+    ) == ["run-12"]
 
 
 def test_a_real_failure_beside_a_cancelled_run_is_named():
