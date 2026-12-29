@@ -348,7 +348,7 @@ def test_sandbox_network_success_leaves_the_command_unchanged(tmp_path, monkeypa
 
 
 def test_start_and_end_row_name_the_same_profile(tmp_path, monkeypatch):
-    """The end row named the profile the caller asked for, empty when the program chose it (#2185)."""
+    """Start and complete ledger rows share the offload's effective profile (#2185)."""
     _isolate(tmp_path, monkeypatch)
     chosen = execution_profiles.get_profile("codex-6.1-sol-medium")
     monkeypatch.setattr(dispatcher, "_select_offload_profile", lambda *args, **kwargs: chosen)
