@@ -897,7 +897,7 @@ def _run_gate_list_pytest(
     missing: tuple[str, ...],
     cli_modules: tuple[str, ...] | None = None,
     pytest_args: str | None | object = ...,
-    shards: dict | None = None,
+    shards: dict | list | str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     root = tmp_path / "tree"
     tests = root / "tests"
@@ -907,7 +907,8 @@ def _run_gate_list_pytest(
         (tests / name).write_text("def test_ok():\n    pass\n")
     if shards is not None:
         (root / "config").mkdir(parents=True, exist_ok=True)
-        (root / "config" / "test-shards.json").write_text(json.dumps(shards))
+        text = shards if isinstance(shards, str) else json.dumps(shards)
+        (root / "config" / "test-shards.json").write_text(text)
     modules = cli_modules if cli_modules is not None else (*existing, *missing)
     paths = [f"tests/{name}" for name in modules]
     repo = pathlib.Path(__file__).resolve().parent.parent
@@ -986,3 +987,20 @@ def test_a_missing_file_that_main_still_lists_fails(tmp_path):
         shards={"shards": [["tests/test_gone.py"]]},
     )
     assert proc.returncode == 4, proc.stdout + proc.stderr
+
+
+@pytest.mark.parametrize(
+    "shards",
+    ["<<<<<<< HEAD\n{", [], {"shards": "x"}, {"shards": [1]}, {"untimed_modules": {"a": 1}}],
+)
+def test_an_unreadable_shard_list_changes_nothing(tmp_path, shards):
+    """No file missing: the run passes. One missing: it fails as without the filter, never with a crash."""
+    whole = _run_gate_list_pytest(
+        tmp_path / "whole", existing=("test_present.py",), missing=(), shards=shards
+    )
+    assert whole.returncode == 0, whole.stdout + whole.stderr
+    gone = _run_gate_list_pytest(
+        tmp_path / "gone", existing=("test_present.py",), missing=("test_gone.py",), shards=shards
+    )
+    assert gone.returncode == 4, gone.stdout + gone.stderr
+    assert "INTERNALERROR" not in gone.stdout + gone.stderr

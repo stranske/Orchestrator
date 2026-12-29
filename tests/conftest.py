@@ -646,15 +646,25 @@ def _gate_listed_test_modules() -> frozenset[str] | None:
     return frozenset(listed)
 
 
-def _modules_named_in_test_shards(root: Path) -> set[str]:
+def _modules_named_in_test_shards(root: Path) -> set[str] | None:
+    """Modules main still lists; None when the list cannot be read, so that nothing is left out."""
     plan_path = root / "config" / "test-shards.json"
     if not plan_path.is_file():
         return set()
-    plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    try:
+        plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(plan, dict):
+        return None
+    shards = plan.get("shards", [])
+    if not isinstance(shards, list):
+        return None
     named: set[str] = set()
-    for shard in plan.get("shards", ()):
-        named.update(shard)
-    named.update(plan.get("untimed_modules", ()))
+    for group in (*shards, plan.get("untimed_modules", [])):
+        if not isinstance(group, list) or not all(isinstance(m, str) for m in group):
+            return None
+        named.update(group)
     return named
 
 
@@ -664,17 +674,17 @@ def _leave_out_deleted_gate_tests(config: pytest.Config) -> None:
     if gate_list is None:
         return
     root = Path(config.rootpath)
+    missing = [
+        arg
+        for arg in config.args
+        if (path := arg.split("::", 1)[0]) in gate_list and not (root / path).is_file()
+    ]
+    if not missing:
+        return
     pinned = _modules_named_in_test_shards(root)
-    to_drop: list[str] = []
-    for arg in config.args:
-        path = arg.split("::", 1)[0]
-        if not _GATE_TEST_MODULE.match(path):
-            continue
-        if path not in gate_list or (root / path).is_file():
-            continue
-        if path in pinned:
-            continue
-        to_drop.append(arg)
+    if pinned is None:
+        return
+    to_drop = [arg for arg in missing if arg.split("::", 1)[0] not in pinned]
     if not to_drop:
         return
     remaining = [arg for arg in config.args if arg not in to_drop]
