@@ -2883,20 +2883,76 @@ def _local_process_table() -> dict[int, tuple[int, int, str]] | None:
     return table
 
 
+def _read_linux_proc_stat(pid: int) -> tuple[str, int, int, str] | None:
+    """Single /proc read: (state, ppid, pgrp, starttime_ticks) or None."""
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        if len(fields) <= 19:
+            return None
+        state = fields[0].strip() or fields[0][-1:]
+        return (state, int(fields[1]), int(fields[2]), fields[19])
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    except (OSError, ValueError):
+        return None
+
+
 def _proc_start_token(pid: int, lstart: str) -> str | None:
     """Start-clock (Linux /proc starttime) or start-time (ps lstart) to guard against pid reuse."""
     if sys.platform == "linux":
-        try:
-            fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
-            if len(fields) > 19:
-                if fields[0] == "Z":
-                    return None
-                return f"ticks:{fields[19]}"
-        except (FileNotFoundError, ProcessLookupError):
+        row = _read_linux_proc_stat(pid)
+        if row is None:
             return None
-        except OSError:
-            pass
+        state, _ppid, _pgrp, ticks = row
+        if state == "Z":
+            return None
+        return f"ticks:{ticks}"
     return f"lstart:{lstart}"
+
+
+def _descendant_start_from_row(
+    pid: int,
+    row: tuple[int, int, str],
+    *,
+    expected_ppid: int | None = None,
+) -> str | None:
+    """Enroll start token only when /proc identity still matches the ps table row (and parent if given)."""
+    row_ppid, row_pgid, lstart = row
+    if sys.platform == "linux":
+        proc_row = _read_linux_proc_stat(pid)
+        if proc_row is None:
+            return None
+        state, ppid, pgrp, ticks = proc_row
+        if state == "Z":
+            return None
+        if ppid != row_ppid or pgrp != row_pgid:
+            return None
+        if expected_ppid is not None and ppid != expected_ppid:
+            return None
+        return f"ticks:{ticks}"
+    if expected_ppid is not None and row_ppid != expected_ppid:
+        return None
+    return f"lstart:{lstart}"
+
+
+def _proc_still_matches(pid: int, expected_start: str) -> bool:
+    if expected_start.startswith("lstart:"):
+        current = _proc_start_token(pid, expected_start[7:])
+    else:
+        current = _proc_start_token(pid, "")
+    return current is not None and current == expected_start
+
+
+def _live_by_proc_identity(descendants: set[tuple[int, str]]) -> dict[int, str]:
+    """Live recorded descendants using per-pid identity only (no ps snapshot)."""
+    self_pid = os.getpid()
+    live: dict[int, str] = {}
+    for pid, start in descendants:
+        if pid == self_pid:
+            continue
+        if _proc_still_matches(pid, start):
+            live[pid] = start
+    return live
 
 
 def _proc_matches_start(
@@ -2931,13 +2987,15 @@ def _record_local_descendants(
     if root_pid is not None:
         seen.add(root_pid)
         queue.append(root_pid)
-        for pid, (_ppid, pgid, lstart) in table.items():
+        for pid, row in table.items():
+            _ppid, pgid, _lstart = row
             if pgid == root_pid and pid not in seen and pid != self_pid:
+                start = _descendant_start_from_row(pid, row)
+                if start is None:
+                    continue
                 seen.add(pid)
-                start = _proc_start_token(pid, lstart)
-                if start is not None:
-                    descendants.add((pid, start))
-                    queue.append(pid)
+                descendants.add((pid, start))
+                queue.append(pid)
 
     for pid, expected_start in list(descendants):
         if pid not in seen and pid != self_pid and _proc_matches_start(pid, expected_start, table):
@@ -2949,11 +3007,12 @@ def _record_local_descendants(
         for child in children_by_ppid.get(parent, ()):
             if child in seen or child == self_pid or child == root_pid:
                 continue
+            start = _descendant_start_from_row(child, table[child], expected_ppid=parent)
+            if start is None:
+                continue
             seen.add(child)
-            start = _proc_start_token(child, table[child][2])
-            if start is not None:
-                descendants.add((child, start))
-                queue.append(child)
+            descendants.add((child, start))
+            queue.append(child)
     return table
 
 
@@ -2984,8 +3043,25 @@ def _signal_verified_pid(pid: int, expected_start: str, sig: int) -> None:
         current = _proc_start_token(pid, "")
         if current != expected_start:
             return
-    with contextlib.suppress(ProcessLookupError, PermissionError):
+    try:
         os.kill(pid, sig)
+    except ProcessLookupError:
+        pass
+    except PermissionError as exc:
+        print(f"[orchestrator] cannot signal pid {pid}: {exc}", flush=True)
+
+
+def _live_recorded_or_proc(
+    recorded: set[tuple[int, str]],
+    *,
+    unreadable_msg: str | None = None,
+) -> dict[int, str]:
+    live = _live_recorded_descendants(recorded)
+    if live is not None:
+        return live
+    if unreadable_msg:
+        print(unreadable_msg, flush=True)
+    return _live_by_proc_identity(recorded)
 
 
 def _stop_local_group(
@@ -2995,6 +3071,19 @@ def _stop_local_group(
     recorded: set[tuple[int, str]] = set(descendants) if descendants is not None else set()
     if proc.returncode is None:
         _record_local_descendants(proc.pid, recorded)
+
+    tracked: dict[int, str] = {}
+    if recorded:
+        initial = _live_recorded_descendants(recorded)
+        if initial is None:
+            print(
+                "[orchestrator] warning: process table unreadable before main-group stop; "
+                "using /proc identity for recorded descendants",
+                flush=True,
+            )
+            initial = _live_by_proc_identity(recorded)
+        tracked = dict(initial)
+
     if proc.returncode is None or _local_group_cpu(proc.pid) != {}:
         with contextlib.suppress(ProcessLookupError):
             os.killpg(proc.pid, signal.SIGTERM)
@@ -3014,26 +3103,31 @@ def _stop_local_group(
 
     if not recorded:
         return
-    live = _live_recorded_descendants(recorded)
-    if not live:
-        return
-    tracked = dict(live)
-    for pid, start in list(tracked.items()):
+
+    ps_unreadable = (
+        "[orchestrator] warning: process table unreadable during descendant cleanup; "
+        "using /proc identity for recorded descendants"
+    )
+    live = _live_recorded_or_proc(recorded, unreadable_msg=ps_unreadable)
+    for pid, start in live.items():
+        tracked.setdefault(pid, start)
         _signal_verified_pid(pid, start, signal.SIGTERM)
+
     deadline = time.monotonic() + 2
-    still_alive: dict[int, str] | None = None
     while time.monotonic() < deadline:
         still_alive = _live_recorded_descendants(recorded)
-        if still_alive is not None:
-            for pid, start in still_alive.items():
-                if pid not in tracked:
-                    tracked[pid] = start
-                    _signal_verified_pid(pid, start, signal.SIGTERM)
-            if not still_alive:
-                break
+        if still_alive is None:
+            print(ps_unreadable, flush=True)
+            still_alive = _live_by_proc_identity(recorded)
+        for pid, start in still_alive.items():
+            if pid not in tracked:
+                tracked[pid] = start
+                _signal_verified_pid(pid, start, signal.SIGTERM)
+        if not still_alive:
+            break
         time.sleep(0.1)
     else:
-        still_alive = _live_recorded_descendants(recorded)
+        still_alive = _live_recorded_or_proc(recorded, unreadable_msg=ps_unreadable)
         if still_alive:
             for pid, start in list(still_alive.items()):
                 tracked.setdefault(pid, start)
@@ -3041,13 +3135,15 @@ def _stop_local_group(
             kill_deadline = time.monotonic() + 1
             while time.monotonic() < kill_deadline:
                 still_alive = _live_recorded_descendants(recorded)
-                if still_alive is not None and not still_alive:
+                if still_alive is None:
+                    print(ps_unreadable, flush=True)
+                    still_alive = _live_by_proc_identity(recorded)
+                if not still_alive:
                     break
                 time.sleep(0.05)
-    if still_alive is None or still_alive:
-        still_alive = _live_recorded_descendants(recorded)
-    remaining_count = len(still_alive) if still_alive is not None else len(tracked)
-    stopped = max(0, len(tracked) - remaining_count)
+
+    remaining = _live_recorded_or_proc(recorded, unreadable_msg=ps_unreadable)
+    stopped = sum(1 for pid in tracked if pid not in remaining)
     print(f"[orchestrator] stopped {stopped} recorded descendant(s)", flush=True)
 
 
