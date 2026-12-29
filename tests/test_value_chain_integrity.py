@@ -247,45 +247,69 @@ def test_panel_artifacts_in_the_window_are_counted_and_an_absent_folder_is_zero(
 
 
 def test_every_situation_chain_capability_is_counted_from_its_own_record():
-    """Orchestrator#2099: rows with situation_chain must not fall through to Brain edge counts."""
-    module = Path(monitor.__file__).read_text()
-    acted_on = module[
-        module.index("def acted_on_index") : module.index("def acted_on_window_index")
-    ]
-    acted_on_window = module[
-        module.index("def acted_on_window_index") : module.index("\ndef report(")
-    ]
-    rolling_fallback = "outcome_counts(cid, own_edges_of(edges, cid))"
-    window_fallback = "own = own_edges_of(edges, cid)"
-    before_rolling_fallback = acted_on.split(rolling_fallback, 1)[0]
-    before_window_fallback = acted_on_window.split(window_fallback, 1)[0]
-    for fragment in (before_rolling_fallback, before_window_fallback):
-        assert "STALL_HOOK_CAPABILITIES" in fragment
-        assert "LANE_ARM_CAPABILITIES" in fragment
+    """Orchestrator#2099: rows with situation_chain must not fall through to Brain edge counts. The
+    rolling index takes the row itself (#2282), so only the fixed-window reader has its own rules.
+    """
+    before_fallback = inspect.getsource(monitor.acted_on_window_index).split(
+        "own = own_edges_of(edges, cid)", 1
+    )[0]
     assert monitor.ACTED_ON_SITUATION_CHAIN_CAPABILITIES >= frozenset(
         monitor.STALL_HOOK_CAPABILITIES
     ) | frozenset(monitor.LANE_ARM_CAPABILITIES)
     # cross-repo-coordination: PR-body fetch gates acted_on; must stay on the lane-arm path (#2099).
     assert monitor.PLAN_SECTION_CAPABILITY == "cross-repo-coordination"
     assert monitor.PLAN_SECTION_CAPABILITY in monitor.LANE_ARM_CAPABILITIES
-    own_record_markers = (
+    for marker in (
+        "STALL_HOOK_CAPABILITIES",
+        "LANE_ARM_CAPABILITIES",
+        "_closer_hook_populations",
+        "_lane_arm_populations",
         "ROUTE_WEIGHTS_EXPORT_CAPABILITY",
         "COMPARATIVE_TILT_CAPABILITY",
         "REVIEW_OUTCOMES_CAPABILITY",
-        "COVERAGE_AUTOPILOT_CAPABILITY",
         "CORPUS_REVIEW_CAPABILITY",
         "RESEARCH_USAGE_GUARD_CAPABILITY",
         "AGY_CAPABILITY",
         "DELIBERATE_BREAK_CAPABILITY",
-        "ROW_ACTS",
-        "CONSUMER_ACT_SCOPES",
+    ):
+        assert marker in before_fallback, marker
+
+
+def test_acted_on_index_equals_the_printed_row(tmp_path, monkeypatch):
+    """Orchestrator#2282: 13 of 39 capabilities differed. Every declared row, with own records that
+    disagree with the Brain's generic edges."""
+    import feedback
+
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    db, path = tmp_path / "brain.db", tmp_path / "capabilities.json"
+    monkeypatch.setattr(feedback, "DB_PATH", db)
+    monkeypatch.setattr(capabilities, "REG", path)
+    feedback._conn().close()
+    ids = sorted({**capabilities.KNOWN_GATES, **capabilities.KNOWN_DECLARATIONS})
+    capabilities.save(
+        {cid: {**capabilities._blank_capability(cid), "status": "wired"} for cid in ids}, path
     )
-    for marker in own_record_markers:
-        assert marker in before_rolling_fallback, marker
-    for body_fn in (monitor.acted_on_index, monitor.acted_on_window_index):
-        body = inspect.getsource(body_fn)
-        assert "_closer_hook_populations" in body
-        assert "_lane_arm_populations" in body
+    edges = [
+        {"capability_id": cid, "accepted": 1, "created_ts": IN} for cid in ids for _ in range(9)
+    ]
+    acts = {"acted_on": 4, **dict.fromkeys(monitor.CLASS_FIELDS.values(), 0), "outcome_success": 1}
+    real = monitor.collect_inputs
+
+    def collected(**kwargs):
+        assert kwargs["gh_fn"] is None, "the index never reads GitHub"
+        inputs = real(**kwargs)
+        inputs.update(edges=edges, closer_core_outcomes=acts, opener_core_outcomes=acts)
+        return inputs
+
+    monkeypatch.setattr(monitor, "collect_inputs", collected)
+    index, _ = monitor.acted_on_index(db, NOW, ids)
+    page = monitor.report(
+        now=NOW, path=path, inputs=collected(now=NOW, gh_fn=None, repos=[], db=db)
+    )
+    printed = {r["capability"]: r["acted_on"] for r in page["rows"]}
+    assert len(printed) > 30
+    assert {cid: index[cid] for cid in printed} == printed
+    assert (index["closer-core"], index["opener-core"]) == (4, 4)  # not the 9 generic edges
 
 
 def _brain_readers_with_situation_chain(db: Path) -> set[str]:

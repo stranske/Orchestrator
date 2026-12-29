@@ -5107,95 +5107,33 @@ def _situation_chain_acted_on(population: Mapping[str, Any] | None) -> int | Non
 
 
 def acted_on_index(db: Path, now: int, capability_ids) -> tuple[dict[str, int | None] | None, str]:
-    """`acted_on` per capability over the window and edges the weekly report prints.
+    """`acted_on` per capability, taken from the rows `report` itself computes.
 
-    ONE computation, consumed by `capability_admission.req_consumer_acts` (the tenth part): the
-    gate and the printed row read the same Brain, the same window and the same classifier, so
-    they cannot disagree about whether a declared consumer ever acted. None with the reason when
-    the Brain is unreadable — unmeasured, never zero.
+    The admission gate and the renewal rule read this. Until #2282 it had its own copy of the row's
+    rules, and 13 of 39 capabilities differed: the closer, opener and sync lanes stood at 0 here and
+    at 1,463, 1,144 and 831 on the page. GitHub is not read, so a row whose acts live there is None:
+    unmeasured, which never blocks. None for the whole index, with the reason, when the Brain is
+    unreadable.
     """
-    inputs = _brain(db, now - WINDOW_DAYS * 86400, now)
+    capability_ids = list(capability_ids)
+    inputs = collect_inputs(
+        now=now, gh_fn=None, repos=[], db=db, agy_stores=AGY_CAPABILITY in capability_ids
+    )
     edges = inputs.get("edges")
     if edges is None:
         return None, (inputs.get("errors") or ["Brain evidence unavailable"])[0]
-    index: dict[str, int | None] = {}
-    capability_ids = list(capability_ids)
-    stall_hooks: dict[str, dict] | None = None
-    lane_arms: dict[str, dict] | None = None
-    stall_loaded = lane_loaded = False
-    for cid in capability_ids:
-        if cid == ROUTE_WEIGHTS_EXPORT_CAPABILITY:
-            index[cid] = _route_weights_export_outcomes(inputs.get("policy_switches"))["acted_on"]
-        elif cid == COMPARATIVE_TILT_CAPABILITY:
-            index[cid] = _comparative_tilt_counts(inputs.get("comparative_tilt_runs"))["acted_on"]
-        elif cid == REVIEW_OUTCOMES_CAPABILITY:
-            chain = inputs.get("review_outcomes")
-            index[cid] = None if chain is None else chain["acted_on"]
-        elif cid == COVERAGE_AUTOPILOT_CAPABILITY:
-            # The same rounds and Brain join the weekly row prints, so the gate and the row agree.
-            rounds = _coverage_autopilot_rounds(now)
-            outcomes = (
-                None
-                if rounds is None
-                else _coverage_autopilot_outcomes(db, now, rounds["opened"], rounds["usable"])
-            )
-            index[cid] = None if outcomes is None else outcomes["acted_on"]
-        elif cid == CORPUS_REVIEW_CAPABILITY:
-            index[cid] = corpus_review_acted(now)
-        elif cid == RESEARCH_USAGE_GUARD_CAPABILITY:
-            population = (inputs.get("populations") or {}).get(cid) or {}
-            chain = population.get("situation_chain")
-            # No request met a limit: there was nothing to act on, which is not a failure to act.
-            acted = chain.get("acted_on") if isinstance(chain, Mapping) else None
-            index[cid] = None if population.get("demand") == 0 else acted
-        elif cid == RUNTIME_AC_CAPABILITY:
-            population = (inputs.get("populations") or {}).get(cid) or {}
-            chain = population.get("situation_chain")
-            index[cid] = chain.get("acted_on") if isinstance(chain, Mapping) else None
-        elif cid == TESTGEN_CAPABILITY:
-            population = (inputs.get("populations") or {}).get(cid) or {}
-            chain = population.get("situation_chain")
-            index[cid] = chain.get("acted_on") if isinstance(chain, Mapping) else None
-        elif cid in ROW_ACTS:
-            try:
-                index[cid] = ROW_ACTS[cid](db, now)
-            except (sqlite3.Error, OSError, ValueError, KeyError, TypeError):
-                index[cid] = None
-        elif cid == AGY_CAPABILITY:
-            chain = _agy_population_from_db(db, now - WINDOW_DAYS * 86400, now).get(
-                "situation_chain"
-            )
-            index[cid] = None if not isinstance(chain, Mapping) else chain.get("acted_on")
-        elif cid == DELIBERATE_BREAK_CAPABILITY:
-            try:
-                pops = _deliberate_break_population(now)
-            except (OSError, ValueError, KeyError, TypeError):
-                index[cid] = None
-            else:
-                chain = pops.get("situation_chain")
-                index[cid] = None if not isinstance(chain, Mapping) else chain.get("acted_on")
-        elif cid in STALL_HOOK_CAPABILITIES:
-            if not stall_loaded:
-                stall_hooks = _closer_hook_populations(now)
-                stall_loaded = True
-            index[cid] = _situation_chain_acted_on(
-                None if stall_hooks is None else stall_hooks.get(cid)
-            )
-        elif cid in LANE_ARM_CAPABILITIES:
-            if not lane_loaded:
-                try:
-                    lane_arms = _lane_arm_populations(now)
-                except (OSError, ValueError, KeyError, TypeError):
-                    lane_arms = None
-                lane_loaded = True
-            index[cid] = _situation_chain_acted_on(
-                None if lane_arms is None else lane_arms.get(cid)
-            )
-        elif cid in CONSUMER_ACT_SCOPES:
-            cap = production_ledger(capabilities.load_declared(capabilities.REG)).get(cid) or {}
-            index[cid] = consumer_act_counts(cid, inputs, cap, now)["acted_on"]
-        else:
-            index[cid] = int(outcome_counts(cid, own_edges_of(edges, cid))["acted_on"] or 0)
+    rows = {
+        r["capability"]: r["acted_on"]
+        for r in report(now=now, inputs=inputs, include_expired=True)["rows"]
+    }
+    index: dict[str, int | None] = {
+        cid: (
+            rows[cid]
+            if cid in rows  # an id without a live row has only the Brain's edges
+            else int(outcome_counts(cid, own_edges_of(edges, cid))["acted_on"] or 0)
+        )
+        for cid in capability_ids
+    }
     reason = f"value-chain monitor, {WINDOW_DAYS}d window, {db.name}"
     if COMPARATIVE_TILT_CAPABILITY in index and index[COMPARATIVE_TILT_CAPABILITY] is None:
         tilt_error = next(
@@ -5589,10 +5527,14 @@ def fleet_issues(gh_fn: Callable, since: int, now: int, repos: list[str]) -> lis
 def collect_inputs(
     *,
     now: int,
-    gh_fn: Callable,
+    gh_fn: Any,  # the GitHub reader, or None
     repos: list[str],
     db: Path,
+    agy_stores: bool = True,
 ) -> dict[str, Any]:
+    """Everything `report` reads. Without `gh_fn` every column that needs GitHub is None: unmeasured.
+    `agy_stores=False` leaves out the slow scan of the Antigravity stores, for a reader that does not
+    want that row."""
     inputs = _brain(db, now - WINDOW_DAYS * 86400, now)
     inputs["delivery_db"] = db
     inputs["closer_core"] = _closer_core_rounds(now)
@@ -5601,7 +5543,9 @@ def collect_inputs(
     inputs["closer_core_outcomes"] = _closer_core_outcomes(db, now - WINDOW_DAYS * 86400, now)
     if inputs["closer_core_outcomes"] is None:
         inputs["errors"].append("closer-core Brain outcomes unavailable")
-    inputs["local_loop_prs"] = _local_loop_prs(gh_fn, now - WINDOW_DAYS * 86400)
+    inputs["local_loop_prs"] = (
+        None if gh_fn is None else _local_loop_prs(gh_fn, now - WINDOW_DAYS * 86400)
+    )
     if inputs["local_loop_prs"] is None:
         inputs["errors"].append("local-loop PR population unavailable (GitHub search failed)")
     inputs["local_loop"] = _local_loop_rounds(now - WINDOW_DAYS * 86400)
@@ -5643,9 +5587,10 @@ def collect_inputs(
         }
         inputs["errors"].append(f"deliberate-break population unread: {type(exc).__name__}")
     inputs["populations"][DELIBERATE_BREAK_CAPABILITY] = breaks
-    inputs["populations"][AGY_CAPABILITY] = _agy_population_from_db(
-        db, now - WINDOW_DAYS * 86400, now
-    )
+    if agy_stores:
+        inputs["populations"][AGY_CAPABILITY] = _agy_population_from_db(
+            db, now - WINDOW_DAYS * 86400, now
+        )
     hooks = _closer_hook_populations(now)
     if hooks is None:
         inputs["errors"].append("closer stall hook population unread (closer-core round journal)")
@@ -5784,7 +5729,10 @@ def collect_inputs(
     )
     if inputs["campaign_trial"] is None:
         inputs["errors"].append("codemod-campaign trial population unread (Brain)")
-    if gh_fn is not None:
+    if gh_fn is None:  # never the generic edges in their place: the row's own record is on GitHub
+        for cid in (campaign_trial.CAPABILITY_ID, "offload"):
+            inputs["populations"].setdefault(cid, {})["situation_chain"] = _campaign_chain(None)
+    else:
         # The trial's own record past usable (2026-12-25): the generic edges credited it with repairs
         # that predate the trial, so acted_on (2) exceeded usable (1).
         try:
@@ -5812,7 +5760,9 @@ def collect_inputs(
     )
     if cite_scope and inputs["monitor_citations"] is None:
         inputs["errors"].append("value-chain-monitor citations unread (merged PRs on GitHub)")
-    inputs["fleet_issues"] = fleet_issues(gh_fn, now - WINDOW_DAYS * 86400, now, repos)
+    inputs["fleet_issues"] = (
+        None if gh_fn is None else fleet_issues(gh_fn, now - WINDOW_DAYS * 86400, now, repos)
+    )
     if inputs["fleet_issues"] is None:
         inputs["errors"].append("fleet issue population incomplete or inaccessible")
     try:
