@@ -14,7 +14,7 @@ def test_producer_launches_with_dispatch_lane_off(tmp_path, monkeypatch):
     monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
     monkeypatch.setattr(tick.router, "load_capacity", lambda: {})
     monkeypatch.setattr(tick.router, "load_backlog", lambda: [])
-    monkeypatch.setattr(tick.router, "learned_ranks", lambda: {})
+    monkeypatch.setattr(tick.router, "learned_ranks", lambda **kwargs: {})
     monkeypatch.setattr(tick, "load_research_feed", lambda: {})
     monkeypatch.setattr(tick, "backlog_age", lambda: {})
     monkeypatch.setattr(tick.claims, "reap_stale", lambda: None)
@@ -69,7 +69,7 @@ def test_nonproducer_retains_legacy_research_switch_semantics(monkeypatch):
     monkeypatch.setenv("ORCH_EXPERIMENT_PRODUCER", "0")
     monkeypatch.setattr(tick.router, "load_capacity", lambda: {})
     monkeypatch.setattr(tick.router, "load_backlog", lambda: [])
-    monkeypatch.setattr(tick.router, "learned_ranks", lambda: {})
+    monkeypatch.setattr(tick.router, "learned_ranks", lambda **kwargs: {})
     monkeypatch.setattr(tick, "load_research_feed", lambda: {})
     monkeypatch.setattr(tick, "backlog_age", lambda: {})
     observed = []

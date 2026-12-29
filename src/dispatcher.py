@@ -49,6 +49,7 @@ import feedback
 import local_loop
 import provision
 import repo_knowledge
+import router
 import worktree_git
 
 # Loaded-source provenance marker, validated against physical signed closure.
@@ -171,12 +172,7 @@ def _persist_profile_completion(write, run_id: str, **fields) -> None:
             write(run_id, **fields, lock_timeout_s=min(0.2, remaining))
             return
         except sqlite3.OperationalError as exc:
-            code = getattr(exc, "sqlite_errorcode", None)
-            locked = (
-                isinstance(code, int)
-                and (code & 255) in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
-            ) or str(exc).lower() in {"database is locked", "database table is locked"}
-            if not locked:
+            if not feedback.is_database_locked(exc):
                 raise
         remaining = deadline - time.monotonic()
         if attempt < 7 and remaining > 0:
@@ -184,6 +180,42 @@ def _persist_profile_completion(write, run_id: str, **fields) -> None:
     raise _CompletionPersistencePending(
         {"operation": write.__name__, "run_id": run_id, "fields": fields, "reason": "sqlite_busy"}
     )
+
+
+START_SHORT_WAIT_S = 5.0
+START_TOTAL_WAIT_S = 60.0
+
+
+class _StartWrites:
+    """Give one start a shared budget across its feedback writes and their retries."""
+
+    def __init__(self, agent: str):
+        self.agent = agent
+        self.remaining = START_TOTAL_WAIT_S
+        self.recovered = False
+
+    def write(self, persist, *args, required: bool, **fields) -> None:
+        started = time.monotonic()
+        deadline = started + self.remaining
+        try:
+            try:
+                persist(*args, **fields, lock_deadline=min(started + START_SHORT_WAIT_S, deadline))
+            except sqlite3.OperationalError as exc:
+                if not feedback.is_database_locked(exc) or time.monotonic() >= deadline:
+                    raise
+                persist(*args, **fields, lock_deadline=deadline)
+                self.recovered = True
+        except sqlite3.OperationalError as exc:
+            if required and feedback.is_database_locked(exc):
+                feedback.record_start_lock_event(self.agent, "refused")
+            raise
+        finally:
+            self.remaining = max(0.0, deadline - time.monotonic())
+
+    def admitted(self) -> None:
+        if self.recovered:
+            self.recovered = False
+            feedback.record_start_lock_event(self.agent, "saved")
 
 
 ORCH_DIR = Path(__file__).resolve().parent
@@ -200,11 +232,18 @@ OFFLOAD_DIR = Path(
 AGENT_RUNTIME_DIR = Path(os.environ.get("ORCH_AGENT_RUNTIME_DIR", LOCAL_RUNTIME / "agent-runtime"))
 # Infrastructure delegates must not consume the registry-prefix opener slots.
 INFRA_REPOS = {"stranske/Workflows", "stranske/Orchestrator"}
+INFRA_BRANCH_PREFIX = "orch"
+DISPATCH_BRANCH_PREFIXES: tuple[str, ...] = (
+    INFRA_BRANCH_PREFIX,
+    *sorted(router.agent_names()),
+)
 
 
 def _dispatch_branch(target: str, lane: str, agent: str, prefix: str | None) -> str:
     repo, num = provision.parse_target(target)
-    prefix = prefix if prefix is not None else ("orch" if repo in INFRA_REPOS else agent)
+    prefix = (
+        prefix if prefix is not None else (INFRA_BRANCH_PREFIX if repo in INFRA_REPOS else agent)
+    )
     prefix = prefix.rstrip("/")
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*(?:/[A-Za-z0-9_][A-Za-z0-9_-]*)*", prefix):
         raise ValueError("branch prefix must contain nonempty alphanumeric, '_' or '-' segments")
@@ -3058,60 +3097,47 @@ def _spawn(d: dict) -> int:
         "capability_version_ids": d.get("capability_version_ids"),
         "acceptance_gate_ids": d.get("acceptance_gate_ids"),
     }
-    if selected_profile:
-        # Profile attribution is causal learning data. Persist the run before
-        # the attempt or process so a DB failure cannot launch unjoinable work
-        # or leave an orphan execution_attempt.
-        try:
-            feedback.record_run(*run_args, **run_kwargs)
-            _invoke_selected_compiled_capability(d)
-            if (d.get("routing_metadata") or {}).get("selected_capability_id"):
-                feedback.record_run(
-                    *run_args,
-                    **{
-                        **run_kwargs,
-                        "routing_metadata": d["routing_metadata"],
-                        "capability_ids": d.get("capability_ids"),
-                        "capability_version_ids": d.get("capability_version_ids"),
-                    },
-                )
-        except Exception:
+    # Persist the run before the attempt or process so required lineage can always be joined.
+    start_writes = _StartWrites(d["agent"])
+    required = bool(selected_profile) or lineage_required
+    try:
+        start_writes.write(feedback.record_run, *run_args, required=required, **run_kwargs)
+        _invoke_selected_compiled_capability(d)
+        if (d.get("routing_metadata") or {}).get("selected_capability_id"):
+            start_writes.write(
+                feedback.record_run,
+                *run_args,
+                required=required,
+                **{
+                    **run_kwargs,
+                    "routing_metadata": d["routing_metadata"],
+                    "capability_ids": d.get("capability_ids"),
+                    "capability_version_ids": d.get("capability_version_ids"),
+                },
+            )
+    except Exception as exc:
+        if selected_profile:
             claims.release(d["target"], d["agent"])
             raise
-    else:
-        try:
-            feedback.record_run(*run_args, **run_kwargs)
-            _invoke_selected_compiled_capability(d)
-            if (d.get("routing_metadata") or {}).get("selected_capability_id"):
-                feedback.record_run(
-                    *run_args,
-                    **{
-                        **run_kwargs,
-                        "routing_metadata": d["routing_metadata"],
-                        "capability_ids": d.get("capability_ids"),
-                        "capability_version_ids": d.get("capability_version_ids"),
-                    },
-                )
-        except Exception as exc:
-            adapters.record_ledger(
-                d["agent"],
-                count=0,
-                cost_usd=0.0,
-                event="telemetry_error",
-                run_id=run_id,
-                target=d["target"],
-                mode=d.get("mode"),
-                model=d.get("model"),
-                task_type=d.get("task_type"),
-                log_file=str(logf),
-                started_ts=started_ts,
-                error_hash=hashlib.sha256(str(exc).encode()).hexdigest(),
-            )
-            if lineage_required:
-                claims.release(d["target"], d["agent"])
-                raise RuntimeError(
-                    f"refusing dispatch without required completion lineage for {run_id}"
-                ) from exc
+        adapters.record_ledger(
+            d["agent"],
+            count=0,
+            cost_usd=0.0,
+            event="telemetry_error",
+            run_id=run_id,
+            target=d["target"],
+            mode=d.get("mode"),
+            model=d.get("model"),
+            task_type=d.get("task_type"),
+            log_file=str(logf),
+            started_ts=started_ts,
+            error_hash=hashlib.sha256(str(exc).encode()).hexdigest(),
+        )
+        if lineage_required:
+            claims.release(d["target"], d["agent"])
+            raise RuntimeError(
+                f"refusing dispatch without required completion lineage for {run_id}"
+            ) from exc
     for rejected_role_run_id in d.get("rejected_role_run_ids") or []:
         feedback.record_influence_edge(
             target_run_id=run_id,
@@ -3124,7 +3150,14 @@ def _spawn(d: dict) -> int:
     if d.get("profile_decision"):
         # Profile telemetry is causal routing evidence, not best-effort logging.
         # Refuse to start if the replayable envelope cannot be retained.
-        feedback.record_profile_decision(d["profile_decision"])
+        try:
+            start_writes.write(
+                feedback.record_profile_decision, d["profile_decision"], required=True
+            )
+        except sqlite3.OperationalError as exc:
+            if feedback.is_database_locked(exc):
+                claims.release(d["target"], d["agent"])
+            raise
     # SAME INVARIANT AS THE OFFLOAD PATH, applied here before this path can grow the same defect.
     # It is latent today (no caller supplies `selected_profile_id`, so there are 0 worker attempts
     # on non-offload runs) -- but the shape is identical, and gemini, cursor and vibe all dispatch
@@ -3313,6 +3346,7 @@ def _spawn(d: dict) -> int:
                 error=f"process start failed: {exc}",
             )
             raise
+    start_writes.admitted()
     if d["agent"] == "muse":
         # A delegated run is detached, so its exit and duration are not known here; the row counts
         # the exec (what the plan's allowance is spent on) with rc "spawned" and 0 seconds.
@@ -3650,6 +3684,7 @@ def delegate(
         "task_type": task_type,
         "mode": mode,
         "prompt": prompt,
+        # _spawn records this mode so outcomes.ingest_outcomes(mode="local") finds the run.
         "feedback_mode": "local",
         "branch_prefix": branch_prefix,
         # Named by the caller (`delegate --agent`), not by router.plan / select_agent.
@@ -3702,33 +3737,6 @@ def delegate(
         claims.release_unlaunched(target)
         raise
     _delegate_lane_heartbeat(d)
-    # Close the feedback loop for LOCAL delegations: re-record the decision keyed by mode='local'
-    # (so outcomes.ingest_outcomes(mode='local') discovers it and resolves the resulting PR by the
-    # recorded pushed branch, with deterministic candidates as fallback) with the REAL task_type;
-    # keep the agent-mode in
-    # reasoning_level. INSERT OR REPLACE overwrites the generic row _spawn just wrote. Without this,
-    # local-agent delegations never get a success/failure signal — only remote ones did.
-    if not profile_id:
-        try:
-            feedback.record_run(
-                d["run_id"],
-                target,
-                task_type,
-                agent,
-                mode="local",
-                reasoning_level=mode,
-                rationale=rationale,
-                model=d.get("model"),
-                routing_metadata=d.get("routing_metadata"),
-                influenced_by_role_run_ids=d.get("influenced_by_role_run_ids"),
-                influenced_by_skill_event_ids=d.get("influenced_by_skill_event_ids"),
-                influenced_by_workflow_ids=d.get("influenced_by_workflow_ids"),
-                capability_ids=d.get("capability_ids"),
-                capability_version_ids=d.get("capability_version_ids"),
-                acceptance_gate_ids=d.get("acceptance_gate_ids"),
-            )
-        except Exception:
-            pass
     return {
         "pid": d["pid"],
         "log": str(DISPATCH_LOG_DIR / f"{safe}.{agent}.log"),
@@ -4926,13 +4934,16 @@ def offload(
 
     # The router's pick for this offload, so a Thompson-chosen challenger is tagged like a dispatch.
     offload_pick = {"route_decision": route_decision}
+    start_writes = _StartWrites(agent)
 
     def _record_offload_run() -> None:
-        feedback.record_run(
+        start_writes.write(
+            feedback.record_run,
             run_id,
             target,
             task_type,
             agent,
+            required=bool(profile),
             mode="offload",
             capability_ids=_exercised_capability_ids(offload_pick, agent) or None,
             experiment_id=research_round or None,
@@ -5233,6 +5244,7 @@ def offload(
                     env=None,
                 )
         except ObservedOffloadFailure as exc:
+            start_writes.admitted()
             return {
                 "agent": agent,
                 "exit": 70,
@@ -5255,6 +5267,13 @@ def offload(
                 ),
             }
         except subprocess.TimeoutExpired as timeout_error:
+            # An owned request can expire before either transport creates a child.
+            if getattr(timeout_error, "observation", None) or (
+                process_started_callback is None
+                and attempt_timeout is not None
+                and attempt_timeout > 0
+            ):
+                start_writes.admitted()
             suspicious = _suspicious_net_env()
             hint = f" | ambient net env at dispatch: {'; '.join(suspicious)}" if suspicious else ""
             error = f"timed out after {timeout}s{hint}"
@@ -5364,6 +5383,8 @@ def offload(
                 setattr(interruption, "completion_error", type(completion_error).__name__)
                 raise interruption from completion_error
             raise
+        else:
+            start_writes.admitted()
         finally:
             _cleanup_stream()
         stdout, out_counts = credential_redaction.redact_with_counts(proc.stdout or "")
@@ -5869,13 +5890,17 @@ def delegate_remote(
         }
     res = subprocess.run(cmd, capture_output=True, text=True)
     applied = res.returncode == 0
+    start_writes = _StartWrites(agent)
+    feedback_locked = False
     try:  # decision capture — keepalive outcomes (merge/durability) join this by PR later
         routing_metadata = _routing_metadata(dict(routing or {})) if routing else None
-        feedback.record_run(
+        start_writes.write(
+            feedback.record_run,
             f"remote:{repo}#{num}:{agent}",
             target,
             task_type,
             agent,
+            required=False,
             mode="remote",
             rationale=rationale or "remote keepalive delegation via agent label",
             pr_number=num,
@@ -5887,8 +5912,13 @@ def delegate_remote(
             capability_ids=capability_ids,
             acceptance_gate_ids=acceptance_gate_ids,
         )
+    except sqlite3.OperationalError as exc:
+        feedback_locked = feedback.is_database_locked(exc)
     except Exception:
         pass
+    else:
+        if applied:
+            start_writes.admitted()
     return {
         "target": target,
         "agent": agent,
@@ -5896,6 +5926,7 @@ def delegate_remote(
         "applied": applied,
         "stderr": (res.stderr or "")[-300:] if not applied else "",
         "labels_read": labels_read,
+        **({"feedback_locked": True} if feedback_locked else {}),
     }
 
 
