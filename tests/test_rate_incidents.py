@@ -667,10 +667,12 @@ VIBE_OUT_OF_CREDITS_REFUSAL = (
     [
         VIBE_OUT_OF_CREDITS_REFUSAL,
         '{"object":"error","message":"Request rejected","type":"insufficient_credits"}',
+        "Error: API error from mistral (model: mistral-vibe-cli-latest): LLM backend error [mistral]\n"
+        "  status: 403 Forbidden\n"
         "  provider_message: Insufficient credits for this request.",
         '{"object":"error","message":"Out of credits: add credits in the console.","type":"invalid_request"}',
         "  status: 429 Too Many Requests\n  reason: out of credits",
-        "  status: 402 Payment Required\n  provider_message: Out of credits.",
+        "  status: 402 Payment Required\n  request_id: N/A\n  provider_message: Out of credits.",
     ],
 )
 def test_out_of_credits_refusal_is_a_billing_hold(refusal):
@@ -690,6 +692,14 @@ def test_out_of_credits_refusal_is_a_billing_hold(refusal):
         'The fixture message is "out of credits" and the test asserts the banner.',
         "status: 200\nRemoved the old out of credits copy.",
         "Added an out_of_credits flag to the settings page.",
+        # A bare CLI field quoted in task output, outside the CLI's own error block.
+        "Example input: `provider_message: Out of credits.`",
+        "  provider_message: Insufficient credits for this request.",
+        # An unrelated error status with billing prose on a later, non-field line.
+        "status: 404 Not Found\nThe documentation now explains what happens when users are out of credits.",
+        # The credit wording in a different JSON object than the error.
+        '{"object":"error","message":"Invalid token"}\n'
+        '{"object":"invoice","message":"Show a warning when out of credits"}',
     ],
 )
 def test_out_of_credits_prose_is_not_a_refusal(prose):

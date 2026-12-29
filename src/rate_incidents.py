@@ -176,31 +176,48 @@ def _contains_billing_refusal(text: str) -> bool:
 # Mistral's notice of 2026-12-04: from 2027-01-04 pay-as-you-go use is drawn from PREPAID credits, and a request
 # made at a zero balance "returns an out of credits error until you add credits". Nothing resets that balance on
 # its own, so it is a spend refusal like the 2026-11-11 402 and takes the same billing hold (a daily probe), not a
-# timed bench. The exact wire shape was not published, so the reading stays structural, as above: the provider's
-# JSON error type, the vibe CLI's `provider_message:` field, an error body's `"message"`, or any 4xx `status:`
-# field in the same text. Task prose that merely names the phrase is not a refusal.
+# timed bench. The exact wire shape was not published, so the reading stays structural, and the credit wording must
+# sit INSIDE the envelope that reports the refusal: the provider's JSON error type; the `message` of the same flat
+# `"object":"error"` body; the vibe CLI's `provider_message:` field inside its own `Error: API error from` block; or a
+# 4xx `status:` field whose own line or following `reason:`/`provider_message:`/`message:` fields carry it. Task
+# prose that quotes the phrase, or a status and the phrase from unrelated lines, is not a refusal.
+# The patterns below are module constants (no input reaches a pattern) with bounded repeats.
 _OUT_OF_CREDITS = (
     r"(?:out\s+of\s+credits?|insufficient\s+credits?|no\s+credits?\s+(?:left|remaining))"
+)
+_OUT_OF_CREDITS_TYPE = re.compile(
+    r'(?i)"type"\s*:\s*"[a-z0-9_]{0,60}'
+    r"(?:out_of_credits?|insufficient_credits?|credits?_(?:exhausted|depleted|insufficient))"
+    r'[a-z0-9_]{0,60}"'
+)
+_FLAT_ERROR_OBJECT = re.compile(r'\{[^{}\n]{0,2000}"object"\s*:\s*"error"[^{}\n]{0,2000}\}', re.I)
+_ERROR_OBJECT_CREDIT_MESSAGE = re.compile(
+    rf'(?i)"message"\s*:\s*"[^"\n]{{0,200}}\b{_OUT_OF_CREDITS}\b'
+)
+_CLI_ERROR_BLOCK_CREDIT_MESSAGE = re.compile(
+    r"(?im)^\s*Error:\s*API error from [^\n]{0,200}\n"
+    r"(?:[ \t]+[a-z_]+\s*:[^\n]{0,400}\n){0,12}?"
+    rf"[ \t]+provider_message\s*:[^\n]{{0,400}}\b{_OUT_OF_CREDITS}\b"
+)
+_STATUS_ENVELOPE_CREDIT = re.compile(
+    r"(?im)^\s*status(?:\s+code)?\s*[:=]\s*4\d\d\b"
+    rf"(?:[^\n]{{0,200}}\b{_OUT_OF_CREDITS}\b"
+    r"|[^\n]{0,200}(?:\n[ \t]*[a-z_]+\s*:[^\n]{0,400}){0,6}?"
+    rf"\n[ \t]*(?:reason|provider_message|message)\s*:[^\n]{{0,400}}\b{_OUT_OF_CREDITS}\b)"
 )
 
 
 def _contains_out_of_credits_refusal(text: str) -> bool:
-    """A provider refusing because a prepaid credit balance is empty, in its own error structure."""
-    if re.search(
-        r'(?i)"type"\s*:\s*"[a-z0-9_]*'
-        r"(?:out_of_credits?|insufficient_credits?|credits?_(?:exhausted|depleted|insufficient))"
-        r'[a-z0-9_]*"',
-        text,
+    """A provider refusing because a prepaid credit balance is empty, in its own error envelope."""
+    if _OUT_OF_CREDITS_TYPE.search(text):
+        return True
+    if any(
+        _ERROR_OBJECT_CREDIT_MESSAGE.search(body.group(0))
+        for body in _FLAT_ERROR_OBJECT.finditer(text)
     ):
         return True
-    if re.search(rf"(?im)^\s*provider_message\s*:[^\n]*\b{_OUT_OF_CREDITS}\b", text):
-        return True
-    if re.search(r'(?i)"object"\s*:\s*"error"', text) and re.search(
-        rf'(?i)"message"\s*:\s*"[^"\n]{{0,200}}\b{_OUT_OF_CREDITS}\b', text
-    ):
-        return True
-    return bool(re.search(r"(?im)^\s*status(?:\s+code)?\s*[:=]\s*4\d\d\b", text)) and bool(
-        re.search(rf"(?i)\b{_OUT_OF_CREDITS}\b", text)
+    return bool(
+        _CLI_ERROR_BLOCK_CREDIT_MESSAGE.search(text) or _STATUS_ENVELOPE_CREDIT.search(text)
     )
 
 
