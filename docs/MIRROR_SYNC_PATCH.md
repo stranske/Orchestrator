@@ -233,7 +233,11 @@ beside it as `orch-sync-mirror.sh.bak-2026-10-01`.
 >     diff vs origin/main is docs/MIRROR_SYNC_PATCH.md only, fix-agent finding_count=0
 >     (no non-batch findings for this doc);
 >     keepalive round 9 (2026-12-29T13:58Z) checked off remaining batch tasks: drift check exit 0,
->     py_compile exit 0, docs-only diff confirmed, fix-agent reviewed (finding_count=0). -->
+>     py_compile exit 0, docs-only diff confirmed, fix-agent reviewed (finding_count=0);
+>     keepalive round 10 (2026-12-29T14:06Z) reconciled open Additional PR tasks against reruns:
+>     drift check (fixture-only scope) exit 0, py_compile exit 0, diff vs origin/main is
+>     docs/MIRROR_SYNC_PATCH.md only, PR body lists repair 1b83aeb0bc3d43ce with source
+>     tests/test_ux_review_adversary.py, fix-agent finding_count=0 (no non-batch findings). -->
 
 Under `tests/`, the sync ships exactly two things: the top-level `tests/*.py`, copied from the
 working tree, and `tests/rail_exercises/`, from `git archive HEAD`. PR #349 added a third kind of
