@@ -439,7 +439,11 @@ def evaluate(*, gh_fn: Callable[[list[str]], Any] | None = None) -> dict[str, An
         "evaluated_at": now,
         "park_triage_probe": PARK_TRIAGE_WAKE_PROBE,
     }
-    merge = first_pin_merge_after(gh_fn=gh)
+    try:
+        merge = first_pin_merge_after(gh_fn=gh)
+    except RuntimeError as exc:
+        out["reason"] = f"github unavailable: {exc}"
+        return out
     if merge is None:
         out["reason"] = f"no {PIN_PATH} change on main after {AFTER_MERGE_SHA}"
         return out

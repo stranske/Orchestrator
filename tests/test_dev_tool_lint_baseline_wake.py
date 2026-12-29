@@ -18,6 +18,15 @@ def _pin_file_b64(ref: str, head: str) -> dict[str, str]:
     return _b64(text)
 
 
+def test_evaluate_reports_github_unavailable():
+    def gh(_argv: list[str]):
+        raise RuntimeError("gh: set GH_TOKEN")
+
+    result = wake.evaluate(gh_fn=gh)
+    assert result["ready"] is False
+    assert "github unavailable" in result["reason"]
+
+
 def test_park_triage_probe_points_at_ready_flag():
     assert wake.PARK_TRIAGE_WAKE_PROBE == {
         "kind": "state_json",
@@ -467,7 +476,8 @@ def test_first_pin_merge_when_pin_change_reverted_later():
 
 
 def test_first_pin_merge_ignores_comment_only_autofix_touch():
-    comment_only = "comment0" + "0" * 32
+    # Mirrors main @ 3b4b22f25267 (Dec 2026): path touch with identical REQUIRED_PIN_KEYS values.
+    comment_only = "3b4b22f2" + "0" * 32
 
     def gh(argv: list[str]):
         if argv[0] == "api" and f"path={wake.PIN_PATH}" in argv[1]:
