@@ -1745,9 +1745,47 @@ def test_the_sandbox_can_start_a_linked_interpreter_under_home(tmp_path, monkeyp
     profile = producer._red_sandbox([str(python), "-m", "pytest"], canon, canon, tmp_path)[2]
     for link in (python, alias):
         assert f'(allow file-read* (literal "{link}"))' in profile
-    assert f'(allow file-read* (subpath "{real.parents[1]}"))' in profile
+    prefix = real.parents[1]
+    for path in (real, real.parent, prefix):
+        assert f'(allow file-read* (literal "{path}"))' in profile
+    assert f'(allow file-read* (subpath "{prefix / "lib"}"))' in profile
+    assert f'(subpath "{prefix}")' not in profile
     assert f'(subpath "{home / "uv"}")' not in profile
     assert 'file-write* (subpath "' + str(real.parents[1]) not in profile
+
+
+def test_a_runner_in_a_broad_home_folder_does_not_open_that_folder(tmp_path):
+    """~/.local/bin/python: its library may be read, other programs' data under ~/.local may not."""
+    import adapters
+
+    real_sandbox = Path(adapters.SANDBOX_EXEC).is_file()
+    home = tmp_path / "home"
+    program = home / ".local/bin/python3"
+    for path, text in (
+        (program, '#!/bin/sh\ncat "$1"\n'),
+        (home / ".local/lib/python3/os.py", "library"),
+        (home / ".local/share/tool/credentials", "secret"),
+    ):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    program.chmod(0o755)
+    canon = tmp_path / "repo"
+    canon.mkdir()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(producer.Path, "home", classmethod(lambda cls: home))
+        if not real_sandbox:
+            stub = tmp_path / "sandbox-exec"
+            stub.touch()
+            patch.setattr(exp_abcd.adapters, "SANDBOX_EXEC", str(stub))
+        argv = producer._red_sandbox([str(program)], canon, canon, canon)
+    assert f'(subpath "{home / ".local"}")' not in argv[2]
+
+    def read(path):
+        return subprocess.run([*argv, str(path)], capture_output=True, text=True, timeout=30).stdout
+
+    if real_sandbox:  # macOS: ask the sandbox itself
+        assert read(home / ".local/lib/python3/os.py") == "library"
+        assert read(home / ".local/share/tool/credentials") == ""
 
 
 def test_red_sandbox_dev_null_deliberate_break_and_restore(tmp_path, monkeypatch):

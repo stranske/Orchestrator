@@ -1060,7 +1060,8 @@ def _red_sandbox(argv, wt, canon, root):
     for path in {str(Path(wt).resolve()), str(Path(canon).resolve()), sys.prefix}:
         profile += f"(allow file-read* (subpath {quote(path)}))"
     # A consumer's .venv often links to a uv interpreter under HOME (denied above). Allow each link on the
-    # way and the installation it ends in, read-only, or sandbox-exec cannot start the runner.
+    # way, the interpreter and its library folder, read-only, or sandbox-exec cannot start the runner. Never the
+    # whole folder around them: for a program in ~/.local/bin that would open all of ~/.local.
     program = Path(argv[0])
     if program.is_absolute():
         hop = program
@@ -1071,9 +1072,12 @@ def _red_sandbox(argv, wt, canon, root):
             if not hop.is_symlink():
                 break
             hop = hop.parent / os.readlink(hop)
-        installed = program.resolve().parent
-        if installed.name == "bin" and installed.parent != Path.home():
-            profile += f"(allow file-read* (subpath {quote(str(installed.parent))}))"
+        real = program.resolve()
+        if real.parent.name == "bin":
+            prefix = real.parent.parent
+            for path in (real, real.parent, prefix):
+                profile += f"(allow file-read* (literal {quote(str(path))}))"
+            profile += f"(allow file-read* (subpath {quote(str(prefix / 'lib'))}))"
     for path in {str(Path(wt).resolve()), str(Path(root).resolve()), "/private/tmp"}:
         profile += f"(allow file-read* file-write* (subpath {quote(path)}))"
     profile += f"(allow file-read* file-write* (literal {quote('/dev/null')}))"
