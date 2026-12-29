@@ -293,7 +293,7 @@ def test_status_json_counts_first_round_credited_and_unchecked_no_push_rounds(
                     {
                         "n": 3,
                         "cause": (
-                            "agent rotated after 2 unproductive rounds. "
+                            "agent rotated after 1 unproductive round(s). "
                             "CI is green but 2 task/criterion box(es) are unchecked: T1, A1."
                         ),
                         "closed": True,

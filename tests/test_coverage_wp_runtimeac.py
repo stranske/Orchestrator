@@ -1470,6 +1470,40 @@ def test_author_issue_spec_bad_issue():
         runtime_ac.author_issue_spec("bad", "body")
 
 
+def test_a_setup_file_named_in_a_task_is_no_test_to_run():
+    """pytest finds no test in conftest.py and exits 5, so such a check can never pass."""
+    body = (
+        "## Tasks\n- [ ] In `tests/conftest.py` point `ORCH_EXP_DIR` to an empty folder.\n"
+        "## Acceptance Criteria\n- Named test: `tests/test_a.py::test_b`.\n"
+        "- Deliberate break, then revert: undo it and confirm that the test fails.\n"
+    )
+    checks = [
+        c
+        for a in runtime_ac.author_issue_spec("owner/repo#1", body)["acceptance_criteria"]
+        for c in a["checks"]
+    ]
+    assert [c["command"] for c in checks if c["type"] == "command"] == [
+        "python3 -m pytest -p no:cov tests/test_a.py::test_b"
+    ]
+    assert [c["test_paths"] for c in checks if c["type"] == "deliberate_break"] == [
+        ["tests/test_a.py"]
+    ]
+    assert any("conftest.py" in c["name"] for c in checks if c["type"] == "manual")
+
+
+@pytest.mark.parametrize("name", ["conftest.py", "__init__.py"])
+def test_a_setup_file_beside_a_test_keeps_its_manual_check(name):
+    """The passed test says nothing about the edit of the setup file named on the same line."""
+    body = f"## Tasks\n- [ ] Update `tests/{name}` and run `tests/test_a.py::test_b`.\n"
+    [criterion] = runtime_ac.author_issue_spec("owner/repo#1", body)["acceptance_criteria"]
+    assert [c.get("command") for c in criterion["checks"]] == [
+        "python3 -m pytest -p no:cov tests/test_a.py::test_b",
+        None,
+    ]
+    assert criterion["checks"][1]["type"] == "manual"
+    assert name in criterion["checks"][1]["name"]
+
+
 def test_author_issue_spec_empty_body():
     r = runtime_ac.author_issue_spec("owner/repo#1", "")
     assert len(r["acceptance_criteria"]) == 1

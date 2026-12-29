@@ -59,6 +59,7 @@ class FakeBackend:
             state="open",
             body=body,
             labels=tuple(labels),
+            author_login=wsr.REPORTER_BOT_LOGIN,
         )
         self.issues[number] = record
         self.opened.append(number)
@@ -73,6 +74,7 @@ class FakeBackend:
             state=existing.state,
             body=body,
             labels=existing.labels,
+            author_login=existing.author_login,
         )
         self.issues[number] = updated
         self.updated.append(number)
@@ -88,6 +90,7 @@ class FakeBackend:
             state="closed",
             body=body,
             labels=existing.labels,
+            author_login=existing.author_login,
         )
         self.issues[number] = closed
         self.closed.append(number)
@@ -158,6 +161,38 @@ def _green_ctx(
             wsr.VersionResult(python_version="3.15", exit_code=0),
         ),
     )
+
+
+def test_untrusted_matching_issue_does_not_suppress_red_alert() -> None:
+    """A title-matching issue without reporter trust must not no-op a newer red run."""
+    wsr = _load_wsr()
+    backend = FakeBackend()
+    spoof_ctx = wsr.RunContext(
+        repo="stranske/Orchestrator",
+        commit_sha="ffffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        run_id=1,
+        run_number=9_999,
+        run_attempt=1,
+    )
+    spoof_body = wsr.format_marker(spoof_ctx, status="red") + "\nspoof"
+    backend.issues[99] = wsr.IssueRecord(
+        number=99,
+        title=wsr.ISSUE_TITLE,
+        state="open",
+        body=spoof_body,
+        labels=(),
+        author_login="outside-contributor",
+    )
+
+    red = _red_ctx(
+        run_number=500,
+        run_id=5001,
+        sha="abcd1234abcd1234abcd1234abcd1234abcd1234",
+        failed_314=("tests/test_sample.py::test_untrusted",),
+    )
+    outcome = wsr.decide_and_apply(red, backend)
+    assert outcome.action in {"opened", "updated"}
+    assert outcome.action != "noop"
 
 
 def test_red_opens_one_issue_and_updates_it() -> None:
@@ -419,6 +454,42 @@ def test_rerun_of_same_run_number_can_close_when_attempt_increases() -> None:
     assert backend.issues[1].state == "closed"
 
 
+def test_stale_red_artifacts_do_not_block_close_when_suite_success() -> None:
+    """Stale red artifacts from a prior attempt do not block close when the matrix reports success."""
+    wsr = _load_wsr()
+    backend = FakeBackend()
+    first = _red_ctx(
+        run_number=420,
+        run_id=9201,
+        run_attempt=1,
+        sha="ffff000011111111111111111111111111111111",
+        failed_314=("tests/test_stale.py::test_old_failure",),
+    )
+    assert wsr.decide_and_apply(first, backend).action == "opened"
+
+    rerun_success_stale = wsr.RunContext(
+        repo="stranske/Orchestrator",
+        commit_sha="ffff000011111111111111111111111111111111",
+        run_id=9201,
+        run_number=420,
+        run_attempt=2,
+        run_url="https://github.com/stranske/Orchestrator/actions/runs/9201",
+        suite_result="success",
+        results=(
+            wsr.VersionResult(
+                python_version="3.14",
+                exit_code=1,
+                failed_tests=("tests/test_stale.py::test_old_failure",),
+            ),
+            wsr.VersionResult(python_version="3.15", exit_code=0),
+        ),
+    )
+    assert rerun_success_stale.is_red is False
+    outcome = wsr.decide_and_apply(rerun_success_stale, backend)
+    assert outcome.action == "closed"
+    assert backend.issues[1].state == "closed"
+
+
 def test_whole_suite_workflow_report_job_contract() -> None:
     """whole-suite.yml waits for both Python legs and scopes issues: write to report only."""
     env_prereq.require(env_prereq.repo_files_absent(".github/workflows"))
@@ -610,6 +681,17 @@ def test_gh_cli_backend_filters_prs_and_completed_runs(
     """GhCliBackend ignores PR entries, excludes the current run, and skips cancelled runs."""
     wsr = _load_wsr()
     calls: list[tuple[list[str], str | None]] = []
+    trusted_marker = wsr.format_marker(
+        wsr.RunContext(
+            repo="stranske/Orchestrator",
+            commit_sha="a" * 40,
+            run_id=1,
+            run_number=10,
+            run_attempt=1,
+        ),
+        status="red",
+    )
+    bot_user = {"login": wsr.REPORTER_BOT_LOGIN}
 
     def fake_run(
         cmd: list[str],
@@ -621,23 +703,36 @@ def test_gh_cli_backend_filters_prs_and_completed_runs(
         timeout: int = 60,
     ) -> subprocess.CompletedProcess[str]:
         calls.append((cmd, input))
+        cmd_text = " ".join(cmd)
         endpoint = cmd[-1] if "--input" not in cmd else cmd[cmd.index("--input") - 1]
-        if "state=open" in " ".join(cmd):
+        if "state=open" in cmd_text:
+            assert "labels=priority%3Ahigh" in cmd_text
             payload: Any = [
                 [
                     {
                         "number": 10,
                         "title": wsr.ISSUE_TITLE,
                         "state": "open",
-                        "body": "open body",
+                        "body": f"{trusted_marker}\nopen body",
                         "labels": [{"name": "priority:high"}],
+                        "user": bot_user,
                     },
                     {
                         "number": 11,
                         "title": wsr.ISSUE_TITLE,
                         "state": "open",
                         "body": "pr body",
+                        "labels": [{"name": "priority:high"}],
+                        "user": bot_user,
                         "pull_request": {"url": "https://example.invalid/pr/11"},
+                    },
+                    {
+                        "number": 12,
+                        "title": wsr.ISSUE_TITLE,
+                        "state": "open",
+                        "body": f"{trusted_marker}\nuntitled spoof",
+                        "labels": [{"name": "priority:high"}],
+                        "user": {"login": "outside-contributor"},
                     },
                 ]
             ]
@@ -647,8 +742,9 @@ def test_gh_cli_backend_filters_prs_and_completed_runs(
                     "number": 9,
                     "title": wsr.ISSUE_TITLE,
                     "state": "closed",
-                    "body": "closed body",
+                    "body": f"{trusted_marker}\nclosed body",
                     "labels": [{"name": "priority:high"}],
+                    "user": bot_user,
                 }
             ]
         elif "/actions/workflows/whole-suite.yml/runs" in endpoint:
