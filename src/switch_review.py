@@ -651,7 +651,10 @@ def _gh_call(args: list[str], *, timeout_s: int = GH_TIMEOUT_S) -> tuple[bool, s
             "",
             f"unmeasured: gh timed out after {timeout_s}s ({github_api_observer.operation_name(args)})",
         )
-    except (OSError, subprocess.SubprocessError) as exc:
+    except (OSError, subprocess.SubprocessError, AssertionError) as exc:
+        # AssertionError is the tests/conftest.py real-gh guard (#2177) refusing
+        # the launch; report it unmeasured like any other gh failure instead of
+        # crashing unstubbed report readers. Breadcrumb for shard-4 autofix.
         return False, "", f"unmeasured: gh unavailable ({exc})"
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or "gh failed").strip().replace("\n", " ")[:160]

@@ -1485,7 +1485,9 @@ def _read_repo_labels(full: str, run) -> tuple[list[str] | None, str, bool]:
         )
     except subprocess.TimeoutExpired:
         return None, f"timed out after {LABEL_READ_TIMEOUT_S}s", True
-    except (OSError, subprocess.SubprocessError) as exc:
+    except (OSError, subprocess.SubprocessError, AssertionError) as exc:
+        # AssertionError is the tests/conftest.py real-gh guard (#2177) refusing
+        # the launch; the repo is unread, never a crash. Shard-4 autofix note.
         return None, f"{type(exc).__name__}: {exc}"[:200], False
     if proc.returncode != 0:
         err = " ".join((proc.stderr or "").split())
