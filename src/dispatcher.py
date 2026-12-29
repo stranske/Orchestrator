@@ -49,6 +49,7 @@ import feedback
 import local_loop
 import provision
 import repo_knowledge
+import router
 import worktree_git
 
 # Loaded-source provenance marker, validated against physical signed closure.
@@ -231,11 +232,18 @@ OFFLOAD_DIR = Path(
 AGENT_RUNTIME_DIR = Path(os.environ.get("ORCH_AGENT_RUNTIME_DIR", LOCAL_RUNTIME / "agent-runtime"))
 # Infrastructure delegates must not consume the registry-prefix opener slots.
 INFRA_REPOS = {"stranske/Workflows", "stranske/Orchestrator"}
+INFRA_BRANCH_PREFIX = "orch"
+DISPATCH_BRANCH_PREFIXES: tuple[str, ...] = (
+    INFRA_BRANCH_PREFIX,
+    *sorted(router.agent_names()),
+)
 
 
 def _dispatch_branch(target: str, lane: str, agent: str, prefix: str | None) -> str:
     repo, num = provision.parse_target(target)
-    prefix = prefix if prefix is not None else ("orch" if repo in INFRA_REPOS else agent)
+    prefix = (
+        prefix if prefix is not None else (INFRA_BRANCH_PREFIX if repo in INFRA_REPOS else agent)
+    )
     prefix = prefix.rstrip("/")
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*(?:/[A-Za-z0-9_][A-Za-z0-9_-]*)*", prefix):
         raise ValueError("branch prefix must contain nonempty alphanumeric, '_' or '-' segments")
@@ -949,11 +957,17 @@ def format_offload_retention(report: dict) -> str:
 AGENT_RUNTIME_RETENTION_DAYS_DEFAULT = 7.0
 AGENT_RUNTIME_RETENTION_ENV = "ORCH_AGENT_RUNTIME_RETENTION_DAYS"
 
+# Cursor stores chats under CURSOR_CONFIG_DIR (`config/chats/<workspace>/<chat>/`).
+# One relative path is shared by the runtime prelude and retention prune list.
+CURSOR_CONFIG_DIR_REL = "config"
+CURSOR_CHAT_HISTORY_REL = f"{CURSOR_CONFIG_DIR_REL}/chats"
+
 # Per-agent history folders that can be pruned
 # Maps agent name to list of (folder_path_relative_to_agent_base, is_session_folder)
 # Session folders contain conversation/chat history that can be pruned by age
 AGENT_HISTORY_FOLDERS: dict[str, list[tuple[str, bool]]] = {
     "cursor": [
+        (CURSOR_CHAT_HISTORY_REL, True),
         (".cursor/chats", True),
         (".cursor/projects", True),
         (".cursor/ai-tracking", True),
@@ -1200,6 +1214,42 @@ def _entry_matches_active_session(
     return False
 
 
+def _history_folder_prune_entries(
+    folder: Path,
+    folder_rel: str,
+    *,
+    runtime_root: Path,
+    agent_dir: Path,
+) -> list[Path]:
+    """Return immediate or nested session entries to age-prune under a history folder."""
+    rel = folder_rel.replace("\\", "/")
+    nested = rel == CURSOR_CHAT_HISTORY_REL
+    try:
+        top_level = sorted(folder.iterdir())
+    except OSError:
+        return []
+    if not nested:
+        return [entry for entry in top_level if _is_safe_runtime_path(entry, runtime_root)]
+    entries: list[Path] = []
+    for middle in top_level:
+        if not _is_safe_runtime_path(middle, runtime_root, stop_at=agent_dir):
+            continue
+        try:
+            middle_st = middle.lstat()
+        except OSError:
+            continue
+        if not stat.S_ISDIR(middle_st.st_mode) or stat.S_ISLNK(middle_st.st_mode):
+            continue
+        try:
+            children = sorted(middle.iterdir())
+        except OSError:
+            continue
+        for entry in children:
+            if _is_safe_runtime_path(entry, runtime_root):
+                entries.append(entry)
+    return entries
+
+
 def prune_agent_runtime(
     *,
     retention_days: float | None = AGENT_RUNTIME_RETENTION_DAYS_DEFAULT,
@@ -1306,12 +1356,11 @@ def prune_agent_runtime(
                 "bytes_removed": 0,
             }
 
-            try:
-                entries = sorted(folder.iterdir())
-            except OSError:
-                continue
+            entries = _history_folder_prune_entries(
+                folder, folder_rel, runtime_root=runtime_root, agent_dir=agent_dir
+            )
 
-            # Check each immediate subdirectory or regular file (session/chat/log entries)
+            # Check each session subdirectory or regular file (session/chat/log entries)
             for entry in entries:
                 if not _is_safe_runtime_path(entry, runtime_root):
                     continue
@@ -1789,14 +1838,17 @@ def _ensure_agent_runtime(agent: str) -> Path:
         cursor_home = base / ".cursor"
         for sub in ("projects", "chats", "ai-tracking"):
             (cursor_home / sub).mkdir(parents=True, exist_ok=True)
-        (base / "config").mkdir(parents=True, exist_ok=True)
+        (base / CURSOR_CONFIG_DIR_REL).mkdir(parents=True, exist_ok=True)
+        (base / CURSOR_CHAT_HISTORY_REL).mkdir(parents=True, exist_ok=True)
         (base / "node-compile-cache").mkdir(parents=True, exist_ok=True)
         _runtime_link(REAL_HOME / ".cursor" / "cursor-agent.env", cursor_home / "cursor-agent.env")
         _runtime_link(
-            REAL_HOME / ".cursor" / "cli-config.json", base / "config" / "cli-config.json"
+            REAL_HOME / ".cursor" / "cli-config.json",
+            base / CURSOR_CONFIG_DIR_REL / "cli-config.json",
         )
         _runtime_link(
-            REAL_HOME / ".cursor" / "agent-cli-state.json", base / "config" / "agent-cli-state.json"
+            REAL_HOME / ".cursor" / "agent-cli-state.json",
+            base / CURSOR_CONFIG_DIR_REL / "agent-cli-state.json",
         )
     elif agent == "vibe":
         vibe_home = base / ".vibe"
@@ -2162,7 +2214,7 @@ def _agent_runtime_prelude(agent: str) -> str:
             [
                 "export AGENT_CLI_CREDENTIAL_STORE=memory",
                 f"export CURSOR_DATA_DIR={shlex.quote(str(base / '.cursor'))}",
-                f"export CURSOR_CONFIG_DIR={shlex.quote(str(base / 'config'))}",
+                f"export CURSOR_CONFIG_DIR={shlex.quote(str(base / CURSOR_CONFIG_DIR_REL))}",
                 f"export NODE_COMPILE_CACHE={shlex.quote(str(base / 'node-compile-cache'))}",
             ]
         )

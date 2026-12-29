@@ -168,12 +168,25 @@ CONTINUATION_LOG_MARKER = "Dispatched due Maint 71"
 GH_TIMEOUT_S = 30
 MAINT_68_PROMOTE_LOOKBACK = 40
 MAINT_82_LOG_RUN_BUDGET = 2
+# Mirror of env.REGISTERED_CONSUMER_REPOS in Workflows maint-68-sync-consumer-repos.yml.
 MAINT_68_REGISTRY_FALLBACK = [
+    "stranske/Travel-Plan-Permission",
     "stranske/Template",
+    "stranske/Counter_Risk",
+    "stranske/Pension-Data",
+    "stranske/Inv-Man-Intake",
     "stranske/Ready",
-    "stranske/Collab-Admin",
+    "stranske/trip-planner",
+    "stranske/Manager-Database",
+    "stranske/Portable-Alpha-Extension-Model",
+    "stranske/Trend_Model_Project",
     "stranske/learning-management-system",
     "stranske/Fine-Art-Archive",
+    "stranske/Orchestrator",
+    "stranske/Doc-Lineage",
+    "stranske/Deliverable-Render",
+    "stranske/Manager-Mosaic",
+    "stranske/Manager-Diagnostics",
 ]
 
 # Test-only injection for every `gh` call in this module.
@@ -832,7 +845,7 @@ def _fleet_pr_measures(gh, now: int, repos: list[str], *, flow: bool) -> dict:
     from backlog import _has_agent_label, _pr_issue_refs
 
     intervals = []
-    opened = merged = pending = preclosed = 0
+    opened = merged = pending = preclosed = left_out = usable_refs = 0
     issues = {}
     for repo in repos:
         for pr in _fleet_recent_prs(gh, repo, now):
@@ -882,17 +895,21 @@ def _fleet_pr_measures(gh, now: int, repos: list[str], *, flow: bool) -> dict:
                 if key not in issues:
                     issues[key] = _fleet_json(gh, ["api", f"repos/{repo}/issues/{number}"])
                 issue = issues[key]
+                if not isinstance(issue, Mapping):
+                    raise _FleetReadError("would need a GitHub issue object")
                 if "pull_request" in issue:
-                    raise _FleetReadError("would need Closes references resolving to issues")
+                    left_out += 1
+                    continue
+                usable_refs += 1
                 if flow:
                     released |= "repo-review-approved" in _fleet_labels(issue, "issue")
                     continue
                 if merged_at is None:
                     continue
-                if issue["state"] == "open":
+                if issue.get("state") == "open":
                     pending += 1
-                elif issue["state"] == "closed":
-                    closed = _fleet_stamp(issue["closed_at"])
+                elif issue.get("state") == "closed":
+                    closed = _fleet_stamp(issue.get("closed_at"))
                     if closed < merged_at:
                         preclosed += 1
                     elif closed <= now:
@@ -912,19 +929,26 @@ def _fleet_pr_measures(gh, now: int, repos: list[str], *, flow: bool) -> dict:
         f"same-repo closingIssuesReferences and {join}"
     )
     if flow:
+        if left_out and not usable_refs:
+            raise _FleetReadError(
+                f"would need issue references resolving to issues "
+                f"(0 usable references; {left_out} left out)"
+            )
         return _fleet_measured(
             f"opened {opened / 2:g}/day, merged {merged / 2:g}/day "
-            f"({opened} opened, {merged} merged; current issue approval labels)",
+            f"({opened} opened, {merged} merged; current issue approval labels; "
+            f"{left_out} left out)",
             evidence,
         )
     if not intervals:
         raise _FleetReadError(
             f"would need closed issues after agent PR merges in 48 h "
-            f"(0 observed pairs; {pending} still open; {preclosed} closed before merge)"
+            f"(0 observed pairs; {pending} still open; {preclosed} closed before merge; "
+            f"{left_out} left out)"
         )
     return _fleet_measured(
         f"median {statistics.median(intervals):g} min ({len(intervals)} PR/issue pairs; "
-        f"{pending} still open; {preclosed} closed before merge)",
+        f"{pending} still open; {preclosed} closed before merge; {left_out} left out)",
         evidence,
     )
 
@@ -1324,8 +1348,7 @@ def _registered_consumer_repos(
             reason = f"unmeasured: maint-68 registry parse failed ({exc})"
     if not reason:
         reason = "unmeasured: maint-68 registry fetch failed"
-    # Use the same static fallback as consumer_sync_artifact_ingest.get_maint_68_repos so
-    # offline sweeps still scan the cohort rather than reporting zero repos.
+    # Static copy of Workflows' REGISTERED_CONSUMER_REPOS when the live YAML cannot be read.
     return list(MAINT_68_REGISTRY_FALLBACK), reason
 
 
@@ -1448,12 +1471,14 @@ def _promote_age_days(*, now: int, gh_fn) -> dict:
 
 def _open_canaries(*, now: int, gh_fn, repos_fn) -> dict:
     repos, registry_reason = _registered_consumer_repos(repos_fn, gh_fn=gh_fn)
+    used_registry_fallback = bool(registry_reason)
     if not repos:
         return {
             "open": [],
             "open_count": None,
             "drainable_count": None,
             "repos_checked": 0,
+            "registry_fallback": used_registry_fallback,
             "measurement": registry_reason or "unmeasured: no registered consumer repos",
         }
     import github_api_observer
@@ -1524,6 +1549,7 @@ def _open_canaries(*, now: int, gh_fn, repos_fn) -> dict:
             "open_count": None,
             "drainable_count": None,
             "repos_checked": len(repos),
+            "registry_fallback": used_registry_fallback,
             "measurement": "; ".join(repo_errors[:3]),
         }
     drainable_count = sum(1 for row in open_rows if row.get("drainable"))
@@ -1537,6 +1563,7 @@ def _open_canaries(*, now: int, gh_fn, repos_fn) -> dict:
         "open_count": len(open_rows),
         "drainable_count": drainable_count,
         "repos_checked": len(repos),
+        "registry_fallback": used_registry_fallback,
         "measurement": measurement,
         "repo_errors": repo_errors,
     }
@@ -4197,6 +4224,11 @@ def format_report(rep: dict) -> str:
                 f"({promote.get('display_title', 'n/a')})"
             )
         canaries = fleet.get("canaries") or {}
+        if canaries.get("registry_fallback"):
+            lines.append(
+                "  maint-68 registry: used static fallback "
+                f"({canaries.get('repos_checked', 0)} repositories)"
+            )
         if (
             canaries.get("measurement", "").startswith("unmeasured")
             and canaries.get("open_count") is None
@@ -4748,6 +4780,50 @@ def _selftest_fleet_gates() -> None:
     ], "SUSPECT must require a canary older than the horizon, not merely an open canary"
 
 
+def _selftest_maint_68_registry_fallback() -> None:
+    """Offline registry reads use the full Workflows static list and say so in the report."""
+    assert len(MAINT_68_REGISTRY_FALLBACK) == 17, len(MAINT_68_REGISTRY_FALLBACK)
+    assert "stranske/Orchestrator" in MAINT_68_REGISTRY_FALLBACK
+
+    def offline_gh(args, *, timeout_s=30):
+        if args[0] == "api" and "maint-68-sync-consumer-repos.yml" in args[1]:
+            return False, "", "unmeasured: offline"
+        if args[:2] == ["pr", "list"]:
+            return True, "[]", ""
+        if args[:2] == ["run", "list"]:
+            return True, "[]", ""
+        if args[:2] == ["api", "graphql"]:
+            return (
+                True,
+                json.dumps(
+                    {"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": []}}}}}
+                ),
+                "",
+            )
+        raise AssertionError(f"unexpected gh call in maint-68 fallback selftest: {args!r}")
+
+    now = 1_728_547_200  # 2024-10-10T12:00:00Z
+    repos, reason = _registered_consumer_repos(gh_fn=offline_gh)
+    assert repos == list(MAINT_68_REGISTRY_FALLBACK), repos
+    assert reason.startswith("unmeasured:"), reason
+    fleet = fleet_gates(now=now, gh_fn=offline_gh, repos_fn=None)
+    canaries = fleet["canaries"]
+    assert canaries.get("registry_fallback") is True, canaries
+    assert canaries.get("repos_checked") == 17, canaries
+    text = format_report(
+        {
+            "review_days": REVIEW_DAYS,
+            "raise_count": 0,
+            "held_off": [],
+            "on_but_idle": [],
+            "unconditioned": [],
+            "fleet_gates": fleet,
+        }
+    )
+    assert "used static fallback" in text, text
+    assert "17 repositories" in text, text
+
+
 def _selftest_fleet_delivery_readers() -> None:
     """Gate cancellation share and out-of-order PR updates."""
     import re
@@ -4790,6 +4866,7 @@ def _selftest() -> None:
     global _GH_CALL_RUNNER
     _selftest_stale_runners()
     _selftest_fleet_gates()
+    _selftest_maint_68_registry_fallback()
     _selftest_fleet_delivery_readers()
     # NO NETWORK. `review()` runs `fleet_gates` with the real `gh` unless a runner is injected, and
     # nothing in `_selftest_review` asserts on the fleet gates (`_selftest_fleet_gates` owns those,
