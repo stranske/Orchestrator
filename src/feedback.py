@@ -5666,9 +5666,11 @@ def owner_questions_for_session(
     more than the week has left. `next_slot_ts` is when the oldest ask leaves the window (set only
     when the week's asks are used up), so a full week prints what drains it.
 
-    Repeats (same normalised text, case and spacing ignored) keep the row that can reach a later
-    run; the others are marked as repeats of it (`status='duplicate'`, `duplicate_of=<canonical>`)
-    when `mark_repeats=True`."""
+    Repeats (same normalised text, case and spacing ignored) are collapsed only within the
+    concurrent waiting (`live_rows`) set: the row that can reach a later run is kept as canonical
+    and the others are marked as repeats of it (`status='duplicate'`, `duplicate_of=<canonical>`)
+    when `mark_repeats=True`. Historical `answered` and `settled` rows are never linked across
+    scopes or time."""
     now = int(now if now is not None else time.time())
     window_start = now - OWNER_QUESTION_WINDOW_S
     check_since = now - OWNER_QUESTION_CHECK_TTL_S
@@ -5682,15 +5684,6 @@ def owner_questions_for_session(
             f"status, {dup_expr} FROM owner_questions "
             "WHERE status IN ('open','informational','duplicate','settled') AND expires_ts >= ?",
             (now,),
-        ).fetchall()
-        prior_settled_rows = c.execute(
-            "SELECT question_id, question FROM owner_questions "
-            f"WHERE status='settled'{dup_ask_filter}"
-        ).fetchall()
-        prior_answered_rows = c.execute(
-            "SELECT question_id, question FROM owner_questions "
-            f"WHERE status='answered'{dup_ask_filter} "
-            "ORDER BY COALESCE(answered_ts, ts) DESC, question_id ASC"
         ).fetchall()
         deferred = {
             q
@@ -5738,25 +5731,12 @@ def owner_questions_for_session(
     live_rows = []
     existing_dup_n = 0
     settled_n = 0
-    settled_by_norm: dict[str, str] = {}
-    for s_qid, s_question in prior_settled_rows:
-        norm_q = normalize_owner_question_text(s_question)
-        if norm_q and norm_q not in settled_by_norm:
-            settled_by_norm[norm_q] = str(s_qid)
-    answered_by_norm: dict[str, str] = {}
-    for a_qid, a_question in prior_answered_rows:
-        norm_q = normalize_owner_question_text(a_question)
-        if norm_q and norm_q not in answered_by_norm:
-            answered_by_norm[norm_q] = str(a_qid)
     for qid, ts, target, repo, question, default, options, expires, status, dup_of in rows:
         if status == "settled":
             if dup_of:
                 existing_dup_n += 1
             else:
                 settled_n += 1
-                norm_q = normalize_owner_question_text(question)
-                if norm_q and norm_q not in settled_by_norm:
-                    settled_by_norm[norm_q] = qid
             continue
         if status == "duplicate":
             existing_dup_n += 1
@@ -5814,17 +5794,7 @@ def owner_questions_for_session(
 
     open_rows: list[dict] = []
     repeat_links: list[tuple[str, str]] = []
-    for norm_q, group in groups.items():
-        if norm_q in settled_by_norm:
-            canonical_settled = settled_by_norm[norm_q]
-            for dup in group:
-                repeat_links.append((dup["question_id"], canonical_settled))
-            continue
-        if norm_q in answered_by_norm:
-            canonical_answered = answered_by_norm[norm_q]
-            for dup in group:
-                repeat_links.append((dup["question_id"], canonical_answered))
-            continue
+    for group in groups.values():
         ordered = sorted(group, key=_canonical_rank)
         canonical = ordered[0]
         open_rows.append(canonical)
