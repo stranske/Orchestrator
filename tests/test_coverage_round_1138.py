@@ -1935,6 +1935,42 @@ def test_feedback_memory_keeps_matching_notes_and_swallows_query_errors(monkeypa
     assert repo_knowledge._run_memory_from_feedback("o/r") == []
 
 
+def test_run_memory_limits_after_the_repository_filter(tmp_path):
+    older_targets = ("second/repo#1", "second/repo", "second/repo exp-1")
+    with feedback._conn() as conn:
+        conn.executemany(
+            "INSERT INTO runs (run_id, ts, target, task_type, agent) VALUES (?, ?, ?, ?, ?)",
+            [
+                *[
+                    (f"old-{idx}", 1000 + idx, target, "implement", "codex")
+                    for idx, target in enumerate(older_targets)
+                ],
+                *[
+                    (f"new-{idx}", 2000 + idx, f"first/repo#{idx}", "implement", "codex")
+                    for idx in range(300)
+                ],
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO outcomes (run_id, adjudicated_verdict, notes) VALUES (?, ?, ?)",
+            [
+                *[
+                    (f"old-{idx}", "FAIL", f"Older note {idx} for second repo.")
+                    for idx in range(len(older_targets))
+                ],
+                *[
+                    (f"new-{idx}", "PASS", f"Newer note {idx} for first repo.")
+                    for idx in range(300)
+                ],
+            ],
+        )
+
+    results = repo_knowledge.search_repo_memory("second/repo", path=tmp_path / "rk.json")
+    assert len(results) == 3
+    assert {row["run_id"] for row in results} == {"old-0", "old-1", "old-2"}
+    assert len(repo_knowledge._run_memory_from_feedback("first/repo")) == 200
+
+
 # ----- measured combined-coverage artifact -----------------------------------
 
 _MEASURED_MODULES = {

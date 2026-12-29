@@ -1983,6 +1983,8 @@ def _run_memory_from_snapshot(snapshot: dict, repo: str) -> list[dict]:
 
 def _run_memory_from_feedback(repo: str, *, limit: int = 200) -> list[dict]:
     records: list[dict] = []
+    if limit <= 0:
+        return records
     try:
         with feedback._conn() as conn:
             rows = conn.execute(
@@ -1990,8 +1992,7 @@ def _run_memory_from_feedback(repo: str, *, limit: int = 200) -> list[dict]:
                 "o.verifier_verdict, o.adjudicated_verdict, o.durability, o.notes "
                 "FROM runs r JOIN outcomes o ON o.run_id=r.run_id "
                 "WHERE o.notes IS NOT NULL AND TRIM(o.notes) != '' "
-                "ORDER BY COALESCE(o.durability_checked_ts, r.ts) DESC LIMIT ?",
-                (limit,),
+                "ORDER BY COALESCE(o.durability_checked_ts, r.ts) DESC"
             ).fetchall()
     except Exception:
         return records
@@ -2017,6 +2018,8 @@ def _run_memory_from_feedback(repo: str, *, limit: int = 200) -> list[dict]:
                 "durability": durability,
             }
         )
+        if len(records) >= limit:
+            break
     return records
 
 
