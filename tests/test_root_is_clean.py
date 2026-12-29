@@ -17,6 +17,8 @@ import fnmatch
 import os
 import subprocess
 
+import pytest
+
 import env_prereq
 import paths
 
@@ -73,5 +75,9 @@ def test_the_root_report_check_runs_in_the_exec_mirror(tmp_path, monkeypatch):
     monkeypatch.setattr(mod, "HERE", mirror)
     monkeypatch.setattr(env_prereq, "git_repo_absent", lambda: "not a git repository")
     assert mod._root_report_offenders() == []
+    # main's `require_git()` skipped this test in the mirror (+1 git-family skip → 22/21).
+    mod.test_no_generated_reports_in_the_root()
     (mirror / "rail-exercise-report.final.json").write_text("{}\n", encoding="utf-8")
     assert mod._root_report_offenders() == ["rail-exercise-report.final.json"]
+    with pytest.raises(AssertionError, match="rail-exercise-report.final.json"):
+        mod.test_no_generated_reports_in_the_root()
