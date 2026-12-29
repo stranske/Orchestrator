@@ -86,10 +86,12 @@ def _pin_commits_on_main(*, gh_fn: Callable[[list[str]], Any]) -> list[dict[str,
     return batch if isinstance(batch, list) else []
 
 
-def _first_parent_commits_after(
-    after_sha: str, *, gh_fn: Callable[[list[str]], Any]
+def _walk_first_parent_chain(
+    *,
+    gh_fn: Callable[[list[str]], Any],
+    stop_prefix: str | None = None,
 ) -> list[dict[str, Any]]:
-    """First-parent commits on ``main`` strictly after ``after_sha``, oldest first."""
+    """First-parent commits from ``main`` HEAD, oldest first; stop before ``stop_prefix`` when set."""
     chain: list[dict[str, Any]] = []
     by_sha: dict[str, dict[str, Any]] = {}
     seen: set[str] = set()
@@ -97,7 +99,7 @@ def _first_parent_commits_after(
     pages = 0
     cur_sha: str | None = None
     while pages < 20:
-        if cur_sha is not None and cur_sha.startswith(after_sha):
+        if stop_prefix and cur_sha is not None and str(cur_sha).startswith(stop_prefix):
             chain.reverse()
             return chain
         if cur_sha is None or cur_sha not in by_sha:
@@ -107,31 +109,39 @@ def _first_parent_commits_after(
                 gh_fn=gh_fn,
             )
             if not isinstance(batch, list) or not batch:
-                return []
+                break
             for item in batch:
                 sha = str(item.get("sha") or "")[:40]
                 if sha and sha not in by_sha:
                     by_sha[sha] = item
             if cur_sha is None:
                 cur_sha = str(batch[0].get("sha") or "")[:40]
-                if cur_sha.startswith(after_sha):
+                if stop_prefix and str(cur_sha).startswith(stop_prefix):
                     return []
         if not cur_sha or cur_sha in seen:
-            return []
+            break
         row = by_sha.get(cur_sha)
         if row is None:
-            return []
+            break
         seen.add(cur_sha)
         chain.append(row)
         parents = row.get("parents")
         if not isinstance(parents, list) or not parents:
-            return []
+            break
         next_sha = str(parents[0].get("sha") or "")[:40]
         if not next_sha:
-            return []
+            break
         cur_sha = next_sha
         cursor = next_sha
-    return []
+    chain.reverse()
+    return chain
+
+
+def _first_parent_commits_after(
+    after_sha: str, *, gh_fn: Callable[[list[str]], Any]
+) -> list[dict[str, Any]]:
+    """First-parent commits on ``main`` strictly after ``after_sha``, oldest first."""
+    return _walk_first_parent_chain(gh_fn=gh_fn, stop_prefix=after_sha)
 
 
 def _commit_touches_pin(commit_sha: str, *, gh_fn: Callable[[list[str]], Any]) -> bool:
@@ -142,16 +152,59 @@ def _commit_touches_pin(commit_sha: str, *, gh_fn: Callable[[list[str]], Any]) -
     return any(str(row.get("filename") or "") == PIN_PATH for row in files)
 
 
+def _pin_values_changed(commit_sha: str, *, gh_fn: Callable[[list[str]], Any]) -> bool:
+    """True when ``REQUIRED_PIN_KEYS`` values differ from the first parent at ``commit_sha``."""
+    detail = _gh_json(["api", f"repos/{REPO}/commits/{commit_sha}"], gh_fn=gh_fn)
+    parents = detail.get("parents") if isinstance(detail, dict) else None
+    if not isinstance(parents, list) or not parents:
+        return False
+    parent_sha = str(parents[0].get("sha") or "")[:40]
+    if not parent_sha:
+        return False
+    at_commit = _parse_pins(_repo_file_at_ref(PIN_PATH, commit_sha, gh_fn=gh_fn))
+    at_parent = _parse_pins(_repo_file_at_ref(PIN_PATH, parent_sha, gh_fn=gh_fn))
+    return any(at_commit.get(key) != at_parent.get(key) for key in REQUIRED_PIN_KEYS)
+
+
+def _candidate_pin_merge_on_chain(
+    first_parents: list[dict[str, Any]],
+    pin_shas: set[str],
+    after_sha: str,
+    *,
+    gh_fn: Callable[[list[str]], Any],
+) -> dict[str, Any] | None:
+    for row in first_parents:
+        sha = str(row.get("sha") or "")[:40]
+        if not sha or sha.startswith(after_sha):
+            continue
+        compared = _gh_json(
+            ["api", f"repos/{REPO}/compare/{after_sha}...{sha}"],
+            gh_fn=gh_fn,
+        )
+        if str(compared.get("status") or "") not in {"ahead", "identical"}:
+            continue
+        parents = row.get("parents")
+        is_merge = isinstance(parents, list) and len(parents) >= 2
+        if sha not in pin_shas and not (is_merge and _commit_touches_pin(sha, gh_fn=gh_fn)):
+            continue
+        if not _pin_values_changed(sha, gh_fn=gh_fn):
+            continue
+        return {
+            "merge_sha": sha,
+            "committed_at": row.get("commit", {}).get("committer", {}).get("date"),
+        }
+    return None
+
+
 def first_pin_merge_after(
     after_sha: str = AFTER_MERGE_SHA, *, gh_fn: Callable[[list[str]], Any]
 ) -> dict[str, Any] | None:
-    """Oldest first-parent ``main`` commit after ``after_sha`` that changed ``PIN_PATH``, or None.
+    """Oldest first-parent ``main`` commit after ``after_sha`` with pin value changes, or None.
 
     Checks path-filtered commits on ``main`` first and compares the latest against ``after_sha``:
     when no post-anchor pin change exists, returns in two API calls without walking ``main``.
-    When a pin change exists (including a merge-commit merge or a change later reverted on ``main``),
-    walks ``main``'s first-parent chain oldest-first so the returned SHA always matches the ``main``
-    push head that triggered CI/Gate.
+    Comment-only touches to ``PIN_PATH`` are ignored so Maint scheduling syncs do not satisfy
+    #2072 before a version-changing dev-tool sync lands.
     """
     pin_commits = _pin_commits_on_main(gh_fn=gh_fn)
     if not pin_commits:
@@ -168,19 +221,11 @@ def first_pin_merge_after(
         return None
     first_parents = _first_parent_commits_after(after_sha, gh_fn=gh_fn)
     if not first_parents:
-        return None
+        first_parents = _walk_first_parent_chain(gh_fn=gh_fn, stop_prefix=None)
     pin_shas = {str(row.get("sha") or "")[:40] for row in pin_commits if row.get("sha")}
-    for row in first_parents:
-        sha = str(row.get("sha") or "")[:40]
-        if not sha or sha.startswith(after_sha):
-            continue
-        parents = row.get("parents")
-        is_merge = isinstance(parents, list) and len(parents) >= 2
-        if sha in pin_shas or (is_merge and _commit_touches_pin(sha, gh_fn=gh_fn)):
-            return {
-                "merge_sha": sha,
-                "committed_at": row.get("commit", {}).get("committer", {}).get("date"),
-            }
+    found = _candidate_pin_merge_on_chain(first_parents, pin_shas, after_sha, gh_fn=gh_fn)
+    if found is not None:
+        return found
     return None
 
 
@@ -518,6 +563,7 @@ def _selftest() -> None:
 
     head = "bbbb" + "0" * 36
     anchor = AFTER_MERGE_SHA + "0" * 32
+    parent_pins = "\n".join(f"{key}=0.9.0" for key in REQUIRED_PIN_KEYS) + "\n"
     sample_pins = "\n".join(f"{key}=1.0.0" for key in REQUIRED_PIN_KEYS) + "\n"
     sample_marker = (
         "<!-- measured-with: " + " ".join(f"{tool}=1.0.0" for tool in REQUIRED_TOOLS) + " -->"
@@ -547,7 +593,7 @@ def _selftest() -> None:
                 },
             ]
         if argv[0] == "api" and argv[1].startswith(f"repos/{REPO}/commits/{head}"):
-            return {"files": [{"filename": PIN_PATH}]}
+            return {"files": [{"filename": PIN_PATH}], "parents": [{"sha": anchor}]}
         if argv[0] == "api" and argv[1].startswith(f"repos/{REPO}/compare/"):
             return {"status": "ahead"}
         if argv[:2] == ["run", "list"]:
@@ -585,7 +631,11 @@ def _selftest() -> None:
                 ]
             return []
         if argv[0] == "api" and argv[1].startswith(f"repos/{REPO}/contents/{PIN_PATH}"):
-            return {"content": base64.b64encode(sample_pins.encode()).decode()}
+            ref = head
+            if "?ref=" in argv[1]:
+                ref = argv[1].split("?ref=", 1)[1]
+            text = parent_pins if ref == anchor else sample_pins
+            return {"content": base64.b64encode(text.encode()).decode()}
         if argv[0] == "api" and argv[1].startswith(f"repos/{REPO}/contents/{BASELINE_DOC}"):
             return {"content": base64.b64encode(b"# outdated baseline\n").decode()}
         raise AssertionError(f"unexpected gh call: {argv}")
@@ -665,7 +715,16 @@ def _selftest() -> None:
                 },
             ]
         if argv[0] == "api" and argv[1] == f"repos/{REPO}/commits/{merge_commit}":
-            return {"files": [{"filename": PIN_PATH}]}
+            return {
+                "files": [{"filename": PIN_PATH}],
+                "parents": [{"sha": anchor}, {"sha": branch_commit}],
+            }
+        if argv[0] == "api" and argv[1].startswith(f"repos/{REPO}/contents/{PIN_PATH}"):
+            ref = merge_commit
+            if "?ref=" in argv[1]:
+                ref = argv[1].split("?ref=", 1)[1]
+            text = parent_pins if ref == anchor else sample_pins
+            return {"content": base64.b64encode(text.encode()).decode()}
         raise AssertionError(argv)
 
     merged_sync = first_pin_merge_after(gh_fn=gh_merge_commit)
@@ -696,6 +755,14 @@ def _selftest() -> None:
                     "parents": [{"sha": anchor}],
                 },
             ]
+        if argv[0] == "api" and argv[1] == f"repos/{REPO}/commits/{pin_merge}":
+            return {"parents": [{"sha": anchor}], "files": [{"filename": PIN_PATH}]}
+        if argv[0] == "api" and argv[1].startswith(f"repos/{REPO}/contents/{PIN_PATH}"):
+            ref = pin_merge
+            if "?ref=" in argv[1]:
+                ref = argv[1].split("?ref=", 1)[1]
+            text = parent_pins if ref == anchor else sample_pins
+            return {"content": base64.b64encode(text.encode()).decode()}
         raise AssertionError(argv)
 
     found = first_pin_merge_after(gh_fn=gh_pin_reverted)

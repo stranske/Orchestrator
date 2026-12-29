@@ -7,9 +7,15 @@ import dev_tool_lint_baseline_wake as wake
 
 ANCHOR = wake.AFTER_MERGE_SHA + "0" * 32
 SAMPLE_PINS_TEXT = "\n".join(f"{key}=1.2.3" for key in wake.REQUIRED_PIN_KEYS) + "\n"
+PARENT_PINS_TEXT = "\n".join(f"{key}=1.2.2" for key in wake.REQUIRED_PIN_KEYS) + "\n"
 SAMPLE_MARKER = (
     "<!-- measured-with: " + " ".join(f"{tool}=1.2.3" for tool in wake.REQUIRED_TOOLS) + " -->"
 )
+
+
+def _pin_file_b64(ref: str, head: str) -> dict[str, str]:
+    text = PARENT_PINS_TEXT if ref == ANCHOR else SAMPLE_PINS_TEXT
+    return _b64(text)
 
 
 def test_park_triage_probe_points_at_ready_flag():
@@ -54,7 +60,7 @@ def _happy_gh(head: str):
                 },
             ]
         if argv[0] == "api" and argv[1].startswith(f"repos/{wake.REPO}/commits/{head}"):
-            return {"files": [{"filename": wake.PIN_PATH}]}
+            return {"files": [{"filename": wake.PIN_PATH}], "parents": [{"sha": ANCHOR}]}
         if argv[0] == "api" and "/compare/" in argv[1]:
             return {"status": "ahead"}
         if argv[:2] == ["run", "list"]:
@@ -86,7 +92,10 @@ def _happy_gh(head: str):
         if argv[:2] == ["pr", "list"]:
             return []
         if argv[0] == "api" and argv[1].startswith(f"repos/{wake.REPO}/contents/{wake.PIN_PATH}"):
-            return _b64(SAMPLE_PINS_TEXT)
+            ref = head
+            if "?ref=" in argv[1]:
+                ref = argv[1].split("?ref=", 1)[1]
+            return _pin_file_b64(ref, head)
         if argv[0] == "api" and argv[1].startswith(
             f"repos/{wake.REPO}/contents/{wake.BASELINE_DOC}"
         ):
@@ -400,7 +409,17 @@ def test_first_pin_merge_selects_merge_commit_over_side_branch():
                 },
             ]
         if argv[0] == "api" and argv[1] == f"repos/{wake.REPO}/commits/{merge_commit}":
-            return {"files": [{"filename": wake.PIN_PATH}]}
+            return {
+                "files": [{"filename": wake.PIN_PATH}],
+                "parents": [{"sha": unrelated}, {"sha": branch_commit}],
+            }
+        if argv[0] == "api" and argv[1].startswith(f"repos/{wake.REPO}/contents/{wake.PIN_PATH}"):
+            ref = merge_commit
+            if "?ref=" in argv[1]:
+                ref = argv[1].split("?ref=", 1)[1]
+            if ref == merge_commit:
+                return _b64(SAMPLE_PINS_TEXT)
+            return _b64(PARENT_PINS_TEXT)
         raise AssertionError(argv)
 
     found = wake.first_pin_merge_after(gh_fn=gh)
@@ -433,11 +452,54 @@ def test_first_pin_merge_when_pin_change_reverted_later():
                     "parents": [{"sha": ANCHOR}],
                 },
             ]
+        if argv[0] == "api" and argv[1] == f"repos/{wake.REPO}/commits/{pin_merge}":
+            return {"parents": [{"sha": ANCHOR}], "files": [{"filename": wake.PIN_PATH}]}
+        if argv[0] == "api" and argv[1].startswith(f"repos/{wake.REPO}/contents/{wake.PIN_PATH}"):
+            ref = pin_merge
+            if "?ref=" in argv[1]:
+                ref = argv[1].split("?ref=", 1)[1]
+            return _pin_file_b64(ref, pin_merge)
         raise AssertionError(argv)
 
     found = wake.first_pin_merge_after(gh_fn=gh)
     assert found is not None
     assert found["merge_sha"] == pin_merge
+
+
+def test_first_pin_merge_ignores_comment_only_autofix_touch():
+    comment_only = "comment0" + "0" * 32
+
+    def gh(argv: list[str]):
+        if argv[0] == "api" and f"path={wake.PIN_PATH}" in argv[1]:
+            return [
+                {
+                    "sha": comment_only,
+                    "commit": {"committer": {"date": "2026-12-30T12:00:00Z"}},
+                    "parents": [{"sha": ANCHOR}],
+                }
+            ]
+        if argv[0] == "api" and "/compare/" in argv[1]:
+            return {"status": "ahead"}
+        if argv[0] == "api" and argv[1].startswith(f"repos/{wake.REPO}/commits?"):
+            return [
+                {
+                    "sha": comment_only,
+                    "commit": {"committer": {"date": "2026-12-30T12:00:00Z"}},
+                    "parents": [{"sha": ANCHOR}],
+                },
+                {
+                    "sha": ANCHOR,
+                    "commit": {"committer": {"date": "2026-12-24T12:00:00Z"}},
+                    "parents": [],
+                },
+            ]
+        if argv[0] == "api" and argv[1] == f"repos/{wake.REPO}/commits/{comment_only}":
+            return {"files": [{"filename": wake.PIN_PATH}], "parents": [{"sha": ANCHOR}]}
+        if argv[0] == "api" and argv[1].startswith(f"repos/{wake.REPO}/contents/{wake.PIN_PATH}"):
+            return _b64(SAMPLE_PINS_TEXT)
+        raise AssertionError(argv)
+
+    assert wake.first_pin_merge_after(gh_fn=gh) is None
 
 
 def test_read_previous_state_warns_on_bad_json(tmp_path, capsys):
