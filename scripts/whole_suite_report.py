@@ -41,6 +41,7 @@ from typing import Any, Protocol
 
 ISSUE_TITLE = "Whole test suite is red on main"
 ISSUE_LABELS: tuple[str, ...] = ("priority:high",)
+REPORTER_BOT_LOGIN = "github-actions[bot]"
 WORKFLOW_FILE = "whole-suite.yml"
 MARKER_PREFIX = "<!-- whole-suite-report:"
 MARKER_SUFFIX = "-->"
@@ -115,6 +116,8 @@ class RunContext:
 
     @property
     def is_red(self) -> bool:
+        if self.suite_result == "success":
+            return False
         if self.suite_result is not None and self.suite_result != "success":
             return True
         if not self.results:
@@ -131,6 +134,7 @@ class IssueRecord:
     state: str
     body: str
     labels: tuple[str, ...] = ()
+    author_login: str | None = None
 
 
 @dataclass(frozen=True)
@@ -257,6 +261,15 @@ def parse_marker_order(body: str) -> tuple[int, int]:
         return (int(marker.get("run_number", 0)), int(marker.get("run_attempt", 0)))
     except (TypeError, ValueError):
         return (0, 0)
+
+
+def is_reporter_trusted_issue(issue: IssueRecord) -> bool:
+    """True when an issue was created by the whole-suite report job, not a title mimic."""
+    if not all(label in issue.labels for label in ISSUE_LABELS):
+        return False
+    if parse_marker(issue.body) is None:
+        return False
+    return issue.author_login == REPORTER_BOT_LOGIN
 
 
 def _replace_marker(body: str, new_marker: str) -> str:
@@ -411,7 +424,11 @@ def render_green_comment(ctx: RunContext) -> str:
 
 def decide_and_apply(ctx: RunContext, backend: IssueBackend) -> ReportAction:
     """Decide whether to open, update, close, or skip the whole-suite alert issue."""
-    matching = backend.list_matching_issues(ISSUE_TITLE)
+    matching = [
+        issue
+        for issue in backend.list_matching_issues(ISSUE_TITLE)
+        if is_reporter_trusted_issue(issue)
+    ]
     latest_completed = backend.latest_completed_run_number(exclude_run_id=ctx.run_id)
     if latest_completed is not None and latest_completed > ctx.run_number:
         return ReportAction(
@@ -501,19 +518,24 @@ class GhCliBackend:
         labels = tuple(
             str(lbl["name"]) if isinstance(lbl, dict) else str(lbl) for lbl in raw_labels
         )
+        user = item.get("user") or {}
+        author_login = (
+            str(user.get("login")) if isinstance(user, dict) and user.get("login") else None
+        )
         return IssueRecord(
             number=int(item["number"]),
             title=str(item.get("title") or ""),
             state=str(item.get("state") or "open").lower(),
             body=str(item.get("body") or ""),
             labels=labels,
+            author_login=author_login,
         )
 
     def list_matching_issues(self, title: str) -> list[IssueRecord]:
         open_pages = self._run_gh(
             [
                 "api",
-                f"repos/{self.repo}/issues?state=open&per_page=100",
+                (f"repos/{self.repo}/issues?state=open&labels=priority%3Ahigh" "&per_page=100"),
                 "--paginate",
                 "--slurp",
             ]
@@ -532,14 +554,18 @@ class GhCliBackend:
             for item in page or []:
                 if not isinstance(item, dict) or "pull_request" in item:
                     continue
-                if item.get("title") == title:
-                    record = self._to_issue_record(item)
+                if item.get("title") != title:
+                    continue
+                record = self._to_issue_record(item)
+                if is_reporter_trusted_issue(record):
                     seen[record.number] = record
         for item in closed_items or []:
             if not isinstance(item, dict) or "pull_request" in item:
                 continue
-            if item.get("title") == title:
-                record = self._to_issue_record(item)
+            if item.get("title") != title:
+                continue
+            record = self._to_issue_record(item)
+            if is_reporter_trusted_issue(record):
                 seen.setdefault(record.number, record)
         return sorted(seen.values(), key=lambda item: item.number)
 

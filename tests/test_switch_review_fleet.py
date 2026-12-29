@@ -826,6 +826,104 @@ class FleetDeliveryTests(unittest.TestCase):
             for name in review.FLEET_DELIVERY_NAMES.values():
                 self.assertIn(name + ":", path.read_text())
 
+    def test_one_unusable_reference_does_not_remove_the_figure(self):
+        self.data["prs"] = self.data["prs"][:2]
+        self.data["prs"][0]["body"] = "Closes #1\nCloses #99"
+        self.data["issues"]["99"] = {
+            "pull_request": {"url": "https://api.github.com/repos/stranske/Orchestrator/pulls/99"},
+            "state": "closed",
+        }
+        section = self.measure()
+        rows = section["rows"]
+        self.assertIsNotNone(rows["merge_to_close"]["value"], rows["merge_to_close"]["reason"])
+        self.assertIn("median 15 min", rows["merge_to_close"]["value"])
+        self.assertIn("1 left out", rows["merge_to_close"]["value"])
+        self.assertIsNotNone(rows["released_flow"]["value"], rows["released_flow"]["reason"])
+        self.assertIn("opened 1/day, merged 1/day", rows["released_flow"]["value"])
+        self.assertIn("1 left out", rows["released_flow"]["value"])
+
+        text = review.format_report(
+            {
+                "generated_at": self.now,
+                "review_days": 7,
+                "held_off": [],
+                "on_but_idle": [],
+                "unconditioned": [],
+                "raise_count": 0,
+                "fleet_delivery_measures": section,
+            }
+        )
+        lines = {line.split(":", 1)[0].strip(): line for line in text.splitlines() if ":" in line}
+        merge_line = lines[review.FLEET_DELIVERY_NAMES["merge_to_close"]]
+        flow_line = lines[review.FLEET_DELIVERY_NAMES["released_flow"]]
+        self.assertIn("median 15 min", merge_line)
+        self.assertIn("1 left out", merge_line)
+        self.assertIn("opened 1/day, merged 1/day", flow_line)
+        self.assertIn("1 left out", flow_line)
+
+        # An unreadable reply stays an error rather than being counted as left out.
+        self.failed.add("/issues/99")
+        failed_rows = self.measure()["rows"]
+        for key in ("merge_to_close", "released_flow"):
+            self.assertIsNone(failed_rows[key]["value"])
+            self.assertEqual(failed_rows[key]["evidence_class"], "unmeasured")
+            self.assertIn("gh HTTP 403", failed_rows[key]["reason"])
+
+        self.failed.clear()
+        gh = self.gh
+
+        def broken_issue_json(args, **kwargs):
+            if args[1].endswith("/issues/99"):
+                return True, "{broken", ""
+            return gh(args, **kwargs)
+
+        with patch.object(self, "gh", side_effect=broken_issue_json):
+            malformed_rows = self.measure()["rows"]
+        for key in ("merge_to_close", "released_flow"):
+            self.assertIsNone(malformed_rows[key]["value"])
+            self.assertEqual(malformed_rows[key]["evidence_class"], "unmeasured")
+            self.assertEqual(malformed_rows[key]["reason"], "gh invalid JSON response")
+
+    def test_no_usable_reference_reads_unmeasured(self):
+        self.data["prs"] = self.data["prs"][:2]
+        self.data["prs"][0]["body"] = "Closes #99"
+        self.data["prs"][1]["body"] = "Closes #98"
+        self.data["issues"]["99"] = {
+            "pull_request": {"url": "https://api.github.com/repos/stranske/Orchestrator/pulls/99"},
+            "state": "closed",
+        }
+        self.data["issues"]["98"] = {
+            "pull_request": {"url": "https://api.github.com/repos/stranske/Orchestrator/pulls/98"},
+            "state": "closed",
+        }
+        section = self.measure()
+        rows = section["rows"]
+        for key in ("merge_to_close", "released_flow"):
+            self.assertIsNone(rows[key]["value"])
+            self.assertEqual(rows[key]["evidence_class"], "unmeasured")
+            self.assertIn("2 left out", rows[key]["reason"])
+
+        text = review.format_report(
+            {
+                "generated_at": self.now,
+                "review_days": 7,
+                "held_off": [],
+                "on_but_idle": [],
+                "unconditioned": [],
+                "raise_count": 0,
+                "fleet_delivery_measures": section,
+            }
+        )
+        lines = {line.split(":", 1)[0].strip(): line for line in text.splitlines() if ":" in line}
+        merge_line = lines[review.FLEET_DELIVERY_NAMES["merge_to_close"]]
+        flow_line = lines[review.FLEET_DELIVERY_NAMES["released_flow"]]
+        self.assertIn("unmeasured", merge_line)
+        self.assertIn("2 left out", merge_line)
+        self.assertNotIn("median 0", merge_line)
+        self.assertIn("unmeasured", flow_line)
+        self.assertIn("2 left out", flow_line)
+        self.assertNotIn("opened 0/day", flow_line)
+
 
 def _fleet_delivery(method: str) -> None:
     """Run one FleetDeliveryTests method with unittest setUp/tearDown."""
@@ -847,6 +945,16 @@ def test_gate_cancellation_share_prints_a_number() -> None:
 def test_small_order_inversion_still_measures_closure_time() -> None:
     """Expose the regression as a named acceptance node outside the class."""
     _fleet_delivery("test_small_order_inversion_still_measures_closure_time")
+
+
+def test_one_unusable_reference_does_not_remove_the_figure() -> None:
+    """Issue #2183 named node (bare ::test_* must collect outside unittest classes)."""
+    _fleet_delivery("test_one_unusable_reference_does_not_remove_the_figure")
+
+
+def test_no_usable_reference_reads_unmeasured() -> None:
+    """Issue #2183 named node (bare ::test_* must collect outside unittest classes)."""
+    _fleet_delivery("test_no_usable_reference_reads_unmeasured")
 
 
 if __name__ == "__main__":

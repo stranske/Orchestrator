@@ -646,6 +646,90 @@ def test_billing_prose_is_not_a_refusal(prose):
     assert not rate_incidents.is_authoritative_error(prose)
 
 
+# Mistral's 2026-12-04 notice: from 2027-01-04 a pay-as-you-go request at a zero prepaid balance "returns an out of
+# credits error". The wire shape was not published; these are the vibe CLI's block (as in VIBE_BILLING_REFUSAL) with
+# each structural carrier of that refusal on its own, so any one of them is enough.
+VIBE_OUT_OF_CREDITS_REFUSAL = (
+    "Error: API error from mistral (model: mistral-vibe-cli-latest): LLM backend error [mistral]\n"
+    "  status: 403 Forbidden\n"
+    "  reason: Forbidden\n"
+    "  request_id: N/A\n"
+    "  endpoint: https://api.mistral.ai\n"
+    "  model: mistral-vibe-cli-latest\n"
+    "  provider_message: You are out of credits. Add credits to continue.\n"
+    '  body_excerpt: {"object":"error","message":"You are out of credits. Add credits to continue.",'
+    '"type":"out_of_credits","param":null,"code":null,"raw_status_code":403}\n'
+)
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        VIBE_OUT_OF_CREDITS_REFUSAL,
+        '{"object":"error","message":"Request rejected","type":"insufficient_credits"}',
+        "Error: API error from mistral (model: mistral-vibe-cli-latest): LLM backend error [mistral]\n"
+        "  provider_message: Insufficient credits for this request.",
+        "Error: API error from mistral (model: mistral-vibe-cli-latest): LLM backend error [mistral]\n"
+        "  status: 403 Forbidden\n"
+        "  provider_message: Insufficient credits for this request.",
+        '{"object":"error","message":"Out of credits: add credits in the console.","type":"invalid_request"}',
+        "  status: 429 Too Many Requests\n  reason: out of credits",
+        "  status: 402 Payment Required\n  request_id: N/A\n  provider_message: Out of credits.",
+    ],
+)
+def test_out_of_credits_refusal_is_a_billing_hold(refusal):
+    assert rate_incidents.classify_provider_failure(refusal) == (
+        "quota",
+        "billing_exhausted",
+        "high",
+    )
+    assert rate_incidents.stdout_carries_capacity_evidence(refusal)
+
+
+@pytest.mark.parametrize(
+    "prose",
+    [
+        "Pay-as-you-go requests return an out of credits error until you add credits.",
+        "Handle the provider's insufficient credits response with a banner.",
+        'The fixture message is "out of credits" and the test asserts the banner.',
+        "status: 200\nRemoved the old out of credits copy.",
+        "Added an out_of_credits flag to the settings page.",
+        # A bare CLI field quoted in task output, outside the CLI's own error block.
+        "Example input: `provider_message: Out of credits.`",
+        "  provider_message: Insufficient credits for this request.",
+        # An unrelated error status with billing prose on a later, non-field line.
+        "status: 404 Not Found\nThe documentation now explains what happens when users are out of credits.",
+        # The credit wording in a different JSON object than the error.
+        '{"object":"error","message":"Invalid token"}\n'
+        '{"object":"invoice","message":"Show a warning when out of credits"}',
+    ],
+)
+def test_out_of_credits_prose_is_not_a_refusal(prose):
+    assert not rate_incidents.stdout_carries_capacity_evidence(prose)
+    assert not rate_incidents.is_authoritative_error(prose)
+
+
+def test_unknown_exit_vibe_out_of_credits_holds_the_seat(incident_paths, monkeypatch):
+    """An empty prepaid balance does not refill by itself: the seat is held for the daily probe, not benched."""
+    monkeypatch.setattr(ledger_reconcile.adapters, "record_ledger", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        ledger_reconcile.feedback, "record_completion_event", lambda *args, **kwargs: None
+    )
+    log = incident_paths / "vibe-credits.log"
+    log.write_text(
+        "=== 2027-01-04T09:00:00Z dispatch vibe/full -> stranske/Workflows#9999 [implement] "
+        "run_id=run-vibe-credits ===\n" + VIBE_OUT_OF_CREDITS_REFUSAL
+    )
+
+    ledger_reconcile.record_completion(
+        "run-vibe-credits", "vibe", log_file=str(log), exit_code=None
+    )
+
+    marker = json.loads((rate_incidents.SHED_DIR / "vibe").read_text())
+    assert marker["category"] == "quota"
+    assert marker["hold"] == rate_incidents.BILLING_HOLD and "expires_at" not in marker
+
+
 def test_unknown_exit_vibe_billing_refusal_sheds_the_seat(incident_paths, monkeypatch):
     """The real 4637 case: the ledger recorded no exit code, so only the capacity envelope reads it."""
     monkeypatch.setattr(ledger_reconcile.adapters, "record_ledger", lambda *args, **kwargs: None)

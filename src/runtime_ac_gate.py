@@ -2426,9 +2426,22 @@ def recheck_merged(
                 reason = "environment_mismatch"
             else:
                 reason = "incomplete"
+        unproven = None
+        if result == "UNRUNNABLE" and isinstance(run, dict):
+            by_id = {str(row.get("id")): row for row in checks if isinstance(row, dict)}
+            unproven = []
+            for row in unproven_checks(run):
+                match = by_id.get(str(row.get("id"))) or {}
+                unproven.append(
+                    {
+                        **row,
+                        "command": match.get("command"),
+                    }
+                )
         return {
             "result": result,
             "reason": reason,
+            "unproven": unproven,
             "failed_checks": (
                 [
                     {
@@ -2451,11 +2464,14 @@ def recheck_merged(
     except Exception as exc:
         if isinstance(exc, OSError) and exc.errno in propagate_errnos:
             raise
+        message = str(exc)
         return {
             "result": "UNRUNNABLE",
             "reason": "tool_error",
             "interpreter": interpreter,
-            "transcript": str(exc),
+            "transcript": message,
+            "tool_error_tail": message[-500:],
+            "unproven": None,
         }
 
 
@@ -3055,6 +3071,27 @@ def _tests_skipped(row) -> bool:
     return bool(SKIPPED_TESTS.search(output))
 
 
+def _break_not_applicable(row) -> bool:
+    """A deliberate break that had nothing to break: the change edits no source file.
+
+    `local_verify` answers NOT_APPLICABLE there and `runtime_ac` maps it to a non-blocking PASS (owner
+    decision 2026-12-12). It is no proof either, so it is passed over, never counted as one."""
+    if row.get("type") != "deliberate_break" or row.get("status") != "PASS":
+        return False
+    proof = _deliberate_break_proof(row)
+    return (
+        proof is not None
+        and proof["verdict"] == "NOT_APPLICABLE"
+        and not proof["error"]
+        and proof["green"]["returncode"] in (None, 0)
+    )
+
+
+def _only_not_applicable(executable) -> bool:
+    """Nothing but breaks that had nothing to break: no check of the run proved anything."""
+    return all(_break_not_applicable(r) for r in executable)
+
+
 def executable_checks_passed(run) -> bool:
     """Every executable check of a verification run PASSED and ran its proof: the one PASS rule of
     the post-merge recheck and the pre-merge check.
@@ -3065,7 +3102,8 @@ def executable_checks_passed(run) -> bool:
     manual NEEDS_REVIEW keeps a run from PASS, and so does a test the runner reports skipped or
     xfailed, a failed or hollow deliberate break, or no executable check at all. A check whose
     status reads PASS can still be one of the last three, so the gate's per-check statuses alone
-    do not decide it.
+    do not decide it. A break that does not apply (`_break_not_applicable`) neither blocks nor
+    proves: another executable check has to pass.
     """
     if not isinstance(run, dict):
         return False
@@ -3076,10 +3114,12 @@ def executable_checks_passed(run) -> bool:
     ]
     return bool(
         executable
+        and not _only_not_applicable(executable)
         and all(
             r.get("status") == "PASS"
             and (
                 r.get("type") != "deliberate_break"
+                or _break_not_applicable(r)
                 or (
                     (proof := _deliberate_break_proof(r)) is not None
                     and proof["verdict"] == "PASS"
@@ -3112,9 +3152,13 @@ def unproven_checks(run) -> list[dict]:
     if not isinstance(run, dict):
         return []
     found: list[dict] = []
-    for r in run.get("check_results") or []:
-        if not isinstance(r, dict) or r.get("type") == "manual":
-            continue
+    executable = [
+        r
+        for r in run.get("check_results") or []
+        if isinstance(r, dict) and r.get("type") != "manual"
+    ]
+    nothing_proved = _only_not_applicable(executable)
+    for r in executable:
         causes: list[str] = []
         if r.get("status") != "PASS":
             causes.append(f"status {r.get('status')}")
@@ -3129,7 +3173,7 @@ def unproven_checks(run) -> list[dict]:
                     causes.append(UNPROVEN_BREAK_GREEN_FAILED)
                 elif verdict.startswith("FAIL_HOLLOW"):
                     causes.append(UNPROVEN_BREAK_HOLLOW)
-                elif verdict != "PASS":
+                elif verdict != "PASS" and (nothing_proved or not _break_not_applicable(r)):
                     causes.append(f"deliberate break: verdict {verdict or 'none'}")
                 if proof.get("error"):
                     causes.append(f"deliberate break: error {str(proof['error'])[:80]}")
