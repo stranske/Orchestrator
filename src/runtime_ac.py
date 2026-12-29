@@ -1650,6 +1650,11 @@ _K_SELECTOR = re.compile(r"""[`'"]?\s+-k\s+[`'"]?(test_\w+)[`'"]?(?![\w(\[:]|\s+
 _BACKTICKED_TEST_NAME = re.compile(r"(?<!::)`(test_\w+)`")
 
 
+# Setup files a task may ask to change. pytest finds no test in them and exits 5, so a check that runs
+# one can never pass (Orchestrator#2205, 2026-12-29); the task stays a manual item.
+_NEVER_TEST_FILES = frozenset({"conftest.py", "__init__.py"})
+
+
 def _issue_named_test_nodes(line: str, *, include_unsafe: bool = False) -> list[str]:
     """Resolve shorthand within one obligation, never against another line's path."""
     nodes = []
@@ -1664,6 +1669,8 @@ def _issue_named_test_nodes(line: str, *, include_unsafe: bool = False) -> list[
             selector = None if match[2] else _K_SELECTOR.match(line, match.end())
             if selector:
                 node = previous_path + "::" + selector[1]
+            elif not match[2] and Path(previous_path).name in _NEVER_TEST_FILES:
+                continue
         elif previous_path:
             node = previous_path + match[3]
         else:

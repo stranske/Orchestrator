@@ -1470,6 +1470,27 @@ def test_author_issue_spec_bad_issue():
         runtime_ac.author_issue_spec("bad", "body")
 
 
+def test_a_setup_file_named_in_a_task_is_no_test_to_run():
+    """pytest finds no test in conftest.py and exits 5, so such a check can never pass."""
+    body = (
+        "## Tasks\n- [ ] In `tests/conftest.py` point `ORCH_EXP_DIR` to an empty folder.\n"
+        "## Acceptance Criteria\n- Named test: `tests/test_a.py::test_b`.\n"
+        "- Deliberate break, then revert: undo it and confirm that the test fails.\n"
+    )
+    checks = [
+        c
+        for a in runtime_ac.author_issue_spec("owner/repo#1", body)["acceptance_criteria"]
+        for c in a["checks"]
+    ]
+    assert [c["command"] for c in checks if c["type"] == "command"] == [
+        "python3 -m pytest -p no:cov tests/test_a.py::test_b"
+    ]
+    assert [c["test_paths"] for c in checks if c["type"] == "deliberate_break"] == [
+        ["tests/test_a.py"]
+    ]
+    assert any("conftest.py" in c["name"] for c in checks if c["type"] == "manual")
+
+
 def test_author_issue_spec_empty_body():
     r = runtime_ac.author_issue_spec("owner/repo#1", "")
     assert len(r["acceptance_criteria"]) == 1
