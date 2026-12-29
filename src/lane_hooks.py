@@ -1424,9 +1424,7 @@ def _record_arm(capability: str, experiment: str, *, hook: str, target: str, sid
                 kind=HOLD_DECLINE_KIND,
                 metadata=meta,
             )
-    except (
-        Exception
-    ):  # noqa: BLE001 - a record failure is visible as a missing arm, never a lane stop
+    except Exception:  # noqa: BLE001 - a record failure is visible as a missing arm, never a lane stop
         pass
 
 
@@ -1743,6 +1741,10 @@ def judge_outcome(
 #   False -> the closer's disposition is not met (follow-up or parked), or a reproduced post-merge FAIL,
 #            or a not-met disposition within 14 days of the met one;
 #   None  -> nothing recorded yet, `obsolete`, or the 14 days have not passed.
+# Every outcome, success or failure, stays None until the same 14-day window has closed (from the
+# assignment for a not-met disposition, from `met_at` for a met one): failures used to count at 48 h
+# while successes waited 14 days, so compare() judged recent failures into results[:56] while
+# contemporaneous successes were still pending and preregistered_readout() froze that skewed pool.
 PREMERGE_REOPEN_WINDOW_S = 14 * 86400
 
 
@@ -1769,28 +1771,32 @@ def premerge_outcome(
     def read(target: str, since: int) -> bool | None:
         got = base(target, since)
         if got is not True:
+            # A failure matures on the same clock as a success: it counts only once an assignment
+            # made with it could have shown a matured success, never at 48 h alone.
+            if got is False and clock < since + PREMERGE_REOPEN_WINDOW_S:
+                return None
             return got
         # Evidence recorded after `clock` is not visible to a review taken at `clock`.
-        if any(
+        failed = any(
             r.get("issue") == target
             and since <= int(r.get("created_ts") or 0) <= clock
             and r.get("result") == "FAIL"
             and (r.get("main_tip") or {}).get("verdict") == "reproduces"
             for r in post_merge
-        ):
-            return False
+        )
         later = [r for r in rows.get(target, []) if since <= float(r.get("ts") or 0) <= clock]
         met_at = next((float(r.get("ts") or 0) for r in later if _counted_met(r)), None)
         if met_at is None:
             return None
-        if any(
+        failed = failed or any(
             met_at < float(r.get("ts") or 0) <= met_at + PREMERGE_REOPEN_WINDOW_S
             and r.get("disposition") in CLOSER_NOT_MET
             and not _counted_met(r)
             for r in later
-        ):
-            return False
-        return True if clock >= met_at + PREMERGE_REOPEN_WINDOW_S else None
+        )
+        if clock < met_at + PREMERGE_REOPEN_WINDOW_S:
+            return None  # the window is still open: neither the success nor its failure counts yet
+        return False if failed else True
 
     return read
 
