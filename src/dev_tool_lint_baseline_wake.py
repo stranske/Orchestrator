@@ -87,28 +87,43 @@ def _commit_touches_pin(commit_sha: str, *, gh_fn: Callable[[list[str]], Any]) -
     return any(str(row.get("filename") or "") == PIN_PATH for row in files)
 
 
-def _is_after(after_sha: str, commit_sha: str, *, gh_fn: Callable[[list[str]], Any]) -> bool:
-    if not commit_sha or commit_sha.startswith(after_sha):
+def _compare_touches_pin(compared: dict[str, Any]) -> bool:
+    files = compared.get("files")
+    if not isinstance(files, list):
         return False
-    compared = _gh_json(
-        ["api", f"repos/{REPO}/compare/{after_sha}...{commit_sha}"],
-        gh_fn=gh_fn,
-    )
-    status = str(compared.get("status") or "")
-    return status in {"ahead", "identical"} and commit_sha != after_sha
+    return any(str(row.get("filename") or "") == PIN_PATH for row in files)
 
 
 def first_pin_merge_after(
     after_sha: str = AFTER_MERGE_SHA, *, gh_fn: Callable[[list[str]], Any]
 ) -> dict[str, Any] | None:
-    """Oldest first-parent ``main`` head after ``after_sha`` that changed ``PIN_PATH``, or None."""
+    """Oldest ``main`` commit after ``after_sha`` that changed ``PIN_PATH``, or None.
+
+    Uses one ``compare`` from ``after_sha`` to ``main``; if the pin file never changed in
+    that range, returns without per-commit history walks.
+    """
     on_main = _main_commits(gh_fn=gh_fn)
-    oldest_first = list(reversed(on_main))
-    for row in oldest_first:
+    if not on_main:
+        return None
+    head_row = on_main[0]
+    head = str((head_row.get("sha") or ""))[:40]
+    if not head or head.startswith(after_sha):
+        return None
+    compared = _gh_json(
+        ["api", f"repos/{REPO}/compare/{after_sha}...{head}"],
+        gh_fn=gh_fn,
+    )
+    status = str(compared.get("status") or "")
+    if status not in {"ahead", "identical"}:
+        return None
+    if not _compare_touches_pin(compared):
+        return None
+    commits = compared.get("commits")
+    if not isinstance(commits, list):
+        return None
+    for row in commits:
         sha = str((row.get("sha") or ""))[:40]
-        if not sha:
-            continue
-        if not _is_after(after_sha, sha, gh_fn=gh_fn):
+        if not sha or sha.startswith(after_sha):
             continue
         if _commit_touches_pin(sha, gh_fn=gh_fn):
             return {
@@ -362,7 +377,16 @@ def _selftest() -> None:
         if argv[0] == "api" and argv[1].startswith(f"repos/{REPO}/commits/{head}"):
             return {"files": [{"filename": PIN_PATH}]}
         if argv[0] == "api" and argv[1].startswith(f"repos/{REPO}/compare/"):
-            return {"status": "ahead"}
+            return {
+                "status": "ahead",
+                "files": [{"filename": PIN_PATH}],
+                "commits": [
+                    {
+                        "sha": head,
+                        "commit": {"committer": {"date": "2026-12-30T00:00:00Z"}},
+                    }
+                ],
+            }
         if argv[:2] == ["run", "list"]:
             return [
                 {
@@ -425,6 +449,31 @@ def _selftest() -> None:
     broken = evaluate(gh_fn=gh_bad_jobs)
     assert broken["ready"] is False
     assert "missing jobs" in broken["reason"]
+
+    bounded_calls: list[list[str]] = []
+
+    def gh_no_pin_in_range(argv: list[str]) -> Any:
+        bounded_calls.append(argv)
+        if argv[0] == "api" and argv[1].startswith(f"repos/{REPO}/commits?"):
+            return [
+                {
+                    "sha": "dddd" + "0" * 36,
+                    "commit": {"committer": {"date": "2026-12-30T00:00:00Z"}},
+                }
+            ]
+        if argv[0] == "api" and "/compare/" in argv[1]:
+            return {"status": "ahead", "files": [], "commits": []}
+        raise AssertionError(argv)
+
+    assert first_pin_merge_after(gh_fn=gh_no_pin_in_range) is None
+    compare_hits = [c for c in bounded_calls if "/compare/" in c[1]]
+    detail_hits = [
+        c
+        for c in bounded_calls
+        if c[0] == "api" and c[1].startswith(f"repos/{REPO}/commits/") and "?" not in c[1]
+    ]
+    assert len(compare_hits) == 1
+    assert detail_hits == []
 
     print("dev_tool_lint_baseline_wake selftest ok")
 

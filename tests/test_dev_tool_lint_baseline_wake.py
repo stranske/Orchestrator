@@ -26,7 +26,16 @@ def _happy_gh(head: str):
         if argv[0] == "api" and argv[1].startswith(f"repos/{wake.REPO}/commits/{head}"):
             return {"files": [{"filename": wake.PIN_PATH}]}
         if argv[0] == "api" and "/compare/" in argv[1]:
-            return {"status": "ahead"}
+            return {
+                "status": "ahead",
+                "files": [{"filename": wake.PIN_PATH}],
+                "commits": [
+                    {
+                        "sha": head,
+                        "commit": {"committer": {"date": "2026-12-30T12:00:00Z"}},
+                    }
+                ],
+            }
         if argv[:2] == ["run", "list"]:
             return [{"databaseId": 42, "headSha": head, "conclusion": "success", "event": "push"}]
         if argv[:2] == ["run", "view"]:
