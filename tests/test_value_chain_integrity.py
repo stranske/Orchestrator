@@ -308,8 +308,16 @@ def test_acted_on_index_equals_the_printed_row(tmp_path, monkeypatch):
     )
     printed = {r["capability"]: r["acted_on"] for r in page["rows"]}
     assert len(printed) > 30
-    assert {cid: index[cid] for cid in printed} == printed
+    unread = {cid for cid, acts in printed.items() if acts is None and cid in monitor.ROW_ACTS}
+    assert {c: index[c] for c in printed if c not in unread} == {
+        c: acts for c, acts in printed.items() if c not in unread
+    }
+    assert index[monitor.CAPABILITY_ID] is None  # its weekly record is absent here: unmeasured
     assert (index["closer-core"], index["opener-core"]) == (4, 4)  # not the 9 generic edges
+    monkeypatch.setitem(monitor.ROW_ACTS, "offload", lambda *_: 7)
+    assert monitor.acted_on_index(db, NOW, ["offload"])[0] == {
+        "offload": 7
+    }  # its page row needs GitHub
 
 
 def _brain_readers_with_situation_chain(db: Path) -> set[str]:

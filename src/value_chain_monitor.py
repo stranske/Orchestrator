@@ -5068,8 +5068,8 @@ def _monitor_acts(_db: Path, _now: int) -> int | None:
     return next((r.get("acted_on") for r in rows if r.get("capability") == CAPABILITY_ID), None)
 
 
-# Rows whose acted_on is not a Brain edge (owner decisions 2026-12-25): the renewal rule reads the same
-# record the printed row does, without GitHub.
+# Rows the page completes from GitHub (owner decisions 2026-12-25): the renewal rule reads the same acts
+# from the local record the row starts from.
 ROW_ACTS: dict[str, Callable[[Path, int], int | None]] = {
     ADMISSION_CAPABILITY: _admission_acts,
     "offload": _offload_acts,
@@ -5111,8 +5111,8 @@ def acted_on_index(db: Path, now: int, capability_ids) -> tuple[dict[str, int | 
 
     The admission gate and the renewal rule read this. Until #2282 it had its own copy of the row's
     rules, and 13 of 39 capabilities differed: the closer, opener and sync lanes stood at 0 here and
-    at 1,463, 1,144 and 831 on the page. GitHub is not read, so a row whose acts live there is None:
-    unmeasured, which never blocks. None for the whole index, with the reason, when the Brain is
+    at 1,463, 1,144 and 831 on the page. GitHub is not read: `ROW_ACTS` reads such a row's acts
+    locally, and a row no one can read is None: unmeasured, which never blocks. None for the whole index, with the reason, when the Brain is
     unreadable.
     """
     capability_ids = list(capability_ids)
@@ -5134,6 +5134,12 @@ def acted_on_index(db: Path, now: int, capability_ids) -> tuple[dict[str, int | 
         )
         for cid in capability_ids
     }
+    for cid, read in ROW_ACTS.items():
+        if cid in index and index[cid] is None:
+            try:
+                index[cid] = read(db, now)
+            except (sqlite3.Error, OSError, ValueError):
+                pass  # an unreadable record stays unmeasured
     reason = f"value-chain monitor, {WINDOW_DAYS}d window, {db.name}"
     if COMPARATIVE_TILT_CAPABILITY in index and index[COMPARATIVE_TILT_CAPABILITY] is None:
         tilt_error = next(
