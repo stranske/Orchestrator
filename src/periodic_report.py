@@ -1492,49 +1492,6 @@ def _hypothesis_summary(path: Path | None = None) -> dict:
     return {"path": str(path), "status_counts": status_counts, "hypotheses": items}
 
 
-def _consumer_sync_hygiene_summary(state_dir: Path | None = None) -> dict:
-    """Surface committed-debris findings in the check-in digest.
-
-    Read-only and fail-soft. The ingest already measures this from the git tree it fetches anyway;
-    without a line here the findings sat in a JSON artifact nobody opens daily, which is
-    indistinguishable from having measured nothing. FYI only — no queue, nothing to action, and the
-    judgment calls go through the auto-expiring owner-question path instead.
-    """
-    base = state_dir or Path(
-        os.environ.get("ORCH_STATE_DIR", Path.home() / ".codex" / "orchestrator")
-    )
-    path = base / "consumer-sync-artifact-ingest-report.json"
-    try:
-        report = json.loads(path.read_text())
-    except (OSError, json.JSONDecodeError):
-        return {"available": False, "reason": "no consumer-sync ingest report"}
-
-    escalation = report.get("hygiene_escalation") or {}
-    digest = escalation.get("digest") or []
-    oversized = sorted(
-        (
-            {
-                "repository": repo,
-                "tracked_bytes": (row.get("hygiene") or {}).get("tracked_bytes", 0),
-            }
-            for repo, row in (report.get("repositories") or {}).items()
-            if (row.get("hygiene") or {}).get("oversized")
-        ),
-        key=lambda r: -r["tracked_bytes"],
-    )
-    return {
-        "available": True,
-        "generated_at": report.get("generated_at"),
-        "artifact": report.get("artifact_name"),
-        "repositories_measured": len(report.get("repositories") or {}),
-        "untrackable_bytes": escalation.get("untrackable_bytes", 0),
-        "untrackable_findings": len(digest),
-        "top_findings": digest[:5],
-        "oversized_repositories": oversized,
-        "open_owner_questions": len(escalation.get("questions") or []),
-    }
-
-
 def _rail_exercise_summary(state_dir: Path | None = None) -> dict:
     base = state_dir or Path(
         os.environ.get("ORCH_STATE_DIR", Path.home() / ".codex" / "orchestrator")
@@ -1745,7 +1702,6 @@ def build_report(
     return {
         "generated_at": int(time.time()),
         "read_only": True,
-        "consumer_sync_hygiene": _consumer_sync_hygiene_summary(),
         "rail_exercise": _rail_exercise_summary(),
         "db_path": str(feedback.DB_PATH),
         "window_days": window_days,

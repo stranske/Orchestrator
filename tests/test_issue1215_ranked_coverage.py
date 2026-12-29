@@ -576,6 +576,60 @@ def test_switch_review_fleet_measures_validation_guards() -> None:
         switch_review._fleet_oldest_canary(future_canary_gh, now)
 
 
+def test_registry_fallback_covers_every_registered_repository(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When GitHub cannot supply maint-68 YAML, fleet gates scan all 17 fallback repos.
+
+    Deliberate-break check (revert immediately): shrink ``MAINT_68_REGISTRY_FALLBACK``
+    to the pre-#2232 five-repo list on ``origin/main``; this test must fail on ``len(repos) == 17``.
+    """
+    import consumer_sync_artifact_ingest
+
+    monkeypatch.setattr(consumer_sync_artifact_ingest, "TEST_REGISTRY", [])
+
+    def offline_gh(args, **_k):
+        if args[0] == "api" and "maint-68-sync-consumer-repos.yml" in args[1]:
+            return False, "", "unmeasured: offline"
+        if args[:2] == ["pr", "list"]:
+            return True, "[]", ""
+        if args[:2] == ["run", "list"]:
+            return True, "[]", ""
+        if args[:2] == ["api", "graphql"]:
+            return (
+                True,
+                json.dumps(
+                    {"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": []}}}}}
+                ),
+                "",
+            )
+        raise AssertionError(f"unexpected gh args: {args}")
+
+    now = int(datetime(2026, 10, 10, 12, 0, tzinfo=timezone.utc).timestamp())
+    repos, reason = switch_review._registered_consumer_repos(gh_fn=offline_gh)
+    assert len(repos) == 17
+    assert "stranske/Orchestrator" in repos
+    assert reason.startswith("unmeasured:")
+
+    fleet = switch_review.fleet_gates(now=now, gh_fn=offline_gh, repos_fn=None)
+    canaries = fleet["canaries"]
+    assert canaries["repos_checked"] == 17
+    assert canaries.get("registry_fallback") is True
+
+    text = switch_review.format_report(
+        {
+            "review_days": 7,
+            "raise_count": 0,
+            "held_off": [],
+            "on_but_idle": [],
+            "unconditioned": [],
+            "fleet_gates": fleet,
+        }
+    )
+    assert "used static fallback" in text
+    assert "17 repositories" in text
+
+
 def test_switch_review_registry_yaml_and_consumer_lookup(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
