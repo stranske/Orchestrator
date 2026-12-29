@@ -240,7 +240,10 @@ beside it as `orch-sync-mirror.sh.bak-2026-10-01`.
 >     tests/test_ux_review_adversary.py, fix-agent finding_count=0 (no non-batch findings);
 >     keepalive round 11 (2026-12-29T14:15Z) verified all batch tasks: drift check exit 0,
 >     py_compile exit 0, git diff origin/main is docs/MIRROR_SYNC_PATCH.md only, fix-agent
->     finding_count=0; cursor-prompt-2266 Additional PR task checkboxes reconciled. -->
+>     finding_count=0; cursor-prompt-2266 Additional PR task checkboxes reconciled;
+>     keepalive round 12 (2026-12-29T14:26Z) reran acceptance commands (drift=0, py_compile OK,
+>     fix-agent finding_count=0), confirmed docs-only diff vs origin/main, and updated PR #2266
+>     body (Additional PR tasks + Full Issue Text checkboxes). -->
 
 Under `tests/`, the sync ships exactly two things: the top-level `tests/*.py`, copied from the
 working tree, and `tests/rail_exercises/`, from `git archive HEAD`. PR #349 added a third kind of
