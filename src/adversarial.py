@@ -1694,7 +1694,7 @@ def review_at_head(
 # GitHub may have accepted the request even when its response was lost or search still lags.
 FOLLOWUP_TITLE = "Adversarial review follow-up: {target} @ {short}"
 SECOND_READER_FOLLOWUP_TITLE = "Adversarial second-reader follow-up: {target} @ {short}"
-PASSED_FOLLOWUP_TITLE = "Adversarial review follow-up (review passed): {target} @ {short}"
+PASSED_FOLLOWUP_TITLE = "Adversarial passed-review follow-up: {target} @ {short}"
 PASSED_FOLLOWUP_MARKER = "adversarial-panel-passed"
 # Apart from the BLOCKED records: the value-chain monitor counts those as "a blocked review was acted on".
 PASSED_FOLLOWUP_DIR = "adversarial-pass-followups"
@@ -2509,6 +2509,10 @@ def _selftest_followup() -> None:
     import tempfile
 
     target, head = "o/r#7", "a" * 40
+    blocked_prefix = FOLLOWUP_TITLE.partition(":")[0]
+    for template in (SECOND_READER_FOLLOWUP_TITLE, PASSED_FOLLOWUP_TITLE):
+        rendered = template.format(target=target, short=head[:7])
+        assert blocked_prefix.lower() not in rendered.lower(), rendered
     key = panel_key(target, head, [AUTO_REVIEWER])
     outcome = {"key": key, "verdict": "BLOCKED", "result": {"blockers": []}}
     saved_state = os.environ.get("ORCH_STATE_DIR")
