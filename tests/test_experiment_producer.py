@@ -1032,6 +1032,21 @@ def test_merge_grace_counts_only_trial_launches(tmp_path):
     assert result["winner_merged"] == 2
 
 
+def test_real_gh_guard_refusal_is_an_error_answer_not_a_crash(monkeypatch):
+    """The conftest real-gh guard (#2177) raises AssertionError at the launch;
+    the default reader must report it as a failed read, like any gh failure."""
+
+    def guarded_run(*a, **k):
+        raise AssertionError("test called the real `gh` program")
+
+    monkeypatch.setattr(producer.subprocess, "run", guarded_run)
+    from unittest.mock import patch
+
+    with patch.object(producer, "gh_call", ORIGINAL_GH_CALL):
+        answer = producer.gh_call(["gh", "api", "repos/a/b/pulls/7"])
+    assert "error" in answer and "real `gh` program" in answer["error"]
+
+
 def test_rest_lock_mutations_and_missing_label_is_success(monkeypatch):
     add, delete = [], []
     producer.issue_status("a/b#3", True, gh_fn=lambda a: add.append(a) or {})
