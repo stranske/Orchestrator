@@ -151,6 +151,14 @@ def test_pre_fix_require_git_made_root_guard_skip_in_built_exec_mirror(tmp_path)
     out = proc.stdout + proc.stderr
     assert proc.returncode == 0, out
     assert "test_no_generated_reports_in_the_root SKIPPED" in out, out
+    # One counted git-family skip at the mirror ceiling is exactly the advisory 22/21 finding.
+    floor = json.loads(FLOOR.read_text(encoding="utf-8"))
+    at_limit = {key: 0 for key, _ in verify.CEILINGS}
+    at_limit["skipped_max"] = 21
+    assert verify._ceiling_problems(floor, at_limit, shape=verify.EXEC_MIRROR) == []
+    at_limit["skipped_max"] = 22
+    breach = verify._ceiling_problems(floor, at_limit, shape=verify.EXEC_MIRROR)
+    assert len(breach) == 1 and "`mirror_skipped_max`" in breach[0]
 
 
 @pytest.mark.checkout_only
