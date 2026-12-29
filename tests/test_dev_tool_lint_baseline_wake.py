@@ -653,6 +653,91 @@ def test_first_pin_merge_ignores_comment_only_autofix_touch():
     assert wake.first_pin_merge_after(gh_fn=gh) is None
 
 
+def test_first_pin_merge_ignores_comment_only_first_parent_merge():
+    """Mirrors main @ 5c39df526a9e: sync merge commit touches PIN_PATH but pins are unchanged."""
+    unrelated = "1a6c1849" + "0" * 32
+    side_branch = "3b4b22f2" + "0" * 32
+    merge_commit = "5c39df52" + "0" * 32
+
+    def gh(argv: list[str]):
+        if argv[0] == "api" and f"path={wake.PIN_PATH}" in argv[1]:
+            return [
+                {
+                    "sha": merge_commit,
+                    "commit": {"committer": {"date": "2026-12-29T07:23:11Z"}},
+                    "parents": [{"sha": unrelated}, {"sha": side_branch}],
+                }
+            ]
+        if argv[0] == "api" and "/compare/" in argv[1]:
+            return {"status": "ahead"}
+        if argv[0] == "api" and argv[1].startswith(f"repos/{wake.REPO}/commits?"):
+            return [
+                {
+                    "sha": merge_commit,
+                    "commit": {"committer": {"date": "2026-12-29T07:23:11Z"}},
+                    "parents": [{"sha": unrelated}, {"sha": side_branch}],
+                },
+                {
+                    "sha": unrelated,
+                    "commit": {"committer": {"date": "2026-12-29T07:00:00Z"}},
+                    "parents": [{"sha": ANCHOR}],
+                },
+                {
+                    "sha": ANCHOR,
+                    "commit": {"committer": {"date": "2026-12-24T12:00:00Z"}},
+                    "parents": [],
+                },
+            ]
+        if argv[0] == "api" and argv[1] == f"repos/{wake.REPO}/commits/{merge_commit}":
+            return {
+                "files": [{"filename": wake.PIN_PATH}],
+                "parents": [{"sha": unrelated}, {"sha": side_branch}],
+            }
+        if argv[0] == "api" and argv[1].startswith(f"repos/{wake.REPO}/contents/{wake.PIN_PATH}"):
+            return _b64(SAMPLE_PINS_TEXT)
+        raise AssertionError(argv)
+
+    assert wake.first_pin_merge_after(gh_fn=gh) is None
+
+
+def test_first_pin_merge_skips_chain_commit_when_compare_not_ahead():
+    head = "aaaabbbb" + "0" * 32
+
+    def gh(argv: list[str]):
+        if argv[0] == "api" and f"path={wake.PIN_PATH}" in argv[1]:
+            return [
+                {
+                    "sha": head,
+                    "commit": {"committer": {"date": "2026-12-30T12:00:00Z"}},
+                    "parents": [{"sha": ANCHOR}],
+                }
+            ]
+        if argv[0] == "api" and "/compare/" in argv[1]:
+            if f"...{head}" in argv[1]:
+                return {"status": "ahead"}
+            return {"status": "behind"}
+        if argv[0] == "api" and argv[1].startswith(f"repos/{wake.REPO}/commits?"):
+            return [
+                {
+                    "sha": head,
+                    "commit": {"committer": {"date": "2026-12-30T12:00:00Z"}},
+                    "parents": [{"sha": ANCHOR}],
+                },
+                {
+                    "sha": ANCHOR,
+                    "commit": {"committer": {"date": "2026-12-24T12:00:00Z"}},
+                    "parents": [],
+                },
+            ]
+        if argv[0] == "api" and argv[1] == f"repos/{wake.REPO}/commits/{head}":
+            return {"files": [{"filename": wake.PIN_PATH}], "parents": [{"sha": ANCHOR}]}
+        if argv[0] == "api" and argv[1].startswith(f"repos/{wake.REPO}/contents/{wake.PIN_PATH}"):
+            return _pin_file_b64(head, head)
+        raise AssertionError(argv)
+
+    assert wake.first_pin_merge_after(gh_fn=gh) is None
+
+
 def test_read_previous_state_warns_on_bad_json(tmp_path, capsys):
     path = wake.state_path(tmp_path)
     path.parent.mkdir(parents=True)
