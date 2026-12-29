@@ -71,6 +71,7 @@ TABLES = [
     "evidence_types",
 ]
 PROCESS_WORK_TYPES = {"renovate", "sync", "tooling", "docs"}
+PROCESS_SIGNAL_EXAMPLE_LIMIT = 50
 PROCESS_FAILURE_DURABILITIES = {
     "abandoned",
     "reverted",
@@ -882,9 +883,15 @@ def _process_improvement_summary(window_days: int) -> dict:
     work_type_expr = "COALESCE(NULLIF(r.work_type,''),'issue')"
     unsuppressed_failure_expr = (
         f"COALESCE(o.durability,'') IN ({failure_sql}) "
-        "AND LOWER(COALESCE(o.notes,'')) NOT LIKE '%process_ignore=%'"
+        "AND process_suppressed(COALESCE(o.notes,'')) = 0"
     )
     with feedback._conn() as c:
+        c.create_function(
+            "process_suppressed",
+            1,
+            lambda notes: 1 if keepalive_outcomes.process_suppression_reason(notes) else 0,
+            deterministic=True,
+        )
         work_type_rows = c.execute(
             f"SELECT {work_type_expr} AS work_type, COUNT(*), "
             "COALESCE(SUM(CASE WHEN o.run_id IS NOT NULL THEN 1 ELSE 0 END),0), "
@@ -911,6 +918,10 @@ def _process_improvement_summary(window_days: int) -> dict:
             "GROUP BY work_type ORDER BY work_type",
             (*sorted(PROCESS_FAILURE_DURABILITIES), since),
         ).fetchall()
+        signals_by_type: dict[str, dict] = {}
+        suppressed_process_failures: list[dict] = []
+        suppressed_process_failure_count = 0
+        suppressed_process_failures_omitted = 0
         failed_process = c.execute(
             f"SELECT r.run_id, r.target, r.pr_number, r.agent, COALESCE(r.assignment,''), "
             f"{work_type_expr} AS work_type, COALESCE(o.durability,''), "
@@ -918,9 +929,80 @@ def _process_improvement_summary(window_days: int) -> dict:
             "FROM runs r JOIN outcomes o ON r.run_id=o.run_id "
             f"WHERE r.ts>=? AND {work_type_expr} IN ({process_sql}) "
             f"AND COALESCE(o.durability,'') IN ({failure_sql}) "
-            "ORDER BY r.ts DESC LIMIT 50",
+            "ORDER BY r.ts DESC",
             (since, *sorted(PROCESS_WORK_TYPES), *sorted(PROCESS_FAILURE_DURABILITIES)),
-        ).fetchall()
+        )
+        for (
+            run_id,
+            target,
+            pr_number,
+            agent,
+            assignment,
+            work_type,
+            durability,
+            verdict,
+            notes,
+            ts,
+        ) in failed_process:
+            suppression_reason = keepalive_outcomes.process_suppression_reason(notes)
+            if suppression_reason:
+                suppressed_process_failure_count += 1
+                if len(suppressed_process_failures) < PROCESS_SIGNAL_EXAMPLE_LIMIT:
+                    suppressed_process_failures.append(
+                        {
+                            "run_id": run_id,
+                            "target": target,
+                            "pr": pr_number,
+                            "agent": agent or "unknown",
+                            "assignment": assignment or None,
+                            "work_type": work_type,
+                            "durability": durability,
+                            "reason": suppression_reason,
+                            "notes": notes[:160] if notes else None,
+                            "ts": ts,
+                        }
+                    )
+                else:
+                    suppressed_process_failures_omitted += 1
+                continue
+            signal = signals_by_type.setdefault(
+                work_type,
+                {
+                    "work_type": work_type,
+                    "failure_count": 0,
+                    "reverted_count": 0,
+                    "abandoned_count": 0,
+                    "other_failure_count": 0,
+                    "severity": "MED",
+                    "recommendation": _process_action(work_type),
+                    "examples": [],
+                    "examples_omitted": 0,
+                },
+            )
+            signal["failure_count"] += 1
+            if durability == "reverted":
+                signal["reverted_count"] += 1
+                signal["severity"] = "HIGH"
+            elif durability == "abandoned":
+                signal["abandoned_count"] += 1
+            else:
+                signal["other_failure_count"] += 1
+            if len(signal["examples"]) < PROCESS_SIGNAL_EXAMPLE_LIMIT:
+                signal["examples"].append(
+                    {
+                        "run_id": run_id,
+                        "target": target,
+                        "pr": pr_number,
+                        "agent": agent or "unknown",
+                        "assignment": assignment or None,
+                        "durability": durability,
+                        "adjudicated_verdict": verdict or None,
+                        "notes": notes[:160] if notes else None,
+                        "ts": ts,
+                    }
+                )
+            else:
+                signal["examples_omitted"] += 1
         issue_failures = c.execute(
             f"SELECT r.run_id, r.target, r.pr_number, r.agent, COALESCE(r.source,''), "
             "COALESCE(r.assignment,''), COALESCE(o.durability,''), "
@@ -944,73 +1026,6 @@ def _process_improvement_summary(window_days: int) -> dict:
             (since, *sorted(PROCESS_FAILURE_DURABILITIES)),
         ).fetchall()
 
-    signals_by_type: dict[str, dict] = {}
-    suppressed_process_failures = []
-    for (
-        run_id,
-        target,
-        pr_number,
-        agent,
-        assignment,
-        work_type,
-        durability,
-        verdict,
-        notes,
-        ts,
-    ) in failed_process:
-        suppression_reason = keepalive_outcomes.process_suppression_reason(notes)
-        if suppression_reason:
-            suppressed_process_failures.append(
-                {
-                    "run_id": run_id,
-                    "target": target,
-                    "pr": pr_number,
-                    "agent": agent or "unknown",
-                    "assignment": assignment or None,
-                    "work_type": work_type,
-                    "durability": durability,
-                    "reason": suppression_reason,
-                    "notes": notes[:160] if notes else None,
-                    "ts": ts,
-                }
-            )
-            continue
-        signal = signals_by_type.setdefault(
-            work_type,
-            {
-                "work_type": work_type,
-                "failure_count": 0,
-                "reverted_count": 0,
-                "abandoned_count": 0,
-                "other_failure_count": 0,
-                "severity": "MED",
-                "recommendation": _process_action(work_type),
-                "examples": [],
-            },
-        )
-        signal["failure_count"] += 1
-        if durability == "reverted":
-            signal["reverted_count"] += 1
-            signal["severity"] = "HIGH"
-        elif durability == "abandoned":
-            signal["abandoned_count"] += 1
-        else:
-            signal["other_failure_count"] += 1
-        if len(signal["examples"]) < 5:
-            signal["examples"].append(
-                {
-                    "run_id": run_id,
-                    "target": target,
-                    "pr": pr_number,
-                    "agent": agent or "unknown",
-                    "assignment": assignment or None,
-                    "durability": durability,
-                    "adjudicated_verdict": verdict or None,
-                    "notes": notes[:160] if notes else None,
-                    "ts": ts,
-                }
-            )
-
     signals = sorted(
         signals_by_type.values(),
         key=lambda row: (
@@ -1025,6 +1040,8 @@ def _process_improvement_summary(window_days: int) -> dict:
         "non_agent_by_work_type": [_process_rollup_row(row) for row in non_agent_rows],
         "signals": signals,
         "suppressed_process_failures": suppressed_process_failures,
+        "suppressed_process_failure_count": suppressed_process_failure_count,
+        "suppressed_process_failures_omitted": suppressed_process_failures_omitted,
         "non_durable_issue_runs": [
             {
                 "run_id": run_id,
@@ -1998,10 +2015,20 @@ def format_human(report: dict) -> str:
         )
 
     process = report.get("process_improvement") or {}
+    suppressed_count = int(
+        process.get(
+            "suppressed_process_failure_count",
+            len(process.get("suppressed_process_failures") or []),
+        )
+    )
+    suppressed_omitted = int(process.get("suppressed_process_failures_omitted") or 0)
+    suppressed_omitted_part = (
+        f" suppressed_examples_omitted={suppressed_omitted}" if suppressed_omitted else ""
+    )
     lines.append(
         f"process improvement ({process.get('window_days', report['window_days'])}d): "
         f"signals={len(process.get('signals') or [])} "
-        f"suppressed={len(process.get('suppressed_process_failures') or [])} "
+        f"suppressed={suppressed_count}{suppressed_omitted_part} "
         f"non_durable_issue_runs={len(process.get('non_durable_issue_runs') or [])} "
         f"reviewed_issue_failures={len(process.get('reviewed_issue_failures') or [])}"
     )
@@ -2012,9 +2039,11 @@ def format_human(report: dict) -> str:
             f"failure_rate={_fmt_num(row['durability_failure_rate'])}"
         )
     for signal in process.get("signals") or []:
+        omitted = int(signal.get("examples_omitted") or 0)
+        omitted_part = f" examples_omitted={omitted}" if omitted else ""
         lines.append(
-            f"  [{signal['severity']}] {signal['work_type']} failures={signal['failure_count']}: "
-            f"{signal['recommendation']}"
+            f"  [{signal['severity']}] {signal['work_type']} failures={signal['failure_count']}"
+            f"{omitted_part}: {signal['recommendation']}"
         )
     for item in (process.get("non_durable_issue_runs") or [])[:5]:
         lines.append(

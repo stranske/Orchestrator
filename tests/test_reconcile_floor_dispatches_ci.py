@@ -192,7 +192,11 @@ def test_the_whole_suite_shape_is_its_own_red_and_cannot_hold_the_floor():
     assert flow["on" if "on" in flow else True]["push"]["branches"] == ["main"]
     assert flow["permissions"] == {"contents": "read"}, "it must never be able to write the floor"
     assert flow["concurrency"]["cancel-in-progress"] is False
-    (job,) = flow["jobs"].values()
+    job = flow["jobs"]["whole-suite"]
+    assert "permissions" not in job, "the suite job must inherit read-only permissions"
+    for job_name, job_cfg in flow["jobs"].items():
+        job_perms = job_cfg.get("permissions") or {}
+        assert job_perms.get("contents") != "write", f"{job_name} must never write the floor"
     run = next(s for s in job["steps"] if "verify.py" in str(s.get("run", "")))["run"]
     assert "--floor-may-lag" in run
     assert "--update-floor" not in run and "--reconcile-floor" not in run

@@ -310,6 +310,11 @@ def _fact_from_graphql(pr: dict[str, Any]) -> dict[str, Any]:
         "source_labels_complete": source_labels_complete,
         "paths": [str(n.get("path")) for n in file_rows if n.get("path")],
         "files_total": (files_node or {}).get("totalCount"),
+        "file_changes": {
+            n["path"]: n["additions"] + n["deletions"]
+            for n in file_rows
+            if n.get("path") and type(n.get("additions")) is int and type(n.get("deletions")) is int
+        },
         "additions": pr.get("additions", sum(int(n.get("additions") or 0) for n in file_rows)),
         "deletions": pr.get("deletions", sum(int(n.get("deletions") or 0) for n in file_rows)),
         "created_ts": _epoch(pr.get("createdAt")),
