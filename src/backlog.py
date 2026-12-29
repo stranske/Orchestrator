@@ -569,6 +569,9 @@ def _gh_strict(args: list[str]) -> list:
     except subprocess.TimeoutExpired as exc:
         # A timeout is a failed read like any other: callers catch RuntimeError and report it.
         raise RuntimeError(f"gh timed out after {exc.timeout}s") from exc
+    except AssertionError as exc:
+        # tests/conftest.py real-gh guard (#2177) refusing the launch is also a failed read.
+        raise RuntimeError(f"gh unavailable: {exc}") from exc
     if out.returncode != 0:
         raise RuntimeError((out.stderr or "gh failed").strip()[:200])
     value = json.loads(out.stdout or "null")

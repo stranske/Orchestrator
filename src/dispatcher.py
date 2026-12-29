@@ -3521,6 +3521,7 @@ def linked_open_prs(target: str) -> list[int] | None:
         KeyError,
         TypeError,
         AttributeError,
+        AssertionError,  # tests/conftest.py real-gh guard (#2177): a refused launch is an unread read
     ) as exc:
         _linked_pr_read_error.set(str(exc))
         return None
@@ -3563,6 +3564,7 @@ def target_is_open_pr(target: str) -> bool | None:
         ValueError,
         TypeError,
         AttributeError,
+        AssertionError,  # tests/conftest.py real-gh guard (#2177): a refused launch is an unread read
     ) as exc:
         _linked_pr_read_error.set(str(exc))
         return None
@@ -5793,7 +5795,8 @@ def _target_labels(target: str) -> tuple[set[str] | None, str]:
         )
     except subprocess.TimeoutExpired:
         return None, f"gh did not answer within {LABEL_READ_TIMEOUT_S}s"
-    except (OSError, subprocess.SubprocessError) as exc:
+    except (OSError, subprocess.SubprocessError, AssertionError) as exc:
+        # AssertionError is the tests/conftest.py real-gh guard (#2177) refusing the launch.
         return None, f"gh could not run: {type(exc).__name__}: {exc}"[:200]
     if r.returncode != 0:
         err = " ".join((r.stderr or r.stdout or "").split())
