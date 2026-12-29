@@ -451,7 +451,8 @@ def evaluate(*, gh_fn: Callable[[list[str]], Any] | None = None) -> dict[str, An
         out["reason"] = "recorder no-op; baseline already records sync pins"
         return out
     out["reason"] = (
-        "no automated record-lint-baseline docs PR and baseline doc at merge does not record sync pins"
+        "no open, merged, or closed non-draft automated record-lint-baseline docs PR "
+        "and baseline doc at merge does not record sync pins"
     )
     return out
 

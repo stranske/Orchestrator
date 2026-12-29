@@ -292,7 +292,8 @@ def test_evaluate_rejects_draft_docs_pr():
 
     result = wake.evaluate(gh_fn=gh)
     assert result["ready"] is False
-    assert "no automated" in result["reason"]
+    assert "no open" in result["reason"]
+    assert "non-draft automated" in result["reason"]
 
 
 def test_evaluate_rejects_closed_draft_docs_pr():
