@@ -166,8 +166,41 @@ def _contains_billing_refusal(text: str) -> bool:
     """
     if re.search(r'(?i)"type"\s*:\s*"billing_[a-z0-9_]*(?:exhausted|exceeded)"', text):
         return True
+    if _contains_out_of_credits_refusal(text):
+        return True
     return bool(re.search(r"(?im)^\s*status(?:\s+code)?\s*[:=]\s*402\b", text)) and bool(
         re.search(r"(?i)\bpayment\s+required\b|\bbudget\s+exhausted\b", text)
+    )
+
+
+# Mistral's notice of 2026-12-04: from 2027-01-04 pay-as-you-go use is drawn from PREPAID credits, and a request
+# made at a zero balance "returns an out of credits error until you add credits". Nothing resets that balance on
+# its own, so it is a spend refusal like the 2026-11-11 402 and takes the same billing hold (a daily probe), not a
+# timed bench. The exact wire shape was not published, so the reading stays structural, as above: the provider's
+# JSON error type, the vibe CLI's `provider_message:` field, an error body's `"message"`, or any 4xx `status:`
+# field in the same text. Task prose that merely names the phrase is not a refusal.
+_OUT_OF_CREDITS = (
+    r"(?:out\s+of\s+credits?|insufficient\s+credits?|no\s+credits?\s+(?:left|remaining))"
+)
+
+
+def _contains_out_of_credits_refusal(text: str) -> bool:
+    """A provider refusing because a prepaid credit balance is empty, in its own error structure."""
+    if re.search(
+        r'(?i)"type"\s*:\s*"[a-z0-9_]*'
+        r"(?:out_of_credits?|insufficient_credits?|credits?_(?:exhausted|depleted|insufficient))"
+        r'[a-z0-9_]*"',
+        text,
+    ):
+        return True
+    if re.search(rf"(?im)^\s*provider_message\s*:[^\n]*\b{_OUT_OF_CREDITS}\b", text):
+        return True
+    if re.search(r'(?i)"object"\s*:\s*"error"', text) and re.search(
+        rf'(?i)"message"\s*:\s*"[^"\n]{{0,200}}\b{_OUT_OF_CREDITS}\b', text
+    ):
+        return True
+    return bool(re.search(r"(?im)^\s*status(?:\s+code)?\s*[:=]\s*4\d\d\b", text)) and bool(
+        re.search(rf"(?i)\b{_OUT_OF_CREDITS}\b", text)
     )
 
 
