@@ -1204,7 +1204,15 @@ def bounded_deliberate_break_result(payload: Any) -> dict[str, Any] | None:
     nodes = payload.get("hollow_nodes")
     if isinstance(nodes, list) and all(isinstance(n, str) for n in nodes):
         bounded["hollow_nodes"] = [n[:300] for n in nodes[:MAX_HOLLOW_NODES]]
-        bounded["hollow_nodes_total"] = len(nodes)
+        if "hollow_nodes_total" in payload:
+            total = payload["hollow_nodes_total"]
+            if type(total) is not int or not (
+                total == len(nodes) or (len(nodes) == MAX_HOLLOW_NODES and total > len(nodes))
+            ):
+                return None
+            bounded["hollow_nodes_total"] = total
+        else:
+            bounded["hollow_nodes_total"] = len(nodes)
     if isinstance(payload.get("node_verdict"), str):
         bounded["node_verdict"] = payload["node_verdict"][:40]
     return bounded
@@ -1642,6 +1650,11 @@ _K_SELECTOR = re.compile(r"""[`'"]?\s+-k\s+[`'"]?(test_\w+)[`'"]?(?![\w(\[:]|\s+
 _BACKTICKED_TEST_NAME = re.compile(r"(?<!::)`(test_\w+)`")
 
 
+# Setup files a task may ask to change. pytest finds no test in them and exits 5, so a check that runs
+# one can never pass (Orchestrator#2205, 2026-12-29); the task stays a manual item.
+_NEVER_TEST_FILES = frozenset({"conftest.py", "__init__.py"})
+
+
 def _issue_named_test_nodes(line: str, *, include_unsafe: bool = False) -> list[str]:
     """Resolve shorthand within one obligation, never against another line's path."""
     nodes = []
@@ -1656,6 +1669,8 @@ def _issue_named_test_nodes(line: str, *, include_unsafe: bool = False) -> list[
             selector = None if match[2] else _K_SELECTOR.match(line, match.end())
             if selector:
                 node = previous_path + "::" + selector[1]
+            elif not match[2] and Path(previous_path).name in _NEVER_TEST_FILES:
+                continue
         elif previous_path:
             node = previous_path + match[3]
         else:
@@ -1790,7 +1805,11 @@ def author_issue_spec(
             not any(start <= ref.start() < end for start, end in matched_spans)
             for ref in re.finditer(r"tests/[\w./-]+\.py|::(?:\w+::)*test_\w+", line)
         )
-        if (rejected_nodes or unmatched_references) and not any(
+        setup_files = any(
+            match[1] and not match[2] and Path(match[1]).name in _NEVER_TEST_FILES
+            for match in _ISSUE_TEST_NODE_PATTERN.finditer(line)
+        )
+        if (rejected_nodes or unmatched_references or setup_files) and not any(
             check["type"] == "manual" for check in checks
         ):
             checks.append(
