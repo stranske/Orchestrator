@@ -6,6 +6,7 @@ import fcntl
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -836,3 +837,21 @@ def test_replay_trial_retention_env_override_and_disable(
     finally:
         if ten_day_venv.exists():
             replay_trial.unseal(ten_day_venv)
+
+
+def test_issue_2273_regression_fails_on_main_dispatcher_passes_after_fix():
+    """Two-revision proof: harvest regression fails on origin/main's dispatcher, passes with the fix."""
+    repo_root = Path(__file__).resolve().parents[1]
+    script = repo_root / "scripts" / "verify_issue_2273_retention_regression.sh"
+    assert script.is_file(), "scripts/verify_issue_2273_retention_regression.sh must exist"
+    proc = subprocess.run(
+        ["bash", str(script)],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+    assert proc.returncode == 0, (proc.stdout + proc.stderr)[-8000:]
+    assert "pre-fix dispatcher: regression failed as expected" in proc.stdout
+    assert "post-fix dispatcher: regression passed" in proc.stdout

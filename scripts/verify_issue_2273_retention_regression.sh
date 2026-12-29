@@ -3,6 +3,9 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
+if ! python3 -m pytest --version >/dev/null 2>&1; then
+  python3 -m pip install --quiet pytest -r requirements.lock
+fi
 TEST=tests/test_agent_runtime_retention.py::test_live_claim_run_id_harvests_chat_id_from_dispatch_log
 FIXED="${TMPDIR:-/tmp}/dispatcher.py.issue-2273.fixed"
 cp src/dispatcher.py "$FIXED"
