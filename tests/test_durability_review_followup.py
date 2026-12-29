@@ -181,14 +181,28 @@ def test_hermetic_sweep_without_review_fn_never_calls_live_followup_search(brain
 
 def test_a_sweep_without_injected_readers_reads_follow_ups(brain, monkeypatch):
     """The production call injects nothing, so it must read the follow-up issues itself (#2186)."""
-    calls: list[str] = []
+    followup_calls: list[str] = []
+
+    def _record_followups(repo):
+        followup_calls.append(repo)
+        return [_followup_issue()], True
+
+    monkeypatch.setattr(ds, "refresh_verifier_verdicts", lambda **_kw: {})
+    monkeypatch.setattr(ds, "_post_merge_rechecks", lambda **_kw: {})
     monkeypatch.setattr(
-        ds, "_fetch_repo_review_followups", lambda repo: (calls.append(repo) or [], True)
+        ds,
+        "_gh_answer",
+        PrView({(REPO, MERGE_PR): _pr(MERGE_PR, MERGED_AT)}),
     )
-    monkeypatch.setattr(ds, "_gh_answer", PrView({(REPO, MERGE_PR): _pr(MERGE_PR, MERGED_AT)}))
+    monkeypatch.setattr(
+        ds,
+        "_fetch_repo_fix_prs",
+        lambda _repo, _since, _until=None: ([], True),
+    )
+    monkeypatch.setattr(ds, "_fetch_repo_review_followups", _record_followups)
     _merged("orig", REPO, MERGE_PR, MERGED_AT)
-    ds.sweep_durability(_now=NOW, _verifier_fetch_fn=lambda _repo, _nums: {})
-    assert calls == [REPO]
+    ds.sweep_durability(_now=NOW)
+    assert followup_calls == [REPO]
 
 
 def test_review_followup_backfill_preserves_same_issue_reread_stamp(brain, monkeypatch):
