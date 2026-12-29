@@ -17,7 +17,6 @@ from pathlib import Path
 
 import pytest
 
-import env_prereq
 import paths
 import verify
 
