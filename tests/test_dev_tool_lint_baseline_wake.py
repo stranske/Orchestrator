@@ -2,8 +2,14 @@
 
 import base64
 import json
+import subprocess
+import sys
 
+import pytest
+
+import cadence_registry
 import dev_tool_lint_baseline_wake as wake
+import paths
 
 ANCHOR = wake.AFTER_MERGE_SHA + "0" * 32
 SAMPLE_PINS_TEXT = "\n".join(f"{key}=1.2.3" for key in wake.REQUIRED_PIN_KEYS) + "\n"
@@ -614,3 +620,74 @@ def test_refresh_writes_state_json(tmp_path):
     merged = wake.refresh(gh_fn=lambda _a: [], state_dir=tmp_path)
     assert merged["ready"] is False
     assert json.loads(path.read_text(encoding="utf-8"))["ready"] is False
+
+
+def test_gh_json_rejects_non_object_responses():
+    with pytest.raises(RuntimeError, match="gh unreadable"):
+        wake._gh_json(["pr", "list"], gh_fn=lambda _argv: "not-json")
+
+
+def test_run_for_head_returns_none_when_run_list_is_not_a_list():
+    assert (
+        wake._run_for_head(wake.CI_WORKFLOW, "a" * 40, gh_fn=lambda _argv: {"unexpected": True})
+        is None
+    )
+
+
+def test_run_for_head_gate_does_not_require_push_event():
+    head = "abcd0000" + "0" * 32
+
+    def gh(argv: list[str]):
+        if wake.GATE_WORKFLOW in argv:
+            return [
+                {
+                    "databaseId": 3,
+                    "headSha": head,
+                    "conclusion": "success",
+                    "event": "workflow_dispatch",
+                }
+            ]
+        raise AssertionError(argv)
+
+    run = wake._run_for_head(wake.GATE_WORKFLOW, head, gh_fn=gh)
+    assert run is not None and run["databaseId"] == 3
+
+
+def test_lint_baseline_jobs_unreadable():
+    ok, note = wake._lint_baseline_jobs_ok(1, gh_fn=lambda _argv: {"status": "completed"})
+    assert ok is False
+    assert note == "ci jobs unreadable"
+
+
+def test_cadence_registry_step_matches_wake_artifact():
+    row = cadence_registry.STEP_BY_KEY["dev-tool-lint-baseline-wake"]
+    assert row["artifact"] == wake.STATE_REL
+
+
+def test_orchestrate_invokes_wake_module_once():
+    text = (paths.REPO_ROOT / "orchestrate.sh").read_text(encoding="utf-8")
+    needle = "dev_tool_lint_baseline_wake.py"
+    assert text.count(needle) == 1, f"expected exactly one tick invocation of {needle}"
+
+
+def test_module_selftest_subprocess():
+    proc = subprocess.run(
+        [sys.executable, str(paths.MODULE_DIR / "dev_tool_lint_baseline_wake.py"), "--selftest"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "selftest ok" in proc.stdout
+
+
+def test_main_evaluate_only_skips_state_file(tmp_path, monkeypatch):
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        wake,
+        "evaluate",
+        lambda **kw: {"ready": False, "reason": "fixture", "evaluated_at": 1},
+    )
+    assert wake.main(["--evaluate-only"]) == 0
+    assert not wake.state_path(tmp_path).exists()
