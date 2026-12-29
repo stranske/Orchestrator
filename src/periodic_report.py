@@ -553,6 +553,17 @@ def render_fleet_six(section: dict) -> list[str]:
             return f"unmeasured ({d.get('unmeasured', 'no data')})" if d else "unmeasured"
         return f"{d['value']:.1%} ({d.get('passed', d.get('unresolved', '?'))}/{d.get('with_verdict', d.get('merged', '?'))})"
 
+    def verifier_rate(d: dict) -> str:
+        base = rate(d)
+        if not d or d.get("value") is None:
+            return base
+        with_verdict = d.get("with_verdict")
+        without = d.get("merged_without_verdict")
+        if with_verdict is None or without is None:
+            return base
+        total = int(with_verdict) + int(without)
+        return f"{base} of {total:,} merged agent runs, {int(without):,} without a result"
+
     def broke(d: dict) -> str:
         if "unmeasured" in d:
             return f"unmeasured ({d['unmeasured']})"
@@ -618,7 +629,7 @@ def render_fleet_six(section: dict) -> list[str]:
     )
     return [
         f"FLEET-6 merged/day: {m7.get('value')} over 7d ({m7.get('merged')} merged; {m7.get('merged_including_bots_and_owner')} incl. bots+owner) | 28d {m28.get('value')}",
-        f"FLEET-6 verifier pass rate: 7d {rate(w7.get('verifier_pass_rate', {}))} | 28d {rate(w28.get('verifier_pass_rate', {}))}",
+        f"FLEET-6 verifier pass rate: 7d {verifier_rate(w7.get('verifier_pass_rate', {}))} | 28d {verifier_rate(w28.get('verifier_pass_rate', {}))}",
         f"FLEET-6 broke-later by agent (merges >=7d old, 28d): {broke(w28.get('broke_later_by_agent', {}))}",
         f"FLEET-6 cost per merged PR by agent (28d): {cost(w28.get('cost_per_merged_by_agent', {}))}",
         f"FLEET-6 unattributed share of merged agent work: 7d {rate(w7.get('unattributed_share', {}))} | 28d {rate(w28.get('unattributed_share', {}))}",
@@ -1481,49 +1492,6 @@ def _hypothesis_summary(path: Path | None = None) -> dict:
     return {"path": str(path), "status_counts": status_counts, "hypotheses": items}
 
 
-def _consumer_sync_hygiene_summary(state_dir: Path | None = None) -> dict:
-    """Surface committed-debris findings in the check-in digest.
-
-    Read-only and fail-soft. The ingest already measures this from the git tree it fetches anyway;
-    without a line here the findings sat in a JSON artifact nobody opens daily, which is
-    indistinguishable from having measured nothing. FYI only — no queue, nothing to action, and the
-    judgment calls go through the auto-expiring owner-question path instead.
-    """
-    base = state_dir or Path(
-        os.environ.get("ORCH_STATE_DIR", Path.home() / ".codex" / "orchestrator")
-    )
-    path = base / "consumer-sync-artifact-ingest-report.json"
-    try:
-        report = json.loads(path.read_text())
-    except (OSError, json.JSONDecodeError):
-        return {"available": False, "reason": "no consumer-sync ingest report"}
-
-    escalation = report.get("hygiene_escalation") or {}
-    digest = escalation.get("digest") or []
-    oversized = sorted(
-        (
-            {
-                "repository": repo,
-                "tracked_bytes": (row.get("hygiene") or {}).get("tracked_bytes", 0),
-            }
-            for repo, row in (report.get("repositories") or {}).items()
-            if (row.get("hygiene") or {}).get("oversized")
-        ),
-        key=lambda r: -r["tracked_bytes"],
-    )
-    return {
-        "available": True,
-        "generated_at": report.get("generated_at"),
-        "artifact": report.get("artifact_name"),
-        "repositories_measured": len(report.get("repositories") or {}),
-        "untrackable_bytes": escalation.get("untrackable_bytes", 0),
-        "untrackable_findings": len(digest),
-        "top_findings": digest[:5],
-        "oversized_repositories": oversized,
-        "open_owner_questions": len(escalation.get("questions") or []),
-    }
-
-
 def _rail_exercise_summary(state_dir: Path | None = None) -> dict:
     base = state_dir or Path(
         os.environ.get("ORCH_STATE_DIR", Path.home() / ".codex" / "orchestrator")
@@ -1734,7 +1702,6 @@ def build_report(
     return {
         "generated_at": int(time.time()),
         "read_only": True,
-        "consumer_sync_hygiene": _consumer_sync_hygiene_summary(),
         "rail_exercise": _rail_exercise_summary(),
         "db_path": str(feedback.DB_PATH),
         "window_days": window_days,
