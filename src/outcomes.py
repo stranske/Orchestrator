@@ -85,6 +85,7 @@ import time
 from contextlib import closing
 from pathlib import Path
 
+import dispatcher
 import feedback
 import provision
 import pushed_branches
@@ -293,7 +294,20 @@ def _pr_state(target: str, agent: str | None = None) -> dict | None:
         return {"lookup_status": "parse_failed", "target": target}
 
 
+# PRs read per shared branch. More than this and "none of them is this run's" is not an answer.
+SHARED_BRANCH_PR_LIMIT = 30
+
+
 def _pr_list_by_head(repo: str, branch: str) -> dict | None:
+    """The newest PR with this head, None when GitHub says there is none, else why it is unknown."""
+    rows = _prs_by_head(repo, branch, 1)
+    if isinstance(rows, dict):
+        return rows
+    return rows[0] if rows else None
+
+
+def _prs_by_head(repo: str, branch: str, limit: int) -> list[dict] | dict:
+    """Up to `limit` PRs with this head, newest first, or one record that says why it is unknown."""
     r = subprocess.run(
         [
             "gh",
@@ -308,7 +322,7 @@ def _pr_list_by_head(repo: str, branch: str) -> dict | None:
             "--json",
             "number,title,url,headRefName,state,mergedAt,closedAt,createdAt",
             "--limit",
-            "1",
+            str(limit),
         ],
         capture_output=True,
         text=True,
@@ -324,32 +338,80 @@ def _pr_list_by_head(repo: str, branch: str) -> dict | None:
         arr = json.loads(r.stdout)
     except Exception:
         return {"lookup_status": "parse_failed", "branch": branch}
-    # None is reserved for GitHub answering "no PR has this head": only an empty LIST says that.
+    # "No PR has this head" is said by an empty LIST only.
     # `{}` or `null` is falsy too, and reading it as an answer would be the same unknown-as-no.
     # Likewise "found" needs a PR record with a state; `[{}]` is no more an answer than `{}`.
-    if not isinstance(arr, list) or (
-        arr and not (isinstance(arr[0], dict) and isinstance(arr[0].get("state"), str))
+    if not isinstance(arr, list) or not all(
+        isinstance(row, dict) and isinstance(row.get("state"), str) for row in arr
     ):
         return {"lookup_status": "parse_failed", "branch": branch}
-    if not arr:
-        return None
-    arr[0]["lookup_status"] = "found"
-    arr[0]["branch"] = branch
-    return arr[0]
+    for row in arr:
+        row.update(lookup_status="found", branch=branch)
+    return arr
 
 
-def _branch_pr_lookup(repo: str, branches: list[str]) -> dict | None:
+def _branch_pr_lookup(
+    repo: str,
+    branches: list[str],
+    *,
+    window_branches: set[str] | frozenset[str] = frozenset(),
+    started_ts: int | None = None,
+    ended_ts: int | None = None,
+) -> dict | None:
     """Ask each candidate branch in order; return the first answer that is not "no PR here".
 
     That answer is a FOUND PR or a lookup that could not answer, and either one ends the walk: a PR
     found after an unanswered branch might not be the preferred branch's PR, and an all-clear after
     it would read the unanswered branch as empty. None means every candidate branch answered "no PR
     here", which is the only result the closed-issue abandonment verdict may be built on.
+
+    A branch in `window_branches` (such as `orch/issue-N`) is shared by several runs. Every PR of it is
+    read, and only one opened between `started_ts` and `ended_ts` is this run's (`_shared_branch_pr`).
     """
     for branch in branches:
-        answer = _pr_list_by_head(repo, branch)
-        if answer is not None:
-            return answer
+        if branch in window_branches:
+            answer = _shared_branch_pr(repo, branch, started_ts, ended_ts)
+        else:
+            answer = _pr_list_by_head(repo, branch)
+        if answer is None:
+            continue
+        return answer
+    return None
+
+
+def _shared_branch_pr(
+    repo: str, branch: str, started_ts: int | None, ended_ts: int | None
+) -> dict | None:
+    """The PR this run opened on a branch other runs use too; None when it opened none.
+
+    With the run's end unknown, a PR opened after its start may be a later run's: unanswered.
+    """
+
+    def unknown(status: str, error: str) -> dict:
+        return {"lookup_status": status, "branch": branch, "error": error}
+
+    rows = _prs_by_head(repo, branch, SHARED_BRANCH_PR_LIMIT)
+    if isinstance(rows, dict):
+        return rows
+    for row in rows:
+        opened = pushed_branches.pr_opened_in_window(row, branch, started_ts or 0, end_ts=ended_ts)
+        if opened is None:
+            return unknown(
+                "parse_failed", "the PR on a shared branch has no headRefName or createdAt to check"
+            )
+        if opened and (started_ts is None or ended_ts is None):
+            return unknown(
+                "lookup_failed",
+                f"#{row.get('number')} is on a branch several runs share, and when this run started "
+                "or ended is not recorded",
+            )
+        if opened:
+            return row
+    if len(rows) >= SHARED_BRANCH_PR_LIMIT:
+        return unknown(
+            "lookup_failed",
+            f"{len(rows)} or more PRs on a shared branch, none of the ones read is this run's",
+        )
     return None
 
 
@@ -655,10 +717,7 @@ def _local_candidate_branches(num: int, agent: str | None = None) -> list[str]:
     candidates = [f"orchestrator/issue-{num}"]
     if agent:
         candidates.append(f"{agent}/issue-{num}")
-    candidates.extend(
-        f"{fallback_agent}/issue-{num}"
-        for fallback_agent in ("codex", "cursor", "vibe", "gemini", "claude")
-    )
+    candidates.extend(f"{prefix}/issue-{num}" for prefix in dispatcher.DISPATCH_BRANCH_PREFIXES)
     seen: set[str] = set()
     result: list[str] = []
     for branch in candidates:
@@ -1164,6 +1223,7 @@ def _local_pr_state(
     agent: str | None = None,
     pushes: dict | None = None,
     started_ts: int | None = None,
+    ended_ts: int | None = None,
 ) -> dict | None:
     """Live: a LOCAL delegate's target is an ISSUE (owner/repo#N); its agent opened a PR on the
     deterministic branch orchestrator/issue-N (provision.py), or on a branch it named itself.
@@ -1178,6 +1238,8 @@ def _local_pr_state(
     linked to issue N carry its head commit (`_attach_replacement`, after `started_ts`, the run's
     start)? A target that is itself a PR has no issue to read: its FAIL stands, marked `not_read`.
     """
+    if ended_ts is None and isinstance(pushes, dict) and pushes.get("window_end") is not None:
+        ended_ts = int(pushes["window_end"])
     repo, num = provision.parse_target(target)
     if num is None:
         return {"lookup_status": "invalid_target", "target": target}
@@ -1200,7 +1262,13 @@ def _local_pr_state(
     ]
     asked = pushed + candidates
     extra = {"pushedBranchRejected": rejected} if rejected else {}
-    pr = _branch_pr_lookup(repo, candidates)
+    pr = _branch_pr_lookup(
+        repo,
+        candidates,
+        window_branches={f"{dispatcher.INFRA_BRANCH_PREFIX}/issue-{num}"},
+        started_ts=started_ts,
+        ended_ts=ended_ts,
+    )
     if pr is not None:
         # FOUND: its state decides. Unanswered: it carries no state, so the run is skipped.
         pr["target"] = target
@@ -1883,7 +1951,10 @@ def backfill_triage_disagreements(*, limit: int = 100, _state_fn=None) -> dict:
                 state = _state_fn(row["target"])
             elif is_local_delegate(row.get("mode"), row.get("target")):
                 state = _local_pr_state(
-                    row["target"], row.get("agent"), pushes=feedback.run_pushes(row["run_id"])
+                    row["target"],
+                    row.get("agent"),
+                    pushes=feedback.run_pushes(row["run_id"]),
+                    started_ts=row.get("ts"),
                 )
             elif needs_delegation_guard(row.get("source")):
                 state = _delegated_pr_state(row["target"], row.get("agent"), row.get("ts"))
@@ -3121,14 +3192,11 @@ def _selftest():
         and state_to_outcome({"state": "CLOSED"})["durability"] == "abandoned"
     )
     assert state_to_outcome({"state": "OPEN"}) is None and state_to_outcome(None) is None
-    assert _local_candidate_branches(9, "codex") == [
-        "orchestrator/issue-9",
-        "codex/issue-9",
-        "cursor/issue-9",
-        "vibe/issue-9",
-        "gemini/issue-9",
-        "claude/issue-9",
+    expected_candidates = ["orchestrator/issue-9", "codex/issue-9"] + [
+        f"{prefix}/issue-9" for prefix in dispatcher.DISPATCH_BRANCH_PREFIXES if prefix != "codex"
     ]
+    assert _local_candidate_branches(9, "codex") == expected_candidates
+    assert "orch/issue-9" in _local_candidate_branches(9, "codex")
     # end-to-end: two remote runs, one merged one open -> merged recorded, open skipped
     feedback.record_run("remote:o/r#1:cursor", "o/r#1", "implement", "cursor", mode="remote")
     feedback.record_run("remote:o/r#2:codex", "o/r#2", "implement", "codex", mode="remote")

@@ -59,7 +59,7 @@ jobs:
           ref: ${{ env.CLOSER_CORE_SOURCE_REVISION }}
           path: .closer-core-source
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install native shell test prerequisite
@@ -86,6 +86,12 @@ jobs:
           python3 src/verify.py --floor-may-lag 2>&1 | tee "$RUNNER_TEMP/whole-suite.txt"
           rc=${PIPESTATUS[0]}
           set -e
+          python3 scripts/whole_suite_report.py extract \
+            --python-version "${{ matrix.python-version }}" \
+            --exit-code "$rc" \
+            --log "$RUNNER_TEMP/whole-suite.txt" \
+            --output "$RUNNER_TEMP/whole-suite-result-${{ matrix.python-version }}.json" \
+            || echo "::warning title=whole-suite result::the failing tests could not be extracted"
           {
             echo "## Whole suite on ${GITHUB_SHA:0:8}, Python ${{ matrix.python-version }}: exit $rc"
             echo
@@ -102,3 +108,53 @@ jobs:
             done
           fi
           exit "$rc"
+      - name: Upload whole-suite result
+        if: ${{ always() && !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: whole-suite-result-${{ matrix.python-version }}
+          path: ${{ runner.temp }}/whole-suite-result-${{ matrix.python-version }}.json
+          if-no-files-found: ignore
+          retention-days: 7
+          overwrite: true
+
+  report:
+    name: report whole-suite status on main
+    needs: whole-suite
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && (needs.whole-suite.result == 'success' || needs.whole-suite.result == 'failure') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/whole_suite_report.py
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.14'
+      - name: Download whole-suite results
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: whole-suite-result-*
+          path: ${{ runner.temp }}/whole-suite-results
+          merge-multiple: true
+      - name: Open, update, or close the whole-suite alert issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          python3 scripts/whole_suite_report.py report \
+            --repo "${GITHUB_REPOSITORY}" \
+            --sha "${GITHUB_SHA}" \
+            --run-id "${GITHUB_RUN_ID}" \
+            --run-number "${GITHUB_RUN_NUMBER}" \
+            --run-attempt "${GITHUB_RUN_ATTEMPT}" \
+            --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            --suite-result "${{ needs.whole-suite.result }}" \
+            --results-dir "${RUNNER_TEMP}/whole-suite-results"

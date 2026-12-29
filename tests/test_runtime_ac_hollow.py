@@ -681,3 +681,136 @@ def test_a_route_exception_or_an_unlisted_outcome_is_still_counted(
     else:
         assert counts["future_outcome"] == 1
     assert sum(counts.values()) == 1
+
+
+def test_shortening_a_proof_twice_changes_nothing():
+    over_tail = "x" * (runtime_ac.TAIL_CHARS + 500)
+    over_verdict = "v" * 60
+    for count in (0, 1, 20, 21, 95):
+        raw = {
+            "verdict": "PASS",
+            "error": over_tail,
+            "green": {
+                "returncode": 0,
+                "stdout_tail": over_tail + "-out",
+                "stderr_tail": over_tail + "-err",
+            },
+            "hollow_nodes": [f"tests/test_example.py::{'n' * 320}_{i}" for i in range(count)],
+            "node_verdict": over_verdict,
+        }
+        once = runtime_ac.bounded_deliberate_break_result(raw)
+        assert once is not None
+        assert once["hollow_nodes_total"] == count
+        assert len(once["hollow_nodes"]) == min(count, runtime_ac.MAX_HOLLOW_NODES)
+        assert all(len(node) <= 300 for node in once["hollow_nodes"])
+        assert len(once["error"]) == runtime_ac.TAIL_CHARS
+        assert len(once["green"]["stdout_tail"]) == runtime_ac.TAIL_CHARS
+        assert len(once["green"]["stderr_tail"]) == runtime_ac.TAIL_CHARS
+        assert len(once["node_verdict"]) == 40
+        assert runtime_ac.bounded_deliberate_break_result(once) == once
+
+
+def test_a_proof_with_ninety_five_other_tests_is_read():
+    import json
+
+    payload = {
+        "verdict": "PASS",
+        "error": None,
+        "green": {"returncode": 0, "stdout_tail": "1 passed in 0.1s", "stderr_tail": ""},
+        "reason": "pass live, fail against base; 95 of 96 candidate nodes do not discriminate",
+        "node_verdict": "FAIL_HOLLOW_NODES",
+        "hollow_nodes": [f"tests/test_example.py::test_other_{i}" for i in range(95)],
+    }
+    break_row = runtime_ac._completed_result(
+        {"id": "AC1-BREAK", "type": "deliberate_break", "command": BREAK_CMD},
+        subprocess.CompletedProcess(
+            args=["local_verify"], returncode=0, stdout=json.dumps(payload), stderr=""
+        ),
+        0.1,
+    )
+    assert break_row["status"] == "PASS"
+    assert break_row["deliberate_break_result"]["hollow_nodes_total"] == 95
+    assert len(break_row["deliberate_break_result"]["hollow_nodes"]) == runtime_ac.MAX_HOLLOW_NODES
+    assert gate._deliberate_break_proof(break_row) == break_row["deliberate_break_result"]
+
+    run = {
+        "gate": {"verdict": "PASS"},
+        "check_results": [
+            {
+                "id": "AC1-TEST1",
+                "type": "command",
+                "status": "PASS",
+                "returncode": 0,
+                "stdout_tail": "1 passed in 0.1s",
+            },
+            break_row,
+        ],
+    }
+    assert gate.executable_checks_passed(run) is True
+    assert gate.unproven_checks(run) == []
+
+
+def test_a_failed_proof_with_ninety_five_names_says_hollow(private_state, monkeypatch):
+    import json
+    import sys
+
+    payload = {
+        "verdict": "FAIL_HOLLOW",
+        "error": None,
+        "green": {"returncode": 0, "stdout_tail": "95 passed in 0.4s", "stderr_tail": ""},
+        "reason": "candidate tests still pass against the base implementation",
+        "node_verdict": "FAIL_HOLLOW_NODES",
+        "hollow_nodes": [f"tests/test_example.py::test_hollow_{i}" for i in range(95)],
+    }
+    break_row = runtime_ac._completed_result(
+        {"id": "AC1-BREAK", "type": "deliberate_break", "command": BREAK_CMD},
+        subprocess.CompletedProcess(
+            args=["local_verify"], returncode=1, stdout=json.dumps(payload), stderr=""
+        ),
+        0.1,
+    )
+    run = {"gate": {"verdict": "FAIL"}, "check_results": [break_row]}
+    assert gate.executable_checks_passed(run) is False
+
+    checkout = private_state / "checkout"
+    checkout.mkdir()
+    spec = runtime_ac.author_issue_spec("owner/repo#1", EXECUTABLE_BODY)
+    monkeypatch.setattr(runtime_ac, "run_verification", lambda *_a, **_k: run)
+    monkeypatch.setattr(gate, "_worktree_interpreter", lambda *_a, **_k: sys.executable)
+
+    result = gate.recheck_merged(spec, str(checkout))
+    assert result["result"] == "UNRUNNABLE"
+    assert result["reason"] == "hollow_break"
+
+
+def test_a_number_that_does_not_fit_the_list_is_refused():
+    cases = [
+        (5, 95),
+        (20, 19),
+        (20, True),
+        (1, True),
+        (0, False),
+        (5, -1),
+        (5, "5"),
+        (5, 5.0),
+        (5, None),
+        (21, 95),
+    ]
+    for count, bad_total in cases:
+        proof = {
+            "verdict": "PASS",
+            "error": None,
+            "green": {"returncode": 0, "stdout_tail": "1 passed in 0.1s", "stderr_tail": ""},
+            "hollow_nodes": [f"tests/test_example.py::test_{i}" for i in range(count)],
+            "hollow_nodes_total": bad_total,
+        }
+        assert runtime_ac.bounded_deliberate_break_result(proof) is None, (count, bad_total)
+        row = {
+            "id": "AC1-BREAK",
+            "type": "deliberate_break",
+            "status": "PASS",
+            "deliberate_break_result": proof,
+        }
+        assert gate._deliberate_break_proof(row) is None, (count, bad_total)
+        run = {"gate": {"verdict": "PASS"}, "check_results": [row]}
+        assert gate.executable_checks_passed(run) is False, (count, bad_total)
