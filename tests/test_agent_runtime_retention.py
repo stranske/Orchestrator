@@ -840,7 +840,11 @@ def test_replay_trial_retention_env_override_and_disable(
 
 
 def test_issue_2273_regression_fails_on_main_dispatcher_passes_after_fix():
-    """Two-revision proof: harvest regression fails on origin/main's dispatcher, passes with the fix."""
+    """Two-revision proof: harvest regression fails on origin/main's dispatcher, passes with the fix.
+
+    Runs scripts/verify_issue_2273_retention_regression.sh, which temporarily swaps
+    src/dispatcher.py to origin/main for test_live_claim_run_id_harvests_chat_id_from_dispatch_log.
+    """
     repo_root = Path(__file__).resolve().parents[1]
     script = repo_root / "scripts" / "verify_issue_2273_retention_regression.sh"
     assert script.is_file(), "scripts/verify_issue_2273_retention_regression.sh must exist"
