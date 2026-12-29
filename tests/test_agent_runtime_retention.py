@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
+import shutil
 import sys
 import tempfile
 import time
@@ -506,6 +508,121 @@ def test_agent_runtime_retention_env_override_and_disable(
     assert out["retention_days"] == 5.0
     assert out["bytes_removed"] > 0
     assert not ten_day_chat.exists()
+
+
+def test_prune_replay_trial_holds_the_lock_while_deleting(isolated_replay_state, monkeypatch):
+    """prune_replay_trial keeps the repo lock exclusive through unseal and delete."""
+    _tmp_path, _data_dir, venvs_dir = isolated_replay_state
+
+    now = time.time()
+    old_time = now - (45 * 86400)
+    expired = _make_fake_venv(venvs_dir, "owner/old", mtime=old_time, sealed=True)
+    lock_path = replay_trial.repo_lock_path("owner/old")
+    lock_path.write_text("")
+
+    real_unseal = replay_trial.unseal
+    real_rmtree = shutil.rmtree
+
+    def expect_env_lock_refused(venv_dir: Path) -> None:
+        env_lock = replay_trial._venv_lock_path(venv_dir)
+        assert env_lock == lock_path
+        with env_lock.open("a") as fh:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def unseal_while_env_lock_must_be_held(path: Path) -> None:
+        expect_env_lock_refused(path)
+        real_unseal(path)
+
+    def delete_while_env_lock_must_be_held(path, *args, **kwargs):
+        expect_env_lock_refused(Path(path))
+        return real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(replay_trial, "unseal", unseal_while_env_lock_must_be_held)
+    monkeypatch.setattr(shutil, "rmtree", delete_while_env_lock_must_be_held)
+
+    report = replay_trial.prune_replay_trial(retention_days=30.0, now=now, dry_run=False)
+
+    assert report["venvs_removed"] == 1
+    assert not expired.exists()
+    assert lock_path.exists(), "lock file stays on disk after prune releases the flock"
+
+
+def test_prune_replay_trial_leaves_repo_lock_file_for_fresh_rebuild(
+    isolated_replay_state, monkeypatch: pytest.MonkeyPatch
+):
+    """After prune removes a venv, the repo_lock file stays so a waiter rebuilds under that lock."""
+    _tmp_path, _data_dir, venvs_dir = isolated_replay_state
+
+    now = time.time()
+    old_time = now - (45 * 86400)
+    repo = "owner/rebuilt"
+    expired = _make_fake_venv(venvs_dir, repo, mtime=old_time, sealed=True)
+    lock_path = replay_trial.repo_lock_path(repo)
+    lock_path.write_text("")
+
+    report = replay_trial.prune_replay_trial(retention_days=30.0, now=now, dry_run=False)
+    assert report["venvs_removed"] == 1
+    assert not expired.exists()
+    assert lock_path.exists()
+
+    rebuilt: list[str] = []
+
+    def fake_venv(repo_name: str) -> Path:
+        rebuilt.append(repo_name)
+        v = venvs_dir / replay_trial.slug(repo_name)
+        (v / "bin").mkdir(parents=True, exist_ok=True)
+        (v / "bin" / "python").write_text("#!/bin/sh\n")
+        (v / ".replay-ready").write_text("pytest\n")
+        return v
+
+    monkeypatch.setattr(replay_trial, "_venv", fake_venv)
+    with replay_trial.repo_lock(repo):
+        replay_trial._venv(repo)
+    assert rebuilt == [repo]
+
+
+def test_prune_replay_trial_dry_run_does_not_unseal_or_delete(
+    isolated_replay_state, monkeypatch: pytest.MonkeyPatch
+):
+    """dry_run reports removable venvs but must not unseal or remove anything on disk."""
+    _tmp_path, _data_dir, venvs_dir = isolated_replay_state
+
+    now = time.time()
+    old_time = now - (45 * 86400)
+    expired = _make_fake_venv(venvs_dir, "owner/dry-run", mtime=old_time, sealed=True)
+    lock_path = replay_trial.repo_lock_path("owner/dry-run")
+    assert not lock_path.exists()
+    unseal_calls: list[Path] = []
+    rm_calls: list[Path] = []
+    append_lock_opens: list[Path] = []
+    real_path_open = Path.open
+
+    def track_path_open(self: Path, mode: str = "r", *args, **kwargs):
+        if mode == "a" and self.name.endswith(".lock"):
+            append_lock_opens.append(self)
+        return real_path_open(self, mode, *args, **kwargs)
+
+    monkeypatch.setattr(replay_trial, "unseal", lambda p: unseal_calls.append(p))
+    monkeypatch.setattr(
+        shutil,
+        "rmtree",
+        lambda path, *args, **kwargs: rm_calls.append(Path(path)),
+    )
+    monkeypatch.setattr(Path, "open", track_path_open)
+
+    report = replay_trial.prune_replay_trial(retention_days=30.0, now=now, dry_run=True)
+
+    assert report["dry_run"] is True
+    assert report["venvs_removable"] == 1
+    assert report["venvs_removed"] == 0
+    assert report["bytes_removable"] > 0
+    assert report["bytes_removed"] == 0
+    assert expired.exists()
+    assert not lock_path.exists(), "dry_run must not create the repo lock file"
+    assert unseal_calls == []
+    assert rm_calls == []
+    assert append_lock_opens == [], "dry_run must not open repo lock for the delete flock path"
 
 
 def test_prune_replay_trial_unseals_expired_and_protects_active_or_referenced(

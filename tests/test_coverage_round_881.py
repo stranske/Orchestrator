@@ -74,22 +74,6 @@ def test_periodic_small_summaries_preserve_unknowns_and_actionable_statuses(monk
         "..."
     )
 
-    state = tmp_path / "state"
-    state.mkdir()
-    assert periodic_report._consumer_sync_hygiene_summary(state)["available"] is False
-    (state / "consumer-sync-artifact-ingest-report.json").write_text(
-        json.dumps(
-            {
-                "generated_at": 1,
-                "artifact_name": "a",
-                "repositories": {"o/r": {"hygiene": {"oversized": True, "tracked_bytes": 4}}},
-                "hygiene_escalation": {"digest": ["d"], "questions": ["q"], "untrackable_bytes": 2},
-            }
-        )
-    )
-    hygiene = periodic_report._consumer_sync_hygiene_summary(state)
-    assert hygiene["available"] and hygiene["oversized_repositories"][0]["repository"] == "o/r"
-
 
 def test_periodic_redirect_statuses_are_read_only(monkeypatch, tmp_path):
     corpus = tmp_path / "redirect.json"

@@ -15,6 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 
+import campaign_trial
 import claims
 import dispatcher
 import local_loop
@@ -194,6 +195,24 @@ def test_drainable_excludes_runs_past_the_limit(slot_state, monkeypatch):
     assert (result["running"], result["drainable"], result["ok"]) == (3, 0, False)
     for number in range(1, 4):
         assert f"o/r#{number} (3h " in result["reason"]
+
+
+def test_a_campaign_trial_reservation_takes_no_agent_slot(slot_state, monkeypatch):
+    monkeypatch.setenv("ORCH_LOCAL_AGENT_CAP", "3")
+    for number in range(1, 6):
+        assert claims.claim(f"o/r#{number}", campaign_trial.TRIAL_AGENT, pid=0)
+    assert claims.claim("o/r#6", "codex", pid=os.getpid())
+
+    result = router.local_capacity(load1=0)
+
+    assert (result["running"], result["ok"]) == (1, True)
+    # The reservation still keeps every other starter off its target.
+    assert claims.holder("o/r#1")["agent"] == campaign_trial.TRIAL_AGENT
+
+    for number in (7, 8):
+        assert claims.claim(f"o/r#{number}", "codex", pid=os.getpid())
+    full = router.local_capacity(load1=0)
+    assert (full["running"], full["drainable"], full["ok"]) == (3, 3, False)
 
 
 def test_longest_waiting_is_served_first(slot_state):

@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import sqlite3
 import sys
 import tempfile
 import time
@@ -667,6 +668,16 @@ def examination_order(items: list) -> list[tuple[dict, bool]]:
     return delegable + refused
 
 
+def _tick_step(failures: list[dict], name: str, run, *args, fallback=None, **kwargs):
+    try:
+        return run(*args, **kwargs)
+    except sqlite3.OperationalError as exc:
+        if not feedback.is_database_locked(exc):
+            raise
+        failures.append({"step": name, "error": "database is locked"})
+        return fallback
+
+
 def remote_tick(
     items: list,
     cap: dict,
@@ -726,7 +737,17 @@ def remote_tick(
     delegations = refused = errors = examined = applied_delegations = 0
     blocked: list[Any] = []
     role_shadows: list[dict] = []
-    triage_shadow = roles.activate_tick_triage(items, cap, env=env, dry_run=dry_run)
+    step_failures: list[dict] = []
+    triage_shadow = _tick_step(
+        step_failures,
+        "triage",
+        roles.activate_tick_triage,
+        items,
+        cap,
+        env=env,
+        dry_run=dry_run,
+        fallback={},
+    )
     role_shadows.append(
         {
             "role": "triage",
@@ -802,7 +823,19 @@ def remote_tick(
         }
         if routing:
             delegate_kwargs["routing"] = routing
-        res = dispatcher.delegate_remote(pick["agent"], item["target"], **delegate_kwargs)
+        res = _tick_step(
+            step_failures,
+            f"delegate {target}",
+            dispatcher.delegate_remote,
+            pick["agent"],
+            item["target"],
+            fallback={"error": "database is locked"},
+            **delegate_kwargs,
+        )
+        if res.get("feedback_locked"):
+            step_failures.append(
+                {"step": f"record delegation for {target}", "error": "database is locked"}
+            )
         row = {
             "target": item.get("target"),
             "task_type": tt,
@@ -817,14 +850,17 @@ def remote_tick(
         # a refusal, it pointed at a run id nothing recorded, and a later delegation of the same
         # target to the same agent inherited it: of the 210 rejected `remote:` role edges in the
         # Brain on 2026-10-04, 2 were written in the tick that recorded their run.
-        if not dry_run and is_delegation(row):
+        if not dry_run and is_delegation(row) and not res.get("feedback_locked"):
             repo, num = provision.parse_target(item["target"])
             downstream_run_id = f"remote:{repo}#{num}:{pick['agent']}"
             rejected_ids = []
             if triage_role_id and not triage_agrees:
                 rejected_ids.append(triage_role_id)
             for role_run_id in rejected_ids:
-                feedback.record_influence_edge(
+                _tick_step(
+                    step_failures,
+                    f"record triage influence for {target}",
+                    feedback.record_influence_edge,
                     target_run_id=downstream_run_id,
                     influence_type="role",
                     influence_id=role_run_id,
@@ -864,9 +900,13 @@ def remote_tick(
     feed = research_feed or {"status": "not_loaded", "items": []}
     backlog_targets = {str(item.get("target")) for item in items}
     feed_items = [i for i in feed.get("items") or [] if str(i.get("target")) not in backlog_targets]
-    research = (research_tick_fn or research_tick)(
+    research = _tick_step(
+        step_failures,
+        "research",
+        research_tick_fn or research_tick,
         items + feed_items,
         cap,
+        fallback={"status": "failed", "error": "database is locked"},
         learned=learned,
         dry_run=dry_run if research_dry_run is None else research_dry_run,
         env=env,
@@ -877,7 +917,13 @@ def remote_tick(
     # DELEGATES: since 2026-09-03 the default active tick ingests live while delegating nothing
     # (ORCH_DISPATCH_LANE=0), so the two get separate switches. None keeps the old coupling.
     ingest = (
-        outcomes.ingest_outcomes(dry_run=dry_run if ingest_dry_run is None else ingest_dry_run)
+        _tick_step(
+            step_failures,
+            "ingest",
+            outcomes.ingest_outcomes,
+            dry_run=dry_run if ingest_dry_run is None else ingest_dry_run,
+            fallback={"error": "database is locked"},
+        )
         if do_ingest
         else {"note": "skipped (do_ingest=False)"}
     )
@@ -903,6 +949,7 @@ def remote_tick(
         },
         "closer_not_examined": closer_not_examined,
         "role_shadows": role_shadows,
+        "step_failures": step_failures,
         "research": {
             **research,
             # What the lane had to choose from, beside what it chose: `no_subject` alone read the
@@ -948,7 +995,7 @@ def _selftest_dispatch_lane_default_off() -> None:
         globals()["remote_tick"] = fake_tick
         router.load_capacity = lambda: {}
         router.load_backlog = lambda: []
-        router.learned_ranks = lambda: {}
+        router.learned_ranks = lambda **kwargs: {}
         main(["--active"])
         assert calls[-1]["dry_run"] is True and calls[-1]["ingest_dry_run"] is False, (
             "default active tick must ingest live and delegate nothing",
@@ -1439,6 +1486,19 @@ def plan_headline(out: Mapping[str, Any], artifact: Any, *, lane_live: bool) -> 
     delegations = f"delegations {n(out.get('delegations'))}/{n(out.get('cap'))}"
     delegations += f" attempted, {applied} applied" if lane_live else " would apply (shadow)"
     errors = f", {out['errors']} dispatcher errors" if out.get("errors") else ""
+    failed_steps = out.get("step_failures") or []
+    lock_failures = ""
+    if failed_steps:
+        lock_failures = (
+            "database locked in " + ", ".join(row["step"] for row in failed_steps) + "; "
+        )
+    start_locks = out.get("start_locks")
+    lock_counts = ""
+    if start_locks is not None:
+        lock_counts = (
+            f"start locks total {n(start_locks.get('refused'))} refused, "
+            f"{n(start_locks.get('saved'))} saved; "
+        )
     return (
         f"TICK-PLAN: {delegations}; {n(out.get('refused'))} refused{errors}; "
         f"examined {n(out.get('examined'))}/{n(out.get('examine_cap'))}; "
@@ -1448,7 +1508,8 @@ def plan_headline(out: Mapping[str, Any], artifact: Any, *, lane_live: bool) -> 
         f"{len(out.get('blocked') or [])} blocked; "
         f"deferred {len(out.get('deferred') or [])} (delegable {n(deferral.get('delegable'))}, "
         f"drainable {n(deferral.get('drainable'))}); "
-        f"{_backlog_age_text(out.get('backlog'))}; {_research_text(out.get('research'))} "
+        f"{lock_failures}{lock_counts}{_backlog_age_text(out.get('backlog'))}; "
+        f"{_research_text(out.get('research'))} "
         f"-> {artifact}"
     )
 
@@ -1499,16 +1560,23 @@ def main(argv):
     )
     cap = router.load_capacity()
     items = router.load_backlog()
+    locked_weight_tasks: list[str] = []
     out = remote_tick(
         items,
         cap,
-        learned=router.learned_ranks(),
+        learned=router.learned_ranks(locked_tasks=locked_weight_tasks),
         dry_run=not lane_live,
         ingest_dry_run=not active,
         research_dry_run=(not (active and producer_enabled) if producer_enabled else not lane_live),
         research_feed=load_research_feed(),
     )
+    if locked_weight_tasks:
+        out["step_failures"] = [
+            {"step": f"read learned weights for {task_type}", "error": "database is locked"}
+            for task_type in locked_weight_tasks
+        ] + out["step_failures"]
     out["backlog"] = backlog_age()
+    out["start_locks"] = feedback.start_lock_counts()
     if "--summary" in argv:
         state_dir = Path(os.environ.get("ORCH_STATE_DIR", Path.home() / ".codex/orchestrator"))
         artifact = state_dir / "tick-plan.json"

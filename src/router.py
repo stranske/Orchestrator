@@ -29,11 +29,14 @@ plan it WOULD dispatch without claiming or writing.
 from __future__ import annotations
 
 import argparse
+import functools
 import hashlib
 import json
 import math
 import os
 import random
+import sqlite3
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -1309,15 +1312,22 @@ def replay_profile_choice(assignment: dict) -> dict | None:
     return execution_profiles.replay_decision(envelope) if envelope else None
 
 
-def learned_ranks() -> dict | None:
+def learned_ranks(*, locked_tasks: list[str] | None = None) -> dict | None:
     """Build {task_type: {agent: rank}} from the feedback store's current learned weights (0 = best,
     by descending score). Empty/None until relearn()/relearn_quality() has run — so the live planner
-    applies learning when it exists and falls back to the hand-set prior when it doesn't."""
+    applies learning when it exists and falls back to the hand-set prior when it doesn't.
+    Append any task types whose reads hit a database lock to `locked_tasks`, when supplied."""
     out = {}
     for tt in ROUTE_TABLE:
         try:
             w = feedback.current_weights(tt)
-        except Exception:
+        except Exception as exc:
+            if (
+                locked_tasks is not None
+                and isinstance(exc, sqlite3.OperationalError)
+                and feedback.is_database_locked(exc)
+            ):
+                locked_tasks.append(tt)
             w = []
         if w:
             out[tt] = {
@@ -1519,13 +1529,26 @@ def select_remote_agent(
 
 
 # ---- Mode choice: LOCAL FIRST, offload to hosted keepalive under load (owner decision 2026-11-08) ----
-# Measured 2026-11-08 on 905 local delegations (14 days, joined to feedback outcomes): merge rate by the
-# number of OTHER local agents already running at start was 71% (0), 74% (1), 68% (2), 57% (3), 65% (4+).
-# The 4th concurrent agent is the knee, so at most LOCAL_AGENT_CAP run locally; beyond it the work goes to
-# a hosted runner, whose performance does not depend on this machine. Load average stays as a backstop at
-# the same 2 x cores closer-core used (its 108 machine-load defers recorded loads 20..273; macOS counts
-# Dropbox I/O wait in load, so load alone is noisy and live claims are the direct measure).
-LOCAL_AGENT_CAP = 3
+# How many run locally follows what this machine has left, not a fixed number (owner decision 2026-12-28).
+# From 2026-11-08 it was three, read off one table of merge rates by OTHER agents running at start: 71% (0),
+# 74% (1), 68% (2), 57% (3), 65% (4+). On the runs since (2026-11-09 to 12-19) it was 75% (0, n=1,117), 81% (1, 866),
+# 79% (2, 602) and 81% (3+, 48), with the same median run time (3 min) at every count and every load below the limit,
+# so three protected nothing measured while the closer's repairs, which only run here, waited for a slot.
+# `local_capacity` now asks each thing that can run out (LOCAL_CHECKS). LOCAL_AGENT_CAP is a fuse, not a target: it
+# stops a runaway when a reading is blind. An agent's test run shows in the load average late, so each agent started
+# in the last LOCAL_RAMP_S holds LOCAL_START_LOAD of the limit: over 4,008 starts to 2026-12-28 an agent added 0.7 to
+# 1.0 to the load in its first 5 minutes and nothing measurable after, so 2 is twice its average.
+# Latched-gate check: each check drains without a start happening: load and memory fall as processes exit, the held
+# load ends with the clock, storage cleanup frees disk, GitHub's window resets, a claim is released on exit. Each reads
+# only what it blocks on, an unreadable one never blocks, and the reason names every short one and what clears it.
+LOCAL_AGENT_CAP = 10
+LOCAL_START_LOAD = 2.0
+LOCAL_RAMP_S = 300
+MEMORY_PRESSURE = {
+    1: "normal",
+    2: "warning",
+    4: "critical",
+}  # macOS kern.memorystatus_vm_pressure_level
 LOCAL_LOAD_PER_CORE = 2
 LOCAL_RUN_LIMIT_S = 2 * 3600
 # A host with no local agents says so (owner decision 2026-11-24: the hosted GitHub seat runs the SAME lane
@@ -1551,15 +1574,98 @@ def local_agent_cap() -> tuple[int, str]:
     return max(value, 0), f"{LOCAL_AGENT_CAP_ENV}={max(value, 0)}"
 
 
+def memory_short() -> str | None:
+    """macOS's own verdict on memory (free pages alone say little: it compresses and swaps by design)."""
+    if sys.platform != "darwin":
+        return None
+    level = int(
+        subprocess.run(
+            ["/usr/sbin/sysctl", "-n", "kern.memorystatus_vm_pressure_level"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
+        ).stdout
+    )
+    if level <= 1:
+        return None
+    return (
+        f"memory pressure {MEMORY_PRESSURE.get(level, level)} (clears when macOS reads it normal)"
+    )
+
+
+def disk_short() -> str | None:
+    """Free space under the floor storage_lifecycle keeps for a verification run."""
+    import storage_lifecycle  # noqa: PLC0415
+
+    free = storage_lifecycle.available(Path.home())
+    floor = storage_lifecycle.STRICT_RELEASE_FLOOR
+    if free >= floor:
+        return None
+    gib = storage_lifecycle.GIB
+    return f"disk {free / gib:.0f} GB free, floor {floor / gib:.0f} (clears as storage cleanup frees space)"
+
+
+def github_short() -> str | None:
+    """A GitHub budget the shared token has measured as spent. Reads the ledger only: no call is made."""
+    import gh_capacity  # noqa: PLC0415
+
+    try:
+        stat = gh_capacity.GH_LEDGER.stat()
+    except FileNotFoundError:
+        return None
+    return _github_short(stat.st_mtime_ns, stat.st_size, int(time.time() // 60))
+
+
+@functools.lru_cache(maxsize=1)
+def _github_short(_mtime: int, _size: int, _minute: int) -> str | None:
+    """Read once per ledger write or minute: the ledger is 19 MB and a closer round asks once per target."""
+    import gh_capacity  # noqa: PLC0415
+
+    for resource in ("core", "graphql"):
+        verdict, meta = gh_capacity.state(resource)
+        if verdict == gh_capacity.SHED:
+            return f"GitHub {resource} {meta['reason']}"
+    return None
+
+
+LOCAL_CHECKS = (memory_short, disk_short, github_short)
+
+
+def local_shortages() -> list[str]:
+    """What this machine is short of, besides load. A check that cannot be read says so and never blocks."""
+    short = []
+    for check in LOCAL_CHECKS:
+        try:
+            found = check()
+        except Exception as exc:  # noqa: BLE001 - unknown is not short: fail toward motion
+            print(
+                f"router.{check.__name__}: unreadable ({type(exc).__name__}); not enforced this call",
+                file=sys.stderr,
+            )
+            continue
+        if found:
+            short.append(found)
+    return short
+
+
 def local_capacity(
-    *, running: int | None = None, load1: float | None = None, cores: int | None = None
+    *,
+    running: int | None = None,
+    load1: float | None = None,
+    cores: int | None = None,
+    short: list[str] | None = None,
 ) -> dict:
-    """Can one more local coding agent start without slowing the ones already running?
+    """Can one more local coding agent start without running this machine out of anything?
+
+    Yes while load (with what the newest agents have yet to show), memory, disk and the GitHub budget all have
+    room (`short` = what is short besides load), under a high fuse on the count.
 
     `running` = live local delegate claims (claims.active_claims: an agent's claim is released by its
     wrapper when it exits and a dead holder's claim is reaped). Only runs within the wall-clock
     limit count as drainable. Unknown inputs never close the gate (fail toward motion).
-    Returns {ok, running, cap, drainable, load1, load_limit, reason}.
+    A campaign trial's lease is not counted: it reserves an issue and starts no agent.
+    Returns {ok, running, cap, drainable, load1, held_load, load_limit, short, reason}.
 
     A host configured with no local agents (ORCH_LOCAL_AGENT_CAP=0, the hosted seat) is closed by
     configuration, not by load: nothing here drains it, so the line says drainable 0 and names the setting
@@ -1580,29 +1686,37 @@ def local_capacity(
             ),
         }
     overdue = []
+    starting = 0
     if running is None:
         try:
             active = claims.active_claims(include_meta=True)
+            # A campaign trial's lease is renewed every opener round for up to 48 h and runs nothing. Counted as an
+            # agent, five of them held 5/3 slots all of 2026-12-28 while 57 repairs waited for an exit that no
+            # process could make.
+            active = {
+                target: meta
+                for target, meta in active.items()
+                if meta.get("agent") != claims.CAMPAIGN_TRIAL_AGENT
+            }
             now = time.time()
             for target, meta in active.items():
-                started = meta.get("started_ts")
-                if (
-                    isinstance(started, (int, float))
-                    and not isinstance(started, bool)
-                    and math.isfinite(started)
-                ):
-                    age: float = now - started
-                else:
-                    raw_age = meta.get("age_s", 0)
-                    age = (
-                        raw_age
-                        if isinstance(raw_age, (int, float))
-                        and not isinstance(raw_age, bool)
-                        and math.isfinite(raw_age)
-                        else 0
-                    )
+                # A claim without a usable time has no known age. Read as 0 (which `age_s` also says when `ts` is
+                # missing) it would be "just started", and hold load back, for as long as the claim lived.
+                age: float | None = next(
+                    (
+                        now - at
+                        for at in (meta.get("started_ts"), meta.get("ts"))
+                        if isinstance(at, (int, float))
+                        and not isinstance(at, bool)
+                        and math.isfinite(at)
+                    ),
+                    None,
+                )
+                if age is None:
+                    continue
                 if age >= LOCAL_RUN_LIMIT_S:
                     overdue.append((target, int(age)))
+                starting += 0 <= age < LOCAL_RAMP_S
             running = len(active)
         except Exception as exc:  # unreadable claims: unknown, not full -- but say the cap is off
             print(
@@ -1612,6 +1726,7 @@ def local_capacity(
             )
             running = None
             overdue.clear()
+            starting = 0
     if load1 is None:
         try:
             load1 = os.getloadavg()[0]
@@ -1620,7 +1735,9 @@ def local_capacity(
     cores = cores or os.cpu_count() or 4
     limit = LOCAL_LOAD_PER_CORE * cores
     full = running is not None and running >= cap
-    hot = load1 is not None and load1 >= limit
+    held = starting * LOCAL_START_LOAD
+    hot = load1 is not None and load1 + held >= limit
+    short = local_shortages() if short is None else short
     agents = f"local agents {'?' if running is None else running}/{cap}"
     load_txt = f"load {'?' if load1 is None else f'{load1:.1f}'}/{limit}"
     drainable = (running or 0) - len(overdue)
@@ -1636,14 +1753,24 @@ def local_capacity(
             )
         )
     if hot:
-        parts.append(f"{load_txt} (2 x {cores} cores)")
+        parts.append(
+            f"{load_txt} (2 x {cores} cores)"
+            + (
+                f" with {held:.0f} held for {starting} agent(s) started in the last {LOCAL_RAMP_S // 60} min"
+                if held
+                else ""
+            )
+        )
+    parts += short
     return {
-        "ok": not (full or hot),
+        "ok": not (full or hot or short),
         "running": running,
         "cap": cap,
         "drainable": drainable,
         "load1": load1,
+        "held_load": held,
         "load_limit": limit,
+        "short": short,
         "reason": "; ".join(parts) or f"{agents}, {load_txt}",
     }
 
