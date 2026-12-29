@@ -417,7 +417,7 @@ def _with(**changed) -> list[dict]:
     return [{**REAL_CHECKS[0], **changed}, *REAL_CHECKS[1:]]
 
 
-def test_a_real_reply_with_green_checks():
+def test_a_real_reply_with_green_checks_reads_green():
     assert switch_review._checks_all_green(REAL_CHECKS) is True
 
 
