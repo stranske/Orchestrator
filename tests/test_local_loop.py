@@ -403,6 +403,31 @@ def test_green_and_pending_heads_do_not_read_extra_pages(monkeypatch, state):
     assert not calls
 
 
+def test_only_a_newer_run_of_the_same_workflow_replaces_a_failure():
+    early, late = "2026-12-27T10:00:00Z", "2026-12-27T10:01:00Z"
+
+    def failing(*checks):
+        pr = pr_node()
+        check_contexts(pr)["nodes"] = [
+            {
+                **check_run("build", conclusion, url=f"run-{run}", completed_at=at),
+                "checkSuite": {
+                    "workflowRun": {"databaseId": run, "workflow": {"databaseId": workflow}}
+                },
+            }
+            for workflow, run, conclusion, at in checks
+        ]
+        return [f["url"] for f in ll.rollup(pr)["failing"]]
+
+    # Two workflows, each with a job named build: the failure stays.
+    assert failing((1, 11, "FAILURE", early), (2, 21, "SUCCESS", late)) == ["run-11"]
+    # A newer run of the same workflow replaces it, in either order of the reply.
+    assert failing((1, 11, "FAILURE", early), (1, 12, "SUCCESS", late)) == []
+    assert failing((1, 12, "SUCCESS", late), (1, 11, "FAILURE", early)) == []
+    # Two legs of one run share the name: the failed one stays.
+    assert failing((1, 11, "FAILURE", early), (1, 11, "SUCCESS", late)) == ["run-11"]
+
+
 def test_a_real_failure_beside_a_cancelled_run_is_named():
     pr = pr_node()
     check_contexts(pr)["nodes"] = [

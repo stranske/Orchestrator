@@ -104,7 +104,8 @@ REPORT_INSTRUCTION = (
 UNCHECKED_BOXES_CAUSE = "task/criterion box(es) are unchecked"
 
 CHECK_CONTEXT_FIELDS = """pageInfo{hasNextPage endCursor} nodes{__typename
-... on CheckRun{name status conclusion detailsUrl startedAt completedAt}
+... on CheckRun{name status conclusion detailsUrl startedAt completedAt
+    checkSuite{workflowRun{databaseId workflow{databaseId}}}}
 ... on StatusContext{context state targetUrl}}"""
 
 SEARCH = """query($q:String!,$after:String){search(query:$q,type:ISSUE,first:40,after:$after){
@@ -418,14 +419,18 @@ def head_commit(pr: dict) -> dict:
 
 
 def rollup(pr: dict, contexts: list[dict] | None = None) -> dict:
-    """Classify checks on the PR's last commit using its complete contexts when supplied."""
+    """Classify checks on the PR's last commit using its complete contexts when supplied.
+
+    The newest run of a check counts. A check is a job name within ONE workflow: two workflows may each have
+    a `build`. Checks that share a name within one run (the legs of a matrix) all count.
+    """
     roll = head_commit(pr).get("statusCheckRollup") or {}
     if contexts is None:
         contexts = (roll.get("contexts") or {}).get("nodes") or []
     failing = []
     cancelled = []
     running = False
-    latest: dict[str | None, tuple[tuple[str, str], dict]] = {}
+    latest: dict[tuple, tuple[tuple[str, str], object, list[dict]]] = {}
     for check in contexts:
         if not isinstance(check, dict):
             continue
@@ -439,16 +444,25 @@ def rollup(pr: dict, contexts: list[dict] | None = None) -> dict:
                 cancelled.append({"name": name, "url": check.get("detailsUrl") or ""})
                 continue
             finished = check.get("completedAt") or "", check.get("startedAt") or ""
-            if name not in latest or finished >= latest[name][0]:
-                latest[name] = finished, check
+            run = (check.get("checkSuite") or {}).get("workflowRun") or {}
+            key = ((run.get("workflow") or {}).get("databaseId"), name)
+            run_id = run.get("databaseId") or id(
+                check
+            )  # unknown run: each check stands for its own
+            newest, newest_run, checks = latest.get(key, (finished, run_id, []))
+            if run_id == newest_run:
+                latest[key] = max(newest, finished), run_id, [*checks, check]
+            elif finished >= newest:
+                latest[key] = finished, run_id, [check]
         elif check.get("__typename") == "StatusContext":
             if check.get("state") in {"FAILURE", "ERROR"}:
                 failing.append({"name": check.get("context"), "url": check.get("targetUrl") or ""})
             elif check.get("state") in PENDING:
                 running = True
-    for _, check in latest.values():
-        if check.get("conclusion") in FAILED_CONCLUSIONS:
-            failing.append({"name": check["name"], "url": check.get("detailsUrl") or ""})
+    for _, _, checks in latest.values():
+        for check in checks:
+            if check.get("conclusion") in FAILED_CONCLUSIONS:
+                failing.append({"name": check["name"], "url": check.get("detailsUrl") or ""})
     return {
         "state": roll.get("state"),
         "head": pr.get("headRefOid"),
