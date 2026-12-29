@@ -716,7 +716,7 @@ def test_switch_review_registry_yaml_and_consumer_lookup(
 
 
 def test_switch_review_unresolved_review_threads_null_graphql_and_checks() -> None:
-    assert switch_review._checks_all_green(None) is False
+    assert switch_review._checks_all_green(None) is None
     assert (
         switch_review._checks_all_green(
             {"state": "PENDING", "contexts": [{"state": "SUCCESS"}, {"state": "success"}]}
