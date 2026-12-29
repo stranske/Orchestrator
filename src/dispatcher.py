@@ -1099,6 +1099,39 @@ _CLAIM_SESSION_META_KEYS = (
     "log",
 )
 
+# Cap dispatch-log reads during retention: enough for chat/session harvest, not whole multi-day logs.
+_DISPATCH_LOG_HARVEST_MAX_BYTES = 2_000_000
+
+
+def _resume_tokens_from_log_lines(lines: list[str]) -> set[str]:
+    """Harvest CLI session/chat identifiers from log lines (same patterns as ledger_reconcile)."""
+    import ledger_reconcile
+
+    found: set[str] = set()
+    for line in lines:
+        for _kind, pattern in ledger_reconcile.RESUME_PATTERNS:
+            match = pattern.search(line)
+            if match:
+                found.add(match.group(1))
+    return found
+
+
+def _resume_tokens_from_dispatch_log(log_path: Path) -> set[str]:
+    """Read a live claim's dispatch log for session tokens when meta only carries orchestrator run_id."""
+    try:
+        size = log_path.stat().st_size
+    except OSError:
+        return set()
+    try:
+        with log_path.open("rb") as handle:
+            if size > _DISPATCH_LOG_HARVEST_MAX_BYTES:
+                handle.seek(-_DISPATCH_LOG_HARVEST_MAX_BYTES, os.SEEK_END)
+            payload = handle.read()
+    except OSError:
+        return set()
+    lines = payload.decode("utf-8", errors="replace").splitlines()
+    return _resume_tokens_from_log_lines(lines)
+
 
 def _collect_active_agent_runtime_sessions(now: float) -> set[str]:
     """Collect active session/conversation tokens and paths from live claims and Brain resume_tokens."""
@@ -1127,6 +1160,9 @@ def _collect_active_agent_runtime_sessions(now: float) -> set[str]:
                 val = meta.get(key)
                 if isinstance(val, str) and val.strip():
                     tokens.add(val.strip())
+            log_val = meta.get("log")
+            if isinstance(log_val, str) and log_val.strip():
+                tokens.update(_resume_tokens_from_dispatch_log(Path(log_val.strip())))
 
     try:
         with contextlib.closing(feedback._conn()) as conn:

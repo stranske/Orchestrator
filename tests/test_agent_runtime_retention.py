@@ -22,6 +22,7 @@ import replay_trial
 from dispatcher import (
     AGENT_RUNTIME_RETENTION_DAYS_DEFAULT,
     AGENT_RUNTIME_RETENTION_ENV,
+    _collect_active_agent_runtime_sessions,
     agent_runtime_retention_days,
     format_agent_runtime_retention,
     prune_agent_runtime,
@@ -162,6 +163,52 @@ def test_old_sessions_go_and_auth_config_and_recent_sessions_stay():
                 os.environ.pop("HANDOFF_DIR", None)
             else:
                 os.environ["HANDOFF_DIR"] = original_handoff
+
+
+def test_live_claim_run_id_harvests_chat_id_from_dispatch_log(
+    isolated_runtime_state, tmp_path: Path
+):
+    """Production claims stamp orchestrator run_id, not the agent chat folder — harvest the log."""
+    _parent, agent_runtime, _handoff, _db_path = isolated_runtime_state
+
+    chats_dir = agent_runtime / "cursor" / ".cursor" / "chats"
+    chats_dir.mkdir(parents=True)
+    chat_id = "prod-chat-abc12345"
+    session = chats_dir / chat_id
+    session.mkdir()
+    (session / "data.json").write_text('{"resumed": true}')
+
+    now = time.time()
+    old_time = now - (40 * 86400)
+    _set_tree_mtime(session, old_time)
+
+    log_dir = tmp_path / "dispatch-logs"
+    log_dir.mkdir()
+    log_file = log_dir / "stranske__Orchestrator_2273.cursor.log"
+    log_file.write_text(
+        'agent output: {"chat_id": "' + chat_id + '", "status": "running"}\n',
+        encoding="utf-8",
+    )
+
+    target = "stranske/Orchestrator#2273"
+    assert claims.claim(target, "cursor", pid=os.getpid())
+    prod_run_id = "stranske__Orchestrator_2273-cursor-1735512345678901234"
+    assert claims.update_metadata(
+        target,
+        "cursor",
+        run_id=prod_run_id,
+        log=str(log_file),
+    )
+
+    harvested = _collect_active_agent_runtime_sessions(now)
+    assert chat_id in harvested, "dispatch log must supply the chat id when meta.run_id does not"
+    assert prod_run_id in harvested
+
+    report = prune_agent_runtime(retention_days=30.0, now=now, dry_run=False)
+    assert report["failed"] == 0
+    assert (
+        session.exists()
+    ), "Resumed old chat tied to a live claim must survive lowered retention age"
 
 
 def test_session_of_a_live_run_is_kept(isolated_runtime_state):
