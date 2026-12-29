@@ -576,6 +576,18 @@ def test_a_medium_finding_on_a_pass_is_filed(tmp_path, filing):
     assert filing(hub)["filed_today"] == 1 and len(hub.made) == 1, "one issue for each merge"
 
 
+def test_a_pass_is_not_followed_up_without_passed_findings(tmp_path, monkeypatch):
+    """Guards the deliberate break (#2168): PASS follow-ups require `passed_findings` from the sweep step."""
+    store_review(tmp_path, 1, verdict(), verdict("low", "src/x.py:1 has an unused import."))
+    hub = Hub()
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    doc = json.loads((tmp_path / adversarial.PANEL_ARTIFACT_DIR / f"{1:064x}.json").read_text())
+    outcome = {"key": f"{1:064x}", "verdict": "PASS", "result": doc["result"]}
+    out = adversarial.file_followup("o/r#1", MERGE, outcome, gh=hub, close_sources=False)
+    assert out.get("filed") is False and "nothing to follow up" in str(out.get("reason", ""))
+    assert not hub.made
+
+
 def test_the_sweep_files_and_prints_it(tmp_path, filing):
     store_review(tmp_path, 1, verdict())
     hub = Hub()
