@@ -66,6 +66,8 @@ def iso(tmp_path, monkeypatch):
     monkeypatch.setattr(pm, "ADMIT_FROM", "")
     monkeypatch.setattr(pm, "TOMBSTONES_PATH", tmp_path / "tombstones.json")
     monkeypatch.setattr(pm, "READ_STATE_PATH", tmp_path / "read.json")
+    monkeypatch.setattr(pm, "PUSH_OUTCOMES_PATH", tmp_path / "pushes.json")
+    monkeypatch.setattr(pm.feedback, "DB_PATH", tmp_path / "feedback.db")
     monkeypatch.setattr(pm, "REMINE_STATE_PATH", tmp_path / "remine-state.json")
     monkeypatch.setattr(pm, "OUT_DIR", tmp_path)
     monkeypatch.setattr(pm, "RETRIES", 1)

@@ -1404,42 +1404,148 @@ def pr_test_files(repo: str, pr: int) -> list[str]:
 # API_RESERVE of it for them and waits for the hourly reset below that. Drained by GitHub's own reset,
 # which runs while the replay waits; the wait prints both the blocking count and when it clears.
 API_RESERVE = 1500  # 1500: the lanes' floor asked for on 2026-12-10 after the 14:56Z exhaustion
+RATE_CORE_TTL = 60.0  # gh_capacity.measure("core") spends a request: at most once a minute
+RATE_CORE_SOURCE = 'gh_capacity.measure("core") real-call headers'
+RATE_CORE_REFUSAL_SOURCE = 'gh_capacity.measure("core") real-call refusal'
+_RATE_CORE_LOCK = threading.Lock()
+_RATE_CORE_CACHE: tuple[float, tuple[int, float] | None, str] | None = None
 
 
-def _rate_core() -> tuple[int, float] | None:
-    """(remaining, reset epoch) of the core REST budget; None when unreadable. The rate_limit endpoint
-    itself does not count against the budget."""
-    try:
-        r = sh(["gh", "api", "rate_limit", "-q", ".resources.core"], timeout=60, check=False)
-        core = json.loads(r.stdout or "null")
-        return int(core["remaining"]), float(core["reset"])
-    except Exception:  # noqa: BLE001 - unknown budget: proceed; a refusal is a transport failure
-        return None
+class ApiBudgetExhausted(BaseException):
+    """Raised when the core REST budget stays below API_RESERVE after all wait windows.
+
+    Subclasses BaseException (a trial-stop control signal, like KeyboardInterrupt) so broad
+    `except Exception` handlers that turn per-item failures into infra rows or skipped lookups
+    cannot swallow the stop and let the trial keep running.
+    """
+
+    def __init__(self, message: str, *, partial: list[dict] | None = None) -> None:
+        super().__init__(message)
+        self.partial = partial
+
+
+def _reset_rate_core_cache() -> None:
+    global _RATE_CORE_CACHE
+    with _RATE_CORE_LOCK:
+        _RATE_CORE_CACHE = None
+
+
+def _read_rate_core_with_source(
+    *, now: float | None = None
+) -> tuple[tuple[int, float] | None, str, bool, float]:
+    """(reading, source, cached, measured_at) from `gh_capacity.measure("core")`, at most once a
+    minute. Never calls `gh_capacity.probe()`. A refusal counts as 0 left until the time it names.
+    """
+    global _RATE_CORE_CACHE
+    import gh_capacity
+
+    ts = time.time() if now is None else now
+    with _RATE_CORE_LOCK:
+        if _RATE_CORE_CACHE is not None:
+            cached_ts, cached_val, cached_src = _RATE_CORE_CACHE
+            if cached_ts <= ts < cached_ts + RATE_CORE_TTL:
+                return cached_val, cached_src, True, cached_ts
+        try:
+            measured = gh_capacity.measure("core", runner=subprocess.run, now=ts)
+        except (
+            Exception
+        ):  # noqa: BLE001 - unknown budget: proceed; a refusal is a transport failure
+            reading: tuple[int, float] | None = None
+            source = RATE_CORE_SOURCE
+        else:
+            verdict = measured.get("verdict")
+            row = measured.get("row") if isinstance(measured.get("row"), dict) else None
+            if verdict == "rate_limited":
+                reset_raw = (row or {}).get("limited_until")
+                if reset_raw is None:
+                    reset_raw = (row or {}).get("reset")
+                reset = (
+                    float(reset_raw)
+                    if isinstance(reset_raw, (int, float))
+                    else ts + gh_capacity.SECONDARY_WAIT_S
+                )
+                reading = (0, reset)
+                detail = str(measured.get("detail") or "")
+                source = (
+                    RATE_CORE_SOURCE if detail.startswith("HTTP 200") else RATE_CORE_REFUSAL_SOURCE
+                )
+            elif verdict == "ok" and row is not None and row.get("remaining") is not None:
+                reset_raw = row.get("reset")
+                reset = (
+                    float(reset_raw)
+                    if isinstance(reset_raw, (int, float))
+                    else ts + gh_capacity.SECONDARY_WAIT_S
+                )
+                reading = (int(row["remaining"]), reset)
+                source = RATE_CORE_SOURCE
+            else:
+                reading = None
+                source = RATE_CORE_SOURCE
+        _RATE_CORE_CACHE = (ts, reading, source)
+        return reading, source, False, ts
+
+
+def _rate_core(*, now: float | None = None) -> tuple[int, float] | None:
+    """(remaining, reset epoch) of the core REST budget from a real request's headers, at most once
+    a minute; None when unreadable. A refusal counts as 0 left until the time it names."""
+    reading, _, _, _ = _read_rate_core_with_source(now=now)
+    return reading
+
+
+_DEFAULT_RATE_CORE = _rate_core
 
 
 def await_api_budget(
     read: Callable[[], tuple[int, float] | None] | None = None,
-    sleep: Callable[[float], None] = time.sleep,
-    now: Callable[[], float] = time.time,
+    sleep: Callable[[float], None] | None = None,
+    now: Callable[[], float] | None = None,
     windows: int = 3,
 ) -> int | None:
     """Wait (at most `windows` hourly resets) until the core budget is at or above API_RESERVE.
-    Returns the remaining count last read (None: unreadable, so it does not block)."""
-    read = read or _rate_core
-    got = None
-    for _ in range(windows):
-        got = read()
-        if got is None or got[0] >= API_RESERVE:
-            return None if got is None else got[0]
-        wait = min(max(5.0, got[1] - now() + 5), 3700.0)
+    Prints which source the figure comes from. Stops the trial with ApiBudgetExhausted if the
+    budget is still below API_RESERVE after `windows` waits. Returns the remaining count last read
+    (None: unreadable, so it does not block)."""
+    sleep_fn = time.sleep if sleep is None else sleep
+    now_fn = time.time if now is None else now
+    use_default = read is None and _rate_core is _DEFAULT_RATE_CORE
+    reader = _rate_core if read is None else read
+    for attempt in range(windows + 1):
+        t = now_fn()
+        if use_default:
+            got, source, cached, measured_at = _read_rate_core_with_source(now=t)
+        else:
+            got = reader()
+            name = getattr(reader, "__name__", "reader")
+            source = "custom reader" if name == "<lambda>" else name
+            cached = False
+            measured_at = t
+        if got is None:
+            return None
+        if got[0] >= API_RESERVE:
+            if not cached:
+                print(
+                    f"github api ({source}): {got[0]} left (reserve {API_RESERVE})",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            return got[0]
+        if attempt == windows:
+            msg = (
+                f"github api ({source}): {got[0]} left after {windows} waits, still below the "
+                f"lanes' reserve {API_RESERVE}; stopping trial and keeping what was read"
+            )
+            print(msg, file=sys.stderr, flush=True)
+            raise ApiBudgetExhausted(msg)
+        cache_wait = max(0.0, measured_at + RATE_CORE_TTL - t) if use_default else 0.0
+        wait = min(max(5.0, cache_wait, got[1] - t + 5), 3700.0)
         print(
-            f"github api: {got[0]} left, below the lanes' reserve {API_RESERVE}; clears at the reset "
-            f"in {wait:.0f}s",
+            f"github api ({source}): {got[0]} left, below the lanes' reserve {API_RESERVE}; clears "
+            f"at the reset in {wait:.0f}s",
             file=sys.stderr,
             flush=True,
         )
-        sleep(wait)
-    return None if got is None else got[0]
+        sleep_fn(wait)
+    return None
 
 
 # A replay's own REST calls are also capped per rolling hour, across every replay process on the machine
@@ -1783,6 +1889,8 @@ def run_controls(idx: int, c: dict) -> dict:
         row["base_nodes"] = {cmd: n["rc"] for cmd, n in at_base["nodes"].items()}
         row["merge_nodes"] = {cmd: n["rc"] for cmd, n in at_merge["nodes"].items()}
         row["usable"], row["why"] = control_verdict(at_base, at_merge)
+    except ApiBudgetExhausted:
+        raise
     except Exception as exc:  # noqa: BLE001 - a broken control drops the issue, named
         row.update(usable=False, infra_error=True, why=f"control error: {exc}"[:300])
         if not scoring and (isinstance(exc, TransportError) or is_network_failure(str(exc))):
@@ -2800,7 +2908,7 @@ def select_closer_stalls(
     rounds: Path = CLOSER_ROUNDS, since: str = STALL_SINCE, why: dict | None = None
 ) -> list[dict]:
     """S1: every merged continued PR whose issue names runnable tests the PR touched (read-only)."""
-    out = []
+    out: list[dict] = []
     for (repo, pr, target), dispatches in continuations(rounds, since).items():
         owner, name = repo.split("/")
         try:
@@ -2825,6 +2933,9 @@ def select_closer_stalls(
                     ).stdout
                 )
             got, reason = closer_stall(repo, pr, target, dispatches, d, issue)
+        except ApiBudgetExhausted as exc:
+            exc.partial = out
+            raise
         except Exception as exc:  # noqa: BLE001 - an unreadable PR is named, never guessed
             got, reason = None, f"lookup failed: {str(exc)[:120]}"
             print(f"select-stalls: {repo}#{pr}: {reason}", file=sys.stderr)
@@ -3729,8 +3840,25 @@ def main(argv: list[str] | None = None) -> int:
         return 1 if report["failed"] else 0
     if a.cmd == "select-stalls":
         why: dict[str, int] = {}
-        closer = select_closer_stalls(Path(a.rounds), a.since, why)
-        attempt = select_attempt_stalls(why)
+        try:
+            closer = select_closer_stalls(Path(a.rounds), a.since, why)
+        except ApiBudgetExhausted as exc:
+            closer = list(exc.partial or [])
+            old = load_json(_f("stall", "cands"))
+            old_closer = [c for c in old if c.get("source") == "closer"]
+            merged = merge_sources(merge_sources(closer, old_closer), old)
+            _f("stall", "cands").parent.mkdir(parents=True, exist_ok=True)
+            if merged != old:
+                _f("stall", "cands").write_text(json.dumps(merged, indent=1))
+            print(f"select-stalls stopped: {exc}", file=sys.stderr, flush=True)
+            return 2
+        stopped = ""
+        try:
+            attempt = select_attempt_stalls(why)
+        except (
+            ApiBudgetExhausted
+        ) as exc:  # keep the closer's stalls, and what an earlier read stored
+            stopped, attempt = str(exc), load_json(_f("stall", "cands"))
         found = merge_sources(closer, attempt)
         old = load_json(_f("stall", "cands"))
         _f("stall", "cands").parent.mkdir(parents=True, exist_ok=True)
@@ -3741,6 +3869,9 @@ def main(argv: list[str] | None = None) -> int:
         )
         for reason, n in sorted(why.items(), key=lambda kv: -kv[1]):
             print(f"  {n:4d}  {reason}")
+        if stopped:
+            print(f"select-stalls stopped: {stopped}", file=sys.stderr, flush=True)
+            return 2
         return 0
     if a.cmd.startswith("premerge-"):
         pcands = load_json(_f("premerge", "cands"))
@@ -3790,8 +3921,16 @@ def main(argv: list[str] | None = None) -> int:
             except Exception as exc:  # noqa: BLE001 - its controls record the error themselves
                 print(f"venv {repo}: {str(exc)[:200]}", file=sys.stderr)
         with cf.ThreadPoolExecutor(a.jobs) as ex:
-            for row in ex.map(lambda t: run_controls(*t), todo):
-                print(row["key"], row["usable"], row["why"], flush=True)
+            control_futs = [ex.submit(run_controls, *t) for t in todo]
+            try:
+                for f in cf.as_completed(control_futs):
+                    row = f.result()
+                    print(row["key"], row["usable"], row["why"], flush=True)
+            except ApiBudgetExhausted as exc:
+                for f in control_futs:
+                    f.cancel()
+                print(f"controls stopped: {exc}", file=sys.stderr, flush=True)
+                return 2
         return 0
     if a.cmd == "report":
         print("\n".join(_report_lines(a, cands, controls)))
@@ -3832,6 +3971,9 @@ def main(argv: list[str] | None = None) -> int:
             if x.get("source") == "closer":
                 try:
                     capture_snapshot(x)
+                except ApiBudgetExhausted as exc:
+                    print(f"run stopped: {exc}", file=sys.stderr, flush=True)
+                    return 2
                 except Exception as exc:  # noqa: BLE001 - its arms record the failure themselves
                     print(f"snapshot {x['repo']}#{x['issue']}: {str(exc)[:200]}", file=sys.stderr)
     runs = plan(
@@ -3869,6 +4011,12 @@ def main(argv: list[str] | None = None) -> int:
                     "" if r["changed"] else "(no change)",
                     flush=True,
                 )
+            except ApiBudgetExhausted as exc:
+                for pending in futs:
+                    pending.cancel()
+                print(f"run stopped: {exc}", file=sys.stderr, flush=True)
+                print("\n".join(_report_lines(a, cands, controls)))
+                return 2
             except Exception as exc:  # noqa: BLE001 - one broken run never stops the trial
                 i, agent, arm = futs[f]
                 append(_f(kind, "arms"), infra_row(i, cands[i], agent, arm, exc))
@@ -4043,6 +4191,12 @@ def selftest() -> int:
         "below the reserve: one wait until the reset, then go",
     )
     ok(await_api_budget(lambda: None, waits.append) is None and len(waits) == 1, "unknown: go")
+    exhausted_waits: list[float] = []
+    try:
+        await_api_budget(lambda: (10, 1060.0), exhausted_waits.append, lambda: 1000.0, windows=3)
+        ok(False, "exhausted budget stops after third wait")
+    except ApiBudgetExhausted:
+        ok(len(exhausted_waits) == 3, "exhausted budget stops after third wait")
     ok(
         is_network_failure("overlay: t.py rc=1: gh: API rate limit exceeded for user ID 1"),
         "a rate-limit refusal is not an attempt",
