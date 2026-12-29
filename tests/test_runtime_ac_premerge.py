@@ -769,9 +769,9 @@ def test_the_run_authors_its_own_spec_from_the_named_issue_never_the_stale_share
 
     def gh(args):
         calls.append(args[-1])
-        assert args[-1] == "repos/o/r/issues/1", (
-            args
-        )  # the closer's issue; never the PR body's link
+        assert (
+            args[-1] == "repos/o/r/issues/1"
+        ), args  # the closer's issue; never the PR body's link
         return json.dumps({"body": NODE_ISSUE})
 
     class Prov:

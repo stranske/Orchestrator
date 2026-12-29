@@ -1424,7 +1424,9 @@ def _record_arm(capability: str, experiment: str, *, hook: str, target: str, sid
                 kind=HOLD_DECLINE_KIND,
                 metadata=meta,
             )
-    except Exception:  # noqa: BLE001 - a record failure is visible as a missing arm, never a lane stop
+    except (
+        Exception
+    ):  # noqa: BLE001 - a record failure is visible as a missing arm, never a lane stop
         pass
 
 
