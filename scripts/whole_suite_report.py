@@ -116,6 +116,8 @@ class RunContext:
 
     @property
     def is_red(self) -> bool:
+        if self.suite_result == "success":
+            return False
         if self.suite_result is not None and self.suite_result != "success":
             return True
         if not self.results:
