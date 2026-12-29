@@ -5,12 +5,16 @@ TRACKED at the checkout root until #1992. Rail-exercise output belongs under sta
 `docs/evidence/`; keeping it at root widens every PR diff and invites re-commit on the next
 local exercise run.
 
-This module asks GIT which root-level paths are tracked — never a hand-rolled gitignore parser.
+In a checkout this module asks GIT which root-level paths are tracked — never a hand-rolled
+gitignore parser. In the flat exec mirror there is no repository: the same rule is enforced by
+scanning root-level files, so the check runs instead of skipping and charging `mirror_skipped_max`
+(#2256, PR #2062's `test_no_generated_reports_in_the_root`).
 """
 
 from __future__ import annotations
 
 import fnmatch
+import os
 import subprocess
 
 import env_prereq
@@ -22,10 +26,6 @@ ROOT_REPORT_PATTERNS = (
     "rail-exercise-report.*.json",
     "EVIDENCE_*.md",
 )
-
-
-def require_git() -> None:
-    env_prereq.require(env_prereq.git_repo_absent())
 
 
 def git(*args: str) -> subprocess.CompletedProcess[str]:
@@ -44,12 +44,34 @@ def _matches_root_report_pattern(name: str) -> bool:
     return any(fnmatch.fnmatchcase(name, pattern) for pattern in ROOT_REPORT_PATTERNS)
 
 
+def _root_report_offenders() -> list[str]:
+    if env_prereq.git_repo_absent() is None:
+        return [name for name in _tracked_root_files() if _matches_root_report_pattern(name)]
+    return [
+        name
+        for name in os.listdir(HERE)
+        if os.path.isfile(HERE / name) and _matches_root_report_pattern(name)
+    ]
+
+
 def test_no_generated_reports_in_the_root():
     """No tracked checkout-root file matches the generated report name families."""
-    require_git()
-    offenders = [name for name in _tracked_root_files() if _matches_root_report_pattern(name)]
+    offenders = _root_report_offenders()
     assert not offenders, (
         f"tracked generated report(s) at repo root: {offenders}. Move exercise output under "
         "`docs/evidence/` or untrack with `git rm --cached`; keep `/rail-exercise-report*.json` "
         "and `/EVIDENCE_*.md` in .gitignore so local runs do not re-stage debris."
     )
+
+
+def test_the_root_report_check_runs_in_the_exec_mirror(tmp_path, monkeypatch):
+    """PR #2062 added a git skip here and pushed the mirror past `mirror_skipped_max` (22 > 21)."""
+    import test_root_is_clean as mod
+
+    mirror = tmp_path / "mirror"
+    mirror.mkdir()
+    monkeypatch.setattr(mod, "HERE", mirror)
+    monkeypatch.setattr(env_prereq, "git_repo_absent", lambda: "not a git repository")
+    assert mod._root_report_offenders() == []
+    (mirror / "rail-exercise-report.final.json").write_text("{}\n", encoding="utf-8")
+    assert mod._root_report_offenders() == ["rail-exercise-report.final.json"]
