@@ -7014,19 +7014,37 @@ async function autoReconcileTasks({ github: rawGithub, context, prNumber, baseSh
     // acceptance section or code fence: a prefix match checked `Add x without regressions` for
     // `Add x` (#2117).
     const pattern = new RegExp(`^(\\s*(?:[-*+]|\\d+[.)])\\s*)\\[\\s*\\](\\s*${escaped}\\s*)$`, 'i');
-    let inAcceptance = false;
-    let inCodeBlock = false;
+    let codeFence = null;
+    let acceptanceLevel = null;
     let replaced = false;
     const lines = updatedBody.split('\n');
     for (let index = 0; index < lines.length; index++) {
-      if (isCodeFenceLine(lines[index])) {
-        inCodeBlock = !inCodeBlock;
+      const line = lines[index].replace(/\r$/, '');
+      if (codeFence === null) {
+        const fenceMatch = line.match(/^\s*(`{3,}|~{3,})(.*)$/);
+        if (fenceMatch) {
+          if (!(fenceMatch[1][0] === '`' && fenceMatch[2].includes('`'))) {
+            codeFence = { char: fenceMatch[1][0], length: fenceMatch[1].length };
+          }
+          continue;
+        }
+      } else {
+        const closeMatch = line.match(/^\s*(`{3,}|~{3,})\s*$/);
+        if (closeMatch && closeMatch[1][0] === codeFence.char && closeMatch[1].length >= codeFence.length) {
+          codeFence = null;
+        }
         continue;
       }
-      if (inCodeBlock) continue;
-      if (/^#{1,6}\s/.test(lines[index])) inAcceptance = isAcceptanceHeading(lines[index]);
-      if (inAcceptance || !pattern.test(lines[index])) continue;
-      lines[index] = lines[index].replace(pattern, '$1[x]$2');
+      const heading = parseHeading(line);
+      if (heading !== null) {
+        if (isAcceptanceHeading(line)) {
+          acceptanceLevel = acceptanceLevel === null ? heading.level : Math.min(acceptanceLevel, heading.level);
+        } else if (acceptanceLevel !== null && heading.level <= acceptanceLevel) {
+          acceptanceLevel = null;
+        }
+      }
+      if (acceptanceLevel !== null || !pattern.test(line)) continue;
+      lines[index] = line.replace(pattern, '$1[x]$2');
       replaced = true;
     }
 

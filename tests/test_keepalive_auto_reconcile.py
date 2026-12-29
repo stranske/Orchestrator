@@ -245,3 +245,52 @@ def test_auto_reconcile_tasks_checks_every_task_copy_but_never_an_acceptance_cri
     assert echo_lines[5] == f"- [ ] {task} without regressions", "acceptance stays unchecked"
     assert echo_lines[6] == f"- [ ] {task}", "an acceptance line with the same text stays unchecked"
     assert echo_lines[9] == f"- [x] {task}", "an echoed copy outside acceptance is checked"
+
+
+def test_auto_reconcile_tasks_keeps_acceptance_protection_across_nested_subheadings() -> None:
+    """Nested non-acceptance subheadings under Acceptance Criteria still skip task reconciliation."""
+    task = "Add widget.js"
+    body = "\n".join(
+        [
+            "### Acceptance Criteria",
+            "#### Functional checks",
+            f"- [ ] {task}",
+            "",
+            "### Tasks",
+            f"- [ ] {task}",
+            "",
+            "## Notes",
+            f"- [ ] {task}",
+        ]
+    )
+    outcome = _run_auto_reconcile(body, [task])
+    lines = outcome["body"].splitlines()
+    assert outcome["result"]["updated"] is True, outcome["result"]
+    assert lines[2] == f"- [ ] {task}", "acceptance nested subheading stays unchecked"
+    assert lines[5] == f"- [x] {task}", "Tasks copy is checked"
+    assert lines[8] == f"- [x] {task}", "Notes copy outside acceptance is checked"
+
+
+def test_auto_reconcile_tasks_longer_code_fence_does_not_close_on_shorter_fence() -> None:
+    """A 4-backtick fence stays open until a matching close; inner 3-backtick lines are not boundaries."""
+    task = "Add widget.js"
+    body = "\n".join(
+        [
+            "### Tasks",
+            f"- [ ] {task}",
+            "",
+            "````",
+            "```",
+            f"- [ ] {task}",
+            "```",
+            "~~~example",
+            f"- [ ] {task}",
+            "````",
+        ]
+    )
+    outcome = _run_auto_reconcile(body, [task])
+    lines = outcome["body"].splitlines()
+    assert outcome["result"]["updated"] is True, outcome["result"]
+    assert lines[1] == f"- [x] {task}", "Tasks copy is checked"
+    assert lines[5] == f"- [ ] {task}", "checkbox inside 4-backtick block stays unchecked"
+    assert lines[8] == f"- [ ] {task}", "second checkbox inside block stays unchecked"
