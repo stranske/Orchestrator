@@ -1552,7 +1552,21 @@ def test_a_push_or_another_reason_allows_another_round(monkeypatch):
     assert len(launches2) == 2
 
 
-def test_a_repaired_gate_clears_the_stop(monkeypatch):
+@pytest.fixture
+def issue_text(monkeypatch):
+    """The recheck reads the issue text over REST; answer that one read here and refuse any other."""
+    reads: list = []
+
+    def fake_gh(args, *, rest, **_k):
+        assert args[0] == "api" and "/issues/" in args[1] and rest, args
+        reads.append(args[1])
+        return json.dumps({"body": "issue text"})
+
+    monkeypatch.setattr(ll, "_gh", fake_gh)
+    return reads
+
+
+def test_a_repaired_gate_clears_the_stop(monkeypatch, issue_text):
     gh = FakeGH([pr_node(state="SUCCESS", failing=())])
     gh.head_oid = "h1"
     launches: list = []
@@ -1572,6 +1586,7 @@ def test_a_repaired_gate_clears_the_stop(monkeypatch):
     tick2, tick2_launches, _ = make_tick(gh, acceptance=pass_now)
     tick2.run()
     assert len(recheck_calls) == 1
+    assert issue_text == ["repos/o/r/issues/7"]
     repaired = [c for c in gh.calls if c[0] == "comment" and "repaired" in c[2].lower()]
     assert len(repaired) == 1
     assert "`h1`" in repaired[0][2]
@@ -1582,7 +1597,7 @@ def test_a_repaired_gate_clears_the_stop(monkeypatch):
 
 
 @pytest.mark.parametrize("detail", [UNRUNNABLE_DETAIL, "gate error: fetch failed"])
-def test_a_changed_gate_is_probed_once_whatever_it_answers(monkeypatch, detail):
+def test_a_changed_gate_is_probed_once_whatever_it_answers(monkeypatch, detail, issue_text):
     gh = FakeGH([pr_node(state="SUCCESS", failing=())])
     gh.head_oid = "h1"
     launches: list = []
@@ -1669,7 +1684,7 @@ def _handoff_then_probe(monkeypatch, result):
 
 
 @pytest.mark.parametrize("result", ["FAIL", "UNRUNNABLE"])
-def test_non_pass_probe_digest_is_persisted_until_gate_changes(monkeypatch, result):
+def test_non_pass_probe_digest_is_persisted_until_gate_changes(monkeypatch, result, issue_text):
     gh, launches, probes, probe = _handoff_then_probe(monkeypatch, result)
     monkeypatch.setattr(ll, "gate_version_digest", lambda: "v2")
     tick2, tick2_launches, _ = make_tick(gh, acceptance=probe)
