@@ -1491,6 +1491,19 @@ def test_a_setup_file_named_in_a_task_is_no_test_to_run():
     assert any("conftest.py" in c["name"] for c in checks if c["type"] == "manual")
 
 
+@pytest.mark.parametrize("name", ["conftest.py", "__init__.py"])
+def test_a_setup_file_beside_a_test_keeps_its_manual_check(name):
+    """The passed test says nothing about the edit of the setup file named on the same line."""
+    body = f"## Tasks\n- [ ] Update `tests/{name}` and run `tests/test_a.py::test_b`.\n"
+    [criterion] = runtime_ac.author_issue_spec("owner/repo#1", body)["acceptance_criteria"]
+    assert [c.get("command") for c in criterion["checks"]] == [
+        "python3 -m pytest -p no:cov tests/test_a.py::test_b",
+        None,
+    ]
+    assert criterion["checks"][1]["type"] == "manual"
+    assert name in criterion["checks"][1]["name"]
+
+
 def test_author_issue_spec_empty_body():
     r = runtime_ac.author_issue_spec("owner/repo#1", "")
     assert len(r["acceptance_criteria"]) == 1

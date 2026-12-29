@@ -1805,7 +1805,11 @@ def author_issue_spec(
             not any(start <= ref.start() < end for start, end in matched_spans)
             for ref in re.finditer(r"tests/[\w./-]+\.py|::(?:\w+::)*test_\w+", line)
         )
-        if (rejected_nodes or unmatched_references) and not any(
+        setup_files = any(
+            match[1] and not match[2] and Path(match[1]).name in _NEVER_TEST_FILES
+            for match in _ISSUE_TEST_NODE_PATTERN.finditer(line)
+        )
+        if (rejected_nodes or unmatched_references or setup_files) and not any(
             check["type"] == "manual" for check in checks
         ):
             checks.append(
