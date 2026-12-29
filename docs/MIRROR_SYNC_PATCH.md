@@ -219,31 +219,6 @@ beside it as `orch-sync-mirror.sh.bak-2026-10-01`.
 > **Superseded later on 2026-10-02:** the sync now ships the whole `tests/` tree, so the contract
 > at the end of this section no longer applies. The adversary capture stays inlined in
 > `tests/test_ux_review_adversary.py`; see the last section.
->
-> <!-- docs-drift-repair:1b83aeb0bc3d43ce (issue #2216): before="The fixture stays inlined";
->     after names tests/test_ux_review_adversary.py; source=tests/test_ux_review_adversary.py
->     (capture inlined, fixture removed #365); verified 2026-12-29:
->     `python3 scripts/check_docs_drift.py --json --docs docs/MIRROR_SYNC_PATCH.md --only
->     tests/fixtures/ux_review_adversarial_2026_09_22.txt` → summary.drift=0;
->     `python3 -m py_compile scripts/check_docs_drift.py scripts/docs_drift_fix_agent.py`;
->     `python3 scripts/docs_drift_fix_agent.py --repo-root . --json --docs
->     docs/MIRROR_SYNC_PATCH.md` → finding_count=0 (no remaining batch findings);
->     keepalive round 7 (2026-12-29T13:41Z) reran the same three commands with identical results;
->     keepalive round 8 (2026-12-29T13:49Z) reconciled open PR tasks: drift=0, py_compile OK,
->     diff vs origin/main is docs/MIRROR_SYNC_PATCH.md only, fix-agent finding_count=0
->     (no non-batch findings for this doc);
->     keepalive round 9 (2026-12-29T13:58Z) checked off remaining batch tasks: drift check exit 0,
->     py_compile exit 0, docs-only diff confirmed, fix-agent reviewed (finding_count=0);
->     keepalive round 10 (2026-12-29T14:06Z) reconciled open Additional PR tasks against reruns:
->     drift check (fixture-only scope) exit 0, py_compile exit 0, diff vs origin/main is
->     docs/MIRROR_SYNC_PATCH.md only, PR body lists repair 1b83aeb0bc3d43ce with source
->     tests/test_ux_review_adversary.py, fix-agent finding_count=0 (no non-batch findings);
->     keepalive round 11 (2026-12-29T14:15Z) verified all batch tasks: drift check exit 0,
->     py_compile exit 0, git diff origin/main is docs/MIRROR_SYNC_PATCH.md only, fix-agent
->     finding_count=0; cursor-prompt-2266 Additional PR task checkboxes reconciled;
->     keepalive round 12 (2026-12-29T14:26Z) reran acceptance commands (drift=0, py_compile OK,
->     fix-agent finding_count=0), confirmed docs-only diff vs origin/main, and updated PR #2266
->     body (Additional PR tasks + Full Issue Text checkboxes). -->
 
 Under `tests/`, the sync ships exactly two things: the top-level `tests/*.py`, copied from the
 working tree, and `tests/rail_exercises/`, from `git archive HEAD`. PR #349 added a third kind of
