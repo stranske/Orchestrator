@@ -710,6 +710,110 @@ def test_lint_baseline_jobs_unreadable():
     assert note == "ci jobs unreadable"
 
 
+def test_doc_matches_pins_requires_nine_tools_and_matching_versions():
+    pins = {key: "1.2.3" for key in wake.REQUIRED_PIN_KEYS}
+    marker = "<!-- measured-with: " + " ".join(f"{t}=1.2.3" for t in wake.REQUIRED_TOOLS) + " -->"
+    assert wake._doc_matches_pins(f"# doc\n{marker}\n", pins) is True
+    assert wake._doc_matches_pins("", pins) is False
+    # deliberate-break: use "black=1.2.3" only; pytest should fail until restored
+    short_marker = "<!-- measured-with: black=1.2.3 ruff=1.2.3 -->"
+    assert wake._doc_matches_pins(short_marker, pins) is False
+    wrong = marker.replace("black=1.2.3", "black=9.9.9")
+    assert wake._doc_matches_pins(wrong, pins) is False
+
+
+def test_docs_pr_matches_merge_rejects_bad_state_and_missing_evidence():
+    merge_at = "2026-12-30T12:00:00Z"
+    head = "a" * 40
+    base = {
+        "isDraft": False,
+        "state": "OPEN",
+        "createdAt": "2026-12-30T13:00:00Z",
+        "body": f"`{head}` `{wake.RECORDER_MARKER}`",
+    }
+    assert wake._docs_pr_matches_merge(base, after_merge_at=merge_at, merge_sha=head) is True
+    assert (
+        wake._docs_pr_matches_merge(
+            {**base, "state": "DRAFT"}, after_merge_at=merge_at, merge_sha=head
+        )
+        is False
+    )
+    assert (
+        wake._docs_pr_matches_merge(
+            {**base, "body": f"`{head}` only marker missing"},
+            after_merge_at=merge_at,
+            merge_sha=head,
+        )
+        is False
+    )
+
+
+def test_automated_docs_pr_skips_non_list_responses():
+    head = "b" * 40
+
+    def gh(_argv: list[str]):
+        return {"not": "a list"}
+
+    assert wake._automated_docs_pr(gh_fn=gh, after_merge_at=None, merge_sha=head) is None
+
+
+def test_manual_baseline_pr_between_requires_window():
+    assert (
+        wake._manual_baseline_pr_between(gh_fn=lambda _a: [], merge_at=None, docs_created_at="x")
+        is None
+    )
+
+
+def test_manual_baseline_pr_between_finds_baseline_only_merge():
+    merge_at = "2026-12-30T12:00:00Z"
+    docs_at = "2026-12-30T14:00:00Z"
+
+    def gh(argv: list[str]):
+        if argv[:2] == ["pr", "list"]:
+            return [
+                {
+                    "number": 55,
+                    "title": "docs: refresh recorded measurements",
+                    "body": "manual",
+                    "mergedAt": "2026-12-30T13:00:00Z",
+                }
+            ]
+        if argv[:2] == ["pr", "view"]:
+            return {"files": [{"path": wake.BASELINE_DOC}]}
+        raise AssertionError(argv)
+
+    found = wake._manual_baseline_pr_between(gh_fn=gh, merge_at=merge_at, docs_created_at=docs_at)
+    assert found is not None and found["number"] == 55
+
+
+def test_refresh_does_not_latch_when_sync_merge_changes(tmp_path):
+    head_a = "a" * 40
+    head_b = "b" * 40
+    wake.write_state(
+        {
+            "ready": True,
+            "evaluated_at": 1,
+            "sync_merge": {"merge_sha": head_a},
+            "docs_pr": {"number": 1},
+        },
+        state_dir=tmp_path,
+    )
+
+    def gh(argv: list[str]):
+        if argv[:2] == ["run", "list"] and wake.CI_WORKFLOW in argv:
+            return [{"databaseId": 1, "headSha": head_b, "conclusion": "failure", "event": "push"}]
+        return _happy_gh(head_b)(argv)
+
+    result = wake.refresh(gh_fn=gh, state_dir=tmp_path)
+    assert result["ready"] is False
+    assert result.get("sync_merge", {}).get("merge_sha") == head_b
+    assert result.get("reason") != "evidence latched"
+
+
+def test_read_previous_state_missing_returns_none(tmp_path):
+    assert wake._read_previous_state(tmp_path) is None
+
+
 def test_cadence_registry_step_matches_wake_artifact():
     row = cadence_registry.STEP_BY_KEY["dev-tool-lint-baseline-wake"]
     assert row["artifact"] == wake.STATE_REL
