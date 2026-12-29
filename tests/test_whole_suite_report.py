@@ -419,6 +419,42 @@ def test_rerun_of_same_run_number_can_close_when_attempt_increases() -> None:
     assert backend.issues[1].state == "closed"
 
 
+def test_stale_red_artifacts_do_not_block_close_when_suite_success() -> None:
+    """Stale red artifacts from a prior attempt do not block close when the matrix reports success."""
+    wsr = _load_wsr()
+    backend = FakeBackend()
+    first = _red_ctx(
+        run_number=420,
+        run_id=9201,
+        run_attempt=1,
+        sha="ffff000011111111111111111111111111111111",
+        failed_314=("tests/test_stale.py::test_old_failure",),
+    )
+    assert wsr.decide_and_apply(first, backend).action == "opened"
+
+    rerun_success_stale = wsr.RunContext(
+        repo="stranske/Orchestrator",
+        commit_sha="ffff000011111111111111111111111111111111",
+        run_id=9201,
+        run_number=420,
+        run_attempt=2,
+        run_url="https://github.com/stranske/Orchestrator/actions/runs/9201",
+        suite_result="success",
+        results=(
+            wsr.VersionResult(
+                python_version="3.14",
+                exit_code=1,
+                failed_tests=("tests/test_stale.py::test_old_failure",),
+            ),
+            wsr.VersionResult(python_version="3.15", exit_code=0),
+        ),
+    )
+    assert rerun_success_stale.is_red is False
+    outcome = wsr.decide_and_apply(rerun_success_stale, backend)
+    assert outcome.action == "closed"
+    assert backend.issues[1].state == "closed"
+
+
 def test_whole_suite_workflow_report_job_contract() -> None:
     """whole-suite.yml waits for both Python legs and scopes issues: write to report only."""
     env_prereq.require(env_prereq.repo_files_absent(".github/workflows"))
