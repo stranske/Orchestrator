@@ -948,3 +948,184 @@ def test_main_evaluate_only_skips_state_file(tmp_path, monkeypatch):
     )
     assert wake.main(["--evaluate-only"]) == 0
     assert not wake.state_path(tmp_path).exists()
+
+
+def test_main_refresh_persists_state(tmp_path, monkeypatch):
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        wake,
+        "evaluate",
+        lambda **kw: {"ready": False, "reason": "fixture", "evaluated_at": 1},
+    )
+    assert wake.main([]) == 0
+    assert json.loads(wake.state_path(tmp_path).read_text(encoding="utf-8"))["reason"] == "fixture"
+
+
+def test_selftest_inline_covers_module_fixtures():
+    wake._selftest()
+
+
+def test_default_gh_json_parses_success_and_raises_on_failure(monkeypatch):
+    def ok(*_a, **_k):
+        return subprocess.CompletedProcess([], 0, stdout='{"ok": true}', stderr="")
+
+    monkeypatch.setattr(wake.subprocess, "run", ok)
+    assert wake.default_gh_json(["api", "x"]) == {"ok": True}
+
+    def fail(*_a, **_k):
+        return subprocess.CompletedProcess([], 1, stdout="", stderr="token missing")
+
+    monkeypatch.setattr(wake.subprocess, "run", fail)
+    with pytest.raises(RuntimeError, match="token missing"):
+        wake.default_gh_json(["api", "x"])
+
+
+def test_first_pin_merge_returns_none_when_pin_path_has_no_commits():
+    assert wake.first_pin_merge_after(gh_fn=lambda _a: []) is None
+
+
+def test_first_pin_merge_returns_none_when_latest_pin_is_still_anchor():
+    head_at_anchor = wake.AFTER_MERGE_SHA + "0" * 32
+
+    def gh(argv: list[str]):
+        if argv[0] == "api" and f"path={wake.PIN_PATH}" in argv[1]:
+            return [{"sha": head_at_anchor}]
+        raise AssertionError(argv)
+
+    assert wake.first_pin_merge_after(gh_fn=gh) is None
+
+
+def test_commit_touches_pin_false_when_detail_has_no_files_list():
+    detail = {"files": None}
+    assert wake._commit_touches_pin("a" * 40, gh_fn=lambda _a: detail) is False
+
+
+def test_pin_values_changed_false_without_parent_sha():
+    assert wake._pin_values_changed("c" * 40, gh_fn=lambda _a: {"parents": [{}]}) is False
+
+
+def test_first_pin_merge_walks_chain_when_first_parent_list_empty():
+    head = "feed0000" + "0" * 32
+
+    def gh(argv: list[str]):
+        if argv[0] == "api" and f"path={wake.PIN_PATH}" in argv[1]:
+            return [{"sha": head, "commit": {"committer": {"date": "2026-12-30T12:00:00Z"}}}]
+        if argv[0] == "api" and "/compare/" in argv[1]:
+            return {"status": "ahead"}
+        if argv[0] == "api" and argv[1].startswith(f"repos/{wake.REPO}/commits?"):
+            sha = argv[1].split("sha=", 1)[1].split("&", 1)[0]
+            if sha == "main":
+                return [
+                    {
+                        "sha": head,
+                        "commit": {"committer": {"date": "2026-12-30T12:00:00Z"}},
+                        "parents": [{"sha": ANCHOR}],
+                    }
+                ]
+            return []
+        if argv[0] == "api" and argv[1] == f"repos/{wake.REPO}/commits/{head}":
+            return {"files": [{"filename": wake.PIN_PATH}], "parents": [{"sha": ANCHOR}]}
+        if argv[0] == "api" and argv[1].startswith(f"repos/{wake.REPO}/contents/{wake.PIN_PATH}"):
+            ref = argv[1].split("?ref=", 1)[1]
+            return _pin_file_b64(ref, head)
+        raise AssertionError(argv)
+
+    found = wake.first_pin_merge_after(gh_fn=gh)
+    assert found is not None and found["merge_sha"] == head
+
+
+def test_walk_first_parent_chain_stops_on_empty_page():
+    assert wake._walk_first_parent_chain(gh_fn=lambda _a: []) == []
+
+
+def test_walk_first_parent_chain_breaks_on_cycle():
+    a, b = "aaa" + "0" * 37, "bbb" + "0" * 37
+
+    def gh(argv: list[str]):
+        if argv[0] == "api" and argv[1].startswith(f"repos/{wake.REPO}/commits?"):
+            return [
+                {"sha": a, "parents": [{"sha": b}]},
+                {"sha": b, "parents": [{"sha": a}]},
+            ]
+        raise AssertionError(argv)
+
+    chain = wake._walk_first_parent_chain(gh_fn=gh)
+    assert {row["sha"] for row in chain} == {a, b}
+
+
+def test_repo_file_at_ref_returns_empty_on_bad_payload():
+    assert wake._repo_file_at_ref(wake.PIN_PATH, "a" * 40, gh_fn=lambda _a: []) == ""
+    assert wake._repo_file_at_ref(wake.PIN_PATH, "a" * 40, gh_fn=lambda _a: {"content": 1}) == ""
+
+
+def test_parse_pins_skips_comments_and_blank_lines():
+    text = "# comment\n\nBLACK_VERSION=1.0.0\n"
+    assert wake._parse_pins(text)["BLACK_VERSION"] == "1.0.0"
+
+
+def test_recorder_noop_false_when_pins_unreadable():
+    assert wake._recorder_noop_verified("a" * 40, gh_fn=lambda _a: {"content": ""}) is False
+
+
+def test_manual_baseline_pr_between_ignores_non_list_merged():
+    assert (
+        wake._manual_baseline_pr_between(
+            gh_fn=lambda _a: {"not": "a list"},
+            merge_at="2026-01-01T00:00:00Z",
+            docs_created_at="2026-01-02T00:00:00Z",
+        )
+        is None
+    )
+
+
+def test_manual_baseline_pr_between_skips_recorder_marked_bodies():
+    merge_at = "2026-12-30T12:00:00Z"
+    docs_at = "2026-12-30T14:00:00Z"
+
+    def gh(argv: list[str]):
+        if argv[:2] == ["pr", "list"]:
+            return [
+                {
+                    "number": 1,
+                    "title": "docs",
+                    "body": wake.RECORDER_MARKER,
+                    "mergedAt": "2026-12-30T13:00:00Z",
+                }
+            ]
+        raise AssertionError(argv)
+
+    assert (
+        wake._manual_baseline_pr_between(gh_fn=gh, merge_at=merge_at, docs_created_at=docs_at)
+        is None
+    )
+
+
+def test_manual_baseline_pr_between_skips_unreadable_file_lists():
+    merge_at = "2026-12-30T12:00:00Z"
+    docs_at = "2026-12-30T14:00:00Z"
+
+    def gh(argv: list[str]):
+        if argv[:2] == ["pr", "list"]:
+            return [
+                {
+                    "number": 2,
+                    "title": "docs",
+                    "body": "manual",
+                    "mergedAt": "2026-12-30T13:00:00Z",
+                }
+            ]
+        if argv[:2] == ["pr", "view"]:
+            return {"files": "not a list"}
+        raise AssertionError(argv)
+
+    assert (
+        wake._manual_baseline_pr_between(gh_fn=gh, merge_at=merge_at, docs_created_at=docs_at)
+        is None
+    )
+
+
+def test_read_previous_state_ignores_non_object_json(tmp_path):
+    path = wake.state_path(tmp_path)
+    path.parent.mkdir(parents=True)
+    path.write_text("[1, 2]", encoding="utf-8")
+    assert wake._read_previous_state(tmp_path) is None
