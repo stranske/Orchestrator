@@ -576,7 +576,12 @@ def mirror_drift(*, mirror: Path | None = None, checkout: Path | None = None) ->
         behind_reason = " (git unavailable, so 'behind' is UNMEASURED, not zero)"
 
     drifted = bool(out["absent_from_mirror"] or out["differing"]) or bool(out["checkout_behind"])
-    out["status"] = "drifted" if drifted else "ok"
+    if drifted:
+        out["status"] = "drifted"
+    elif behind_reason:
+        out["status"] = "unmeasured"
+    else:
+        out["status"] = "ok"
     if drifted:
         bits = []
         if out["absent_from_mirror"]:
@@ -1103,10 +1108,11 @@ def ci_walltime(*, now: int | None = None, gh_fn=None, repos: list[str] | None =
     since = datetime.fromtimestamp(now - 24 * 3600, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     import github_api_observer
 
-    def read_repo(repo: str) -> tuple[int, list[tuple[int, str, dict]], str | None]:
-        """One repo's completed-run count, its runs past the limit, and its read error."""
+    def read_repo(repo: str) -> tuple[int, list[tuple[int, str, dict]], str | None, int]:
+        """One repo's completed runs read, those past the limit, its read error, and how many exist."""
         count = 0
         over: list[tuple[int, str, dict]] = []
+        reported = 0
         try:
             listing = _fleet_json(gh, ["api", f"repos/{repo}/actions/workflows?per_page=100"])
             ids = [
@@ -1115,34 +1121,46 @@ def ci_walltime(*, now: int | None = None, gh_fn=None, repos: list[str] | None =
                 if w.get("name") in CI_WALLTIME_WORKFLOWS
             ]
             for workflow_id in ids:
-                runs = _fleet_json(
-                    gh,
-                    [
-                        "api",
-                        f"repos/{repo}/actions/workflows/{workflow_id}/runs"
-                        f"?per_page=100&status=completed&created=>={since}",
-                    ],
-                )
-                for run in (runs or {}).get("workflow_runs", []):
-                    start = _ci_stamp(run.get("run_started_at")) or _ci_stamp(run.get("created_at"))
-                    end = _ci_stamp(run.get("updated_at"))
-                    if start is None or end is None:
-                        continue
-                    count += 1
-                    if end - start > CI_WALLTIME_LIMIT_S:
-                        over.append((end - start, repo, run))
+                page = 1
+                while True:
+                    runs = _fleet_json(
+                        gh,
+                        [
+                            "api",
+                            f"repos/{repo}/actions/workflows/{workflow_id}/runs"
+                            f"?per_page=100&status=completed&created=>={since}&page={page}",
+                        ],
+                    )
+                    batch = (runs or {}).get("workflow_runs", [])
+                    if page == 1:
+                        reported += int((runs or {}).get("total_count", len(batch)))
+                    for run in batch:
+                        start = _ci_stamp(run.get("run_started_at")) or _ci_stamp(
+                            run.get("created_at")
+                        )
+                        end = _ci_stamp(run.get("updated_at"))
+                        if start is None or end is None:
+                            continue
+                        count += 1
+                        if end - start > CI_WALLTIME_LIMIT_S:
+                            over.append((end - start, repo, run))
+                    if len(batch) < 100:
+                        break
+                    page += 1
         except _FleetReadError as exc:
-            return count, over, str(exc)
-        return count, over, None
+            return count, over, str(exc), reported
+        return count, over, None, reported
 
     total = 0
+    runs_total = 0
     slow: list[tuple[int, str, dict]] = []
     unreadable: dict[str, str] = {}
     # Merged in repo order, so the stable sort below breaks ties exactly as the serial loop did.
-    for repo, (count, over, error) in zip(
+    for repo, (count, over, error, repo_total) in zip(
         repos, github_api_observer.map_in_order(read_repo, repos), strict=True
     ):
         total += count
+        runs_total += repo_total
         slow.extend(over)
         if error is not None:
             unreadable[repo] = error
@@ -1177,6 +1195,7 @@ def ci_walltime(*, now: int | None = None, gh_fn=None, repos: list[str] | None =
         "window_hours": 24,
         "limit_minutes": CI_WALLTIME_LIMIT_S // 60,
         "runs": total,
+        "runs_total": runs_total,
         "over_limit": len(slow),
         "slowest": details,
         "unreadable": unreadable,
@@ -1187,8 +1206,12 @@ def render_ci_walltime(data: dict) -> list[str]:
     if not data:
         return []
     lines = ["## CI wall time (24 h, Gate and CI, FYI only)", ""]
+    total_note = ""
+    if data.get("runs_total") is not None:
+        total_note = f"; read {data['runs']} of {data['runs_total']} reported by GitHub"
     lines.append(
         f"  {data['over_limit']} of {data['runs']} completed runs over {data['limit_minutes']} min"
+        + total_note
         + (
             f"; unmeasured repos: {', '.join(sorted(data['unreadable']))}"
             if data["unreadable"]
@@ -3662,6 +3685,16 @@ def question_position(question: str, flag: str) -> str | None:
     return None
 
 
+def decision_due_headline(rep: dict) -> str:
+    """Decision-ready count first, beside held rows — must match switch_questions_line."""
+    section = rep.get("switch_questions")
+    if section and not section.get("error"):
+        ready = len(list(section.get("raised") or []) + list(section.get("already_open") or []))
+        held = len(section.get("not_decision_ready") or [])
+        return f"  due for a decision: {ready} decision-ready, {held} not decision-ready"
+    return f"  due for a decision: {rep.get('raise_count', 0)}"
+
+
 def switch_questions_line(section: dict | None) -> str:
     """How many switch rows are decision-ready, and whether they reach the owner."""
     if not section:
@@ -4107,7 +4140,7 @@ def format_report(rep: dict) -> str:
         "# Switch review — held switches must be revisited, not forgotten",
         "",
         f"  review window: {rep['review_days']}d",
-        f"  due for a decision: {rep['raise_count']}",
+        decision_due_headline(rep),
         switch_questions_line(rep.get("switch_questions")),
         "",
     ]

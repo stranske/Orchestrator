@@ -81,6 +81,18 @@ def median(values: list[float]) -> float:
     return (s[mid - 1] + s[mid]) / 2.0
 
 
+def dimension_median(scores: list[float]) -> float | None:
+    """Median when any evaluator scored the dimension; else None (not zero)."""
+    return None if not scores else median(scores)
+
+
+def printable(result: dict) -> dict:
+    """The review as it is printed: a dimension nobody scored says so instead of showing a number."""
+    medians = result.get("dimension_medians") or {}
+    shown = {d: "not scored" if m is None else m for d, m in medians.items()}
+    return {**result, "dimension_medians": shown}
+
+
 def consensus_flag(scores: list[float]) -> bool:
     """True when evaluator score spread is >= 3 → route to human calibration (pure; selftested).
     Uses >= (not >) so a 4-vs-7 split on a 0-10 dimension escalates: meaningful disagreement, not noise.
@@ -569,7 +581,7 @@ def aggregate_panel(
     adv_findings = list((adversarial_result or {}).get("findings") or [])
     all_gaps.extend(_normalize_evidence_gaps(adversarial_result))
 
-    dimension_medians = {d: median(dimension_scores[d]) for d in DIMENSIONS}
+    dimension_medians = {d: dimension_median(dimension_scores[d]) for d in DIMENSIONS}
     consensus_flags: dict[str, bool] = {d: consensus_flag(dimension_scores[d]) for d in DIMENSIONS}
 
     accepted, non_findings = aggregate_accepted_findings(
@@ -1666,13 +1678,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     bundle = json.loads(Path(args.bundle).read_text())
     evs = args.evaluators.split(",") if args.evaluators else None
-    print(
-        json.dumps(
-            review(bundle, evaluators=evs, adversary=args.adversary, timeout=args.timeout),
-            indent=2,
-            default=str,
-        )
-    )
+    result = review(bundle, evaluators=evs, adversary=args.adversary, timeout=args.timeout)
+    print(json.dumps(printable(result), indent=2, default=str))
     return 0
 
 

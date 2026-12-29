@@ -269,6 +269,39 @@ class TestAggregatePanel(unittest.TestCase):
         self.assertIn("missing tooltip", agg["evidence_gaps"])
 
 
+def test_an_unscored_dimension_is_not_zero():
+    agg = ur.aggregate_panel(
+        {
+            "claude": {
+                "scores": {
+                    "wired": 9,
+                    "usability": 8,
+                    "help_clarity": 8,
+                    "workflow_productivity": 8,
+                },
+                "overall": 8,
+                "findings": [],
+            },
+            "codex": {
+                "scores": {
+                    "wired": 9,
+                    "usability": 8,
+                    "help_clarity": 8,
+                    "workflow_productivity": 8,
+                },
+                "overall": 8,
+                "findings": [],
+            },
+        },
+        {"worst_case": "Run Demo", "findings": []},
+        n_evaluators=2,
+    )
+    assert agg["dimension_medians"]["truthfulness"] is None
+    assert ur.printable(agg)["dimension_medians"]["truthfulness"] == "not scored"
+    assert agg["overall_median"] == 8
+    assert ur.derive_findings({}, agg["dimension_medians"]) == []
+
+
 class TestPanelSubjectRegistration(unittest.TestCase):
     """The panel's evidence is only minable if the panel registers a research subject."""
 
