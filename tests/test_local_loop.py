@@ -959,7 +959,6 @@ def test_rotation_round_carries_the_router_decision_once():
     launches: list = []
     tick, _, clock = make_tick(gh, launches=launches)
     tick.run()
-    run_round_without_push(gh, launches, clock)
     decision = {"chosen": "claude", "route_source": "route_weights", "policy": "posterior*pacing"}
 
     def rotate(task, tried):
@@ -969,8 +968,8 @@ def test_rotation_round_carries_the_router_decision_once():
     run_round_without_push(gh, launches, clock, rotate=rotate)
     assert launches[-1]["agent"] == "claude" and launches[-1]["route_decision"] == decision
     run_round_without_push(gh, launches, clock)
-    assert launches[-1]["agent"] == "claude" and launches[-1]["route_decision"] is None
-    assert all(item["route_decision"] is None for item in launches[:-2])
+    assert launches[-1]["agent"] == "codex" and launches[-1]["route_decision"] is None
+    assert all(item["route_decision"] is None for item in launches if item["agent"] == "codex")
 
 
 def test_rotation_ignores_a_decision_for_another_agent():
@@ -978,7 +977,6 @@ def test_rotation_ignores_a_decision_for_another_agent():
     launches: list = []
     tick, _, clock = make_tick(gh, launches=launches)
     tick.run()
-    run_round_without_push(gh, launches, clock)
 
     def rotate(task, tried):
         return "claude"
@@ -988,24 +986,170 @@ def test_rotation_ignores_a_decision_for_another_agent():
     assert launches[-1]["agent"] == "claude" and launches[-1]["route_decision"] is None
 
 
+AGENT_ROTATION = ("codex", "claude", "gemini")
+
+
+def _cyclic_rotate(task, tried):
+    for agent in AGENT_ROTATION:
+        if agent not in tried:
+            return agent
+    return None
+
+
 def test_two_unproductive_rounds_rotate_then_hand_off():
     gh = FakeGH([pr_node(state="FAILURE")])
     launches: list = []
-    tick, _, clock = make_tick(gh, launches=launches)
+    tick, _, clock = make_tick(gh, launches=launches, rotate=_cyclic_rotate)
     tick.run()  # round 2 (round 1 = the start) pushed h1: productive
-    # rounds that push nothing: same head h1, same red CI
-    t = run_round_without_push(gh, launches, clock)  # closes round 2 unproductive -> round 3
-    assert t.items[0]["action"] == "round"
-    t = run_round_without_push(gh, launches, clock, rotate=lambda task, tried: "claude")
+    t = run_round_without_push(gh, launches, clock, rotate=_cyclic_rotate)
     assert t.items[0]["action"] == "round" and launches[-1]["agent"] == "claude"
     assert "rotated" in launches[-1]["prompt"]
-    t = run_round_without_push(gh, launches, clock)
-    t = run_round_without_push(
-        gh, launches, clock
-    )  # claude unproductive twice, no untried agent left
+    for expected in ("gemini", "codex", "claude", "gemini"):
+        t = run_round_without_push(gh, launches, clock, rotate=_cyclic_rotate)
+        assert t.items[0]["action"] == "round" and launches[-1]["agent"] == expected
+    t = run_round_without_push(gh, launches, clock, rotate=_cyclic_rotate)
     assert t.items[0]["action"] == "handed-off"
     assert ("remove", 3, ll.LABEL) in gh.calls
     assert any(c[0] == "add" and "agents:keepalive" in c[2] for c in gh.calls)
+
+
+def test_one_empty_round_brings_the_next_agent_and_a_second_pass_follows():
+    gh = FakeGH([pr_node(state="FAILURE")])
+    launches: list = []
+    tick, _, clock = make_tick(gh, launches=launches, rotate=_cyclic_rotate)
+    tick.run()
+    seen: list[str] = []
+    for expected in ("claude", "gemini", "codex", "claude", "gemini"):
+        t = run_round_without_push(gh, launches, clock, rotate=_cyclic_rotate)
+        assert t.items[0]["action"] == "round"
+        seen.append(launches[-1]["agent"])
+        assert launches[-1]["agent"] == expected
+    t = run_round_without_push(gh, launches, clock, rotate=_cyclic_rotate)
+    assert t.items[0]["action"] == "handed-off"
+    assert seen == ["claude", "gemini", "codex", "claude", "gemini"]
+
+
+def test_same_agent_gets_its_second_try_when_no_other_is_available():
+    gh = FakeGH([pr_node(state="FAILURE", labels=(ll.LABEL,))])
+    launches: list = []
+
+    def only_codex(task, tried):
+        return None
+
+    tick, _, clock = make_tick(gh, launches=launches, rotate=only_codex)
+    tick.run()
+    t = run_round_without_push(gh, launches, clock, rotate=only_codex)
+    assert t.items[0]["action"] == "round" and launches[-1]["agent"] == "codex"
+    assert ll.load_state("o/r#3")["agent_stalls"]["codex"] == 1
+    t = run_round_without_push(gh, launches, clock, rotate=only_codex)
+    assert t.items[0]["action"] == "handed-off"
+    assert ll.load_state("o/r#3")["agent_stalls"]["codex"] == 2
+
+
+def test_state_from_before_the_change_keeps_its_count():
+    legacy = {"agent": "codex", "tried": ["codex"], "unproductive": 1}
+    assert ll.agent_stalls(legacy) == {"codex": 1}
+    assert ll.agent_stalls({**legacy, "unproductive": 3, "agent_stalls": None}) == {
+        "codex": ll.STALL_ROUNDS
+    }
+    assert ll.agent_stalls({**legacy, "unproductive": 0, "agent_stalls": None}) == {}
+
+
+def _checks_cannot_run(detail):
+    return lambda *_a: {"result": "UNRUNNABLE", "detail": detail}
+
+
+def test_a_round_for_checks_that_could_not_run_does_not_change_the_agent_early():
+    """The reason differs each time, so #2192 does not hand over; nobody is counted or replaced."""
+    gh = FakeGH([pr_node(state="SUCCESS", failing=())])
+    launches: list = []
+    first = _checks_cannot_run("incomplete: 0")
+    tick, _, clock = make_tick(gh, launches=launches, acceptance=first)
+    tick.run()
+    for n in range(1, 4):
+        st = ll.load_state("o/r#3")
+        st["evidence"] = {}
+        ll.state_path("o/r#3").write_text(json.dumps(st))
+        t = run_round_without_push(
+            gh, launches, clock, acceptance=_checks_cannot_run(f"incomplete: {n}")
+        )
+        assert t.items[0]["action"] == "round" and launches[-1]["agent"] == "codex"
+    assert ll.load_state("o/r#3")["agent_stalls"] == {}
+
+
+def _state(rounds, **kw):
+    return {
+        "target": "o/r#3",
+        "agent": "codex",
+        "tried": ["codex"],
+        "agent_stalls": {},
+        "unproductive": 0,
+        "status": "active",
+        "rounds": rounds,
+        **kw,
+    }
+
+
+def _next(st, rotate=lambda *_a: None, *, room=True, acceptance=None):
+    pr = {"number": 3, "headRefOid": "abc", "headRefName": "b", "isDraft": False, "body": ""}
+    tick = ll.Tick(
+        gh=FakeGH([]),
+        apply=False,
+        now=lambda: 1000.0,
+        capacity=lambda: {"ok": room, "reason": "test"},
+        rotate=rotate,
+    )
+    return tick.next_round(st, pr, None, "o/r", {ll.LABEL}, "why", [], acceptance)
+
+
+EMPTY = {"closed": True, "productive": False, "agent": "codex"}
+
+
+def test_an_empty_round_counts_although_the_checks_cannot_run_afterwards():
+    st = _state([EMPTY], agent_stalls={"codex": 1})
+    res = _next(st, lambda *_a: "claude", acceptance=_checks_cannot_run("incomplete")())
+    assert res["action"] == "would-round" and st["agent"] == "claude"
+    assert st["agent_stalls"] == {"codex": 1}
+
+
+def test_an_agent_that_never_ran_keeps_its_turn():
+    st = _state(
+        [EMPTY, {"closed": True, "productive": False, "never_ran": "exit 1", "agent": "claude"}],
+        agent="claude",
+        tried=["codex", "claude"],
+        agent_stalls={"codex": 1, "claude": 1},
+    )
+    assert _next(st)["action"] == "would-round" and st["agent"] == "claude"
+
+
+def test_a_rotated_agent_waiting_for_a_place_is_not_replaced():
+    st = _state([EMPTY], agent_stalls={"codex": 1})
+    asked: list = []
+
+    def rotate(_task, tried):
+        asked.append(set(tried))
+        return "claude" if "claude" not in tried else "gemini"
+
+    assert _next(st, rotate, room=False)["action"] == "wait-capacity" and st["agent"] == "claude"
+    assert _next(st, rotate)["action"] == "would-round" and st["agent"] == "claude"
+    assert asked == [{"codex"}]
+
+
+def test_an_untried_agent_is_asked_for_before_the_hand_over():
+    st = _state([EMPTY, EMPTY], agent_stalls={"codex": 2})
+    assert _next(st, lambda *_a: "claude")["action"] == "would-round" and st["agent"] == "claude"
+    st = _state([EMPTY, EMPTY], agent_stalls={"codex": 2})
+    assert _next(st)["action"] == "handed-off"
+
+
+def test_a_tried_agent_takes_no_router_decision_of_another_pr():
+    def rotate(*_a):
+        raise AssertionError("three agents were tried: the router is not asked")
+
+    rotate.last_decision = {"chosen": "claude", "route_source": "another PR"}
+    st = _state([EMPTY], tried=["codex", "claude", "gemini"], agent_stalls={"codex": 1})
+    assert _next(st, rotate)["action"] == "would-round" and st["agent"] == "claude"
+    assert "route_decision" not in st
 
 
 def test_rounds_that_never_ran_do_not_rotate_or_count(monkeypatch):
@@ -1035,6 +1179,7 @@ def test_rounds_that_never_ran_do_not_rotate_or_count(monkeypatch):
         tick = run_round_without_push(gh, launches, clock, rotate=lambda task, tried: "claude")
         state = ll.load_state("o/r#3")
         assert state["unproductive"] == 0
+        assert state.get("agent_stalls", {}) == {}
         assert state["agent"] == "codex" and state["tried"] == ["codex"]
         assert tick.items[0]["action"] == "round"
         assert state["rounds"][-2]["closed"] and state["rounds"][-2]["never_ran"]

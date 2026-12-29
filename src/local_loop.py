@@ -15,7 +15,9 @@ this module a local start was ONE pass. This rail adds the same four features fo
 3. Acceptance gate: on a green head the issue's acceptance commands run on that exact head
    (keepalive_supervisor._closure_gate) before the loop calls the PR done.
 4. Productivity + rotation: a round is productive if it pushed, ticked a box, or turned CI red -> green;
-   STALL_ROUNDS unproductive rounds in a row rotate to an untried agent (router.select_agent).
+   one unproductive round brings the next agent, untried ones first (router.select_agent), then the
+   tried ones in order (A B C A B C); after STALL_ROUNDS each the PR is handed off. A round that never
+   ran, or was sent because the acceptance checks could not run, changes neither count nor agent.
 
 ONE owner per PR: the label `agents:local-loop` marks a PR this loop iterates; such a PR never carries
 `agents:keepalive` (hosted keepalive needs `agent:*` AND `agents:keepalive`). Every way out of the loop is
@@ -75,7 +77,7 @@ def search_scope() -> str:
 
 
 ROUND_CAP = 12  # hosted keepalive's default max_iterations (GoalsAndPlumbing §3)
-STALL_ROUNDS = 2  # unproductive rounds in a row before rotating the agent
+STALL_ROUNDS = 2  # unproductive rounds each agent gets in one streak before the hand-off
 MAX_AGENTS = 3  # agents tried on one PR before the loop hands it to hosted keepalive
 CAPACITY_WAIT = 2 * 3600  # a due round waits this long for a local slot, then hands off
 NO_CI_WAIT = 3600  # no check reported on a head this long after its round: hand off
@@ -503,6 +505,15 @@ def job_id(url: str) -> str | None:
 
 def state_path(target: str) -> Path:
     return STATE_DIR / (re.sub(r"[^A-Za-z0-9_.-]+", "__", target) + ".json")
+
+
+def agent_stalls(st: dict) -> dict[str, int]:
+    """Unproductive rounds of each agent since the last productive one. State from before #2196 has
+    only the total: one means one for the present agent, more means its two."""
+    if not isinstance(st.get("agent_stalls"), dict):
+        before = min(int(st.get("unproductive", 0)), STALL_ROUNDS)
+        st["agent_stalls"] = {st["agent"]: before} if before and st.get("agent") else {}
+    return st["agent_stalls"]
 
 
 def load_state(target: str) -> dict | None:
@@ -957,6 +968,7 @@ class Tick:
             "created": self.now(),
             "updated": self.now(),
             "unproductive": 0,
+            "agent_stalls": {},
             "start_errors": 0,
             "rounds": [
                 {
@@ -1184,7 +1196,13 @@ class Tick:
         if isinstance(evidence, dict) and evidence.get("head") == ci["head"]:
             last["acceptance"] = dict(evidence)
         st["last_ci"] = ci["state"]
-        st["unproductive"] = 0 if productive else int(st.get("unproductive", 0)) + 1
+        stalls = agent_stalls(st)
+        if productive:
+            st.update(unproductive=0, agent_stalls={})
+        elif not last.get("checks_could_not_run"):
+            if ran := last.get("agent") or st.get("agent"):  # an old state may name neither
+                stalls[ran] = stalls.get(ran, 0) + 1
+            st["unproductive"] = int(st.get("unproductive", 0)) + 1
         if not productive and run_id and self.apply:
             if not self.record_unproductive(run_id, st["target"], last):
                 last["unproductive_annotation_failed"] = True
@@ -1240,6 +1258,20 @@ class Tick:
             return self.rotate(task_type, tried, simulate=not self.apply)
         return self.rotate(task_type, tried)
 
+    def next_agent(self, st: dict) -> tuple[str | None, dict | None]:
+        """(agent, router decision) after an unproductive round: an untried agent of the router's
+        choice, then the tried ones in order, then the same one again; None once each had its two.
+        """
+        tried, stalls = list(st["tried"]), agent_stalls(st)
+        if len(tried) < MAX_AGENTS:
+            nxt = self._rotate_agent("implement", set(tried))
+            if nxt and nxt not in tried:
+                decision = getattr(self.rotate, "last_decision", None)
+                chosen = isinstance(decision, dict) and decision.get("chosen") == nxt
+                return nxt, decision if chosen else None
+        order = [a for a in tried if a != st["agent"]] + [st["agent"]]
+        return next((a for a in order if stalls.get(a, 0) < STALL_ROUNDS), None), None
+
     def next_round(
         self,
         st: dict,
@@ -1266,22 +1298,30 @@ class Tick:
                 and prev_acc.get("gate_version") == acceptance.get("gate_version")
             ):
                 return self.handoff_unrunnable(st, pr, repo, labels, acceptance)
-        if int(st.get("unproductive", 0)) >= STALL_ROUNDS:
-            tried = set(st["tried"])
-            nxt = self._rotate_agent("implement", tried) if len(tried) < MAX_AGENTS else None
+        last = st["rounds"][-1] if st["rounds"] else {}
+        if (
+            last.get("productive") is False
+            and not last.get("never_ran")
+            and not last.get("checks_could_not_run")
+            and (last.get("agent") or st["agent"]) == st["agent"]  # else: rotated, still to start
+        ):
+            nxt, decision = self.next_agent(st)
             if not nxt:
                 return self.handoff(
                     st,
                     pr,
                     repo,
                     labels,
-                    f"{STALL_ROUNDS} unproductive rounds and no untried local agent ({', '.join(sorted(tried))})",
+                    f"{STALL_ROUNDS} unproductive rounds each and no untried local agent "
+                    f"({', '.join(st['tried'])})",
                 )
-            st.update(agent=nxt, tried=sorted(tried | {nxt}), unproductive=0)
-            decision = getattr(self.rotate, "last_decision", None)
-            if isinstance(decision, dict) and decision.get("chosen") == nxt:
-                st["route_decision"] = decision
-            cause = f"agent rotated after {STALL_ROUNDS} unproductive rounds. " + cause
+            if nxt != st["agent"]:
+                tried = st["tried"] if nxt in st["tried"] else [*st["tried"], nxt]
+                st.update(agent=nxt, tried=tried)
+                st.pop("route_decision", None)
+                if decision:
+                    st["route_decision"] = decision
+                cause = "agent rotated after an unproductive round. " + cause
         cap = self.cap()
         if not cap["ok"]:
             since = _waiting_since(st)
@@ -1339,6 +1379,7 @@ class Tick:
                 "started": self.now(),
                 "log": res.get("log"),
                 "run_id": res.get("run_id"),
+                "checks_could_not_run": repeatable_unrunnable(acceptance),
             }
         )
         return {"action": "round", "round": n, "reason": cause[:200]}
