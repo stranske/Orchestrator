@@ -1700,25 +1700,23 @@ def local_capacity(
             }
             now = time.time()
             for target, meta in active.items():
-                started = meta.get("started_ts")
-                if (
-                    isinstance(started, (int, float))
-                    and not isinstance(started, bool)
-                    and math.isfinite(started)
-                ):
-                    age: float = now - started
-                else:
-                    raw_age = meta.get("age_s", 0)
-                    age = (
-                        raw_age
-                        if isinstance(raw_age, (int, float))
-                        and not isinstance(raw_age, bool)
-                        and math.isfinite(raw_age)
-                        else 0
-                    )
+                # A claim without a usable time has no known age. Read as 0 (which `age_s` also says when `ts` is
+                # missing) it would be "just started", and hold load back, for as long as the claim lived.
+                age: float | None = next(
+                    (
+                        now - at
+                        for at in (meta.get("started_ts"), meta.get("ts"))
+                        if isinstance(at, (int, float))
+                        and not isinstance(at, bool)
+                        and math.isfinite(at)
+                    ),
+                    None,
+                )
+                if age is None:
+                    continue
                 if age >= LOCAL_RUN_LIMIT_S:
                     overdue.append((target, int(age)))
-                starting += age < LOCAL_RAMP_S
+                starting += 0 <= age < LOCAL_RAMP_S
             running = len(active)
         except Exception as exc:  # unreadable claims: unknown, not full -- but say the cap is off
             print(

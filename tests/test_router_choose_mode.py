@@ -30,10 +30,10 @@ def test_local_capacity_reports_blocking_and_drainable_together():
 
 
 def _claims(monkeypatch, *ages, stamped=True):
-    """`started_ts` is stamped once the run has started; until then a claim carries only `age_s`."""
+    """`started_ts` is stamped once the run has started; until then a claim carries only `ts`."""
 
     def row(age):
-        return {"started_ts": time.time() - age} if stamped else {"age_s": age}
+        return {"started_ts" if stamped else "ts": time.time() - age}
 
     monkeypatch.setattr(
         router.claims,
@@ -61,6 +61,20 @@ def test_agents_just_started_hold_load_until_theirs_can_show(monkeypatch, stampe
     ramp = router.LOCAL_RAMP_S
     _claims(monkeypatch, ramp, ramp, 900, stamped=stamped)  # the clock alone clears it
     assert router.local_capacity(load1=edge, cores=10)["ok"]
+
+
+@pytest.mark.parametrize(
+    "times",
+    [{}, {"started_ts": None, "ts": "x"}, {"started_ts": float("nan")}, {"ts": time.time() + 1e6}],
+)
+def test_a_claim_whose_age_is_unknown_holds_no_load(monkeypatch, times):
+    """No clock would ever release it: five such claims would close a quiet machine for good."""
+    claim = {"agent": "codex", "age_s": 0} | times
+    monkeypatch.setattr(
+        router.claims, "active_claims", lambda **_: {f"o/r#{n}": claim for n in range(5)}
+    )
+    got = router.local_capacity(load1=19.0, cores=10)
+    assert got["ok"] and (got["running"], got["held_load"]) == (5, 0)
 
 
 def test_each_short_resource_stops_a_start_and_is_named(monkeypatch):
