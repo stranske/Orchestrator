@@ -1331,38 +1331,53 @@ def _registered_consumer_repos(
 
 PR_LIST_CHECKS_MAX = 100  # `gh pr list` returns at most this many checks of a pull request
 _CHECK_PASSED = {"SUCCESS", "SKIPPED", "NEUTRAL"}
+_CHECK_NOT_PASSED = {"FAILURE", "ERROR", "PENDING", "EXPECTED"}  # the other totals GitHub gives
+_CHECK_UNFINISHED = {"QUEUED", "IN_PROGRESS", "WAITING", "PENDING", "REQUESTED"}
 
 
 def _checks_all_green(status_check_rollup: object) -> bool | None:
     """Are all checks of this `statusCheckRollup` green? None when the reply cannot say.
 
     `gh pr list` and `gh pr view` return a LIST: check runs with `status` and `conclusion`, commit
-    statuses with `state`. As in `gh pr checks` the newest run of a check counts. A GraphQL reply is a
+    statuses with `state`. As in `gh pr checks` the newest run of a check counts; checks that share a name
+    within one run (the legs of a matrix), or that started together, all count. A GraphQL reply is a
     dictionary with the total `state`. Until #2179 only the dictionary was read, so each list read "no".
     """
     if isinstance(status_check_rollup, dict):
-        if str(status_check_rollup.get("state") or "").upper() == "SUCCESS":
+        total = str(status_check_rollup.get("state") or "").upper()
+        if total == "SUCCESS":
             return True
-        status_check_rollup = status_check_rollup.get("contexts")
+        green = _checks_all_green(status_check_rollup.get("contexts") or None)
+        return False if green is None and total in _CHECK_NOT_PASSED else green
     if not isinstance(status_check_rollup, list) or not status_check_rollup:
         return None
-    newest: dict[tuple, tuple[str, str]] = {}
+    checks: dict[tuple, dict[str, list[tuple[str, str]]]] = {}
     for row in status_check_rollup:
         if not isinstance(row, dict):
             return None
         result = row.get("state")
         if result is None and "status" in row:
-            done = str(row["status"] or "").upper() == "COMPLETED"
-            result = row.get("conclusion") if done else "PENDING"
+            status = str(row["status"] or "").upper()
+            if status == "COMPLETED":
+                result = row.get("conclusion")
+            elif status in _CHECK_UNFINISHED:
+                result = "PENDING"
         if not result:
             return None
-        name = row.get("name") or row.get("context") or len(newest)
+        name = row.get("name") or row.get("context") or len(checks)
         # A queued run has no start time yet and is the newest all the same.
         started = "~" if result == "PENDING" else str(row.get("startedAt") or "")
-        key = (row.get("workflowName"), name)
-        if key not in newest or started >= newest[key][0]:
-            newest[key] = (started, str(result).upper())
-    return all(result in _CHECK_PASSED for _started, result in newest.values())
+        run = re.search(r"/actions/runs/(\d+)", str(row.get("detailsUrl") or ""))
+        runs = checks.setdefault((row.get("workflowName"), name), {})
+        runs.setdefault(run[1] if run else started, []).append((started, str(result).upper()))
+    for runs in checks.values():
+        last = max(max(rows)[0] for rows in runs.values())
+        for rows in runs.values():
+            if max(rows)[0] == last and any(
+                result not in _CHECK_PASSED for _started, result in rows
+            ):
+                return False
+    return True
 
 
 def _pr_checks_green(repo: str, pr: dict, *, gh_fn) -> bool | None:

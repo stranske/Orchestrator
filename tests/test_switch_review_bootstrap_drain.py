@@ -417,7 +417,7 @@ def _with(**changed) -> list[dict]:
     return [{**REAL_CHECKS[0], **changed}, *REAL_CHECKS[1:]]
 
 
-def test_a_real_reply_with_green_checks_reads_green():
+def test_a_real_reply_with_green_checks():
     assert switch_review._checks_all_green(REAL_CHECKS) is True
 
 
@@ -435,7 +435,46 @@ def test_the_newest_run_of_a_check_counts():
     assert switch_review._checks_all_green([queued, *REAL_CHECKS]) is False
 
 
-@pytest.mark.parametrize("reply", [None, [], {}, "SUCCESS", ["row"], [{"name": "gate"}]])
+def _leg(run: int, at: str, conclusion: str) -> dict:
+    url = f"https://github.com/stranske/trip-planner/actions/runs/{run}/job/{run}{at[-3:-1]}"
+    return {**REAL_CHECKS[0], "conclusion": conclusion, "startedAt": at, "detailsUrl": url}
+
+
+def test_checks_that_share_a_name_all_count():
+    first, later = "2026-12-28T20:00:00Z", "2026-12-28T20:00:07Z"
+    # Two legs of one matrix run: the later one does not replace the failed one.
+    legs = [_leg(1, first, "FAILURE"), _leg(1, later, "SUCCESS")]
+    assert switch_review._checks_all_green(legs) is False
+    # A new run of the same check does.
+    rerun = [_leg(1, first, "FAILURE"), _leg(2, later, "SUCCESS")]
+    assert switch_review._checks_all_green(rerun) is True
+    # Started together, nothing says which one is the rerun.
+    tied = [_leg(1, first, "FAILURE"), _leg(2, first, "SUCCESS")]
+    assert switch_review._checks_all_green(tied) is False
+    no_run = [{k: v for k, v in row.items() if k != "detailsUrl"} for row in tied]
+    assert switch_review._checks_all_green(no_run) is False
+
+
+def test_a_failed_total_without_checks_reads_not_green():
+    for contexts in ([], None, ["row"]):
+        reply = {"state": "FAILURE", "contexts": contexts}
+        assert switch_review._checks_all_green(reply) is False
+        assert switch_review._checks_all_green({**reply, "state": "new word"}) is None
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        None,
+        [],
+        {},
+        "SUCCESS",
+        ["row"],
+        [{"name": "gate"}],
+        [{"name": "gate", "status": None, "conclusion": None}],
+        [{"name": "gate", "status": "new word", "conclusion": None}],
+    ],
+)
 def test_a_reply_that_cannot_say_reads_unknown(reply):
     assert switch_review._checks_all_green(reply) is None
 
