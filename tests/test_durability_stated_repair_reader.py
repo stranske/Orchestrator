@@ -13,9 +13,9 @@ from test_durability_fix_search_coverage import (
     PrView,
     _fix,
     _merged,
+    _sweep,
 )
 from test_durability_fix_search_coverage import _pr as _gh_pr
-from test_durability_fix_search_coverage import _sweep
 
 import durability_sweep
 import feedback
