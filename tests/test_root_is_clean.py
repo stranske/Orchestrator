@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import fnmatch
 import os
+import re
 import subprocess
+import sys
 
 import pytest
 
@@ -23,6 +25,7 @@ import env_prereq
 import paths
 
 HERE = paths.REPO_ROOT
+BUILDER = HERE / "scripts" / "build_exec_mirror.sh"
 
 ROOT_REPORT_PATTERNS = (
     "rail-exercise-report.*.json",
@@ -81,3 +84,45 @@ def test_the_root_report_check_runs_in_the_exec_mirror(tmp_path, monkeypatch):
     assert mod._root_report_offenders() == ["rail-exercise-report.final.json"]
     with pytest.raises(AssertionError, match="rail-exercise-report.final.json"):
         mod.test_no_generated_reports_in_the_root()
+
+
+def test_root_report_guard_pytest_passes_in_built_exec_mirror(tmp_path):
+    """Flat mirror built by CI's copier must PASS this module, not charge `mirror_skipped_max`.
+
+    verify.py applies the ceiling through `_ceiling_report` / `_ceiling_problems` (selftest pins the
+    PR #2062 failure mode: 22 skipped tests vs `mirror_skipped_max` 21 when one extra git-family skip
+    appears). Building with `scripts/build_exec_mirror.sh` matches `scripts/verify_before_sync.sh`.
+    """
+    absent = env_prereq.git_repo_absent()
+    if absent:
+        pytest.skip(absent)
+    mirror = tmp_path / "mirror"
+    subprocess.run(
+        ["bash", str(BUILDER), str(HERE), str(mirror)],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "tests/test_root_is_clean.py",
+            "-q",
+            "-p",
+            "no:cacheprovider",
+        ],
+        cwd=mirror,
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+    out = proc.stdout + proc.stderr
+    assert proc.returncode == 0, out
+    tally = re.search(r"(?P<n>\d+) passed(?:, (?P<skipped>\d+) skipped)? in ", out)
+    assert tally, f"pytest pass tally missing from:\n{out}"
+    assert tally.group("n") == "2", out
+    assert tally.group("skipped") is None, out
