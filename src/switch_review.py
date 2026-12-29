@@ -845,7 +845,7 @@ def _fleet_pr_measures(gh, now: int, repos: list[str], *, flow: bool) -> dict:
     from backlog import _has_agent_label, _pr_issue_refs
 
     intervals = []
-    opened = merged = pending = preclosed = 0
+    opened = merged = pending = preclosed = left_out = usable_refs = 0
     issues = {}
     for repo in repos:
         for pr in _fleet_recent_prs(gh, repo, now):
@@ -895,17 +895,21 @@ def _fleet_pr_measures(gh, now: int, repos: list[str], *, flow: bool) -> dict:
                 if key not in issues:
                     issues[key] = _fleet_json(gh, ["api", f"repos/{repo}/issues/{number}"])
                 issue = issues[key]
+                if not isinstance(issue, Mapping):
+                    raise _FleetReadError("would need a GitHub issue object")
                 if "pull_request" in issue:
-                    raise _FleetReadError("would need Closes references resolving to issues")
+                    left_out += 1
+                    continue
+                usable_refs += 1
                 if flow:
                     released |= "repo-review-approved" in _fleet_labels(issue, "issue")
                     continue
                 if merged_at is None:
                     continue
-                if issue["state"] == "open":
+                if issue.get("state") == "open":
                     pending += 1
-                elif issue["state"] == "closed":
-                    closed = _fleet_stamp(issue["closed_at"])
+                elif issue.get("state") == "closed":
+                    closed = _fleet_stamp(issue.get("closed_at"))
                     if closed < merged_at:
                         preclosed += 1
                     elif closed <= now:
@@ -925,19 +929,26 @@ def _fleet_pr_measures(gh, now: int, repos: list[str], *, flow: bool) -> dict:
         f"same-repo closingIssuesReferences and {join}"
     )
     if flow:
+        if left_out and not usable_refs:
+            raise _FleetReadError(
+                f"would need issue references resolving to issues "
+                f"(0 usable references; {left_out} left out)"
+            )
         return _fleet_measured(
             f"opened {opened / 2:g}/day, merged {merged / 2:g}/day "
-            f"({opened} opened, {merged} merged; current issue approval labels)",
+            f"({opened} opened, {merged} merged; current issue approval labels; "
+            f"{left_out} left out)",
             evidence,
         )
     if not intervals:
         raise _FleetReadError(
             f"would need closed issues after agent PR merges in 48 h "
-            f"(0 observed pairs; {pending} still open; {preclosed} closed before merge)"
+            f"(0 observed pairs; {pending} still open; {preclosed} closed before merge; "
+            f"{left_out} left out)"
         )
     return _fleet_measured(
         f"median {statistics.median(intervals):g} min ({len(intervals)} PR/issue pairs; "
-        f"{pending} still open; {preclosed} closed before merge)",
+        f"{pending} still open; {preclosed} closed before merge; {left_out} left out)",
         evidence,
     )
 

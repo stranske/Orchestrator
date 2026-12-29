@@ -499,10 +499,47 @@ def test_switch_review_fleet_measures_validation_guards() -> None:
         return gh
 
     with pytest.raises(
-        switch_review._FleetReadError, match="would need Closes references resolving to issues"
+        switch_review._FleetReadError,
+        match="0 observed pairs; 0 still open; 0 closed before merge; 1 left out",
     ):
         switch_review._fleet_pr_measures(
             make_pr_gh({"pull_request": {}, "state": "closed"}),
+            now,
+            ["stranske/Example"],
+            flow=False,
+        )
+
+    with pytest.raises(
+        switch_review._FleetReadError,
+        match="0 usable references; 1 left out",
+    ):
+        switch_review._fleet_pr_measures(
+            make_pr_gh({"pull_request": {}, "state": "closed"}),
+            now,
+            ["stranske/Example"],
+            flow=True,
+        )
+
+    for flow in (False, True):
+        with pytest.raises(switch_review._FleetReadError, match="would need a GitHub issue object"):
+            switch_review._fleet_pr_measures(
+                make_pr_gh(None),  # type: ignore[arg-type]
+                now,
+                ["stranske/Example"],
+                flow=flow,
+            )
+
+    with pytest.raises(switch_review._FleetReadError, match="would need issue state and closed_at"):
+        switch_review._fleet_pr_measures(
+            make_pr_gh({}),
+            now,
+            ["stranske/Example"],
+            flow=False,
+        )
+
+    with pytest.raises(switch_review._FleetReadError, match="would need a UTC GitHub timestamp"):
+        switch_review._fleet_pr_measures(
+            make_pr_gh({"state": "closed"}),
             now,
             ["stranske/Example"],
             flow=False,
