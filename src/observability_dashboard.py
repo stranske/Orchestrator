@@ -25,6 +25,7 @@ import feedback
 import periodic_report
 
 DEFAULT_STATE_DIR = Path.home() / ".codex" / "orchestrator"
+PROCESS_SIGNAL_ALERT_EXAMPLE_LIMIT = 5
 
 
 def _rate(numerator: float | None, denominator: float | None) -> float | None:
@@ -702,7 +703,12 @@ def _process_improvement(report: dict) -> dict:
         "signals": signals,
         "signal_count": len(signals),
         "suppressed_process_failures": suppressed,
-        "suppressed_process_failure_count": len(suppressed),
+        "suppressed_process_failure_count": int(
+            process.get("suppressed_process_failure_count", len(suppressed))
+        ),
+        "suppressed_process_failures_omitted": int(
+            process.get("suppressed_process_failures_omitted") or 0
+        ),
         "non_durable_issue_runs": issue_failures,
         "non_durable_issue_count": len(issue_failures),
         "reviewed_issue_failures": reviewed_issue_failures,
@@ -994,7 +1000,7 @@ def _build_alerts(
             f"process_{signal.get('work_type')}",
             f"{signal.get('work_type')} process signal: "
             f"{signal.get('failure_count')} failed maintenance rows; {signal.get('recommendation')}.",
-            {"examples": signal.get("examples") or []},
+            {"examples": (signal.get("examples") or [])[:PROCESS_SIGNAL_ALERT_EXAMPLE_LIMIT]},
         )
     if process.get("non_durable_issue_count", 0):
         _alert(

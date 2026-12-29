@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The adversarial panel's reach: every high-stakes fleet merge gets one, whoever merged it.
+"""Drain the high-stakes merge review backlog across all fleet merge paths.
 
 Until 2026-12-22 a panel ran only where the merging code asked for one. merge-loop sessions did;
 closer-core passed `skip_immediate_advisory=True`, and a merge made any other way asked nobody. Of 160
@@ -9,13 +9,13 @@ it. The panel itself works (34 BLOCKED, 32 fixed by a merged PR), so the break w
 A flag per merge path would be forgotten by the next path. This reads the POPULATION instead: the
 merges GitHub lists, the monitor's own high-stakes rule
 (`value_chain_monitor.adversarial_live_merges`), minus the targets that hold a conclusive panel
-verdict. What is left is what the sweep starts, newest first, through the path merge_guard uses
+verdict. The sweep starts with the largest product changes, through the path merge_guard uses
 (`adversarial.spawn_post_merge_panel`: detached, advisory, BLOCKED files one follow-up issue).
 
 Latched-gate answers. (1) A recorded conclusive verdict removes a merge from the backlog. (2) The
 sweep runs whatever the backlog is; nothing waits on it. (3) Backlog and demand are one function over
-one facts file. (4) Drained it prints `unreviewed 0`. A merge that MAX_STARTS panels could not judge
-is `gave_up`, counted and named on every line, never dropped silently.
+one facts file. (4) Drained it prints `waiting 0`. Merges that MAX_STARTS panels could not judge
+are `gave_up`. Merges that expire before a first start are `not_read`. Both still count as unreviewed.
 
 Kill switches: ORCH_DISABLE_STEPS=adversarial-sweep (this step), ORCH_RUN_ADVERSARIAL_REVIEW=0
 (every panel), ORCH_ADVERSARIAL_SHAPE_TRIGGER=0 (the shape rule).
@@ -38,6 +38,7 @@ import adversarial
 import fleet_shapes
 import pass_followups
 import value_chain_monitor
+from partitioned_review import diff_file_priority
 
 STATE_FILE = "adversarial-sweep.json"
 LIST_SLICE_S = 7 * 86400  # one GitHub search returns at most 1,000 rows; a fleet week is ~320
@@ -48,13 +49,21 @@ RETRY_AFTER_S = 12 * 3600  # an inconclusive panel is usually a provider out of 
 MAX_STARTS = 3
 MAX_START_FAILURES = 3  # one run: an outage must not walk the whole backlog inside the tick
 MAX_RUNNING = 2
-STARTS_PER_RUN = 1  # hourly: 24 a day against ~8 arriving, so the backlog drains
+DAY_S = 86400
+MAX_STARTS_PER_DAY = 48
+FIRST_START_WINDOW_S = 3 * DAY_S
+FOLLOWUP_LIMIT = 30
+FOLLOWUP_PREFIX = adversarial.FOLLOWUP_TITLE.partition(":")[0]
 
 LIST_QUERY = (
     "query($q:String!,$after:String){search(query:$q,type:ISSUE,first:100,after:$after){"
     "issueCount pageInfo{hasNextPage endCursor} nodes{... on PullRequest{"
     "number headRefName headRefOid mergeCommit{oid} mergedAt author{login} "
     "repository{nameWithOwner}}}}}"
+)
+FOLLOWUP_QUERY = (
+    "query($q:String!){search(query:$q,type:ISSUE,first:100){"
+    "issueCount nodes{... on Issue{title}}}}"
 )
 
 
@@ -70,6 +79,23 @@ def _gh_json(args: list[str]) -> Any:
 
 def _iso(ts: int) -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
+
+
+def open_followups(gh_json: Callable[[list[str]], Any]) -> int | None:
+    """Count exact title prefixes from one search, or mark an incomplete result unread."""
+    repos = " ".join(f"repo:{repo}" for repo in fleet_repos())
+    query = f'is:issue is:open in:title "{FOLLOWUP_PREFIX}" {repos}'
+    data = gh_json(["gh", "api", "graphql", "-f", f"query={FOLLOWUP_QUERY}", "-f", f"q={query}"])
+    try:
+        if data.get("errors"):
+            return None
+        search = data["data"]["search"]
+        nodes = search["nodes"]
+        if len(nodes) == search["issueCount"]:
+            return sum(node["title"].startswith(FOLLOWUP_PREFIX) for node in nodes)
+    except (AttributeError, KeyError, TypeError):
+        pass
+    return None
 
 
 def list_merged(start: int, end: int, *, gh_json: Callable[[list[str]], Any] = _gh_json):
@@ -161,17 +187,17 @@ def _exclude_agents(fact: Mapping[str, Any], branch: str | None) -> set[str]:
     return exclude
 
 
-def panel_verdicts(
+def panel_review_times(
     state_dir: Path,
     heads: Mapping[str, str],
     excludes: Mapping[str, set[str] | frozenset[str]] | None = None,
-) -> dict[str, set[str]]:
-    """The verdicts recorded per target, at its merged commit and outside its excluded authors: a
+) -> dict[str, int | None]:
+    """Earliest conclusive review per target, at its merged commit and outside its excluded authors: a
     pre-merge PR-head verdict or an author-reviewed verdict says nothing about the merged commit,
     and an unknown merge commit matches none (a panel at a commit already judged reuses the
     verdict, so that costs nothing). An unlistable folder or a torn record raises: an unread panel
     must not read as an unreviewed merge."""
-    out: dict[str, set[str]] = {}
+    out: dict[str, int | None] = {}
     folder = state_dir / adversarial.PANEL_ARTIFACT_DIR
     for path in folder.glob("*.json") if folder.exists() else ():
         if path.name.endswith(".followup.json"):
@@ -189,8 +215,11 @@ def panel_verdicts(
             )
         ):
             continue
-        verdict = str(result.get("verdict") or "").upper()
-        out.setdefault(target, set()).add(verdict)
+        if str(result.get("verdict") or "").upper() in adversarial.CONCLUSIVE_VERDICTS:
+            previous = out.setdefault(target, None)
+            timestamp = doc.get("recorded_at")
+            if type(timestamp) is int and (previous is None or timestamp < previous):
+                out[target] = timestamp
     return out
 
 
@@ -202,33 +231,57 @@ def _alive(pid: Any) -> bool:
     return True
 
 
+def product_lines(fact: Mapping[str, Any]) -> int:
+    """Rank by file-level product churn when all files fit in the GitHub facts response."""
+    changes = fact.get("file_changes")
+    total = fact.get("files_total")
+    if (
+        type(total) is not int
+        or total > 100
+        or not isinstance(changes, dict)
+        or total != len(changes)
+    ):
+        return (fact.get("additions") or 0) + (fact.get("deletions") or 0)
+    return sum(
+        lines
+        for path, lines in changes.items()
+        if diff_file_priority(path) == 0
+        and fleet_shapes.path_class(path) not in {"tests", "docs", "bookkeeping"}
+    )
+
+
 def classify(
     merges: Mapping[str, Mapping[str, Any]],
-    verdicts: Mapping[str, set[str]],
+    reviews: Mapping[str, int | None],
     starts: Mapping[str, list[dict[str, Any]]],
+    not_read: Mapping[str, int],
     *,
     now: int,
     alive: Callable[[Any], bool] = _alive,
 ) -> dict[str, list[str]]:
-    """Each high-stakes merge in exactly one class; `drainable` is what the sweep starts, newest
-    first."""
+    """Each high-stakes merge in exactly one class, with eligible starts ranked by product churn."""
     out: dict[str, list[str]] = {
-        k: [] for k in ("reviewed", "running", "waiting", "gave_up", "drainable")
+        k: [] for k in ("reviewed", "running", "waiting", "gave_up", "not_read", "drainable")
     }
-    for ref in sorted(merges, key=lambda r: (-merges[r]["merged_ts"], r)):
+    for ref, fact in merges.items():
         tried = starts.get(ref) or []
         last = tried[-1] if tried else {}
         age = now - int(last.get("ts") or 0)
-        if verdicts.get(ref, set()) & adversarial.CONCLUSIVE_VERDICTS:
+        if ref in reviews:
             out["reviewed"].append(ref)
+        elif ref in not_read:
+            out["not_read"].append(ref)
         elif tried and age < RUNNING_MAX_S and alive(last.get("pid")):
             out["running"].append(ref)
         elif len(tried) >= MAX_STARTS:
             out["gave_up"].append(ref)
-        elif now - merges[ref]["merged_ts"] < PANEL_GRACE_S or (tried and age < RETRY_AFTER_S):
+        elif now - fact["merged_ts"] < PANEL_GRACE_S or (tried and age < RETRY_AFTER_S):
             out["waiting"].append(ref)
         else:
             out["drainable"].append(ref)
+    out["drainable"].sort(
+        key=lambda ref: (-product_lines(merges[ref]), -merges[ref]["merged_ts"], ref)
+    )
     return out
 
 
@@ -259,12 +312,18 @@ def summary_line(report: Mapping[str, Any]) -> str:
     counts = report["counts"]
     total = sum(counts.values())
     unreviewed = total - counts["reviewed"]
+    followups = report["open_followups"]
+    day = report["last_24h"]
     line = (
         f"adversarial sweep: high-stakes merges since "
         f"{_iso(value_chain_monitor.ADVERSARIAL_TRIGGER_LIVE)[:10]}: {total}; reviewed "
         f"{counts['reviewed']}; unreviewed {unreviewed} (drainable {counts['drainable']}, running "
-        f"{counts['running']}, waiting {counts['waiting']}, gave up {counts['gave_up']}); started "
-        f"{len(report['started'])}"
+        f"{counts['running']}, grace or retry {counts['waiting']}, gave up {counts['gave_up']}, "
+        f"not read {counts['not_read']}); started {len(report['started'])}; "
+        f"waiting {report['waiting']}, can start now {report['can_start_now']}, "
+        f"open follow-ups {followups if followups is not None else 'unread'} (limit {FOLLOWUP_LIMIT}); "
+        f"last 24h: arrived {day['arrived']}, started for the first time {day['first_starts']}, "
+        f"reviewed without a sweep start {day['reviewed_elsewhere']}, dropped as not read {day['dropped']}"
     )
     if report["failed_starts"]:
         line += f"; could not start {', '.join(report['failed_starts'])}"
@@ -342,8 +401,24 @@ def run(
             if ref in merges and ref in branches and isinstance(sha, str) and sha
         }
         excludes = {ref: _exclude_agents(merges[ref], branches.get(ref)) for ref in merges}
-        verdicts = panel_verdicts(state_dir, merge_commits, excludes)
-        classes = classify(merges, verdicts, starts, now=now, alive=alive)
+        reviews = panel_review_times(state_dir, merge_commits, excludes)
+        first_seen = {
+            ref: ts
+            for ref, ts in (state.get("first_seen") or {}).items()
+            if ref in merges or now - ts <= value_chain_monitor.WINDOW_DAYS * DAY_S
+        }
+        not_read = {
+            ref: ts for ref, ts in (state.get("not_read") or {}).items() if ref in first_seen
+        }
+        for ref in merges:
+            first_seen.setdefault(ref, now)
+            if (
+                ref not in reviews
+                and not starts.get(ref)
+                and now - first_seen[ref] >= FIRST_START_WINDOW_S
+            ):
+                not_read.setdefault(ref, now)
+        classes = classify(merges, reviews, starts, not_read, now=now, alive=alive)
         started: list[dict[str, Any]] = []
         # A merge whose start failed lately goes behind the others, so three that always fail cannot
         # hold the front of the queue.
@@ -353,7 +428,22 @@ def run(
             if ref in merges and now - f["ts"] < RETRY_AFTER_S
         }
         failed: list[str] = []
-        room = min(STARTS_PER_RUN, MAX_RUNNING - len(classes["running"]))
+        followups = open_followups(gh_json)
+        recent = now - DAY_S
+        recent_starts = sum(
+            recent < entry["ts"] <= now for entries in starts.values() for entry in entries
+        )
+        per_pass = 1 if followups is None or followups > FOLLOWUP_LIMIT else MAX_RUNNING
+        room = max(
+            0,
+            min(
+                per_pass, MAX_RUNNING - len(classes["running"]), MAX_STARTS_PER_DAY - recent_starts
+            ),
+        )
+        waiting = sum(
+            not starts.get(ref) for key in ("waiting", "drainable") for ref in classes[key]
+        )
+        first_started = 0
         for ref in sorted(classes["drainable"], key=lambda r: r in failures):
             if dry_run or len(started) >= room or len(failed) >= MAX_START_FAILURES:
                 break
@@ -366,13 +456,31 @@ def run(
                 continue
             failures.pop(ref, None)
             started.append({"target": ref, "ts": now, "pid": out.get("pid")})
+            first_started += not starts.get(ref)
             starts[ref] = [*(starts.get(ref) or []), {"ts": now, "pid": out.get("pid")}]
+        last_24h = {
+            "arrived": sum(recent < first_seen[ref] <= now for ref in merges),
+            "first_starts": sum(
+                recent < entries[0]["ts"] <= now for entries in starts.values() if entries
+            ),
+            "reviewed_elsewhere": sum(
+                # Already-reviewed arrivals enter and leave the waiting population on the same pass.
+                recent < max(first_seen[ref], timestamp) <= now
+                for ref, timestamp in reviews.items()
+                if timestamp is not None and not starts.get(ref) and ref not in not_read
+            ),
+            "dropped": sum(recent < ts <= now for ts in not_read.values()),
+        }
         report = {
             "status": "ok",
             "generated_at": now,
             "counts": {k: len(v) for k, v in classes.items()},
             "drainable": classes["drainable"],
             "gave_up": classes["gave_up"],
+            "waiting": waiting - first_started,
+            "can_start_now": min(room, len(classes["drainable"])),
+            "open_followups": followups,
+            "last_24h": last_24h,
             "started": started,
             "failed_starts": failed,
             "merge_list": (
@@ -389,7 +497,13 @@ def run(
                     "start_failures": failures,
                     "merge_commits": merge_commits,
                     "branches": branches,
-                    "starts": {r: v for r, v in starts.items() if r in merges},
+                    "starts": {
+                        ref: entries
+                        for ref, entries in starts.items()
+                        if ref in first_seen or any(recent < entry["ts"] for entry in entries)
+                    },
+                    "first_seen": first_seen,
+                    "not_read": not_read,
                     "listed_through": now if unread == 0 else listed_through,
                 },
             )
