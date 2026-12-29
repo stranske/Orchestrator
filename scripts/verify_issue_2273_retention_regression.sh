@@ -15,6 +15,10 @@ cleanup() {
 trap cleanup EXIT
 
 git fetch origin main
+MAIN_SHA="$(git rev-parse origin/main)"
+FIX_SHA="$(git rev-parse HEAD)"
+echo "pre-fix dispatcher source: origin/main (${MAIN_SHA})"
+echo "post-fix dispatcher source: branch head (${FIX_SHA})"
 git show origin/main:src/dispatcher.py >src/dispatcher.py
 set +e
 pre_out="$(python3 -m pytest "$TEST" -m "not slow" -q 2>&1)"
