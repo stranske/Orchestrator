@@ -221,8 +221,10 @@ beside it as `orch-sync-mirror.sh.bak-2026-10-01`.
 > `tests/test_ux_review_adversary.py`; see the last section.
 >
 > <!-- docs-drift-repair:1b83aeb0bc3d43ce (issue #2216): before="The fixture stays inlined";
->     after names tests/test_ux_review_adversary.py; verified by check_docs_drift --only the
->     removed fixture path. -->
+>     after names tests/test_ux_review_adversary.py; source=tests/test_ux_review_adversary.py
+>     (capture inlined, fixture removed #365); verified 2026-12-29:
+>     `python3 scripts/check_docs_drift.py --json --docs docs/MIRROR_SYNC_PATCH.md --only
+>     tests/fixtures/ux_review_adversarial_2026_09_22.txt` → summary.drift=0. -->
 
 Under `tests/`, the sync ships exactly two things: the top-level `tests/*.py`, copied from the
 working tree, and `tests/rail_exercises/`, from `git archive HEAD`. PR #349 added a third kind of
