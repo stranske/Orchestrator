@@ -668,6 +668,8 @@ VIBE_OUT_OF_CREDITS_REFUSAL = (
         VIBE_OUT_OF_CREDITS_REFUSAL,
         '{"object":"error","message":"Request rejected","type":"insufficient_credits"}',
         "Error: API error from mistral (model: mistral-vibe-cli-latest): LLM backend error [mistral]\n"
+        "  provider_message: Insufficient credits for this request.",
+        "Error: API error from mistral (model: mistral-vibe-cli-latest): LLM backend error [mistral]\n"
         "  status: 403 Forbidden\n"
         "  provider_message: Insufficient credits for this request.",
         '{"object":"error","message":"Out of credits: add credits in the console.","type":"invalid_request"}',
