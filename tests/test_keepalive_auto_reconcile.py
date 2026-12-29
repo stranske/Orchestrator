@@ -151,8 +151,13 @@ def test_auto_reconcile_tasks_does_not_prefix_match_longer_task(newline: str) ->
 
 @pytest.mark.parametrize(
     "heading",
-    ["### Acceptance Criteria", "#### Acceptance criteria", "### Definition of Done"],
-    ids=["h3_ac", "h4_summary_ac", "h3_dod"],
+    [
+        "### Acceptance Criteria",
+        "#### Acceptance criteria",
+        "### Definition of Done",
+        "**Acceptance Criteria**",
+    ],
+    ids=["h3_ac", "h4_summary_ac", "h3_dod", "bold_ac"],
 )
 @pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["lf", "crlf"])
 def test_auto_reconcile_tasks_never_checks_acceptance_criteria(heading: str, newline: str) -> None:
@@ -174,6 +179,29 @@ def test_auto_reconcile_tasks_never_checks_acceptance_criteria(heading: str, new
     assert outcome["result"]["tasksChecked"] == 0, outcome["result"]
     assert lines[4] == f"- [ ] {task} without regressions", "acceptance stays unchecked"
     assert lines[5] == f"- [ ] {task}", "same-text acceptance stays unchecked"
+
+
+def test_auto_reconcile_tasks_bold_acceptance_heading_protects_duplicate() -> None:
+    """A bold-labelled acceptance heading (no ``#``) still protects its duplicates."""
+    task = "Add widget.js"
+    body = "\n".join(
+        [
+            "### Tasks",
+            f"- [ ] {task}",
+            "",
+            "**Acceptance Criteria**",
+            f"- [ ] {task}",
+            "",
+            "## Notes",
+            f"- [ ] {task}",
+        ]
+    )
+    outcome = _run_auto_reconcile(body, [task])
+    lines = outcome["body"].splitlines()
+    assert outcome["result"]["updated"] is True, outcome["result"]
+    assert lines[1] == f"- [x] {task}", "the Tasks copy is checked"
+    assert lines[4] == f"- [ ] {task}", "the acceptance duplicate stays unchecked"
+    assert lines[7] == f"- [x] {task}", "a later markdown heading exits the acceptance section"
 
 
 def test_auto_reconcile_tasks_checks_every_task_copy_but_never_an_acceptance_criterion() -> None:

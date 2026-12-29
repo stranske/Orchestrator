@@ -7017,7 +7017,13 @@ async function autoReconcileTasks({ github: rawGithub, context, prNumber, baseSh
     let replaced = false;
     const lines = updatedBody.split('\n');
     for (let index = 0; index < lines.length; index++) {
-      if (/^#{1,6}\s/.test(lines[index])) inAcceptance = isAcceptanceHeading(lines[index]);
+      const isMarkdownHeading = /^#{1,6}\s/.test(lines[index]);
+      const isBoldHeading = /^\s*\*\*.+\*\*:?\s*$/.test(lines[index]);
+      if ((isMarkdownHeading || isBoldHeading) && isAcceptanceHeading(lines[index])) {
+        inAcceptance = true;
+      } else if (isMarkdownHeading) {
+        inAcceptance = false;
+      }
       if (inAcceptance || !pattern.test(lines[index])) continue;
       lines[index] = lines[index].replace(pattern, '$1[x]$2');
       replaced = true;
