@@ -8,13 +8,15 @@ waits for one pin-changing sync merge and lint-baseline recorder evidence, then 
 After merge commit ``0a106fae`` (#2069), detect the first ``main`` merge that changes
 ``.github/workflows/autofix-versions.env``, require green CI and Gate on that head, successful
 ``measure lint baseline`` and ``record lint baseline PR (main only)`` jobs on the push CI run, an
-open non-draft automated ``chore(ci): record lint baseline`` PR from ``record-lint-baseline``, and
-no separately merged manual baseline-only PR between the sync merge and that docs PR.
+an automated ``chore(ci): record lint baseline`` PR from ``record-lint-baseline`` (open, or
+merged/closed after review), or a recorder no-op when ``docs/CI_LINT_BASELINE.md`` on ``main`` already
+records the sync merge, and no separately merged manual baseline-only PR in the evidence window.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import subprocess
@@ -186,6 +188,27 @@ def _lint_baseline_jobs_ok(run_id: int, *, gh_fn: Callable[[list[str]], Any]) ->
     return True, "lint baseline jobs success"
 
 
+def _docs_pr_matches_merge(
+    row: dict[str, Any],
+    *,
+    after_merge_at: str | None,
+    merge_sha: str,
+    require_open: bool,
+) -> bool:
+    state = str(row.get("state") or "").upper()
+    if require_open:
+        if row.get("isDraft") or state != "OPEN":
+            return False
+    elif state not in {"MERGED", "CLOSED", "OPEN"}:
+        return False
+    body = str(row.get("body") or "")
+    if RECORDER_MARKER not in body or merge_sha not in body:
+        return False
+    if after_merge_at and str(row.get("createdAt") or "") < after_merge_at:
+        return False
+    return True
+
+
 def _automated_docs_pr(
     *,
     gh_fn: Callable[[list[str]], Any],
@@ -194,33 +217,50 @@ def _automated_docs_pr(
 ) -> dict[str, Any] | None:
     # gh pr list --head takes a bare branch name, not owner:branch (see gh pr list --help).
     head_branch = f"chore/lint-baseline-{merge_sha[:12]}"
-    items = _gh_json(
-        [
-            "pr",
-            "list",
-            "-R",
-            REPO,
-            "--head",
-            head_branch,
-            "--state",
-            "open",
-            "--json",
-            "number,title,isDraft,body,createdAt,state",
-        ],
-        gh_fn=gh_fn,
-    )
-    if not isinstance(items, list):
-        return None
-    for row in items:
-        if row.get("isDraft") or str(row.get("state") or "").upper() != "OPEN":
+    for state in ("open", "merged", "closed"):
+        items = _gh_json(
+            [
+                "pr",
+                "list",
+                "-R",
+                REPO,
+                "--head",
+                head_branch,
+                "--state",
+                state,
+                "--json",
+                "number,title,isDraft,body,createdAt,state,mergedAt",
+            ],
+            gh_fn=gh_fn,
+        )
+        if not isinstance(items, list):
             continue
-        body = str(row.get("body") or "")
-        if RECORDER_MARKER not in body or merge_sha not in body:
-            continue
-        if after_merge_at and str(row.get("createdAt") or "") < after_merge_at:
-            continue
-        return row
+        for row in items:
+            if _docs_pr_matches_merge(
+                row,
+                after_merge_at=after_merge_at,
+                merge_sha=merge_sha,
+                require_open=state == "open",
+            ):
+                return row
     return None
+
+
+def _baseline_doc_on_main(*, gh_fn: Callable[[list[str]], Any]) -> str:
+    path = BASELINE_DOC.replace("\\", "/")
+    payload = _gh_json(["api", f"repos/{REPO}/contents/{path}?ref=main"], gh_fn=gh_fn)
+    if not isinstance(payload, dict):
+        return ""
+    encoded = payload.get("content")
+    if not isinstance(encoded, str):
+        return ""
+    return base64.b64decode(encoded).decode("utf-8", errors="replace")
+
+
+def _baseline_doc_records_merge(merge_sha: str, doc: str) -> bool:
+    if not merge_sha or not doc:
+        return False
+    return f"`{merge_sha}`" in doc or merge_sha in doc
 
 
 def _manual_baseline_pr_between(
@@ -304,31 +344,42 @@ def evaluate(*, gh_fn: Callable[[list[str]], Any] | None = None) -> dict[str, An
     if not jobs_ok:
         out["reason"] = jobs_note
         return out
-    docs = _automated_docs_pr(
-        gh_fn=gh,
-        after_merge_at=merge.get("committed_at"),
-        merge_sha=head,
-    )
-    if docs is None:
-        out["reason"] = "no open non-draft automated record-lint-baseline docs PR"
-        return out
-    out["docs_pr"] = {
-        "number": docs.get("number"),
-        "title": docs.get("title"),
-        "isDraft": docs.get("isDraft"),
-        "state": docs.get("state"),
-    }
+    merge_at = merge.get("committed_at")
+    docs = _automated_docs_pr(gh_fn=gh, after_merge_at=merge_at, merge_sha=head)
+    window_end: str | None = None
+    if docs is not None:
+        out["docs_pr"] = {
+            "number": docs.get("number"),
+            "title": docs.get("title"),
+            "isDraft": docs.get("isDraft"),
+            "state": docs.get("state"),
+        }
+        window_end = str(docs.get("createdAt") or docs.get("mergedAt") or "")
+    else:
+        doc = _baseline_doc_on_main(gh_fn=gh)
+        if _baseline_doc_records_merge(head, doc):
+            out["recorder_outcome"] = "no_pr_needed"
+            window_end = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+        else:
+            out["reason"] = (
+                "no automated record-lint-baseline docs PR or on-main baseline for merge"
+            )
+            return out
     manual = _manual_baseline_pr_between(
         gh_fn=gh,
-        merge_at=merge.get("committed_at"),
-        docs_created_at=str(docs.get("createdAt") or ""),
+        merge_at=merge_at,
+        docs_created_at=window_end,
     )
     if manual is not None:
         out["reason"] = f"manual baseline PR #{manual.get('number')} between sync merge and docs PR"
         out["manual_baseline_pr"] = manual.get("number")
         return out
     out["ready"] = True
-    out["reason"] = "evidence complete"
+    out["reason"] = (
+        "evidence complete"
+        if docs is not None
+        else "recorder no-op; baseline already records merge"
+    )
     return out
 
 
@@ -348,10 +399,37 @@ def write_state(evaluation: dict[str, Any], *, state_dir: Path | None = None) ->
     return dest
 
 
+def _read_previous_state(state_dir: Path | None) -> dict[str, Any] | None:
+    path = state_path(state_dir)
+    if not path.is_file():
+        return None
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return loaded if isinstance(loaded, dict) else None
+
+
 def refresh(
     *, gh_fn: Callable[[list[str]], Any] | None = None, state_dir: Path | None = None
 ) -> dict[str, Any]:
     evaluation = evaluate(gh_fn=gh_fn)
+    prev = _read_previous_state(state_dir)
+    prev_merge = (prev or {}).get("sync_merge") or {}
+    eval_merge = evaluation.get("sync_merge") or {}
+    if (
+        not evaluation.get("ready")
+        and prev
+        and prev.get("ready")
+        and prev_merge.get("merge_sha")
+        and prev_merge.get("merge_sha") == eval_merge.get("merge_sha")
+    ):
+        evaluation = {
+            **evaluation,
+            "ready": True,
+            "reason": "evidence latched",
+            "latched_from_evaluated_at": prev.get("evaluated_at"),
+        }
     write_state(evaluation, state_dir=state_dir)
     return evaluation
 
@@ -404,20 +482,23 @@ def _selftest() -> None:
                     {"name": RECORD_JOB, "conclusion": "success"},
                 ]
             }
-        if argv[:2] == ["pr", "list"] and "--state" in argv and "open" in argv:
-            return [
-                {
-                    "number": 2400,
-                    "title": f"{DOCS_PR_SEARCH} for bbbbbbbb",
-                    "isDraft": False,
-                    "state": "OPEN",
-                    "createdAt": "2026-12-30T01:00:00Z",
-                    "body": (
-                        f"After `{head}` on `main`. Generated by `ci.yml` "
-                        f"(`{RECORDER_MARKER}`) from the artifact."
-                    ),
-                }
-            ]
+        if argv[:2] == ["pr", "list"] and "--state" in argv:
+            state = argv[argv.index("--state") + 1]
+            if state == "open":
+                return [
+                    {
+                        "number": 2400,
+                        "title": f"{DOCS_PR_SEARCH} for bbbbbbbb",
+                        "isDraft": False,
+                        "state": "OPEN",
+                        "createdAt": "2026-12-30T01:00:00Z",
+                        "body": (
+                            f"After `{head}` on `main`. Generated by `ci.yml` "
+                            f"(`{RECORDER_MARKER}`) from the artifact."
+                        ),
+                    }
+                ]
+            return []
         if argv[:2] == ["pr", "list"] and "merged" in argv:
             return []
         raise AssertionError(f"unexpected gh call: {argv}")
@@ -425,7 +506,11 @@ def _selftest() -> None:
     good = evaluate(gh_fn=gh)
     assert good["ready"] is True, good
     assert good["docs_pr"]["number"] == 2400
-    open_pr_lists = [c for c in calls if c[:2] == ["pr", "list"] and "--state" in c and "open" in c]
+    open_pr_lists = [
+        c
+        for c in calls
+        if c[:2] == ["pr", "list"] and "--state" in c and c[c.index("--state") + 1] == "open"
+    ]
     assert len(open_pr_lists) == 1
     head_idx = open_pr_lists[0].index("--head")
     assert open_pr_lists[0][head_idx + 1] == f"chore/lint-baseline-{head[:12]}"
@@ -474,6 +559,48 @@ def _selftest() -> None:
     ]
     assert len(compare_hits) == 1
     assert detail_hits == []
+
+    # Merged docs PR (no open PR) -> ready without latch.
+    def gh_merged_docs(argv: list[str]) -> Any:
+        if argv[:2] == ["pr", "list"]:
+            if "--state" in argv and argv[argv.index("--state") + 1] == "merged":
+                return [
+                    {
+                        "number": 2501,
+                        "title": f"{DOCS_PR_SEARCH} for bbbbbbbb",
+                        "isDraft": False,
+                        "state": "MERGED",
+                        "createdAt": "2026-12-30T01:00:00Z",
+                        "mergedAt": "2026-12-30T02:00:00Z",
+                        "body": f"`{head}` `{RECORDER_MARKER}`",
+                    }
+                ]
+            return []
+        return gh(argv)
+
+    merged_ready = evaluate(gh_fn=gh_merged_docs)
+    assert merged_ready["ready"] is True, merged_ready
+    assert merged_ready["docs_pr"]["state"] == "MERGED"
+
+    # Recorder no-op: baseline on main already names merge; no PR lists needed.
+    calls_no_pr: list[list[str]] = []
+
+    def gh_no_pr(argv: list[str]) -> Any:
+        calls_no_pr.append(argv)
+        if argv[:2] == ["pr", "list"] and "open" in argv:
+            return []
+        if argv[:2] == ["pr", "list"]:
+            return []
+        if argv[0] == "api" and argv[1].startswith(f"repos/{REPO}/contents/"):
+            text = f"Measured automatically on `main` commit `{head}` (Python 3.14) using"
+            payload = {"content": base64.b64encode(text.encode()).decode()}
+            return payload
+        return gh(argv)
+
+    noop = evaluate(gh_fn=gh_no_pr)
+    assert noop["ready"] is True, noop
+    assert noop.get("recorder_outcome") == "no_pr_needed"
+    assert noop.get("docs_pr") is None
 
     print("dev_tool_lint_baseline_wake selftest ok")
 

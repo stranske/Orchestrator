@@ -45,22 +45,29 @@ def _happy_gh(head: str):
                     {"name": wake.RECORD_JOB, "conclusion": "success"},
                 ]
             }
-        if argv[:2] == ["pr", "list"] and "open" in argv:
-            head_idx = argv.index("--head")
-            assert argv[head_idx + 1] == _expected_docs_head_branch(head)
-            assert ":" not in argv[head_idx + 1]
-            return [
-                {
-                    "number": 99,
-                    "title": wake.DOCS_PR_SEARCH,
-                    "isDraft": False,
-                    "state": "OPEN",
-                    "createdAt": "2026-12-30T13:00:00Z",
-                    "body": f"After `{head}` on `main`. `{wake.RECORDER_MARKER}` on ci.yml",
-                }
-            ]
+        if argv[:2] == ["pr", "list"] and "--state" in argv:
+            state = argv[argv.index("--state") + 1]
+            if state == "open":
+                head_idx = argv.index("--head")
+                assert argv[head_idx + 1] == _expected_docs_head_branch(head)
+                assert ":" not in argv[head_idx + 1]
+                return [
+                    {
+                        "number": 99,
+                        "title": wake.DOCS_PR_SEARCH,
+                        "isDraft": False,
+                        "state": "OPEN",
+                        "createdAt": "2026-12-30T13:00:00Z",
+                        "body": f"After `{head}` on `main`. `{wake.RECORDER_MARKER}` on ci.yml",
+                    }
+                ]
+            return []
         if argv[:2] == ["pr", "list"]:
             return []
+        if argv[0] == "api" and "/contents/" in argv[1]:
+            import base64
+
+            return {"content": base64.b64encode(b"# baseline fixture\n").decode()}
         raise AssertionError(argv)
 
     return gh
@@ -99,11 +106,75 @@ def test_evaluate_rejects_missing_lint_jobs():
     assert "missing jobs" in result["reason"]
 
 
+def test_evaluate_ready_with_merged_docs_pr():
+    head = "ba5eba11" + "0" * 32
+
+    def gh(argv: list[str]):
+        if argv[:2] == ["pr", "list"] and "--state" in argv:
+            state = argv[argv.index("--state") + 1]
+            if state == "merged":
+                return [
+                    {
+                        "number": 77,
+                        "title": wake.DOCS_PR_SEARCH,
+                        "isDraft": False,
+                        "state": "MERGED",
+                        "createdAt": "2026-12-30T13:00:00Z",
+                        "mergedAt": "2026-12-30T14:00:00Z",
+                        "body": f"`{head}` `{wake.RECORDER_MARKER}`",
+                    }
+                ]
+            return []
+        return _happy_gh(head)(argv)
+
+    result = wake.evaluate(gh_fn=gh)
+    assert result["ready"] is True
+    assert result["docs_pr"]["state"] == "MERGED"
+
+
+def test_evaluate_ready_when_recorder_no_op():
+    import base64
+
+    head = "c0ffee00" + "0" * 32
+
+    def gh(argv: list[str]):
+        if argv[:2] == ["pr", "list"]:
+            return []
+        if argv[0] == "api" and "/contents/" in argv[1]:
+            text = f"Measured automatically on `main` commit `{head}` (Python 3.14) using"
+            return {"content": base64.b64encode(text.encode()).decode()}
+        return _happy_gh(head)(argv)
+
+    result = wake.evaluate(gh_fn=gh)
+    assert result["ready"] is True
+    assert result.get("recorder_outcome") == "no_pr_needed"
+
+
+def test_refresh_latches_ready_when_docs_pr_closed(tmp_path):
+    head = "1atch000" + "0" * 32
+
+    def gh_open_then_gone(argv: list[str]):
+        if argv[:2] == ["pr", "list"] and "--state" in argv:
+            return []
+        return _happy_gh(head)(argv)
+
+    first = wake.evaluate(gh_fn=_happy_gh(head))
+    assert first["ready"] is True
+    wake.write_state(first, state_dir=tmp_path)
+
+    second = wake.refresh(gh_fn=gh_open_then_gone, state_dir=tmp_path)
+    assert second["ready"] is True
+    assert second.get("reason") == "evidence latched"
+
+
 def test_evaluate_rejects_draft_docs_pr():
     head = "0badcafe" + "0" * 32
 
     def gh(argv: list[str]):
-        if argv[:2] == ["pr", "list"] and "open" in argv:
+        if argv[:2] == ["pr", "list"] and "--state" in argv:
+            state = argv[argv.index("--state") + 1]
+            if state != "open":
+                return []
             return [
                 {
                     "number": 12,
@@ -118,7 +189,7 @@ def test_evaluate_rejects_draft_docs_pr():
 
     result = wake.evaluate(gh_fn=gh)
     assert result["ready"] is False
-    assert "no open" in result["reason"]
+    assert "no automated" in result["reason"]
 
 
 def test_evaluate_rejects_manual_baseline_pr_in_interval():
