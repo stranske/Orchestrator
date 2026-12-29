@@ -118,12 +118,22 @@ def first_pin_merge_after(
     status = str(compared.get("status") or "")
     if status not in {"ahead", "identical"}:
         return None
-    if not _compare_touches_pin(compared):
-        return None
+    # Net compare files omit PIN_PATH when a pin change was reverted; walk compare commits anyway.
     commits = compared.get("commits")
     if not isinstance(commits, list):
-        return None
+        commits = []
     for row in commits:
+        sha = str((row.get("sha") or ""))[:40]
+        if not sha or sha.startswith(after_sha):
+            continue
+        if _commit_touches_pin(sha, gh_fn=gh_fn):
+            return {
+                "merge_sha": sha,
+                "committed_at": row.get("commit", {}).get("committer", {}).get("date"),
+            }
+    if commits or not _compare_touches_pin(compared):
+        return None
+    for row in reversed(on_main):
         sha = str((row.get("sha") or ""))[:40]
         if not sha or sha.startswith(after_sha):
             continue
@@ -200,6 +210,8 @@ def _docs_pr_matches_merge(
         if row.get("isDraft") or state != "OPEN":
             return False
     elif state not in {"MERGED", "CLOSED", "OPEN"}:
+        return False
+    if state == "CLOSED" and not row.get("mergedAt"):
         return False
     body = str(row.get("body") or "")
     if RECORDER_MARKER not in body or merge_sha not in body:
@@ -405,7 +417,8 @@ def _read_previous_state(state_dir: Path | None) -> dict[str, Any] | None:
         return None
     try:
         loaded = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"dev_tool_lint_baseline_wake: unreadable state {path}: {exc}", file=sys.stderr)
         return None
     return loaded if isinstance(loaded, dict) else None
 
@@ -559,6 +572,39 @@ def _selftest() -> None:
     ]
     assert len(compare_hits) == 1
     assert detail_hits == []
+
+    revert_head = "eeee" + "0" * 36
+    pin_merge = "cccc" + "0" * 36
+
+    def gh_pin_reverted(argv: list[str]) -> Any:
+        if argv[0] == "api" and argv[1].startswith(f"repos/{REPO}/commits?"):
+            return [
+                {"sha": revert_head, "commit": {"committer": {"date": "2026-12-31T00:00:00Z"}}},
+                {"sha": pin_merge, "commit": {"committer": {"date": "2026-12-30T12:00:00Z"}}},
+            ]
+        if argv[0] == "api" and argv[1].startswith(f"repos/{REPO}/commits/{pin_merge}"):
+            return {"files": [{"filename": PIN_PATH}]}
+        if argv[0] == "api" and argv[1].startswith(f"repos/{REPO}/commits/{revert_head}"):
+            return {"files": []}
+        if argv[0] == "api" and "/compare/" in argv[1]:
+            return {
+                "status": "ahead",
+                "files": [],
+                "commits": [
+                    {
+                        "sha": pin_merge,
+                        "commit": {"committer": {"date": "2026-12-30T12:00:00Z"}},
+                    },
+                    {
+                        "sha": revert_head,
+                        "commit": {"committer": {"date": "2026-12-31T00:00:00Z"}},
+                    },
+                ],
+            }
+        raise AssertionError(argv)
+
+    found = first_pin_merge_after(gh_fn=gh_pin_reverted)
+    assert found is not None and found["merge_sha"] == pin_merge, found
 
     # Merged docs PR (no open PR) -> ready without latch.
     def gh_merged_docs(argv: list[str]) -> Any:

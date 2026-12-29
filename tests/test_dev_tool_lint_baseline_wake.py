@@ -221,6 +221,75 @@ def test_state_path_honors_empty_orch_state_dir(monkeypatch, tmp_path):
     assert wake.state_path() == home / ".codex" / "orchestrator" / wake.STATE_REL
 
 
+def test_first_pin_merge_when_compare_net_diff_omits_pin():
+    revert_head = "eeee0000" + "0" * 32
+    pin_merge = "cccc0000" + "0" * 32
+
+    def gh(argv: list[str]):
+        if argv[0] == "api" and argv[1].startswith(f"repos/{wake.REPO}/commits?"):
+            return [
+                {"sha": revert_head, "commit": {"committer": {"date": "2026-12-31T00:00:00Z"}}},
+                {"sha": pin_merge, "commit": {"committer": {"date": "2026-12-30T12:00:00Z"}}},
+            ]
+        if argv[0] == "api" and argv[1].startswith(f"repos/{wake.REPO}/commits/{pin_merge}"):
+            return {"files": [{"filename": wake.PIN_PATH}]}
+        if argv[0] == "api" and argv[1].startswith(f"repos/{wake.REPO}/commits/{revert_head}"):
+            return {"files": []}
+        if argv[0] == "api" and "/compare/" in argv[1]:
+            return {
+                "status": "ahead",
+                "files": [],
+                "commits": [
+                    {
+                        "sha": pin_merge,
+                        "commit": {"committer": {"date": "2026-12-30T12:00:00Z"}},
+                    },
+                    {
+                        "sha": revert_head,
+                        "commit": {"committer": {"date": "2026-12-31T00:00:00Z"}},
+                    },
+                ],
+            }
+        raise AssertionError(argv)
+
+    found = wake.first_pin_merge_after(gh_fn=gh)
+    assert found is not None
+    assert found["merge_sha"] == pin_merge
+
+
+def test_evaluate_rejects_closed_unmerged_docs_pr():
+    head = "aband0n0" + "0" * 32
+
+    def gh(argv: list[str]):
+        if argv[:2] == ["pr", "list"] and "--state" in argv:
+            state = argv[argv.index("--state") + 1]
+            if state == "closed":
+                return [
+                    {
+                        "number": 88,
+                        "title": wake.DOCS_PR_SEARCH,
+                        "isDraft": False,
+                        "state": "CLOSED",
+                        "createdAt": "2026-12-30T13:00:00Z",
+                        "body": f"`{head}` `{wake.RECORDER_MARKER}`",
+                    }
+                ]
+            return []
+        return _happy_gh(head)(argv)
+
+    result = wake.evaluate(gh_fn=gh)
+    assert result["ready"] is False
+
+
+def test_read_previous_state_warns_on_bad_json(tmp_path, capsys):
+    path = wake.state_path(tmp_path)
+    path.parent.mkdir(parents=True)
+    path.write_text("{not json", encoding="utf-8")
+    assert wake._read_previous_state(tmp_path) is None
+    err = capsys.readouterr().err
+    assert "unreadable state" in err
+
+
 def test_refresh_writes_state_json(tmp_path):
     def gh(_argv):
         return []
