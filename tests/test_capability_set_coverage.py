@@ -36,6 +36,23 @@ import env_prereq
 # exemption is a deliberate, reviewable act rather than a silent omission. Keep it empty if possible.
 FIXTURE_EXEMPT: dict[str, str] = {}
 
+_EMPTY_LABEL_INDEX = {
+    "generated_at": 0,
+    "repos": {},
+    "read_at": {},
+    "unread": {},
+    "unknown": [],
+}
+
+
+@pytest.fixture
+def stub_fleet_label_index(monkeypatch):
+    monkeypatch.setattr(
+        audit,
+        "_fleet_label_index",
+        lambda use_cache=True: dict(_EMPTY_LABEL_INDEX),
+    )
+
 
 def _fixture_capabilities() -> set[str]:
     """Every capability named by a fixture (guards and flag probes excluded)."""
@@ -302,8 +319,7 @@ def test_no_fixture_names_an_unknown_capability():
     assert not unknown, f"fixtures name capabilities absent from the ledger: {unknown}"
 
 
-@pytest.mark.allows_real_gh
-def test_every_capability_appears_in_the_activation_audit():
+def test_every_capability_appears_in_the_activation_audit(stub_fleet_label_index):
     """The audit must see the whole set, with a complete row for each."""
     ledger = capabilities.load_declared(capabilities.REG)
     rep = audit.audit(use_cache=True)
@@ -321,8 +337,7 @@ def test_every_capability_appears_in_the_activation_audit():
         ), (cap_id, row["entry_class"])
 
 
-@pytest.mark.allows_real_gh
-def test_unreachable_capabilities_state_a_reason():
+def test_unreachable_capabilities_state_a_reason(stub_fleet_label_index):
     """ "Cannot fire" is allowed. "Cannot fire, unexplained" is not."""
     rep = audit.audit(use_cache=True)
     silent = [
@@ -341,8 +356,7 @@ def test_unreachable_capabilities_state_a_reason():
     ), f"not-audited capabilities without a named reason: {not_audited_without_reason}"
 
 
-@pytest.mark.allows_real_gh
-def test_every_defect_is_a_known_class():
+def test_every_defect_is_a_known_class(stub_fleet_label_index):
     """A defect string with no entry in DEFECT_CLASSES cannot be aimed at or counted."""
     rep = audit.audit(use_cache=True)
     unknown = sorted(

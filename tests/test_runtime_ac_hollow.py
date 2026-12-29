@@ -240,7 +240,6 @@ def test_ingest_routes_a_hollow_head_once_and_reroutes_a_lost_edit(ingest_env, m
     assert off["runtime_ac_hollow_tasks"]["switched_off"] == 2
 
 
-@pytest.mark.allows_real_gh
 def test_every_route_call_is_counted_so_zero_routed_says_why(ingest_env, monkeypatch):
     """The ingest's counts sum to the route calls: a head with no hollow finding and a closed PR are
     counted as `no_hollow` and `not_open`, so `routed 0` names its cause (2026-12-19: two ingests
@@ -253,12 +252,18 @@ def test_every_route_call_is_counted_so_zero_routed_says_why(ingest_env, monkeyp
         lambda *_a, **_k: {"gate": {"verdict": "PASS"}, "check_results": [_break("PASS")]},
     )
     store = Bodies()
+    gh_stub = {
+        "_closure_context_fn": lambda *_a: "",
+        "_policy_at_dispatch_fn": lambda *_a: None,
+        "_revert_fn": lambda _pr: (False, ""),
+    }
     out = keepalive_outcomes.ingest_keepalive_outcomes(
         ["o/r"],
         _pr_fetch_fn=lambda *_: [_pr(60, head), _pr(61, head, state="MERGED")],
         _issue_fetch_fn=lambda *_: EXECUTABLE_BODY,
         _spec_dir=tmp / "specs",
         _hollow_body_fns=(store.read, store.write),
+        **gh_stub,
     )
     counts = out["runtime_ac_hollow_tasks"]
     assert sorted(calls) == ["o/r#60", "o/r#61"]
@@ -277,6 +282,7 @@ def test_every_route_call_is_counted_so_zero_routed_says_why(ingest_env, monkeyp
         _issue_fetch_fn=lambda *_: EXECUTABLE_BODY,
         _spec_dir=tmp / "specs",
         _hollow_body_fns=(store.read, store.write),
+        **gh_stub,
     )
     assert closed["runtime_ac_hollow_tasks"]["not_open"] == 1
     assert store.reads == 0 and store.writes == 0
@@ -295,7 +301,6 @@ def test_an_offline_ingest_reads_and_writes_no_pr_body(ingest_env, monkeypatch):
     assert out["runtime_ac_hollow_tasks"]["body_unread"] == 1
 
 
-@pytest.mark.allows_real_gh
 def test_open_prs_take_the_slots_before_closed_ones(ingest_env, monkeypatch):
     tmp, head, calls = ingest_env
     monkeypatch.setenv(gate.SHADOW_BUDGET_FLAG, "1")
@@ -307,6 +312,9 @@ def test_open_prs_take_the_slots_before_closed_ones(ingest_env, monkeypatch):
         _issue_fetch_fn=lambda *_: EXECUTABLE_BODY,
         _spec_dir=tmp / "specs",
         _hollow_body_fns=(store.read, store.write),
+        _closure_context_fn=lambda *_a: "",
+        _policy_at_dispatch_fn=lambda *_a: None,
+        _revert_fn=lambda _pr: (False, ""),
     )
     assert calls == ["o/r#61"]
     assert out["runtime_ac_shadow_slots"]["used"] == 1

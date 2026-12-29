@@ -271,7 +271,7 @@ def _exe_is_real_gh(exe: str, *, path=None, cwd=None, extra_roots=()) -> bool:
         # child's PATH (env=... or a monkeypatched PATH) launches that stub.
         found = shutil.which(exe, path=path)
         if not found:
-            return True  # no stub answers; the call may only reach the real gh
+            return False  # missing on the child's PATH → FileNotFoundError, not real gh
     else:
         found = exe
     try:

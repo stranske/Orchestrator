@@ -9,6 +9,7 @@ import pytest
 
 import adversarial
 import capabilities
+import capability_activation_audit as activation_audit
 import capability_admission
 import capability_advisor
 import feedback
@@ -527,8 +528,19 @@ def test_fleet_population_paginates_and_rejects_partial_evidence():
     assert monitor.fleet_issues(broken, 0, NOW, ["a/b"]) is None
 
 
-@pytest.mark.allows_real_gh
 def test_new_capability_has_all_nine_admission_parts(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(switch_review, "_gh_call", lambda *a, **k: (False, "", "offline"))
+    monkeypatch.setattr(
+        activation_audit,
+        "_fleet_label_index",
+        lambda **kw: {
+            "generated_at": 0,
+            "repos": {},
+            "read_at": {},
+            "unread": {},
+            "unknown": [],
+        },
+    )
     # Simulate registration/report work crossing a real second boundary.
     # The caller must count its own invocation without widening explicit historical cutoffs.
     clock = {"now": NOW}

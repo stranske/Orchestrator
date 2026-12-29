@@ -106,3 +106,9 @@ def test_fake_gh_reached_through_a_shell_segment_is_allowed():
 def test_unmarked_real_gh_via_exec_is_rejected():
     with pytest.raises(AssertionError, match="called the real `gh` program"):
         subprocess.run(["sh", "-c", "exec gh api repos/o/r"], capture_output=True)
+
+
+def test_missing_gh_on_empty_child_path_is_not_classified_as_real_gh():
+    env = {**os.environ, "PATH": ""}
+    with pytest.raises(FileNotFoundError):
+        subprocess.run(["gh", "api", "x"], env=env, check=True, capture_output=True)

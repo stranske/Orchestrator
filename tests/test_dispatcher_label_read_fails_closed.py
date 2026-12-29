@@ -128,7 +128,6 @@ def test_a_label_name_with_a_space_stays_one_name(gh):
     assert dispatcher._target_labels("o/r#7") == ({"status: ready", "agent:codex"}, "")
 
 
-@pytest.mark.allows_real_gh
 def test_gh_missing_is_unknown(tmp_path, monkeypatch):
     empty = tmp_path / "no-gh-here"
     empty.mkdir()
