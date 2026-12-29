@@ -129,9 +129,9 @@ def test_cli_install_is_pinned():
     assert isinstance(run_command, str), "Run command should be a string"
 
     assert "@anthropic-ai/claude-code@" in run_command, run_command
-    assert "env.CLAUDE_CODE_VERSION" in run_command, (
-        "npm install must read the pinned version from workflow env CLAUDE_CODE_VERSION"
-    )
+    assert (
+        "env.CLAUDE_CODE_VERSION" in run_command
+    ), "npm install must read the pinned version from workflow env CLAUDE_CODE_VERSION"
 
     workflow_env = _load_workflow().get("env") or {}
     version = workflow_env.get("CLAUDE_CODE_VERSION")
@@ -267,25 +267,25 @@ def test_pull_requests_do_not_share_the_scheduled_queue():
     assert group_expr is not None, "Workflow should have a concurrency group"
 
     # The group expression should be conditional based on event_name
-    assert "github.event_name" in group_expr, (
-        f"Concurrency group should check event_name, got: {group_expr}"
-    )
+    assert (
+        "github.event_name" in group_expr
+    ), f"Concurrency group should check event_name, got: {group_expr}"
 
     # For pull_request events, the group should include the PR number
-    assert "github.event.pull_request.number" in group_expr, (
-        f"Pull request group should include PR number, got: {group_expr}"
-    )
+    assert (
+        "github.event.pull_request.number" in group_expr
+    ), f"Pull request group should include PR number, got: {group_expr}"
 
     # The expression should use 'lane-seat' as the default for non-PR events
     # and a unique group for PR events
-    assert "lane-seat-pr-" in group_expr or "'lane-seat'" in group_expr, (
-        f"Group should differentiate between PR and scheduled groups, got: {group_expr}"
-    )
+    assert (
+        "lane-seat-pr-" in group_expr or "'lane-seat'" in group_expr
+    ), f"Group should differentiate between PR and scheduled groups, got: {group_expr}"
 
     # Verify cancel-in-progress remains false
-    assert concurrency.get("cancel-in-progress") is False, (
-        "cancel-in-progress should remain false for scheduled runs"
-    )
+    assert (
+        concurrency.get("cancel-in-progress") is False
+    ), "cancel-in-progress should remain false for scheduled runs"
 
     # Parse the expression to verify the logic:
     # For pull_request: should produce lane-seat-pr-<number>
