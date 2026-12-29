@@ -49,7 +49,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: lane-seat
+  group: ${{ github.event_name == 'pull_request' && format('lane-seat-pr-{0}', github.event.pull_request.number) || 'lane-seat' }}
   cancel-in-progress: false
 
 jobs:
