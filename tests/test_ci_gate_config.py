@@ -642,6 +642,31 @@ def test_ci_workflow_measures_lint_baseline_on_pin_change_prs():
         assert BASELINE_REPORT_ENV in shard_runs
 
 
+def test_ci_workflows_measure_baseline_when_recorded_doc_is_stale():
+    """A pin change without a matching doc entry must trigger measurement on every CI surface.
+
+    Regression for #2275: previously lint-baseline ran only when the run's own diff touched
+    autofix-versions.env, so after a pin bump merged (doc still stale until the follow-up
+    record PR landed) unrelated PRs, later main pushes and whole-suite.yml fell back to the
+    stale doc and failed test_baseline_was_measured_with_the_pinned_versions.
+    """
+    require_checkout()
+    ci = yaml.safe_load(CI_WORKFLOW.read_text(encoding="utf-8"))
+    detect = ci["jobs"]["detect-pins"]
+    assert "baseline_stale" in detect["outputs"]
+    detect_runs = "\n".join(str(s.get("run", "")) for s in detect["steps"])
+    assert "doc_matches_pins" in detect_runs
+    assert "baseline_stale" in ci["jobs"]["lint-baseline"]["if"]
+
+    whole_path = HERE / ".github" / "workflows" / "whole-suite.yml"
+    whole = yaml.safe_load(whole_path.read_text(encoding="utf-8"))
+    wjobs = whole["jobs"]
+    assert "lint-baseline" in wjobs
+    assert "baseline_stale" in wjobs["lint-baseline"]["if"]
+    suite_runs = "\n".join(str(s.get("run", "")) for s in wjobs["whole-suite"]["steps"])
+    assert BASELINE_REPORT_ENV in suite_runs
+
+
 def test_ci_workflow_records_lint_baseline_pr_after_merge():
     """After a pin-change PR merges to main, ci.yml reuses the measured artifact to open a PR."""
     require_checkout()
