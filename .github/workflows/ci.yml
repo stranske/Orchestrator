@@ -84,8 +84,6 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-          sparse-checkout: .github/workflows/autofix-versions.env
-          sparse-checkout-cone-mode: false
       - name: Check whether autofix-versions.env changed on main
         id: check_push
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
