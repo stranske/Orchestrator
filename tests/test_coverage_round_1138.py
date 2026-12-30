@@ -1971,6 +1971,37 @@ def test_run_memory_limits_after_the_repository_filter(tmp_path):
     assert len(repo_knowledge._run_memory_from_feedback("first/repo")) == 200
 
 
+def test_run_memory_stops_reading_at_its_limit(monkeypatch):
+    read = []
+
+    class Brain:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def execute(self, _sql):
+            for idx in range(300):
+                read.append(idx)
+                target = "first/repo#1" if idx % 2 else "other/repo#1"
+                yield (
+                    f"run-{idx}",
+                    target,
+                    "implement",
+                    "codex",
+                    None,
+                    "PASS",
+                    None,
+                    f"Note {idx}.",
+                )
+
+    monkeypatch.setattr(feedback, "_conn", Brain)
+    rows = repo_knowledge._run_memory_from_feedback("first/repo", limit=3)
+    assert [row["run_id"] for row in rows] == ["run-1", "run-3", "run-5"]
+    assert len(read) == 6, "the read goes no further than the last row the limit needs"
+
+
 # ----- measured combined-coverage artifact -----------------------------------
 
 _MEASURED_MODULES = {
