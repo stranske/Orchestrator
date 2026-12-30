@@ -2237,3 +2237,340 @@ def test_a_judges_billing_refusal_is_recorded_so_capacity_sheds_it(tmp_path, mon
         ("vibe", "quota", "exp_abcd.producer_judge")
     ]
     assert incidents[0]["extra"]["subcategory"] == "billing_exhausted"
+
+
+def _init_uv_clone(tmp_path: Path, name: str, pyproject: str) -> tuple[Path, str]:
+    canon = tmp_path / name
+    canon.mkdir(parents=True)
+
+    def git(*args: str) -> str:
+        return subprocess.run(
+            ["git", "-C", str(canon), *args], check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+    git("init", "-b", "main")
+    git("config", "user.email", "test@example.com")
+    git("config", "user.name", "Test")
+    (canon / "feature.txt").write_text("old", encoding="utf-8")
+    (canon / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    (canon / "pyproject.toml").write_text(pyproject, encoding="utf-8")
+    git("add", ".")
+    git("commit", "-m", "base")
+    base_sha = git("rev-parse", "HEAD")
+    git("update-ref", "refs/remotes/origin/main", base_sha)
+    return canon, base_sha
+
+
+def _write_fake_python(path: Path, *, has_pytest: bool) -> None:
+    import sys
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if has_pytest:
+        script = f'#!/bin/sh\nexec "{sys.executable}" "$@"\n'
+    else:
+        script = (
+            f'#!/bin/sh\nexec "{sys.executable}" -S -c '
+            "\"raise ModuleNotFoundError('No module named \\'pytest\\'')\"\n"
+        )
+    path.write_text(script, encoding="utf-8")
+    path.chmod(0o755)
+
+
+def _write_fake_uv(bin_dir: Path, events_file: Path, *, fail_output: str | None = None) -> Path:
+    import sys
+
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    uv_bin = bin_dir / "uv"
+    if fail_output is not None:
+        script = (
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            f"with open({str(events_file)!r}, 'a', encoding='utf-8') as fh:\n"
+            "    fh.write(json.dumps({'event': 'uv', 'argv': sys.argv[1:]}) + '\\n')\n"
+            f"sys.stderr.write({fail_output!r})\n"
+            "raise SystemExit(1)\n"
+        )
+    else:
+        script = (
+            f"#!{sys.executable}\n"
+            "import json, os, pathlib, sys\n"
+            f"with open({str(events_file)!r}, 'a', encoding='utf-8') as fh:\n"
+            "    fh.write(json.dumps({'event': 'uv', 'argv': sys.argv[1:]}) + '\\n')\n"
+            "args = sys.argv[1:]\n"
+            "project = pathlib.Path(args[args.index('--project') + 1])\n"
+            "py = project / '.venv' / 'bin' / 'python'\n"
+            "py.parent.mkdir(parents=True, exist_ok=True)\n"
+            f"py.write_text('#!/bin/sh\\nexec \"{sys.executable}\" \"$@\"\\n', encoding='utf-8')\n"
+            "py.chmod(0o755)\n"
+        )
+    uv_bin.write_text(script, encoding="utf-8")
+    uv_bin.chmod(0o755)
+    return uv_bin
+
+
+def test_the_sandbox_shows_only_the_names_of_the_parent_folders(tmp_path, monkeypatch):
+    """#2316: each parent folder of wt and canon under HOME gets one literal file-read-metadata
+    entry and no file-read* allow entry (no file contents, no directory listing)."""
+    home = (tmp_path / "home").resolve()
+    canon = home / "repos/group/clone"
+    wt = home / "work/trees/exp-wt"
+    root = tmp_path / "exp-root"
+    for directory in (canon, wt, root):
+        directory.mkdir(parents=True)
+    stub = tmp_path / "sandbox-exec"
+    stub.touch()
+    monkeypatch.setattr(exp_abcd.adapters, "SANDBOX_EXEC", str(stub))
+    monkeypatch.setattr(producer.Path, "home", classmethod(lambda cls: home))
+
+    profile = producer._red_sandbox(["pytest", "tests/test_x.py"], wt, canon, root)[2]
+    expected_parents = [
+        home,
+        home / "repos",
+        home / "repos/group",
+        home / "work",
+        home / "work/trees",
+    ]
+    for parent in expected_parents:
+        assert profile.count(f'(allow file-read-metadata (literal "{parent}"))') == 1
+        assert f'(allow file-read* (literal "{parent}"))' not in profile
+        assert f'(allow file-read* (subpath "{parent}"))' not in profile
+        assert f'(allow file-read* file-write* (subpath "{parent}"))' not in profile
+        assert f'(allow file-read-metadata (subpath "{parent}"))' not in profile
+        if parent != home:
+            assert f'file-read* (literal "{parent}")' not in profile
+            assert f'file-read* (subpath "{parent}")' not in profile
+
+    assert f'(allow file-read-metadata (literal "{home.parent}"))' not in profile
+    assert f'(allow file-read-metadata (literal "{canon}"))' not in profile
+    assert f'(allow file-read-metadata (literal "{wt}"))' not in profile
+
+    outside_canon = (tmp_path / "outside/canon").resolve()
+    outside_wt = (tmp_path / "outside/wt").resolve()
+    outside_canon.mkdir(parents=True)
+    outside_wt.mkdir(parents=True)
+    outside_profile = producer._red_sandbox(
+        ["pytest", "tests/test_x.py"], outside_wt, outside_canon, root
+    )[2]
+    assert "file-read-metadata" not in outside_profile
+
+
+@pytest.mark.parametrize(
+    "case,extra,expect_uv",
+    [
+        ("missing_venv", "dev", True),
+        ("venv_without_pytest", "test", True),
+        ("venv_with_pytest", "dev", False),
+    ],
+)
+def test_a_clone_without_pytest_is_prepared_before_the_sandbox(
+    tmp_path, monkeypatch, case, extra, expect_uv
+):
+    """#2316: uv-locked clones lacking .venv or pytest run uv sync with the pytest extra outside
+    the sandbox and with a timeout before _red_sandbox; clones that import pytest skip it."""
+    pyproject = (
+        '[project]\nname = "demo"\nversion = "0.1.0"\n'
+        f'[project.optional-dependencies]\napp = ["click"]\n{extra} = ["pytest>=8.0", "ruff"]\n'
+    )
+    canon, base_sha = _init_uv_clone(tmp_path, f"clone-{case}", pyproject)
+    if case == "venv_without_pytest":
+        _write_fake_python(canon / ".venv/bin/python", has_pytest=False)
+    elif case == "venv_with_pytest":
+        _write_fake_python(canon / ".venv/bin/python", has_pytest=True)
+
+    events_file = tmp_path / f"events-{case}.jsonl"
+    fake_bin = tmp_path / f"bin-{case}"
+    _write_fake_uv(fake_bin, events_file)
+    monkeypatch.setenv("PATH", str(fake_bin) + os.pathsep + os.environ.get("PATH", ""))
+
+    root = tmp_path / f"exp-{case}"
+    root.mkdir()
+    monkeypatch.setattr(exp_abcd.provision, "ensure_canonical", lambda repo: canon)
+    monkeypatch.setattr(
+        exp_abcd,
+        "exp_worktree",
+        lambda repo, exp_id, agent, member: tmp_path / f"{exp_id}-{member}",
+    )
+
+    real_run = producer.subprocess.run
+    uv_timeouts: list[object] = []
+
+    def spy_run(argv, **kwargs):
+        if argv and Path(str(argv[0])).name == "uv" and len(argv) > 1 and argv[1] == "sync":
+            uv_timeouts.append(kwargs.get("timeout"))
+        return real_run(argv, **kwargs)
+
+    monkeypatch.setattr(producer.subprocess, "run", spy_run)
+
+    def record_sandbox(argv, wt, c, r):
+        with events_file.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"event": "sandbox", "argv": argv}) + "\n")
+        return argv
+
+    monkeypatch.setattr(producer, "_red_sandbox", record_sandbox)
+
+    def derive(agent, prompt, wt):
+        (wt / "tests").mkdir(parents=True, exist_ok=True)
+        (wt / "tests/test_feature.py").write_text(
+            "def test_feature():\n    assert False\n", encoding="utf-8"
+        )
+        subprocess.run(["git", "-C", str(wt), "add", "tests/test_feature.py"], check=True)
+        subprocess.run(["git", "-C", str(wt), "commit", "-m", "failing test"], check=True)
+        (wt / "test-command.txt").write_text("pytest tests/test_feature.py", encoding="utf-8")
+
+    receipt = producer.freeze_test(
+        "stranske/Demo",
+        "## Acceptance Criteria\n- [ ] feature works\n",
+        f"prep-{case}",
+        "codex",
+        base_sha,
+        root=root,
+        derive_fn=derive,
+    )
+    events = [
+        json.loads(line) for line in events_file.read_text(encoding="utf-8").splitlines() if line
+    ]
+    uv_events = [e for e in events if e["event"] == "uv"]
+    sandbox_events = [e for e in events if e["event"] == "sandbox"]
+    assert len(sandbox_events) == 1
+    assert receipt["test_runner"] == [str(canon / ".venv/bin/python"), "-m", "pytest"]
+
+    if expect_uv:
+        assert len(uv_events) == 1
+        assert uv_events[0]["argv"] == [
+            "sync",
+            "--frozen",
+            "--project",
+            str(canon),
+            "--extra",
+            extra,
+        ]
+        assert [e["event"] for e in events] == ["uv", "sandbox"]
+        assert len(uv_timeouts) == 1 and isinstance(uv_timeouts[0], (int, float))
+        assert uv_timeouts[0] > 0
+    else:
+        assert uv_events == []
+        assert [e["event"] for e in events] == ["sandbox"]
+        assert uv_timeouts == []
+
+
+def test_a_failed_preparation_has_its_own_reason(tmp_path, monkeypatch):
+    """#2316: failed uv environment preparation raises TestEnvironmentError naming the repo and
+    last line of output, propagates out of prepare_arms unwrapped, and is not stored as
+    derive_failed by tick.research_tick."""
+    import tick
+
+    pyproject = (
+        '[project]\nname = "paem"\nversion = "0.1.0"\n'
+        '[project.optional-dependencies]\ndev = ["pytest>=8.0"]\n'
+    )
+    repo = "stranske/Portable-Alpha-Extension-Model"
+    canon, base_sha = _init_uv_clone(tmp_path, "clone-fail", pyproject)
+    events_file = tmp_path / "events-fail.jsonl"
+    fake_bin = tmp_path / "bin-fail"
+    _write_fake_uv(
+        fake_bin,
+        events_file,
+        fail_output="Resolved 12 packages\nerror: Failed to download wheel\nCaused by: offline lockfile error\n\n",
+    )
+    monkeypatch.setenv("PATH", str(fake_bin) + os.pathsep + os.environ.get("PATH", ""))
+    monkeypatch.setattr(exp_abcd.provision, "ensure_canonical", lambda r: canon)
+    monkeypatch.setattr(exp_abcd.provision, "base_branch", lambda r: "main")
+    monkeypatch.setattr(
+        exp_abcd,
+        "exp_worktree",
+        lambda r, exp_id, agent, member: tmp_path / f"{exp_id}-{member}",
+    )
+    monkeypatch.setattr(exp_abcd, "exp_paths", lambda exp_id: tmp_path / f"edir-{exp_id}")
+
+    spec = "## Acceptance Criteria\n- [ ] fixed\n"
+    root = tmp_path / "exp-fail"
+    root.mkdir()
+    with pytest.raises(producer.TestEnvironmentError) as excinfo:
+        producer.freeze_test(
+            repo,
+            spec,
+            "prep-fail",
+            "codex",
+            base_sha,
+            root=root,
+            derive_fn=lambda *a: pytest.fail("derivation should not run after env prep failure"),
+        )
+    assert not isinstance(excinfo.value, producer.FrozenTestError)
+    assert not isinstance(excinfo.value, ValueError)
+    msg = str(excinfo.value)
+    assert repo in msg
+    assert "Caused by: offline lockfile error" in msg
+    assert "Resolved 12 packages" not in msg
+
+    spec_file = tmp_path / "spec.md"
+    spec_file.write_text(spec, encoding="utf-8")
+    arms = [{"arm_id": "codex", "agents": ["codex"], "strategy": "single"}]
+    with pytest.raises(producer.TestEnvironmentError) as prepare_exc:
+        exp_abcd.prepare_arms(
+            repo,
+            str(spec_file),
+            "prep-fail-arms",
+            arms,
+            producer_metadata={"producer": "experiment_producer"},
+        )
+    assert not isinstance(prepare_exc.value, producer.FrozenTestError)
+    assert repo in str(prepare_exc.value)
+    assert "Caused by: offline lockfile error" in str(prepare_exc.value)
+
+    cap, kwargs = plan_fixture(monkeypatch, shed=False)
+    item = {"target": f"{repo}#7", "task_type": "implement", "body": spec}
+    monkeypatch.setattr(tick.claims, "reap_stale", lambda: None)
+    monkeypatch.setattr(tick.claims, "active_claims", lambda: {})
+    monkeypatch.setattr(tick.claims, "claim", lambda *a: True)
+    monkeypatch.setattr(tick.claims, "release", lambda *a: None)
+    monkeypatch.setattr(tick.capabilities, "production_heartbeat", lambda *a, **k: None)
+    monkeypatch.setattr(tick.research_subjects, "assess_candidate", lambda **k: {"eligible": True})
+    monkeypatch.setattr(tick.research_subjects, "record_subject", lambda *a, **k: None)
+    monkeypatch.setattr(tick.research_subjects, "record_event", lambda *a, **k: None)
+    monkeypatch.setattr(
+        tick.research_subjects,
+        "subject_identity",
+        lambda *a, **k: {"subject_id": "s", "subject_family_id": "f"},
+    )
+    monkeypatch.setattr(producer, "issue_status", lambda *a, **k: {"stdout": ""})
+    rng = random.Random(2)
+    rng.random = lambda: 0
+
+    tick_result = tick.research_tick(
+        [item],
+        cap,
+        dry_run=False,
+        learned=kwargs["learned"],
+        rng=rng,
+        issue_body_fn=lambda *a: spec,
+        prepare_fn=exp_abcd.prepare_arms,
+    )
+    assert tick_result["active"] is False
+    assert tick_result["planned"][0]["active_status"] == "failed"
+    assert repo in tick_result["planned"][0]["error"]
+    assert "Caused by: offline lockfile error" in tick_result["planned"][0]["error"]
+    state = producer.read_state()
+    assert state.get("derive_failed", 0) == 0
+    assert f"{repo}#7" not in state.get("derive_failed_issues", [])
+
+    # Timeout during uv sync also raises TestEnvironmentError naming the repository.
+    real_run = producer.subprocess.run
+
+    def timeout_uv(argv, **kw):
+        if argv and Path(str(argv[0])).name == "uv" and len(argv) > 1 and argv[1] == "sync":
+            raise subprocess.TimeoutExpired(argv, kw.get("timeout", 1), output="", stderr="stalled")
+        return real_run(argv, **kw)
+
+    monkeypatch.setattr(producer.subprocess, "run", timeout_uv)
+    with pytest.raises(producer.TestEnvironmentError) as timeout_exc:
+        producer.freeze_test(
+            repo,
+            spec,
+            "prep-timeout",
+            "codex",
+            base_sha,
+            root=root,
+            derive_fn=lambda *a: pytest.fail("derivation should not run after env prep timeout"),
+        )
+    assert repo in str(timeout_exc.value)
+    assert "stalled" in str(timeout_exc.value)

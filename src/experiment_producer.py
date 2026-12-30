@@ -16,10 +16,12 @@ import os
 import random
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
 import time
+import tomllib
 from collections import Counter
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -915,6 +917,13 @@ class FrozenTestError(ValueError):
     """No comparison may start because its named test could not be frozen."""
 
 
+class TestEnvironmentError(RuntimeError):
+    """No comparison may start because the clone's test environment could not be prepared."""
+
+
+UV_PREPARE_TIMEOUT_S = 300
+
+
 # Paths are repository-relative and shell-token safe. A JS file must name a test.
 TEST_PATH = r"(?:tests/[\w./-]+\.py(?:::[\w\[\]-]+)*|(?:\.?[\w-]+/)*[\w-]+\.test\.[cm]?[jt]sx?)"
 
@@ -1048,6 +1057,145 @@ def _red_environment(agent, root):
     return exp_abcd.adapters.agent_subprocess_env(agent, allowed)
 
 
+def _decode_output(data: str | bytes | None) -> str:
+    if data is None:
+        return ""
+    if isinstance(data, bytes):
+        return data.decode("utf-8", errors="replace")
+    return data
+
+
+def _last_nonempty_line(text: str) -> str:
+    for line in reversed(text.splitlines()):
+        stripped = line.strip()
+        if stripped:
+            return stripped
+    return ""
+
+
+def _pytest_extra_args(canon: Path) -> list[str]:
+    """Return uv sync flags selecting the pyproject.toml extra or group that provides pytest."""
+    pyproject_path = Path(canon) / "pyproject.toml"
+    if not pyproject_path.is_file():
+        return []
+    try:
+        data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+
+    def _has_pytest(deps: object) -> bool:
+        if not isinstance(deps, list):
+            return False
+        for entry in deps:
+            if not isinstance(entry, str):
+                continue
+            match = re.match(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)", entry)
+            if match and re.sub(r"[-_.]+", "-", match.group(1)).lower() == "pytest":
+                return True
+        return False
+
+    extras = data.get("project", {}).get("optional-dependencies", {})
+    if isinstance(extras, dict):
+        matched = [name for name, deps in extras.items() if _has_pytest(deps)]
+        if matched:
+            for preferred in ("test", "tests", "dev"):
+                if preferred in matched:
+                    return ["--extra", preferred]
+            return ["--extra", matched[0]]
+
+    groups = data.get("dependency-groups", {})
+    if isinstance(groups, dict):
+        matched_groups = [name for name, deps in groups.items() if _has_pytest(deps)]
+        if matched_groups:
+            for preferred in ("test", "tests", "dev"):
+                if preferred in matched_groups:
+                    return ["--group", preferred]
+            return ["--group", matched_groups[0]]
+
+    return []
+
+
+def _venv_has_pytest(canon: Path) -> bool:
+    python = Path(canon) / ".venv" / "bin" / "python"
+    if not python.exists():
+        return False
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"PYTHONPATH", "PYTHONUSERBASE", "VIRTUAL_ENV"}
+    }
+    try:
+        proc = subprocess.run(
+            [str(python), "-c", "import pytest"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return proc.returncode == 0
+
+
+def _find_uv() -> str:
+    search_dirs = (
+        "/opt/homebrew/bin",
+        str(Path.home() / ".local/bin"),
+        str(Path.home() / ".cargo/bin"),
+        "/opt/anaconda3/bin",
+    )
+    return shutil.which("uv") or shutil.which("uv", path=os.pathsep.join(search_dirs)) or "uv"
+
+
+def _prepare_uv_test_env(repo: str, canon: Path) -> bool:
+    """Prepare a uv-locked clone outside the sandbox when .venv is missing or cannot import pytest."""
+    canon_path = Path(canon)
+    if not (canon_path / "uv.lock").is_file():
+        return False
+    if _venv_has_pytest(canon_path):
+        return False
+    cmd = [
+        _find_uv(),
+        "sync",
+        "--frozen",
+        "--project",
+        str(canon_path),
+        *_pytest_extra_args(canon_path),
+    ]
+    env = {k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV"}
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=UV_PREPARE_TIMEOUT_S,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        output = "\n".join(
+            part for part in (_decode_output(exc.stdout), _decode_output(exc.stderr)) if part
+        )
+        last_line = _last_nonempty_line(output) or f"timed out after {UV_PREPARE_TIMEOUT_S}s"
+        raise TestEnvironmentError(
+            f"test environment preparation failed for {repo}: {last_line}"
+        ) from exc
+    except OSError as exc:
+        raise TestEnvironmentError(
+            f"test environment preparation failed for {repo}: {exc}"
+        ) from exc
+    if proc.returncode != 0:
+        output = "\n".join(part for part in (proc.stdout, proc.stderr) if part)
+        last_line = _last_nonempty_line(output) or f"exit {proc.returncode}"
+        raise TestEnvironmentError(f"test environment preparation failed for {repo}: {last_line}")
+    if not _venv_has_pytest(canon_path):
+        raise TestEnvironmentError(
+            f"test environment preparation failed for {repo}: pytest still not importable after uv sync"
+        )
+    return True
+
+
 def _red_sandbox(argv, wt, canon, root):
     import exp_abcd
 
@@ -1057,9 +1205,24 @@ def _red_sandbox(argv, wt, canon, root):
     if not Path(sandbox).is_file():
         raise ValueError("derived RED proof requires sandbox-exec")
     quote = exp_abcd.adapters._seatbelt_quote
+    home = Path.home().resolve()
+    wt_real = Path(wt).resolve()
+    canon_real = Path(canon).resolve()
     profile = "(version 1)(allow default)(deny network*)(deny file-write*)"
-    profile += f"(deny file-read* (subpath {quote(str(Path.home()))}))"
-    for path in {str(Path(wt).resolve()), str(Path(canon).resolve()), sys.prefix}:
+    profile += f"(deny file-read* (subpath {quote(str(home))}))"
+    # Homebrew interpreters call realpath() on their venv path at startup, which stats each parent
+    # directory under HOME. Allow metadata only (no file contents, no directory listings) for exact
+    # literal ancestor paths of the worktree and clone under HOME.
+    for path in sorted(
+        {
+            str(parent)
+            for target in (wt_real, canon_real)
+            for parent in target.parents
+            if parent.is_relative_to(home) and parent not in {wt_real, canon_real}
+        }
+    ):
+        profile += f"(allow file-read-metadata (literal {quote(path)}))"
+    for path in {str(wt_real), str(canon_real), sys.prefix}:
         profile += f"(allow file-read* (subpath {quote(path)}))"
     # A consumer's .venv often links to a uv interpreter under HOME (denied above). Allow each link on the
     # way, the interpreter and its library folder, read-only, or sandbox-exec cannot start the runner. Never the
@@ -1080,7 +1243,7 @@ def _red_sandbox(argv, wt, canon, root):
             for path in (real, real.parent, prefix):
                 profile += f"(allow file-read* (literal {quote(str(path))}))"
             profile += f"(allow file-read* (subpath {quote(str(prefix / 'lib'))}))"
-    for path in {str(Path(wt).resolve()), str(Path(root).resolve()), "/private/tmp"}:
+    for path in {str(wt_real), str(Path(root).resolve()), "/private/tmp"}:
         profile += f"(allow file-read* file-write* (subpath {quote(path)}))"
     profile += f"(allow file-read* file-write* (literal {quote('/dev/null')}))"
     return [sandbox, "-p", profile, *argv]
@@ -1106,6 +1269,7 @@ def freeze_test(repo, spec, exp_id, agent, base_sha, *, root, derive_fn=None):
         return {"named_test": command, "test_source": source}
     if not acceptance_criteria(spec):
         raise ValueError("no_named_test: no acceptance criteria for derivation")
+    _prepare_uv_test_env(repo, canon)
     wt = exp_abcd.exp_worktree(repo, exp_id, agent, "test-spec")
     branch = exp_abcd.exp_branch(exp_id, agent, "test-spec")
     provision._run(["git", "-C", str(canon), "worktree", "add", "-b", branch, str(wt), base_sha])
@@ -1483,6 +1647,11 @@ def main():
             assert _pytest_runner(canon) == ["/opt/anaconda3/bin/python3", "-m", "pytest"]
             (canon / "uv.lock").touch()
             assert _pytest_runner(canon)[:3] == ["uv", "run", "--project"]
+            (canon / "pyproject.toml").write_text(
+                '[project.optional-dependencies]\ndev = ["pytest>=8.0"]\n', encoding="utf-8"
+            )
+            assert _pytest_extra_args(canon) == ["--extra", "dev"]
+            assert not issubclass(TestEnvironmentError, FrozenTestError)
             env = _red_environment("codex", canon)
             assert env["HOME"] == str(canon)
             assert env["GIT_CONFIG_VALUE_0"] == "file:///dev/null/orch-no-push"
