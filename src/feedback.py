@@ -1530,10 +1530,12 @@ def _conn(*, timeout: float = 5.0, deadline: float | None = None) -> sqlite3.Con
         if short_schema_wait:
             c.execute(f"PRAGMA busy_timeout={SCHEMA_RETRY_BUSY_MS}")
         try:
-            # A fresh dispatcher can use the schema another process already prepared
-            # and spend its deadline on the start write. Keep the cold-open schema
-            # check for an ordinary caller, including its profile registry refresh.
-            if (ensured or deadline is not None) and _read_user_version(c) == BRAIN_SCHEMA_VERSION:
+            # Take the write lock only when migration may run. An up-to-date user_version is set
+            # atomically at the end of schema work, so a matching read needs no BEGIN IMMEDIATE.
+            if _read_user_version(c) == BRAIN_SCHEMA_VERSION:
+                key = _schema_key(DB_PATH)
+                if key is not None:
+                    _SCHEMA_ENSURED.add(key)
                 return c
             c.execute("BEGIN IMMEDIATE")
             _exec_statements(c, SCHEMA)
