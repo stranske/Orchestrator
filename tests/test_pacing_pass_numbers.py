@@ -1399,6 +1399,36 @@ def test_pass3_pool_state_reads_pacing_row_not_merged_capacity_state():
     assert pacing_usage.pass3_pool_state(agents, "codex", dispatch_ts) == "shed"
 
 
+def _pass3_pool_state_pre_2137(agents: dict, pool: str, dispatch_ts: float) -> str | None:
+    """pass3_pool_state at #2067 head 9c735ea before #2137 (adversarial finding #2343)."""
+    block = agents.get(pool) or {}
+    pace = block.get("pacing", {})
+    if not isinstance(pace, dict):
+        return None
+    period_end = pacing.timestamp(pace.get("period_end"))
+    if period_end is not None and dispatch_ts >= period_end:
+        return None
+    state = pace.get("state", block.get("state"))
+    graded = pacing_usage._PASS3_GRADED_STATES
+    return state if state in graded else None
+
+
+def test_issue_2343_adversarial_merged_shed_must_not_grade_pacing_ok_or_warn():
+    """#2343: merged shed + pacing ok/warn must not enter pass-3 ok/warn buckets (fixed in #2137)."""
+    agents = {
+        "codex": {
+            "state": "shed",
+            "pacing": {"state": "warn", "period_end": NOW},
+        }
+    }
+    dispatch_ts = NOW - 1
+    assert _pass3_pool_state_pre_2137(agents, "codex", dispatch_ts) == "warn"
+    assert pacing_usage.pass3_pool_state(agents, "codex", dispatch_ts) == pacing_usage.PASS3_HELD
+    agents["codex"]["pacing"]["state"] = "ok"
+    assert _pass3_pool_state_pre_2137(agents, "codex", dispatch_ts) == "ok"
+    assert pacing_usage.pass3_pool_state(agents, "codex", dispatch_ts) == pacing_usage.PASS3_HELD
+
+
 def test_pass3_classifies_by_pacing_state_not_infrastructure_shed(tmp_path, monkeypatch):
     """Pass 3 owns ok/warn/shed from pacing.state; an infrastructure-held hour credits pacing with nothing."""
     import capacity
