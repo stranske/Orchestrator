@@ -2029,11 +2029,15 @@ def _synthesis_population(
             return unread  # an unread experiment may be a situation
         if not isinstance(meta, dict):
             return unread
-        if not (
-            _in_window(meta.get("launched_ts"), now, since=since)
-            and (edir / "eval-maps.json").exists()
-        ):
+        if not _in_window(meta.get("launched_ts"), now, since=since):
             continue
+        try:
+            (edir / "eval-maps.json").stat()
+        except FileNotFoundError:
+            continue  # not evaluated yet
+        except OSError:
+            # A failed existence check cannot prove the experiment was unevaluated.
+            return unread
         demand += 1
         state_path = edir / "synthesis-promotion.json"
         if state_path.exists():

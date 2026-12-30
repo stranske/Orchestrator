@@ -2947,6 +2947,40 @@ def test_synthesis_promotion_row_counts_own_records_not_old_ledger_or_edge_units
     assert unread_db_pop["situation_chain"]["outcome_success"] is None
 
 
+def test_synthesis_promotion_does_not_count_an_unread_evaluation_as_absent(tmp_path, monkeypatch):
+    experiment = tmp_path / "experiment"
+    experiment.mkdir()
+    (experiment / "meta.json").write_text(json.dumps({"launched_ts": IN}))
+    evaluation = experiment / "eval-maps.json"
+    evaluation.write_text("{}")
+    state = experiment / "synthesis-promotion.json"
+    state.write_text(json.dumps({"delivery_phase": "candidate_ready"}))
+    stat = os.stat
+
+    def stat_with_unread_evaluation(path, *args, **kwargs):
+        if path in (evaluation, str(evaluation)):
+            raise PermissionError("evaluation metadata is unreadable")
+        return stat(path, *args, **kwargs)
+
+    with monkeypatch.context() as unread:
+        unread.setattr(os, "stat", stat_with_unread_evaluation)
+        population = monitor._synthesis_population(NOW, tmp_path)
+        assert population["demand"] is None
+        assert population["usable"] is None
+        assert population["situation_chain"]["invocation_count"] is None
+
+    population = monitor._synthesis_population(NOW, tmp_path)
+    assert population["demand"] == 1
+    assert population["usable"] == 1
+    assert population["situation_chain"]["invocation_count"] == 1
+
+    evaluation.unlink()
+    population = monitor._synthesis_population(NOW, tmp_path)
+    assert population["demand"] == 0
+    assert population["usable"] == 0
+    assert population["situation_chain"]["invocation_count"] == 0
+
+
 def test_acted_on_index_matches_the_row_for_synthesis_promotion(tmp_path, monkeypatch):
     """Orchestrator#2141: acted_on_index and acted_on_window_index read synthesis-promotion records."""
     import exp_abcd
