@@ -1698,7 +1698,7 @@ def _maint_82_continuation_hours(*, now: int, gh_fn) -> dict:
             return {
                 "hours_since_dispatch": None,
                 "measurement": (
-                    "unmeasured: maint-82 log fetch deferred " f"(per-run download; {log_reason})"
+                    f"unmeasured: maint-82 log fetch deferred (per-run download; {log_reason})"
                 ),
             }
         if CONTINUATION_LOG_MARKER not in log_out:
@@ -3884,10 +3884,17 @@ def strategy_pair_text(state) -> str:
     return f"strategy pair over {sum(int(v) for v in counts.values())} launches: {shown}"
 
 
-def experiment_producer_line():
+def experiment_producer_line(gh_fn=None):
     import experiment_producer
 
-    m = experiment_producer.producer_summary()
+    # No reader injected: keep the pre-#2177 zero-argument call, so existing
+    # stand-ins for producer_summary (tests replace it with a zero-arg lambda)
+    # keep working; only an explicit reader is passed through.
+    m = (
+        experiment_producer.producer_summary()
+        if gh_fn is None
+        else experiment_producer.producer_summary(gh_fn=gh_fn)
+    )
     verdict = experiment_producer.trial_verdict(summary_fn=lambda: m)
     state = experiment_producer.read_state()
     end = state.get("trial_end", "not_started")
@@ -4140,7 +4147,7 @@ def format_assess_sandbox_fallback(section: dict) -> str:
     return line
 
 
-def format_report(rep: dict) -> str:
+def format_report(rep: dict, gh_fn=None) -> str:
     lines = [
         "# Switch review — held switches must be revisited, not forgotten",
         "",
@@ -4185,7 +4192,12 @@ def format_report(rep: dict) -> str:
             ]
     except (OSError, ValueError, TypeError):
         lines += ["  strategy experiment: UNKNOWN — no completed scored evaluation", ""]
-    lines += [experiment_producer_line(), ""]
+    # Same zero-argument compatibility as experiment_producer_line: stand-ins
+    # replaced with a zero-arg lambda must not receive an unexpected keyword.
+    lines += [
+        experiment_producer_line() if gh_fn is None else experiment_producer_line(gh_fn=gh_fn),
+        "",
+    ]
     adjudicator = [rep[key] for key in ("adjudicator_shadow", "adjudicator_live") if rep.get(key)]
     if adjudicator:
         lines += ["; ".join(adjudicator), ""]
@@ -4255,8 +4267,7 @@ def format_report(rep: dict) -> str:
         lines += [f"  {line}" for line in rep["lane_hooks"].get("lines") or []] + [""]
     if rep["unconditioned"]:
         lines += [
-            "## Held with NO recorded criterion (a documentation gap, fix in "
-            "SWITCH_ON_CRITERIA)",
+            "## Held with NO recorded criterion (a documentation gap, fix in SWITCH_ON_CRITERIA)",
             "",
         ]
         lines += [f"  {f}" for f in rep["unconditioned"]] + [""]
@@ -4267,7 +4278,7 @@ def format_report(rep: dict) -> str:
         ]
         for row in rep["stale_runners"]:
             lines.append(
-                f"  pid {row['pid']}  up {row['age_hours']}h  " f"stale by {row['stale_by_hours']}h"
+                f"  pid {row['pid']}  up {row['age_hours']}h  stale by {row['stale_by_hours']}h"
             )
             lines.append(f"      {row['command']}")
             lines.append("")

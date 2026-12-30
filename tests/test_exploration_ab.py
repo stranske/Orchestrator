@@ -192,6 +192,7 @@ def _switch_report(gate):
 
 def test_switch_review_reports_grades_and_durability_separately(tmp_path, monkeypatch):
     monkeypatch.setattr(feedback, "DB_PATH", tmp_path / "brain.db")
+    monkeypatch.setattr(switch_review, "_gh_call", lambda *a, **k: (False, "", "offline"))
     epsilon = "epsilon-greedy"
     _exploration_run("pending-pass", epsilon, adjudicated_verdict="PASS", durability="pending")
     _exploration_run("reverted-pass", epsilon, adjudicated_verdict="PASS", durability="reverted")
@@ -244,6 +245,7 @@ def test_switch_review_reports_grades_and_durability_separately(tmp_path, monkey
 
 def test_switch_review_empty_arms_have_unmeasured_percentages(tmp_path, monkeypatch):
     monkeypatch.setattr(feedback, "DB_PATH", tmp_path / "brain.db")
+    monkeypatch.setattr(switch_review, "_gh_call", lambda *a, **k: (False, "", "offline"))
     with feedback._conn():
         pass
     text = _switch_report(switch_review._exploration_gate())
@@ -256,6 +258,7 @@ def test_switch_review_empty_arms_have_unmeasured_percentages(tmp_path, monkeypa
 
 def test_switch_review_unreadable_arms_do_not_report_zero(tmp_path, monkeypatch):
     monkeypatch.setattr(feedback, "DB_PATH", tmp_path)
+    monkeypatch.setattr(switch_review, "_gh_call", lambda *a, **k: (False, "", "offline"))
     gate = switch_review._exploration_gate()
     assert gate["suspect"] is True
     text = _switch_report(gate)
