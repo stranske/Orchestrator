@@ -2323,6 +2323,13 @@ def _write_fake_uv(bin_dir: Path, events_file: Path, *, fail_output: str | None 
 def test_the_sandbox_shows_only_the_names_of_the_parent_folders(tmp_path, monkeypatch):
     """#2316: each parent folder of wt and canon under HOME gets one literal file-read-metadata
     entry and no file-read* allow entry (no file contents, no directory listing)."""
+    import adapters
+
+    quote = adapters._seatbelt_quote
+
+    def metadata_literal(path: Path) -> str:
+        return f"(allow file-read-metadata (literal {quote(str(path))}))"
+
     home = (tmp_path / "home").resolve()
     canon = home / "repos/group/clone"
     wt = home / "work/trees/exp-wt"
@@ -2343,7 +2350,7 @@ def test_the_sandbox_shows_only_the_names_of_the_parent_folders(tmp_path, monkey
         home / "work/trees",
     ]
     for parent in expected_parents:
-        assert profile.count(f'(allow file-read-metadata (literal "{parent}"))') == 1
+        assert profile.count(metadata_literal(parent)) == 1
         assert f'(allow file-read* (literal "{parent}"))' not in profile
         assert f'(allow file-read* (subpath "{parent}"))' not in profile
         assert f'(allow file-read* file-write* (subpath "{parent}"))' not in profile

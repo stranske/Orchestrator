@@ -1217,10 +1217,11 @@ def _red_sandbox(argv, wt, canon, root):
     # literal ancestor paths of the worktree and clone under HOME.
     for path in sorted(
         {
-            str(parent)
+            str(Path(parent).resolve())
             for target in (wt_real, canon_real)
             for parent in target.parents
-            if parent.is_relative_to(home) and parent not in {wt_real, canon_real}
+            if parent.resolve().is_relative_to(home)
+            and parent.resolve() not in {wt_real, canon_real}
         }
     ):
         profile += f"(allow file-read-metadata (literal {quote(path)}))"
