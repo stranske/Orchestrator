@@ -443,6 +443,22 @@ def test_a_failure_after_the_first_page_is_named(monkeypatch):
     assert len(calls) == 1
 
 
+def test_failure_on_second_page_is_not_named_without_continuation(monkeypatch):
+    """Behavioral deliberate-break (#2167): skipping page 2 hides check-95 from the round reason."""
+    gh, _ = paged_checks(monkeypatch)
+
+    def first_page_only(self, commit, page):
+        return list(ll._check_context_nodes(page))
+
+    monkeypatch.setattr(ll.Tick, "read_check_contexts", first_page_only)
+    tick, launches, _ = make_tick(gh)
+    tick.run()
+    assert tick.items[0]["action"] == "round"
+    assert "check-95" not in tick.items[0]["reason"]
+    assert "no failing check named" in tick.items[0]["reason"]
+    assert launches
+
+
 def test_newest_run_failure_leg_on_the_second_page_is_named(monkeypatch):
     """Legs of different runs can finish out of order and land on separate pages."""
     early, mid, late = "2026-12-27T10:00:00Z", "2026-12-27T10:01:00Z", "2026-12-27T10:02:00Z"
