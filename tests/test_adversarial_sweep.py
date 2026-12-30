@@ -139,7 +139,8 @@ def record(
 R = "stranske/Ready"
 
 
-def test_a_backlog_fills_every_free_place(tmp_path):
+def test_a_backlog_fills_every_free_place(tmp_path, monkeypatch):
+    monkeypatch.setattr(sweep, "MAX_RUNNING", 2)
     facts = {f"{R}#{n}": fact() for n in range(1, 31)}
     rows = {ref: ("codex/x", "stranske") for ref in facts}
     report, panels = go(tmp_path, rows, facts)
@@ -219,7 +220,20 @@ def test_a_merge_leaves_the_list_after_three_days_and_is_counted(tmp_path):
     assert report["counts"]["not_read"] == 1 and report["last_24h"]["dropped"] == 0
 
 
-def test_many_open_followups_slow_the_reviews(tmp_path):
+def test_the_passes_of_a_day_reach_the_daily_limit(tmp_path):
+    """Two for each of the 14 passes a day (30 December) gave 28 starts; the limit of 48 was never reached."""
+    facts = {f"{R}#{n}": fact() for n in range(1, 71)}
+    rows = {ref: ("codex/x", "stranske") for ref in facts}
+    begun = 0
+    for n in range(14):  # each review is over before the next pass
+        _, panels = go(tmp_path, rows, facts, now=NOW + n * 6000)
+        assert len(panels.calls) <= sweep.MAX_RUNNING
+        begun += len(panels.calls)
+    assert begun == sweep.MAX_STARTS_PER_DAY == 48
+
+
+def test_many_open_followups_slow_the_reviews(tmp_path, monkeypatch):
+    monkeypatch.setattr(sweep, "MAX_RUNNING", 2)
     facts = {f"{R}#{n}": fact() for n in range(1, 6)}
     rows = {ref: ("codex/x", "stranske") for ref in facts}
     for hours, count, expected in ((0, 31, 1), (1, 30, 2), (2, None, 1)):
@@ -286,7 +300,8 @@ def test_newest_breaks_product_size_ties_and_verdicts_drain_to_zero(tmp_path):
     assert "reviewed 2; unreviewed 0 (drainable 0" in sweep.summary_line(report)
 
 
-def test_running_and_waiting_merges_are_not_started_twice(tmp_path):
+def test_running_and_waiting_merges_are_not_started_twice(tmp_path, monkeypatch):
+    monkeypatch.setattr(sweep, "MAX_RUNNING", 2)
     facts = {f"{R}#{n}": fact(age_h=3 + n) for n in range(1, 5)}
     rows = {ref: ("codex/x", "stranske") for ref in facts}
     for expected in (2, 0):  # MAX_RUNNING panels at once
@@ -322,7 +337,10 @@ def test_a_panel_that_never_started_spends_no_attempt_and_yields_the_slot(tmp_pa
     assert json.loads((tmp_path / sweep.STATE_FILE).read_text())["starts"] == {}
 
 
-def test_an_outage_stops_after_three_starts_is_named_and_does_not_hold_the_front(tmp_path):
+def test_an_outage_stops_after_three_starts_is_named_and_does_not_hold_the_front(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(sweep, "MAX_RUNNING", 2)
     facts = {f"{R}#{n}": fact(age_h=3 + n) for n in range(1, 6)}
     rows = {ref: ("codex/x", "stranske") for ref in facts}
     report, panels = go(tmp_path, rows, facts, panels=Panels("spawn_failed"))
