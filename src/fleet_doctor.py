@@ -27,6 +27,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
+import claims
 import feedback
 
 HUNG_AGE_S = 2 * 3600
@@ -34,6 +35,7 @@ SILENT_LOG_MAX_BYTES = 512
 FILTERED_DEFAULT_ACTION = "test_value"
 # Matches local_loop.py — idle checklist rounds with green CI but no push.
 _UNCHECKED_BOXES_CAUSE = "task/criterion box(es) are unchecked"
+_NON_LOCAL_TRANSPORTS = frozenset({"remote", "offload"})
 
 
 def _db_path(explicit: Path | None) -> Path:
@@ -52,31 +54,75 @@ def _ro_connect(db_path: Path, *, timeout: float = 5.0) -> sqlite3.Connection:
     return sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True, timeout=timeout)
 
 
-def _log_path(handoff: Path, target: str, agent: str, meta: dict) -> Path | None:
-    logged = str(meta.get("log") or "").strip()
-    if not agent:
-        return Path(logged) if logged else None
-    safe = target.replace("/", "__").replace("#", "_")
-    expected = handoff / "dispatch-logs" / f"{safe}.{agent}.log"
-    if logged:
-        stamped = Path(logged)
+def _resolve_log_path(handoff: Path, target: str, agent: str, raw: str) -> Path:
+    stamped = Path(raw)
+    if agent:
+        safe = target.replace("/", "__").replace("#", "_")
+        expected = handoff / "dispatch-logs" / f"{safe}.{agent}.log"
         # Dispatcher stamps an absolute path that can still point at the live log in a snapshot.
-        if stamped.parts[-2:] != expected.parts[-2:]:
-            return stamped
-    return expected
+        if stamped.parts[-2:] == expected.parts[-2:]:
+            return expected
+    return stamped
+
+
+def _log_paths(handoff: Path, target: str, agent: str, meta: dict) -> list[Path]:
+    raw_entries: list[str] = []
+    single = meta.get("log")
+    if isinstance(single, (str, Path)):
+        text = str(single).strip()
+        if text:
+            raw_entries.append(text)
+    many = meta.get("logs")
+    if isinstance(many, (str, Path)):
+        text = str(many).strip()
+        if text:
+            raw_entries.append(text)
+    elif isinstance(many, (list, tuple)):
+        for item in many:
+            if isinstance(item, (str, Path)):
+                text = str(item).strip()
+                if text:
+                    raw_entries.append(text)
+
+    resolved: list[Path] = []
+    seen: set[Path] = set()
+    for raw in raw_entries:
+        path = _resolve_log_path(handoff, target, agent, raw)
+        if path not in seen:
+            seen.add(path)
+            resolved.append(path)
+    if resolved:
+        return resolved
+    if not agent:
+        return []
+    safe = target.replace("/", "__").replace("#", "_")
+    return [handoff / "dispatch-logs" / f"{safe}.{agent}.log"]
+
+
+def _log_path(handoff: Path, target: str, agent: str, meta: dict) -> Path | None:
+    paths = _log_paths(handoff, target, agent, meta)
+    return paths[0] if paths else None
 
 
 def _claim_is_local(meta: dict) -> bool:
+    # A campaign-trial lease reserves an issue without running an agent (router.local_capacity).
+    if str(meta.get("agent") or "").strip().lower() == claims.CAMPAIGN_TRIAL_AGENT:
+        return False
     transport = str(meta.get("feedback_mode") or "").strip().lower()
     if transport:
         return transport == "local"
     # The dispatcher stamps its model tier (e.g. mid or full) in mode. Older
     # claim records can also use mode for the transport itself.
     mode = str(meta.get("mode") or "").strip().lower()
-    if mode in {"local", "remote", "offload"}:
-        return mode == "local"
+    if mode in _NON_LOCAL_TRANSPORTS:
+        return False
+    if mode == "local":
+        return True
     lane = str(meta.get("lane") or "").strip().lower()
-    return lane in {"", "local", "local-loop", "delegate", "opener", "closer"}
+    # claims.py tracks local dispatch/research/experiment claims (router.local_capacity counts
+    # every active claim except campaign-trial leases); exclude explicit non-local transports
+    # rather than maintaining a closed lane allowlist.
+    return lane not in _NON_LOCAL_TRANSPORTS
 
 
 def _matches_target(value: str | None, target_filter: str | None) -> bool:
@@ -90,23 +136,38 @@ def _inspect_claim(handoff: Path, target: str, meta: dict, *, now: float) -> dic
     ts = float(meta.get("ts") or meta.get("updated_ts") or now)
     age_s = int(now - ts)
     agent = str(meta.get("agent") or "")
-    log_path = _log_path(handoff, target, agent, meta)
-    log_bytes: int | None = None
-    log_age_s: int | None = None
+    log_paths = _log_paths(handoff, target, agent, meta)
+    observed: list[tuple[Path, int, float]] = []
     log_error: str | None = None
-    silent_log = False
-    if log_path:
+    for path in log_paths:
         try:
-            st = log_path.stat()
+            st = path.stat()
         except (FileNotFoundError, NotADirectoryError):
-            pass
+            continue
         except OSError as exc:
             # An unreadable log is an unavailable observation, not confirmed silence.
-            log_error = f"{type(exc).__name__}: {exc}"
+            if log_error is None:
+                log_error = f"{type(exc).__name__}: {exc}"
         else:
-            log_bytes = int(st.st_size)
-            log_age_s = int(now - st.st_mtime)
-            silent_log = log_bytes <= SILENT_LOG_MAX_BYTES and log_age_s >= HUNG_AGE_S
+            observed.append((path, int(st.st_size), now - st.st_mtime))
+
+    log_path: Path | None = log_paths[0] if log_paths else None
+    log_bytes: int | None = None
+    log_age_s: int | None = None
+    silent_log = False
+    if observed:
+        # Pick the most recently written log (smallest age, breaking ties by largest size).
+        freshest_path, freshest_bytes, freshest_age = min(
+            observed, key=lambda item: (item[2], -item[1])
+        )
+        log_path = freshest_path
+        log_bytes = freshest_bytes
+        log_age_s = int(freshest_age)
+        silent_log = (
+            log_error is None
+            and freshest_age >= HUNG_AGE_S
+            and all(size <= SILENT_LOG_MAX_BYTES for _, size, _ in observed)
+        )
     hung = (
         log_error is None
         and age_s >= HUNG_AGE_S
@@ -119,6 +180,7 @@ def _inspect_claim(handoff: Path, target: str, meta: dict, *, now: float) -> dic
         "mode": meta.get("mode") or meta.get("feedback_mode"),
         "age_s": age_s,
         "log": str(log_path) if log_path else None,
+        "logs": [str(p) for p in log_paths],
         "log_bytes": log_bytes,
         "log_age_s": log_age_s,
         "log_error": log_error,
@@ -128,8 +190,6 @@ def _inspect_claim(handoff: Path, target: str, meta: dict, *, now: float) -> dic
 
 
 def _read_local_slots(handoff: Path, *, now: float) -> list[dict[str, Any]]:
-    import claims
-
     active = claims.active_claims(include_meta=True, handoff_dir=handoff, now=now)
 
     rows: list[dict[str, Any]] = []
@@ -480,8 +540,6 @@ def _selftest() -> None:
     import shutil
     import tempfile
 
-    import claims
-
     tmp = Path(tempfile.mkdtemp(prefix="fleet-doctor-selftest-"))
     db = tmp / "brain.db"
     handoff = tmp / "handoff"
@@ -611,6 +669,45 @@ def _selftest() -> None:
     fresh = diagnose(db_path=db, handoff_dir=handoff, target=target, now=now)
     assert fresh["local_slots"][0]["age_s"] == 10
     assert not fresh["local_slots"][0]["hung"]
+
+    # Non-allowlisted local lanes (e.g. closer-repair-1, research with meta['logs']) appear,
+    # while campaign-trial reservation leases are excluded.
+    exp_log = tmp / "arm.log"
+    exp_log.write_bytes(b"r" * 200)
+    os.utime(exp_log, (hung_ts, hung_ts))
+    research_target = "stranske/Orchestrator#99"
+    research_dir = handoff / "claims" / claims._slug(research_target)  # noqa: SLF001
+    research_dir.mkdir(parents=True)
+    (research_dir / "meta").write_text(
+        json.dumps(
+            {
+                "target": research_target,
+                "agent": "research",
+                "lane": "research",
+                "pids": [os.getpid()],
+                "logs": [str(exp_log)],
+                "ts": hung_ts,
+            }
+        )
+    )
+    lease_dir = handoff / "claims" / claims._slug("stranske/Orchestrator#100")  # noqa: SLF001
+    lease_dir.mkdir(parents=True)
+    (lease_dir / "meta").write_text(
+        json.dumps(
+            {
+                "target": "stranske/Orchestrator#100",
+                "agent": claims.CAMPAIGN_TRIAL_AGENT,
+                "pid": 0,
+                "ts": now - 10,
+            }
+        )
+    )
+    multi = diagnose(db_path=db, handoff_dir=handoff, now=now)
+    by_tgt = {slot["target"]: slot for slot in multi["local_slots"]}
+    assert set(by_tgt) == {target, research_target}, by_tgt
+    assert by_tgt[research_target]["hung"] is True
+    assert by_tgt[research_target]["silent_log"] is True
+    assert by_tgt[research_target]["log_bytes"] == 200
 
     shutil.rmtree(tmp, ignore_errors=True)
     print("fleet_doctor.py selftest: OK (read-only SQLite, hung claim, dedupe, learning stale)")

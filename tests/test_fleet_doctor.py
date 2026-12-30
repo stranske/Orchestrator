@@ -13,6 +13,8 @@ import time
 from contextlib import closing
 from pathlib import Path
 
+import pytest
+
 import claims
 import fleet_doctor
 import paths
@@ -845,3 +847,317 @@ def test_test_value_filter_deliberate_break(monkeypatch, tmp_path):
     report = fleet_doctor.diagnose(db_path=db, handoff_dir=handoff, now=NOW)
     assert report["owner_questions_meta"]["filtered_test_value"] == 0
     assert "q-test" in {q["question_id"] for q in report["owner_questions"]}
+
+
+def _write_claim(handoff: Path, target: str, meta: dict) -> None:
+    slug_dir = handoff / "claims" / claims._slug(target)  # noqa: SLF001
+    slug_dir.mkdir(parents=True, exist_ok=True)
+    (slug_dir / "meta").write_text(json.dumps({"target": target, **meta}))
+
+
+def test_local_slots_include_non_allowlisted_lanes_and_exclude_non_local_claims(tmp_path):
+    """All local lanes counted by router.local_capacity appear; non-local and leases do not."""
+    db, handoff = _bootstrap_fixture(tmp_path)
+    # Remove default bootstrap claim so counts reflect only this test's claims.
+    shutil.rmtree(handoff / "claims")
+    (handoff / "claims").mkdir()
+
+    repair_target = "stranske/Workflows#6442"
+    repair_log = handoff / "dispatch-logs" / "stranske__Workflows_6442.codex.log"
+    repair_log.write_text("actively repairing PR\n" * 40)
+    os.utime(repair_log, (NOW - 30, NOW - 30))
+    _write_claim(
+        handoff,
+        repair_target,
+        {
+            "agent": "codex",
+            "lane": "closer-repair-1",
+            "mode": "full",
+            "ts": NOW - 600,
+            "pid": os.getpid(),
+            "log": str(repair_log),
+        },
+    )
+
+    repair_base_target = "stranske/Workflows#6443"
+    repair_base_log = handoff / "dispatch-logs" / "stranske__Workflows_6443.codex.log"
+    repair_base_log.write_text("short\n")
+    os.utime(repair_base_log, (NOW - 3 * 3600, NOW - 3 * 3600))
+    _write_claim(
+        handoff,
+        repair_base_target,
+        {
+            "agent": "codex",
+            "lane": "closer-repair",
+            "mode": "mid",
+            "ts": NOW - 3 * 3600,
+            "pid": os.getpid(),
+            "log": str(repair_base_log),
+        },
+    )
+
+    exp_dir = tmp_path / "experiments" / "exp-2256"
+    exp_dir.mkdir(parents=True)
+    research_log = exp_dir / "codex-arm1.log"
+    research_log.write_bytes(b"x" * 288)
+    hung_research_ts = NOW - int(15.46 * 3600)
+    os.utime(research_log, (hung_research_ts, hung_research_ts))
+    research_target = "stranske/Orchestrator#2256"
+    _write_claim(
+        handoff,
+        research_target,
+        {
+            "agent": "research",
+            "lane": "research",
+            "pids": [os.getpid()],
+            "ts": NOW - int(15.45 * 3600),
+            "logs": [str(research_log)],
+        },
+    )
+
+    experiment_target = "stranske/Orchestrator#2257"
+    experiment_log = exp_dir / "experiment.log"
+    experiment_log.write_text("running experiment\n" * 40)
+    os.utime(experiment_log, (NOW - 20, NOW - 20))
+    _write_claim(
+        handoff,
+        experiment_target,
+        {
+            "agent": "claude",
+            "lane": "experiment",
+            "mode": "mid",
+            "ts": NOW - 120,
+            "pid": os.getpid(),
+            "log": str(experiment_log),
+        },
+    )
+
+    # Non-local claims and campaign-trial reservation leases must stay excluded.
+    _write_claim(
+        handoff,
+        "stranske/Orchestrator#9001",
+        {
+            "agent": claims.CAMPAIGN_TRIAL_AGENT,
+            "pid": 0,
+            "ts": NOW - 60,
+        },
+    )
+    _write_claim(
+        handoff,
+        "stranske/Orchestrator#9002",
+        {
+            "agent": "codex",
+            "lane": "closer",
+            "mode": "mid",
+            "feedback_mode": "remote",
+            "pid": os.getpid(),
+            "ts": NOW - 60,
+        },
+    )
+    _write_claim(
+        handoff,
+        "stranske/Orchestrator#9003",
+        {
+            "agent": "codex",
+            "mode": "offload",
+            "pid": os.getpid(),
+            "ts": NOW - 60,
+        },
+    )
+    _write_claim(
+        handoff,
+        "stranske/Orchestrator#9004",
+        {
+            "agent": "codex",
+            "lane": "remote",
+            "mode": "full",
+            "pid": os.getpid(),
+            "ts": NOW - 60,
+        },
+    )
+
+    report = fleet_doctor.diagnose(
+        db_path=db, handoff_dir=handoff, state_dir=tmp_path / "local-loop", now=NOW
+    )
+    by_target = {slot["target"]: slot for slot in report["local_slots"]}
+    assert set(by_target) == {
+        repair_target,
+        repair_base_target,
+        research_target,
+        experiment_target,
+    }
+    assert report["local_slots_summary"] == {"active_local": 4, "hung": 2}
+
+    assert by_target[repair_target]["hung"] is False
+    assert by_target[repair_target]["lane"] == "closer-repair-1"
+
+    assert by_target[repair_base_target]["hung"] is True
+    assert by_target[repair_base_target]["silent_log"] is True
+
+    research_slot = by_target[research_target]
+    assert research_slot["hung"] is True
+    assert research_slot["silent_log"] is True
+    assert research_slot["log"] == str(research_log)
+    assert research_slot["log_bytes"] == 288
+    assert research_slot["log_age_s"] == int(15.46 * 3600)
+
+    assert by_target[experiment_target]["hung"] is False
+
+
+def test_multi_log_research_claims_track_freshest_log_and_errors(tmp_path, monkeypatch):
+    """Multi-log meta['logs'] entries are all inspected: active arm prevents false hung."""
+    db, handoff = _bootstrap_fixture(tmp_path)
+    shutil.rmtree(handoff / "claims")
+    (handoff / "claims").mkdir()
+
+    exp_dir = tmp_path / "experiments" / "exp-multi"
+    exp_dir.mkdir(parents=True)
+
+    # Claim 1: two arm logs, both old and <= 512 bytes -> silent_log and hung.
+    hung_a = exp_dir / "arm-a.log"
+    hung_b = exp_dir / "arm-b.log"
+    hung_a.write_bytes(b"a" * 288)
+    hung_b.write_bytes(b"b" * 120)
+    os.utime(hung_a, (NOW - 3 * 3600, NOW - 3 * 3600))
+    os.utime(hung_b, (NOW - 4 * 3600, NOW - 4 * 3600))
+    t_hung = "stranske/Orchestrator#3001"
+    _write_claim(
+        handoff,
+        t_hung,
+        {
+            "agent": "research",
+            "lane": "research",
+            "pids": [os.getpid()],
+            "ts": NOW - 4 * 3600,
+            "logs": [str(hung_b), str(hung_a)],
+        },
+    )
+
+    # Claim 2: first arm log old & tiny, second arm log actively writing -> NOT hung.
+    stale_arm = exp_dir / "stale-arm.log"
+    active_arm = exp_dir / "active-arm.log"
+    stale_arm.write_bytes(b"s" * 200)
+    active_arm.write_bytes(b"w" * 4096)
+    os.utime(stale_arm, (NOW - 5 * 3600, NOW - 5 * 3600))
+    os.utime(active_arm, (NOW - 30, NOW - 30))
+    t_active = "stranske/Orchestrator#3002"
+    _write_claim(
+        handoff,
+        t_active,
+        {
+            "agent": "research",
+            "lane": "research",
+            "pids": [os.getpid()],
+            "ts": NOW - 5 * 3600,
+            "logs": [str(stale_arm), str(active_arm)],
+        },
+    )
+
+    # Claim 3: both old, one large (> 512B) and one tiny -> hung=True, silent_log=False.
+    large_old = exp_dir / "large-old.log"
+    tiny_old = exp_dir / "tiny-old.log"
+    large_old.write_bytes(b"L" * 2048)
+    tiny_old.write_bytes(b"t" * 100)
+    os.utime(large_old, (NOW - 3 * 3600, NOW - 3 * 3600))
+    os.utime(tiny_old, (NOW - 3 * 3600, NOW - 3 * 3600))
+    t_stalled_after_output = "stranske/Orchestrator#3003"
+    _write_claim(
+        handoff,
+        t_stalled_after_output,
+        {
+            "agent": "research",
+            "lane": "research",
+            "pids": [os.getpid()],
+            "ts": NOW - 4 * 3600,
+            "logs": [str(tiny_old), str(large_old)],
+        },
+    )
+
+    # Claim 4: one log old & tiny, sibling log unreadable -> log_error set, hung=False.
+    ok_old = exp_dir / "ok-old.log"
+    blocked_log = exp_dir / "blocked.log"
+    ok_old.write_bytes(b"o" * 100)
+    blocked_log.write_bytes(b"x" * 100)
+    os.utime(ok_old, (NOW - 4 * 3600, NOW - 4 * 3600))
+    os.utime(blocked_log, (NOW - 4 * 3600, NOW - 4 * 3600))
+    t_unreadable = "stranske/Orchestrator#3004"
+    _write_claim(
+        handoff,
+        t_unreadable,
+        {
+            "agent": "research",
+            "lane": "research",
+            "pids": [os.getpid()],
+            "ts": NOW - 4 * 3600,
+            "logs": [str(ok_old), str(blocked_log)],
+        },
+    )
+
+    # Direct _log_path helper resolves meta['logs'] instead of nonexistent dispatch-logs path.
+    assert (
+        fleet_doctor._log_path(  # noqa: SLF001
+            handoff, t_hung, "research", {"logs": [str(hung_b), str(hung_a)]}
+        )
+        == hung_b
+    )
+
+    real_stat = Path.stat
+    blocked_resolved = blocked_log.resolve()
+
+    def _stat(self, *args, **kwargs):
+        if self.resolve() == blocked_resolved:
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", _stat)
+    report = fleet_doctor.diagnose(
+        db_path=db, handoff_dir=handoff, state_dir=tmp_path / "local-loop", now=NOW
+    )
+    by_target = {slot["target"]: slot for slot in report["local_slots"]}
+
+    slot_hung = by_target[t_hung]
+    assert slot_hung["log"] == str(hung_a)
+    assert slot_hung["logs"] == [str(hung_b), str(hung_a)]
+    assert slot_hung["log_bytes"] == 288
+    assert slot_hung["log_age_s"] == 3 * 3600
+    assert slot_hung["silent_log"] is True
+    assert slot_hung["hung"] is True
+
+    slot_active = by_target[t_active]
+    assert slot_active["log"] == str(active_arm)
+    assert slot_active["logs"] == [str(stale_arm), str(active_arm)]
+    assert slot_active["log_bytes"] == 4096
+    assert slot_active["log_age_s"] == 30
+    assert slot_active["silent_log"] is False
+    assert slot_active["hung"] is False
+
+    slot_stalled = by_target[t_stalled_after_output]
+    assert slot_stalled["log"] == str(large_old)
+    assert slot_stalled["log_bytes"] == 2048
+    assert slot_stalled["silent_log"] is False
+    assert slot_stalled["hung"] is True
+
+    slot_unreadable = by_target[t_unreadable]
+    assert slot_unreadable["log_error"] and "Permission denied" in slot_unreadable["log_error"]
+    assert slot_unreadable["silent_log"] is False
+    assert slot_unreadable["hung"] is False
+
+
+@pytest.mark.parametrize(
+    ("older", "newer", "large"),
+    [
+        (30.9, 30.1, 4096),  # the same whole second: the size must not pick the older one
+        (4 * 3600, 3 * 3600, 2048),  # a newer small log beside an older one with output
+    ],
+)
+def test_the_freshest_log_is_chosen_before_its_age_is_rounded(tmp_path, older, newer, large):
+    big, small = tmp_path / "big.log", tmp_path / "small.log"
+    big.write_bytes(b"b" * large)
+    small.write_bytes(b"s" * 100)
+    os.utime(big, (NOW - older, NOW - older))
+    os.utime(small, (NOW - newer, NOW - newer))
+    meta = {"agent": "research", "ts": NOW - 5 * 3600, "logs": [str(big), str(small)]}
+    row = fleet_doctor._inspect_claim(tmp_path, "o/r#1", meta, now=NOW)
+    assert (row["log"], row["log_bytes"], row["log_age_s"]) == (str(small), 100, int(newer))
+    assert row["silent_log"] is False
+    assert row["hung"] is (newer >= fleet_doctor.HUNG_AGE_S)
