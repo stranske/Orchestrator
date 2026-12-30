@@ -782,6 +782,64 @@ def test_record_lint_baseline_pushes_twice_from_shallow_checkouts(tmp_path):
         )
 
 
+def test_record_lint_baseline_edit_keeps_earlier_merge_shas(tmp_path):
+    """Editing the open chore/lint-baseline PR must keep every earlier measured merge SHA."""
+    workflow = yaml.safe_load(CI_WORKFLOW.read_text(encoding="utf-8"))
+    steps = workflow["jobs"]["record-lint-baseline"]["steps"]
+    step = next(step for step in steps if step.get("name") == "Open PR to record lint baseline")
+    edit_script = (
+        "set -euo pipefail\nbranch=chore/lint-baseline\nexisting="
+        + step["run"].split("\nexisting=", 1)[1]
+    )
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log = tmp_path / "gh.log"
+    gh = bin_dir / "gh"
+    gh.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        "argv = sys.argv[1:]\n"
+        "if argv[:2] == ['pr', 'list']:\n"
+        "    print('123')\n"
+        "elif argv[:2] == ['pr', 'view']:\n"
+        "    print(os.environ['FAKE_BODY'])\n"
+        "elif argv[:2] == ['pr', 'edit']:\n"
+        "    with open(os.environ['FAKE_LOG'], 'w') as fh:\n"
+        "        json.dump(argv, fh)\n"
+        "else:\n"
+        "    sys.exit('unexpected gh call: %r' % argv)\n",
+        encoding="utf-8",
+    )
+    gh.chmod(0o755)
+    old_sha, new_sha = "a" * 40, "b" * 40
+    old_body = f"Automated measurement after `{old_sha}` landed. (`record-lint-baseline`)"
+
+    def run(body: str, sha: str) -> str:
+        result = subprocess.run(
+            ["bash", "-c", edit_script],
+            env={
+                **os.environ,
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+                "GH_TOKEN": "test",
+                "GITHUB_REPOSITORY": "example/repo",
+                "GITHUB_SHA": sha,
+                "FAKE_BODY": body,
+                "FAKE_LOG": str(log),
+            },
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stderr
+        argv = json.loads(log.read_text(encoding="utf-8"))
+        return argv[argv.index("--body") + 1]
+
+    edited = run(old_body, new_sha)
+    assert old_sha in edited and new_sha in edited
+    assert edited.startswith(old_body)
+    # Idempotent: a re-run for a SHA already recorded does not append it again.
+    assert run(edited, new_sha).count(new_sha) == 1
+
+
 def test_baseline_diagnostic_names_the_bumped_and_the_missing_pin():
     """Name bumped and absent pins with both versions, without dumping the full pin dictionary."""
     pins = {f"{tool.upper().replace('-', '_')}_VERSION": "2.0.0" for tool in _NINE_TOOLS}
