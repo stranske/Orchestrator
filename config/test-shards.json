@@ -413,7 +413,6 @@
       "tests/test_capability_epic.py",
       "tests/test_consumer_sync_artifact_ingest_coverage_gaps.py",
       "tests/test_consumer_sync_shadow.py",
-      "tests/test_core_sibling_skip_ceiling.py",
       "tests/test_cost_scale.py",
       "tests/test_coverage_round_713.py",
       "tests/test_coverage_round_788.py",

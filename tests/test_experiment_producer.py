@@ -18,6 +18,29 @@ import synthesis_promotion
 ORIGINAL_GH_CALL = producer.gh_call
 
 
+def _assert_red_seatbelt_allows_devnull(profile: str) -> None:
+    """#2171: pytest must write `/dev/null`; the RED profile must allow it literally."""
+    assert '(literal "/dev/null")' in profile
+
+
+def _red_proof_pytest_command():
+    import sys
+
+    return [
+        sys.executable,
+        "-m",
+        "pytest",
+        "tests/test_red_proof.py",
+        "-q",
+        "--tb=line",
+    ]
+
+
+def _write_failing_red_test(wt: Path) -> None:
+    (wt / "tests").mkdir(exist_ok=True)
+    (wt / "tests/test_red_proof.py").write_text("def test_always_fails():\n    assert False\n")
+
+
 @pytest.fixture(autouse=True)
 def isolate(tmp_path, monkeypatch):
     monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path / "state"))
@@ -1663,7 +1686,237 @@ def test_producer_red_runner_and_isolation(tmp_path, monkeypatch):
     assert argv[:2] == [str(sandbox), "-p"]
     assert "(deny network*)" in argv[2] and "(deny file-write*)" in argv[2]
     assert "(deny file-read*" in argv[2]
+    _assert_red_seatbelt_allows_devnull(argv[2])
     assert argv[-2:] == ["pytest", "tests/test_x.py"]
+
+
+def test_the_real_sandbox_runs_a_failing_test(tmp_path, monkeypatch):
+    """RED proof must allow /dev/null; on macOS run pytest inside sandbox-exec."""
+    import sys
+
+    import adapters
+
+    native_sandbox = adapters.SANDBOX_EXEC
+    sandbox_stub = tmp_path / "sandbox-exec"
+    sandbox_stub.touch()
+    monkeypatch.setattr(exp_abcd.adapters, "SANDBOX_EXEC", str(sandbox_stub))
+
+    canon = tmp_path / "canon"
+    wt = tmp_path / "wt"
+    wt.mkdir(parents=True)
+    canon.mkdir()
+    _write_failing_red_test(wt)
+    pytest_cmd = _red_proof_pytest_command()
+    argv = producer._red_sandbox(pytest_cmd, wt, canon, tmp_path)
+    _assert_red_seatbelt_allows_devnull(argv[2])
+
+    if sys.platform != "darwin":
+        pytest.skip(
+            "real sandbox-exec RED proof runs only on macOS (Linux CI checks the profile only)"
+        )
+    assert Path(native_sandbox).is_file(), f"sandbox-exec missing at {native_sandbox!r} on macOS"
+
+    monkeypatch.setattr(exp_abcd.adapters, "SANDBOX_EXEC", native_sandbox)
+    argv = producer._red_sandbox(pytest_cmd, wt, canon, tmp_path)
+    env = producer._red_environment("codex", tmp_path)
+    result = subprocess.run(argv, cwd=wt, env=env, capture_output=True, text=True, timeout=120)
+    combined = result.stdout + result.stderr
+    assert result.returncode == 1, combined
+    assert "PermissionError" not in combined
+    assert "1 failed" in combined or "AssertionError" in combined
+
+
+def test_the_sandbox_can_start_a_linked_interpreter_under_home(tmp_path, monkeypatch):
+    """A consumer's .venv links to a uv interpreter under HOME, whose folder is a link as well."""
+    home = tmp_path / "home"
+    real = home / "uv/cpython-3.14.3/bin/python3.14"
+    real.parent.mkdir(parents=True)
+    real.touch()
+    alias = home / "uv/cpython-3.14"
+    alias.symlink_to(real.parents[1])
+    canon = home / "repo"
+    python = canon / ".venv/bin/python"
+    python.parent.mkdir(parents=True)
+    python.symlink_to(alias / "bin/python3.14")
+    stub = tmp_path / "sandbox-exec"
+    stub.touch()
+    monkeypatch.setattr(exp_abcd.adapters, "SANDBOX_EXEC", str(stub))
+    monkeypatch.setattr(producer.Path, "home", classmethod(lambda cls: home))
+    profile = producer._red_sandbox([str(python), "-m", "pytest"], canon, canon, tmp_path)[2]
+    for link in (python, alias):
+        assert f'(allow file-read* (literal "{link}"))' in profile
+    prefix = real.parents[1]
+    for path in (real, real.parent, prefix):
+        assert f'(allow file-read* (literal "{path}"))' in profile
+    assert f'(allow file-read* (subpath "{prefix / "lib"}"))' in profile
+    assert f'(subpath "{prefix}")' not in profile
+    assert f'(subpath "{home / "uv"}")' not in profile
+    assert 'file-write* (subpath "' + str(real.parents[1]) not in profile
+
+
+def test_a_runner_in_a_broad_home_folder_does_not_open_that_folder(tmp_path):
+    """~/.local/bin/python: its library may be read, other programs' data under ~/.local may not."""
+    import adapters
+
+    real_sandbox = Path(adapters.SANDBOX_EXEC).is_file()
+    home = tmp_path / "home"
+    program = home / ".local/bin/python3"
+    for path, text in (
+        (program, '#!/bin/sh\ncat "$1"\n'),
+        (home / ".local/lib/python3/os.py", "library"),
+        (home / ".local/share/tool/credentials", "secret"),
+    ):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    program.chmod(0o755)
+    canon = tmp_path / "repo"
+    canon.mkdir()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(producer.Path, "home", classmethod(lambda cls: home))
+        if not real_sandbox:
+            stub = tmp_path / "sandbox-exec"
+            stub.touch()
+            patch.setattr(exp_abcd.adapters, "SANDBOX_EXEC", str(stub))
+        argv = producer._red_sandbox([str(program)], canon, canon, canon)
+    assert f'(subpath "{home / ".local"}")' not in argv[2]
+
+    def read(path):
+        return subprocess.run([*argv, str(path)], capture_output=True, text=True, timeout=30).stdout
+
+    if real_sandbox:  # macOS: ask the sandbox itself
+        assert read(home / ".local/lib/python3/os.py") == "library"
+        assert read(home / ".local/share/tool/credentials") == ""
+
+
+def test_red_sandbox_dev_null_deliberate_break_and_restore(tmp_path, monkeypatch):
+    """Deliberate-break receipt (#2171): omit the /dev/null seatbelt allow and the RED profile guard fails."""
+    import exp_abcd
+
+    sandbox = tmp_path / "sandbox-exec"
+    sandbox.touch()
+    monkeypatch.setattr(exp_abcd.adapters, "SANDBOX_EXEC", str(sandbox))
+    canon = tmp_path / "canon"
+    wt = tmp_path / "wt"
+    wt.mkdir(parents=True)
+    canon.mkdir()
+    quote = exp_abcd.adapters._seatbelt_quote
+    devnull_allow = f"(allow file-read* file-write* (literal {quote('/dev/null')}))"
+
+    def red_profile():
+        argv = producer._red_sandbox(["pytest", "tests/test_red_proof.py"], wt, canon, tmp_path)
+        return argv[2]
+
+    assert devnull_allow in red_profile()
+
+    real_red_sandbox = producer._red_sandbox
+
+    def red_sandbox_without_devnull(argv, wt_path, canon_path, root):
+        built = real_red_sandbox(argv, wt_path, canon_path, root)
+        broken_profile = built[2].replace(devnull_allow, "")
+        return [built[0], built[1], broken_profile, *built[3:]]
+
+    monkeypatch.setattr(producer, "_red_sandbox", red_sandbox_without_devnull)
+    broken = red_profile()
+    assert devnull_allow not in broken
+    # Profile guard shared with test_the_real_sandbox_runs_a_failing_test.
+    with pytest.raises(AssertionError):
+        _assert_red_seatbelt_allows_devnull(broken)
+
+    monkeypatch.setattr(producer, "_red_sandbox", real_red_sandbox)
+    assert devnull_allow in red_profile()
+
+
+@pytest.mark.parametrize("written", [True, False])
+def test_a_runner_crash_is_not_a_red_proof(tmp_path, monkeypatch, written):
+    """A missing junit report is a crash, not 'did not fail by assertion'."""
+    import exp_abcd
+
+    canon = tmp_path / "repo"
+    canon.mkdir()
+
+    def git(wt, *args):
+        return subprocess.run(
+            ["git", "-C", str(wt), *args], check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+    git(canon, "init", "-b", "main")
+    git(canon, "config", "user.email", "test@example.com")
+    git(canon, "config", "user.name", "Test")
+    (canon / "feature.txt").write_text("old")
+    git(canon, "add", ".")
+    git(canon, "commit", "-m", "base")
+    base_sha = git(canon, "rev-parse", "HEAD")
+    root = tmp_path / "exp-root"
+    root.mkdir()
+    monkeypatch.setattr(exp_abcd.provision, "ensure_canonical", lambda repo: canon)
+    monkeypatch.setattr(
+        exp_abcd,
+        "exp_worktree",
+        lambda repo, exp_id, agent, member: tmp_path / f"{exp_id}-{member}",
+    )
+    monkeypatch.setattr(producer, "_red_sandbox", lambda argv, *a: argv)
+    monkeypatch.setattr(exp_abcd.feedback, "record_run", lambda *a, **kw: None)
+
+    def derive(agent, prompt, wt):
+        (wt / "tests").mkdir(parents=True, exist_ok=True)
+        (wt / "tests/test_feature.py").write_text("def test_feature():\n    assert False\n")
+        git(wt, "add", "tests/test_feature.py")
+        git(wt, "commit", "-m", "failing test")
+        (wt / "test-command.txt").write_text("pytest tests/test_feature.py")
+
+    real_run = producer.subprocess.run
+    long_stdout = "\n".join(f"line-{i}" for i in range(30)) if written else ""
+
+    def crashing_red_run(argv, **kwargs):
+        if any(isinstance(part, str) and part.startswith("--junitxml=") for part in argv):
+            return producer.subprocess.CompletedProcess(argv, 134, long_stdout, "")
+        return real_run(argv, **kwargs)
+
+    monkeypatch.setattr(producer.subprocess, "run", crashing_red_run)
+
+    spec = "## Acceptance Criteria\n- [ ] fixed\n"
+    with pytest.raises(ValueError, match=r"test runner crashed \(exit 134\)") as excinfo:
+        producer.freeze_test(
+            "a/b",
+            spec,
+            "crash-exp",
+            "codex",
+            base_sha,
+            root=root,
+            derive_fn=derive,
+        )
+    assert "did not collect and fail by assertion" not in str(excinfo.value)
+    red_log = (root / "test-spec-red.log").read_text()
+    assert red_log == long_stdout
+    crash_reason = str(excinfo.value)
+    if written:
+        assert "line-9" not in crash_reason
+        assert "line-10" in crash_reason and "line-29" in crash_reason
+    else:
+        assert crash_reason.endswith("(no output)")
+
+    spec_file = tmp_path / "crash-spec.md"
+    spec_file.write_text(spec)
+    git(canon, "update-ref", "refs/remotes/origin/main", base_sha)
+    monkeypatch.setattr(exp_abcd.provision, "base_branch", lambda repo: "main")
+    monkeypatch.setattr(exp_abcd, "exp_paths", lambda exp_id: tmp_path / f"edir-{exp_id}")
+    arms = [{"arm_id": "codex", "agents": ["codex"], "strategy": "single"}]
+    real_freeze = producer.freeze_test
+
+    def freeze_with_derive(*args, derive_fn=None, **kwargs):
+        return real_freeze(*args, derive_fn=derive_fn or derive, **kwargs)
+
+    monkeypatch.setattr(producer, "freeze_test", freeze_with_derive)
+    with pytest.raises(producer.FrozenTestError, match="test runner crashed") as excinfo:
+        exp_abcd.prepare_arms(
+            "a/b",
+            str(spec_file),
+            "crash-prepare",
+            arms,
+            producer_metadata={"producer": "experiment_producer"},
+        )
+    assert "did not collect and fail by assertion" not in str(excinfo.value)
+    assert ("line-29" if written else "(no output)") in str(excinfo.value)
 
 
 def test_generation_bump_starts_a_fresh_trial_once(tmp_path, monkeypatch, capsys):
