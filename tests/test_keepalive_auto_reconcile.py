@@ -111,6 +111,30 @@ def test_auto_reconcile_tasks_checks_matching_unchecked_task() -> None:
     assert lines[5] == "- [ ] All tests pass"
 
 
+def test_auto_reconcile_tasks_preserves_crlf_line_endings() -> None:
+    """CRLF bodies keep CRLF on rewritten lines (no mixed line endings)."""
+    body = "\r\n".join(
+        [
+            "### Tasks",
+            "- [ ] Add widget.js",
+            "- [ ] Document widget.js",
+            "",
+            "### Acceptance Criteria",
+            "- [ ] All tests pass",
+        ]
+    )
+    outcome = _run_auto_reconcile(body, ["Add widget.js"])
+    assert outcome["result"]["updated"] is True, outcome["result"]
+    result_body = outcome["body"]
+    # Every LF is part of a CRLF pair: no bare LF introduced by the rewrite.
+    assert result_body.count("\n") == result_body.count("\r\n"), repr(result_body)
+    assert result_body.count("\r") == result_body.count("\r\n"), repr(result_body)
+    parts = result_body.split("\r\n")
+    assert parts[1] == "- [x] Add widget.js"
+    assert parts[2] == "- [ ] Document widget.js"
+    assert parts[5] == "- [ ] All tests pass"
+
+
 def test_auto_reconcile_tasks_escapes_regex_metacharacters() -> None:
     """Regex metacharacters like `.` in task text must be matched literally."""
     body = "\n".join(

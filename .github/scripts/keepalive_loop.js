@@ -7044,7 +7044,8 @@ async function autoReconcileTasks({ github: rawGithub, context, prNumber, baseSh
         }
       }
       if (acceptanceLevel !== null || !pattern.test(line)) continue;
-      lines[index] = line.replace(pattern, '$1[x]$2');
+      const cr = lines[index].endsWith('\r') ? '\r' : '';
+      lines[index] = line.replace(pattern, '$1[x]$2') + cr;
       replaced = true;
     }
 
