@@ -2323,29 +2323,19 @@ def _write_fake_uv(bin_dir: Path, events_file: Path, *, fail_output: str | None 
 def test_the_sandbox_shows_only_the_names_of_the_parent_folders(tmp_path, monkeypatch):
     """#2316: each parent folder of wt and canon under HOME gets one literal file-read-metadata
     entry and no file-read* allow entry (no file contents, no directory listing)."""
+    import re
     from collections import Counter
 
     import adapters
 
     quote = adapters._seatbelt_quote
+    metadata_rule_re = re.compile(r'\(allow file-read-metadata \(literal "(?:\\.|[^"\\])*"\)\)')
 
     def metadata_literal(path: Path) -> str:
         return f"(allow file-read-metadata (literal {quote(str(path))}))"
 
     def metadata_rules(profile: str) -> list[str]:
-        rules: list[str] = []
-        token = "(allow file-read-metadata (literal "
-        start = 0
-        while True:
-            i = profile.find(token, start)
-            if i < 0:
-                break
-            end = profile.find('"))', i + len(token))
-            if end < 0:
-                break
-            rules.append(profile[i : end + 3])
-            start = end + 3
-        return rules
+        return metadata_rule_re.findall(profile)
 
     home = (tmp_path / "home").resolve()
     canon = home / "repos/group/clone"

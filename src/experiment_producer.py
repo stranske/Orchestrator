@@ -1212,6 +1212,7 @@ def _red_sandbox(argv, wt, canon, root):
     canon_real = Path(canon).resolve()
     profile = "(version 1)(allow default)(deny network*)(deny file-write*)"
     profile += f"(deny file-read* (subpath {quote(str(home))}))"
+
     # Homebrew interpreters call realpath() on their venv path at startup, which stats each parent
     # directory under HOME. Allow metadata only (no file contents, no directory listings) for exact
     # literal ancestor paths of the worktree and clone under HOME.
@@ -1219,14 +1220,19 @@ def _red_sandbox(argv, wt, canon, root):
         resolved = path.resolve()
         return resolved == home or home in resolved.parents
 
-    for path in sorted(
-        {
-            str(Path(parent).resolve())
-            for target in (wt_real, canon_real)
-            for parent in target.parents
-            if parent.resolve() not in {wt_real, canon_real} and _under_home(parent)
-        }
-    ):
+    metadata_paths: list[str] = []
+    seen_metadata: set[str] = set()
+    for target in (wt_real, canon_real):
+        for parent in target.parents:
+            resolved = parent.resolve()
+            if resolved in {wt_real, canon_real} or not _under_home(parent):
+                continue
+            key = str(resolved)
+            if key in seen_metadata:
+                continue
+            seen_metadata.add(key)
+            metadata_paths.append(key)
+    for path in sorted(metadata_paths):
         profile += f"(allow file-read-metadata (literal {quote(path)}))"
     for path in {str(wt_real), str(canon_real), sys.prefix}:
         profile += f"(allow file-read* (subpath {quote(path)}))"
