@@ -217,12 +217,14 @@ beside it as `orch-sync-mirror.sh.bak-2026-10-01`.
 ## Nothing under `tests/` travels but the modules and `rail_exercises/` (2026-10-02)
 
 > **Superseded later on 2026-10-02:** the sync now ships the whole `tests/` tree, so the contract
-> at the end of this section no longer applies. The fixture stays inlined; see the last section.
+> at the end of this section no longer applies. The adversary capture stays inlined in
+> `tests/test_ux_review_adversary.py`; see the last section.
 
 Under `tests/`, the sync ships exactly two things: the top-level `tests/*.py`, copied from the
 working tree, and `tests/rail_exercises/`, from `git archive HEAD`. PR #349 added a third kind of
-file, `tests/fixtures/ux_review_adversarial_2026_09_22.txt`, which
-`tests/test_ux_review_adversary.py` read through `Path(__file__).parent / "fixtures"`. The sync
+file, tests/fixtures/ux_review_adversarial_2026_09_22.txt (removed in #365; the capture now lives in
+`tests/test_ux_review_adversary.py`). Historically that test read the file through
+`Path(__file__).parent / "fixtures"`. The sync
 never carried it, so a mirror `verify.py` of main `db0a9be` was red on that one test
 (`FileNotFoundError`: 866 passed, 1 failed, 40/40 mirror skips) while it passed in every checkout
 and in CI, neither of which runs in this shape.

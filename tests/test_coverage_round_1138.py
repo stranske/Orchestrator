@@ -643,7 +643,7 @@ def test_remote_tick_passes_triage_influence_when_agreed(monkeypatch):
 def test_main_summary_cleans_temp_plan_on_replace_failure(monkeypatch, isolated_runtime):
     monkeypatch.setattr(tick.router, "load_capacity", lambda: {})
     monkeypatch.setattr(tick.router, "load_backlog", lambda: [])
-    monkeypatch.setattr(tick.router, "learned_ranks", lambda: {})
+    monkeypatch.setattr(tick.router, "learned_ranks", lambda **kwargs: {})
     monkeypatch.setattr(tick, "load_research_feed", lambda: {})
     monkeypatch.setattr(tick, "backlog_age", lambda: {})
     monkeypatch.setattr(tick, "remote_tick", lambda *_a, **_k: {"chosen": []})
@@ -1933,6 +1933,73 @@ def test_feedback_memory_keeps_matching_notes_and_swallows_query_errors(monkeypa
 
     monkeypatch.setattr(feedback, "_conn", broken)
     assert repo_knowledge._run_memory_from_feedback("o/r") == []
+
+
+def test_run_memory_limits_after_the_repository_filter(tmp_path):
+    older_targets = ("second/repo#1", "second/repo", "second/repo exp-1")
+    with feedback._conn() as conn:
+        conn.executemany(
+            "INSERT INTO runs (run_id, ts, target, task_type, agent) VALUES (?, ?, ?, ?, ?)",
+            [
+                *[
+                    (f"old-{idx}", 1000 + idx, target, "implement", "codex")
+                    for idx, target in enumerate(older_targets)
+                ],
+                *[
+                    (f"new-{idx}", 2000 + idx, f"first/repo#{idx}", "implement", "codex")
+                    for idx in range(300)
+                ],
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO outcomes (run_id, adjudicated_verdict, notes) VALUES (?, ?, ?)",
+            [
+                *[
+                    (f"old-{idx}", "FAIL", f"Older note {idx} for second repo.")
+                    for idx in range(len(older_targets))
+                ],
+                *[
+                    (f"new-{idx}", "PASS", f"Newer note {idx} for first repo.")
+                    for idx in range(300)
+                ],
+            ],
+        )
+
+    results = repo_knowledge.search_repo_memory("second/repo", path=tmp_path / "rk.json")
+    assert len(results) == 3
+    assert {row["run_id"] for row in results} == {"old-0", "old-1", "old-2"}
+    assert len(repo_knowledge._run_memory_from_feedback("first/repo")) == 200
+
+
+def test_run_memory_stops_reading_at_its_limit(monkeypatch):
+    read = []
+
+    class Brain:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def execute(self, _sql):
+            for idx in range(300):
+                read.append(idx)
+                target = "first/repo#1" if idx % 2 else "other/repo#1"
+                yield (
+                    f"run-{idx}",
+                    target,
+                    "implement",
+                    "codex",
+                    None,
+                    "PASS",
+                    None,
+                    f"Note {idx}.",
+                )
+
+    monkeypatch.setattr(feedback, "_conn", Brain)
+    rows = repo_knowledge._run_memory_from_feedback("first/repo", limit=3)
+    assert [row["run_id"] for row in rows] == ["run-1", "run-3", "run-5"]
+    assert len(read) == 6, "the read goes no further than the last row the limit needs"
 
 
 # ----- measured combined-coverage artifact -----------------------------------

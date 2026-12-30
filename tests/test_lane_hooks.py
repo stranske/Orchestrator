@@ -31,15 +31,15 @@ def _answer(*caps: str, declined: tuple[str, ...] = ()) -> dict:
 
 
 def test_the_repair_hook_is_bound_and_its_caller_is_declared():
-    assert "runtime-ac-checks" in capability_advisor.SURFACE_BINDINGS["closer:repair"]
+    # runtime-ac-checks left both closer hooks on 2026-12-30 (owner decision, retired)
+    assert "runtime-ac-checks" not in capability_advisor.SURFACE_BINDINGS["closer:repair"]
     assert capability_advisor.CONSULT_SITES["closer:repair"]["caller"].endswith("closer_core.py")
     # full-test program (owner, 2026-12-06): repo-playbook (hold arm strips it at the dispatcher)
-    # and testgen-lane join deliberate-break-verifier and runtime-ac-checks
+    # and testgen-lane join deliberate-break-verifier
     assert sorted(lh.bound_hooks()["closer:repair"]) == [
         "deliberate-break-verifier",
         "frontend-verifier",
         "repo-playbook",
-        "runtime-ac-checks",
         "testgen-lane",
     ]
     assert set(lh.bound_hooks()["closer:repair"]) <= set(lh.PREPARERS)  # every bound cap can act
@@ -196,7 +196,6 @@ def test_the_salvage_hook_is_bound_and_scored_on_whether_the_kept_part_merged(tm
     assert sorted(lh.bound_hooks()["closer:salvage"]) == [
         "deliberate-break-verifier",
         "frontend-verifier",
-        "runtime-ac-checks",
     ]
     assert set(lh.bound_hooks()["closer:salvage"]) <= set(lh.PREPARERS)
     assert lh.HOOK_OUTCOME_READERS["closer:salvage"] is lh.salvage_outcome

@@ -34,6 +34,10 @@ import time
 from pathlib import Path
 from typing import Any
 
+# The start of a Markdown list item, for every reader of task boxes: GitHub renders "1. [ ]" and
+# "2) [ ]" as boxes too, and a reader that knows only bullets hands work on with open tasks (#2278).
+LIST_ITEM = r"(?:[-*]|\d{1,9}[.)])"
+
 HANDOFF = Path(os.environ.get("HANDOFF_DIR", Path.home() / ".codex" / "handoff"))
 SENTINEL = HANDOFF / "lane-handoff.json"
 BACKLOG_JSON = HANDOFF / "backlog.json"

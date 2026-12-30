@@ -1464,16 +1464,29 @@ def _claude_models_in_jsonl(path: Path) -> list[str]:
     return re.findall(r'"model"\s*:\s*"([^"]+)"', blob)
 
 
-def _codex_rollout_for(workspace: str | Path, started_ts: int | None, window_s: int) -> Path | None:
-    """The rollout file whose session ran in `workspace`.
+CODEX_LOG_SESSION_RE = re.compile(r'(?:session id: |"thread_id":\s*")([0-9a-f]{8}-[0-9a-f-]{27})')
+
+
+def _codex_rollout_for(
+    workspace: str | Path,
+    started_ts: int | None,
+    window_s: int,
+    log_file: str | Path | None = None,
+) -> Path | None:
+    """The rollout file of THIS run: the session its own log names (150 of the 150 newest dispatch logs
+    did on 2026-12-28), else the only session in the window whose working directory is `workspace`.
+    Two such sessions, or a sibling directory, name nobody (#2184).
 
     Bounded on purpose: `codex doctor` takes 12.2s because it scans every rollout file, and this
     runs inside reconcile. The filename carries a wall-clock stamp, so a run with a known start is
     narrowed to its own window before any file is opened.
     """
+    named = CODEX_LOG_SESSION_RE.search(_read_head(Path(log_file), 20_000)) if log_file else None
+    if named:
+        return next(CODEX_SESSIONS.rglob(f"rollout-*{named.group(1)}.jsonl"), None)
     target = str(Path(workspace).expanduser().resolve())
-    candidates = sorted(CODEX_SESSIONS.rglob("rollout-*.jsonl"), reverse=True)
-    for path in candidates:
+    matches: list[Path] = []
+    for path in sorted(CODEX_SESSIONS.rglob("rollout-*.jsonl"), reverse=True):
         if started_ts is not None:
             match = ROLLOUT_TS_RE.search(path.name)
             if match:
@@ -1488,9 +1501,14 @@ def _codex_rollout_for(workspace: str | Path, started_ts: int | None, window_s: 
                 head = handle.readline()
         except OSError:
             continue
-        if target in head:
-            return path
-    return None
+        try:
+            meta = json.loads(head or "{}")
+        except json.JSONDecodeError:
+            continue
+        payload = meta.get("payload") if isinstance(meta, dict) else None
+        if isinstance(payload, dict) and str(payload.get("cwd") or "") == target:
+            matches.append(path)
+    return matches[0] if len(matches) == 1 else None
 
 
 def _cursor_model_for(workspace: str, started_ts: int | None, window_s: int) -> str | None:
@@ -1652,7 +1670,7 @@ def cli_reported_model(
     if not workspace:
         return {**blank, "reason": "no_workspace_recorded_for_run"}
     if agent == "codex":
-        path = _codex_rollout_for(workspace, started_ts, window_s)
+        path = _codex_rollout_for(workspace, started_ts, window_s, log_file)
         if path is None:
             return {**blank, "reason": "no_codex_rollout_matched_workspace"}
         model = _first_real_model(_models_in_jsonl(path))
@@ -1997,8 +2015,9 @@ def write_boundary_roots(
     root passes the same broad-workspace backstop as a workspace: a grant of `/`, the home dir or
     the control plane would undo the boundary it belongs to. An empty `protect` is refused, because
     a boundary that protects nothing would read as one that holds. A protected path under a writable
-    grant is refused too: seatbelt applies the last matching rule, so a grant over a subtree undoes
-    a deny on that subtree."""
+    grant is refused too (seatbelt applies the last matching rule, so a grant over a subtree undoes
+    a deny on that subtree), except the writable root's own `.git` when the run receives an
+    enforced profile that denies `.git` there."""
     protected = list(dict.fromkeys(str(Path(p).expanduser().resolve()) for p in protect))
     if not protected:
         raise WorkspaceRefused(f"refusing {agent} a write boundary that protects nothing")
@@ -2020,6 +2039,8 @@ def write_boundary_roots(
                     f"refusing {agent}: protected path {path} equals writable grant {grant}"
                 )
             if root in protected_path.parents:
+                if protected_path == root / ".git" and write_boundary_unenforceable(agent) is None:
+                    continue
                 raise WorkspaceRefused(
                     f"refusing {agent}: protected path {path} lies under writable grant {grant}"
                 )
@@ -2506,11 +2527,17 @@ def build_command(
         if model:
             cmd += ["--model", model]
         if reasoning_effort is not None:
-            # Installed Claude 2.1.296 names Opus/Sonnet 5.5 and advertises these
+            # Claude 2.1.296 names Opus/Sonnet 5.5 and 2.1.358 also 5.6; both advertise these
             # effort values. This is command support, not role qualification.
             # v1 high-profile history is not retroactively evidence of this flag.
             if (
-                model not in {"claude-sonnet-5-5", "claude-opus-5-5"}
+                model
+                not in {
+                    "claude-sonnet-5-5",
+                    "claude-opus-5-5",
+                    "claude-sonnet-5-6",
+                    "claude-opus-5-6",
+                }
                 or not isinstance(reasoning_effort, str)
                 or reasoning_effort
                 not in {
@@ -3527,12 +3554,12 @@ def _selftest_inner(*, gaps: list[str] | None = None):
         assert codex_worktree_git_roots(common.parent) == [], "a .git DIRECTORY is never granted"
     _selftest_workspace_never_broad()
     # Claude tiers retain their named models without a routine Sonnet ceiling.
-    assert MODEL_TIERS["claude"]["full"] == "claude-opus-5-5", "frontier option must stay defined"
+    assert MODEL_TIERS["claude"]["full"] == "claude-opus-5-6", "frontier option must stay defined"
     assert tier_ceiling("claude") is None and effective_tier("claude", "full") == "full"
     for tier, expected in (
         ("cheap", "claude-haiku-5-5"),
-        ("mid", "claude-sonnet-5-5"),
-        ("full", "claude-opus-5-5"),
+        ("mid", "claude-sonnet-5-6"),
+        ("full", "claude-opus-5-6"),
     ):
         cl = build_command("claude", "x", mode=tier)
         assert cl[cl.index("--model") + 1] == expected, (tier, cl)
@@ -3541,7 +3568,7 @@ def _selftest_inner(*, gaps: list[str] | None = None):
     os.environ["ORCH_CLAUDE_MAX_TIER"] = "mid"
     try:
         capped = build_command("claude", "x", mode="full")
-        assert capped[capped.index("--model") + 1] == "claude-sonnet-5-5", capped
+        assert capped[capped.index("--model") + 1] == "claude-sonnet-5-6", capped
     finally:
         os.environ.pop("ORCH_CLAUDE_MAX_TIER", None)
     assert model_identity("cursor", "frontier:gpt-5.5") == "cursor:gpt-5.5"
@@ -3848,6 +3875,48 @@ def _selftest_inner(*, gaps: list[str] | None = None):
     _mm = build_command("muse", "x", requested_model="muse-wonder-1.0")
     assert _mm[_mm.index("--model") + 1] == "muse-wonder-1.0", _mm
     assert "nested" in (write_boundary_unenforceable("muse") or ""), "muse refuses a write boundary"
+    with tempfile.TemporaryDirectory(prefix="write-boundary-git-selftest-") as _wb_dir:
+        _wb_root = Path(_wb_dir).resolve()
+        _wb_clone = _wb_root / "clone"
+        _wb_git = _wb_clone / ".git"
+        _wb_nested = _wb_clone / "nested"
+        _wb_sub_git = _wb_clone / "sub" / ".git"
+        _wb_git.mkdir(parents=True)
+        (_wb_git / "config").write_text("[core]\n")
+        _wb_nested.mkdir()
+        _wb_sub_git.mkdir(parents=True)
+        _saved_sb = SANDBOX_EXEC
+        _saved_cs = os.environ.pop("CODEX_SANDBOX", None)
+        _saved_bypass = os.environ.pop("ORCH_CODEX_BYPASS_INNER_SANDBOX", None)
+        try:
+            _fake_sb = _wb_root / "sandbox-exec"
+            _fake_sb.write_text("")
+            globals()["SANDBOX_EXEC"] = str(_fake_sb)
+            for _wb_agent in ("codex", "gemini"):
+                _p, _a = write_boundary_roots([_wb_git], [], _wb_clone, agent=_wb_agent)
+                assert str(_wb_git) in _p and _a == [str(_wb_clone)], (_wb_agent, _p, _a)
+                _wrapped = apply_write_boundary(_wb_agent, ["true"], _p, _a)
+                if _wb_agent != "codex":
+                    assert "\\.git(/|$)" in _wrapped[2], _wrapped
+            for _bad_path, _bad_agent in (
+                (_wb_nested, "gemini"),
+                (_wb_sub_git, "gemini"),
+                (_wb_git / "config", "gemini"),
+                (_wb_git, "muse"),
+            ):
+                try:
+                    write_boundary_roots([_bad_path], [], _wb_clone, agent=_bad_agent)
+                    raise AssertionError(
+                        f"expected WorkspaceRefused for {_bad_agent} protecting {_bad_path}"
+                    )
+                except WorkspaceRefused:
+                    pass
+        finally:
+            globals()["SANDBOX_EXEC"] = _saved_sb
+            if _saved_cs is not None:
+                os.environ["CODEX_SANDBOX"] = _saved_cs
+            if _saved_bypass is not None:
+                os.environ["ORCH_CODEX_BYPASS_INNER_SANDBOX"] = _saved_bypass
     _saved_muse_home, _saved_muse_runtime = HOME, AGENT_RUNTIME
     try:
         with tempfile.TemporaryDirectory(prefix="muse-env-selftest-") as _fixture:

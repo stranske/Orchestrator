@@ -1810,6 +1810,19 @@ def audit_capability(
         flag = (cap.get("matcher") or {}).get("name")
         row["gate_flag"] = flag
         row["gate_encoded"] = bool(capabilities.gate_policy(cap)["encoded"])
+        hb = heartbeat_reachable(cap)
+        row["heartbeat"] = hb
+        if hb["status"] == "off_path":
+            defects.append("heartbeat_off_path")
+            notes.append("gated, off the path")
+            if hb.get("detail"):
+                notes.append(str(hb["detail"]))
+        elif hb["status"] == "no_heartbeat":
+            defects.append("no_heartbeat")
+            notes.append("entrypoint records nothing")
+        elif hb["status"] == "no_caller":
+            defects.append("entrypoint_no_caller")
+            notes.append("no driver calls it")
         if flag:
             notes.append(f"held by {flag}; flipping it is the activation decision")
         if not row["gate_encoded"] and cap.get("gate_reason"):

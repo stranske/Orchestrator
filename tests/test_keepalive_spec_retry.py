@@ -9,10 +9,20 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
+import capabilities
 import feedback
 import keepalive_outcomes as ingest
 import runtime_ac
 import runtime_ac_gate as gate
+
+
+@pytest.fixture(autouse=True)
+def _runtime_ac_restored(monkeypatch):
+    """These tests cover the check as it runs when restored; its retirement (2026-12-30) has its own
+    file, test_runtime_ac_checks_retired.py."""
+    monkeypatch.delitem(capabilities.DECLARED_RETIREMENTS, "runtime-ac-checks", raising=False)
 
 
 class KeepaliveSpecRetryTests(unittest.TestCase):

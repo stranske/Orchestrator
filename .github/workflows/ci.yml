@@ -52,11 +52,11 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  # Check whether a pull request or push to main changes .github/workflows/autofix-versions.env
-  # so that lint-baseline runs ONLY when the pin file changed.
+  # Check pin changes on pull requests and main pushes, and check whether the recorded baseline
+  # matches the pins on those runs and main dispatches.
   detect-pins:
     name: detect autofix-versions change
-    if: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+    if: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -64,6 +64,7 @@ jobs:
       pull-requests: read
     outputs:
       pins_changed: ${{ steps.check_pr.outputs.pins_changed || steps.check_push.outputs.pins_changed || 'false' }}
+      baseline_stale: ${{ steps.check_stale.outputs.baseline_stale || 'false' }}
     steps:
       - name: Check whether autofix-versions.env changed in the PR diff
         id: check_pr
@@ -109,22 +110,40 @@ jobs:
           else
             echo "pins_changed=false" >> "$GITHUB_OUTPUT"
           fi
+      - name: Check out tree to compare pins against the recorded baseline doc
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check whether the recorded baseline doc matches the pins
+        id: check_stale
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, sys
+          sys.path.insert(0, "scripts")
+          from ci_lint_baseline import doc_matches_pins, read_pins
+          from pathlib import Path
+          doc = Path("docs/CI_LINT_BASELINE.md").read_text(encoding="utf-8")
+          stale = not doc_matches_pins(doc, read_pins())
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"baseline_stale={'true' if stale else 'false'}\n")
+          print(f"baseline_stale={stale}")
+          PY
 
-  # Runs ONLY on pull requests or pushes to main whose diff changes
-  # .github/workflows/autofix-versions.env. Installs the exact pinned versions from that file,
+  # Runs when detect-pins finds changed pins or a stale baseline. Installs the exact pinned versions,
   # measures the lint baseline, and uploads the JSON report so test_ci_gate_config.py accepts the
   # clean measurement without a manual PR and record-lint-baseline reuses the same artifact on main.
   lint-baseline:
     name: measure lint baseline
     needs: detect-pins
-    if: ${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && needs.detect-pins.outputs.pins_changed == 'true' }}
+    if: ${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && (needs.detect-pins.outputs.pins_changed == 'true' || needs.detect-pins.outputs.baseline_stale == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.14'
       - name: Install pinned baseline tools
@@ -152,7 +171,7 @@ jobs:
           set -euo pipefail
           python3 scripts/ci_lint_baseline.py --json > ci-lint-baseline.json
       - name: Upload lint baseline report
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ci-lint-baseline
           path: ci-lint-baseline.json
@@ -185,7 +204,7 @@ jobs:
           ref: ${{ env.CLOSER_CORE_SOURCE_REVISION }}
           path: .closer-core-source
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.14'
       - name: Install native shell test prerequisite
@@ -203,7 +222,7 @@ jobs:
 
       - name: Download lint baseline report
         if: needs.lint-baseline.result == 'success'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: ci-lint-baseline
           path: ${{ runner.temp }}/ci-lint-baseline
@@ -240,7 +259,7 @@ jobs:
         if: always()
         continue-on-error: true
         timeout-minutes: 3
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: pytest-shard-${{ matrix.shard }}
           include-hidden-files: true
@@ -253,7 +272,7 @@ jobs:
       - name: Retry the shard upload once (first attempt failed or stalled)
         if: always() && steps.upload_shard.outcome == 'failure'
         timeout-minutes: 5
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: pytest-shard-${{ matrix.shard }}
           include-hidden-files: true
@@ -282,7 +301,7 @@ jobs:
           ref: ${{ env.CLOSER_CORE_SOURCE_REVISION }}
           path: .closer-core-source
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.14'
       - name: Install native shell test prerequisite
@@ -300,7 +319,7 @@ jobs:
 
       - name: Download shard evidence
         continue-on-error: true # Missing evidence must be named by the aggregate.
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: pytest-shard-*
           path: shard-evidence
@@ -353,7 +372,7 @@ jobs:
       - name: Publish the payload the coverage guard reads
         continue-on-error: true # Coverage measurement must never change the verification verdict.
         if: always() && hashFiles('coverage.json') != ''
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: gate-coverage
           path: coverage.json
@@ -362,7 +381,7 @@ jobs:
       - name: Publish the coverage trend
         continue-on-error: true # Coverage measurement must never change the verification verdict.
         if: always() && hashFiles('coverage-trend.json') != ''
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: gate-coverage-trend
           path: coverage-trend.json
@@ -392,7 +411,7 @@ jobs:
           ref: ${{ env.CLOSER_CORE_SOURCE_REVISION }}
           path: .closer-core-source
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.13'  # 3.13 compatibility for the whole suite (Gate runs 3.14 only, 2026-11-11)
       - name: Install native shell test prerequisite
@@ -410,7 +429,7 @@ jobs:
 
       - name: Download lint baseline report
         if: needs.lint-baseline.result == 'success'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: ci-lint-baseline
           path: ${{ runner.temp }}/ci-lint-baseline
@@ -441,7 +460,7 @@ jobs:
         if: always()
         continue-on-error: true
         timeout-minutes: 3
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: mirror-shard-${{ matrix.shard }}
           path: ${{ runner.temp }}/mirror-results/shard-${{ matrix.shard }}.json
@@ -451,7 +470,7 @@ jobs:
       - name: Retry the flat-copy shard upload once (first attempt failed or stalled)
         if: always() && steps.upload_mirror_shard.outcome == 'failure'
         timeout-minutes: 5
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: mirror-shard-${{ matrix.shard }}
           path: ${{ runner.temp }}/mirror-results/shard-${{ matrix.shard }}.json
@@ -476,7 +495,7 @@ jobs:
           ref: ${{ env.CLOSER_CORE_SOURCE_REVISION }}
           path: .closer-core-source
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.14'
       - name: Install native shell test prerequisite
@@ -494,7 +513,7 @@ jobs:
 
       - name: Download flat-copy evidence
         continue-on-error: true # Missing evidence must be named by the aggregate.
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: mirror-shard-*
           path: mirror-evidence
@@ -644,7 +663,7 @@ jobs:
           python -m pip install --quiet pytest "pytest-xdist==${PYTEST_XDIST_VERSION}" pytest-cov==7.0.0 coverage -r requirements.lock
 
       - name: Download shard evidence
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: pytest-shard-*
           path: ${{ runner.temp }}/shard-evidence
@@ -720,7 +739,7 @@ jobs:
   record-lint-baseline:
     name: record lint baseline PR (main only)
     needs: [detect-pins, lint-baseline]
-    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.detect-pins.outputs.pins_changed == 'true' && needs.lint-baseline.result == 'success' }}
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && (needs.detect-pins.outputs.pins_changed == 'true' || needs.detect-pins.outputs.baseline_stale == 'true') && needs.lint-baseline.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -732,17 +751,17 @@ jobs:
           persist-credentials: false
       - name: Mint GitHub App Token
         id: app_token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3
         continue-on-error: true
         with:
           app-id: ${{ secrets.WORKFLOWS_APP_ID || '0' }}
           private-key: ${{ secrets.WORKFLOWS_APP_PRIVATE_KEY || 'dummy' }}
           owner: ${{ github.repository_owner }}
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.14'
       - name: Download lint baseline report
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: ci-lint-baseline
           path: ${{ runner.temp }}/ci-lint-baseline
@@ -769,16 +788,31 @@ jobs:
             git diff --name-only -- . ':!docs/CI_LINT_BASELINE.md'
             exit 1
           fi
-          short_sha="${GITHUB_SHA:0:12}"
-          branch="chore/lint-baseline-${short_sha}"
+          branch="chore/lint-baseline"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -B "$branch"
           git add docs/CI_LINT_BASELINE.md
           git commit -m "chore(ci): record lint baseline for ${GITHUB_SHA:0:8}"
-          git push --force-with-lease "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/${branch}"
+          remote_url="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          expected="$(git ls-remote "$remote_url" "refs/heads/${branch}" | awk '{print $1}')"
+          git push --force-with-lease="refs/heads/${branch}:${expected}" "$remote_url" "HEAD:refs/heads/${branch}"
           existing="$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$branch" --state open --json number --jq '.[0].number // empty')"
           if [ -n "$existing" ]; then
+            # Keep earlier measurement lines: dev_tool_lint_baseline_wake matches the docs PR by
+            # the pin-changing sync merge SHA in its body, so an edit must never drop an older SHA.
+            line="Automated measurement of \`.github/workflows/autofix-versions.env\` after \`${GITHUB_SHA}\` landed on \`main\`. Generated by \`ci.yml\` (\`record-lint-baseline\`) from the \`lint-baseline\` artifact."
+            body="$(gh pr view "$existing" --repo "$GITHUB_REPOSITORY" --json body --jq '.body // ""')"
+            if ! printf '%s' "$body" | grep -qF "$GITHUB_SHA"; then
+              if [ -n "$body" ]; then
+                body="${body}"$'\n\n'"${line}"
+              else
+                body="$line"
+              fi
+            fi
+            gh pr edit "$existing" --repo "$GITHUB_REPOSITORY" \
+              --title "chore(ci): record lint baseline for ${GITHUB_SHA:0:8}" \
+              --body "$body"
             echo "Updated existing lint baseline PR #${existing}."
             exit 0
           fi

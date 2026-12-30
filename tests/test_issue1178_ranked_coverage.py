@@ -19,6 +19,7 @@ from pathlib import Path
 import pytest
 
 import agent_auth_check
+import capabilities
 import capability_compiler
 import capacity
 import durability_sweep
@@ -1265,3 +1266,9 @@ def test_post_merge_reopen_rejects_an_issue_state_that_is_neither_open_nor_close
 ) -> None:
     summary = _recheck_stored_fail(tmp_path, monkeypatch, ({"state": "locked"}, None))
     assert summary["errors"] == ["stranske/Orchestrator#7: source issue state unavailable"]
+
+
+@pytest.fixture(autouse=True)
+def _runtime_ac_restored(monkeypatch):
+    """The check as it runs when restored; see test_runtime_ac_checks_retired.py."""
+    monkeypatch.delitem(capabilities.DECLARED_RETIREMENTS, "runtime-ac-checks", raising=False)

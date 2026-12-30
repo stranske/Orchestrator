@@ -199,6 +199,7 @@ def test_the_kill_switch_reads_a_padded_one_and_only_one(sandbox, monkeypatch, v
 
 
 @NEEDS_GH
+@pytest.mark.allows_real_gh
 def test_a_dispatched_agents_gh_authenticates_from_the_dispatchers_config(sandbox, monkeypatch):
     """The real gh, run under the real prelude, finds the dispatcher's config through the redirect."""
     _dispatcher_gh_config(sandbox)
@@ -324,6 +325,7 @@ def _prelude_before(wrapped: str, argv0: str) -> str:
 
 
 @NEEDS_GH
+@pytest.mark.allows_real_gh
 def test_the_dispatch_and_offload_preludes_authenticate_gh(sandbox):
     """The exact prelude bytes `plan_dispatch` and `offload` hand bash, run with the real gh.
 

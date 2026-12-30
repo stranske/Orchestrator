@@ -74,3 +74,28 @@ def test_router_rejects_an_unknown_flag(tmp_path: Path) -> None:
     assert "usage:" in proc.stderr.lower(), proc.stderr
     created = sorted(path.relative_to(home).as_posix() for path in home.rglob("*"))
     assert created == [], created
+
+
+def test_help_starts_nothing(tmp_path: Path) -> None:
+    targets = ("tick.py", "capability_targets.py", "research_scheduler.py", "shard_plan.py")
+    for name in targets:
+        for flag in ("--help", "-h"):
+            state = tmp_path / f"{name}-{flag.lstrip('-')}"
+            state.mkdir()
+            env = _scratch_env(state)
+            env["ORCH_STATE_DIR"] = str(state)
+            env["ORCH_LOCAL_RUNTIME"] = str(state)
+            env["HANDOFF_DIR"] = str(state)
+            proc = subprocess.run(
+                [sys.executable, str(paths.MODULE_DIR / name), flag],
+                env=env,
+                cwd=str(state),
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            assert proc.returncode == 0, (name, flag, proc.returncode, proc.stdout, proc.stderr)
+            assert "usage:" in proc.stdout.lower(), (name, flag, proc.stdout, proc.stderr)
+            created = sorted(path.relative_to(state).as_posix() for path in state.rglob("*"))
+            assert created == [], (name, flag, created)
