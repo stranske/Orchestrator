@@ -147,8 +147,10 @@ offload to GitHub when local load would hurt performance. Two rails, no role:
   `agents:local-loop`. The loop reads all check pages for a red head before deciding and defers the PR
   if a page is unreadable. It judges each check by its newest completed non-cancelled run. A GitHub
   `FAILURE` with cancelled checks and no failed or running checks triggers one rerun request per
-  affected workflow run, recorded before sending and attempted once per PR head. The loop hands off
-  with `only cancelled checks: <names>` if a run ID is missing, GitHub refuses a rerun, or the finished
+  affected workflow run, recorded before sending and attempted once per PR head. While GitHub still shows
+  the same cancelled jobs, the loop waits, for at most 60 minutes. It hands off
+  with `only cancelled checks: <names>` if a run ID is missing, GitHub refuses a rerun (the error is
+  named), the rerun does not appear within that hour, or the finished
   rollup stays red with no failed check. When CI
   reports on the head the last round pushed: red -> re-run the agent on the PR's head branch (lane
   `closer` worktree via `dispatcher.delegate`) with the failing checks and their error lines (job logs,

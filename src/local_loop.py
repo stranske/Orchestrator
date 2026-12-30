@@ -1249,6 +1249,15 @@ class Tick:
             st.pop("failures", None)
         st["waiting_since"] = None
         if head in reruns:
+            asked = reruns[head]
+            urls = {check["url"] for check in ci["cancelled"]}
+            # red without a cancelled job, or cancelled again: the repeat has ended
+            if not urls or not urls <= set(asked["urls"]):
+                return self.handoff(st, pr, repo, labels, reason)
+            # The same cancelled jobs as before the request: GitHub does not show the repeat yet.
+            if self.now() - asked["at"] <= NO_CI_WAIT:
+                return {"action": "wait-ci", "reason": f"{reason}; repeat requested"}
+            reason += f"; the requested repeat did not appear for {NO_CI_WAIT // 60} min"
             return self.handoff(st, pr, repo, labels, reason)
 
         runs: dict[str, None] = {}
@@ -1261,15 +1270,21 @@ class Tick:
 
         if self.apply:
             # Record the attempt before POST so an interrupted or ambiguous request cannot be repeated.
-            reruns[head] = {"run_ids": list(runs), "checks": names}
+            reruns[head] = {
+                "run_ids": list(runs),
+                "checks": names,
+                "urls": sorted({check["url"] for check in ci["cancelled"]}),
+                "at": self.now(),
+            }
             self.save(st)
             refused = []
             for run_id in runs:
                 try:
                     self.gh.rerun_workflow(repo, run_id)
-                except (RuntimeError, OSError, subprocess.TimeoutExpired):
-                    refused.append(run_id)
+                except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
+                    refused.append(f"run {run_id} could not be repeated: {str(exc)[:200]}")
             if refused:
+                reason = "; ".join([reason, *refused])
                 return self.handoff(st, pr, repo, labels, reason)
         return {"action": "wait-ci", "reason": reason}
 

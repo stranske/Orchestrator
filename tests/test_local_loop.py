@@ -612,6 +612,24 @@ def test_only_cancelled_checks_are_repeated_once(monkeypatch):
     next_tick, next_launches, _ = make_tick(gh)
     next_tick.run()
     assert len(calls) == 2 and not next_launches
+    # The same cancelled jobs: GitHub does not show the repeat yet, so the PR is not given away.
+    assert next_tick.items[0]["action"] == "wait-ci"
+    assert ("remove", 3, ll.LABEL) not in gh.calls
+
+
+def test_a_requested_repeat_that_never_appears_is_handed_over(monkeypatch):
+    gh = FakeGH([cancelled_pr()])
+    monkeypatch.setattr(ll, "_gh", lambda args, *, rest: "")
+    tick, _, _ = make_tick(gh)
+    tick.run()
+    asked = ll.load_state("o/r#3")["cancelled_reruns"]["h1"]["at"]
+    for late, action in ((ll.NO_CI_WAIT, "wait-ci"), (ll.NO_CI_WAIT + 1, "handed-off")):
+        tick, launches, _ = make_tick(gh)
+        tick.now = lambda late=late: asked + late
+        tick.run()
+        assert tick.items[0]["action"] == action and not launches
+    assert "only cancelled checks: guard" in tick.items[0]["reason"]
+    assert "did not appear for 60 min" in tick.items[0]["reason"]
 
 
 @pytest.mark.parametrize(
@@ -662,6 +680,7 @@ def test_cancelled_checks_that_cannot_be_repeated_are_handed_over(monkeypatch, r
     assert tick.items[0]["action"] == "handed-off" and not launches
     assert "only cancelled checks: guard" in tick.items[0]["reason"]
     assert len(calls) == int(refused)
+    assert ("run 42 could not be repeated: HTTP 403" in tick.items[0]["reason"]) is refused
 
 
 def test_green_with_acceptance_pass_and_claims_ticks_boxes_and_is_done():
