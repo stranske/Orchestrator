@@ -734,14 +734,15 @@ def test_a_dry_run_files_and_writes_nothing(tmp_path, filing):
 
 BLOCKED_TEXT = """## Tasks
 
-- [ ] Reproduce the finding against current main (a failing test, or a cited code path).
-- [ ] Fix it, with a regression test that fails before the fix; or, if it does not reproduce or is \
-intended, write the evidence as a comment on this issue.
+- [ ] Reproduce the finding in `src/x.py:5` against current main (a failing test, or a cited code path).
+- [ ] Fix it in `src/x.py:5`, with a regression test that fails before the fix; or, if it does not reproduce \
+or is intended, write the evidence as a comment on this issue.
 
 ## Acceptance criteria
 
-- [ ] Either a regression test in this change fails on the code before the fix and passes with it, or \
-a comment on this issue cites the code or the test that shows the finding is not a defect.
+- [ ] Either a regression test in this change, run with `python -m pytest` or `node --test`, fails on the code \
+before the fix and passes with it, or a comment on this issue cites the code or the test that shows the finding \
+is not a defect.
 """
 
 
@@ -750,7 +751,7 @@ def test_each_fault_of_a_finding_gets_a_box_and_a_test(tmp_path, filing):
     hub = Hub()
     filing(hub)
     body = hub.made[0]["body"]
-    assert "List every separate fault the finding names, one box for each" in body
+    assert "List every separate fault the finding names in `" in body and "one box for each" in body
     assert "repaired, with a test of its own that fails before the repair" in body
     assert "shown not to be a defect, with the code or the test that proves it" in body
     assert "A repair of only some of them does not close this issue." in body
