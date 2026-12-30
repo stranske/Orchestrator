@@ -391,6 +391,47 @@ def test_a_failure_after_the_first_page_is_named(monkeypatch):
     assert len(calls) == 1
 
 
+def test_newest_run_failure_leg_on_the_second_page_is_named(monkeypatch):
+    """Legs of different runs can finish out of order and land on separate pages."""
+    early, mid, late = "2026-12-27T10:00:00Z", "2026-12-27T10:01:00Z", "2026-12-27T10:02:00Z"
+
+    def workflow_check(run: int, conclusion: str, at: str, *, name: str = "build"):
+        return {
+            **check_run(name, conclusion, url=f"run-{run}", completed_at=at),
+            "checkSuite": {"workflowRun": {"databaseId": run, "workflow": {"databaseId": 1}}},
+        }
+
+    pr = pr_node(failing=())
+    pr["commits"]["nodes"][0]["commit"]["id"] = "commit-h1"
+    page1 = [check_run(f"pad-{n}", "SUCCESS") for n in range(1, 79)]
+    page1.append(workflow_check(11, "SUCCESS", mid))
+    page2 = [workflow_check(12, "FAILURE", early), workflow_check(12, "SUCCESS", late)]
+    check_contexts(pr).update(nodes=page1, pageInfo={"hasNextPage": True, "endCursor": "after-80"})
+    calls = []
+
+    def graphql(args, *, rest):
+        assert args[:2] == ["api", "graphql"] and not rest
+        if any(arg.startswith("q=") for arg in args):
+            return json.dumps(
+                {"data": {"search": {"nodes": [pr], "pageInfo": {"hasNextPage": False}}}}
+            )
+        calls.append(args)
+        contexts = {"nodes": page2, "pageInfo": {"hasNextPage": False, "endCursor": None}}
+        return json.dumps(
+            {"data": {"node": {"oid": "h1", "statusCheckRollup": {"contexts": contexts}}}}
+        )
+
+    monkeypatch.setattr(ll, "_gh", graphql)
+    gh = FakeGH([])
+    gh.looped_prs = ll.GitHub().looped_prs
+    tick, launches, _ = make_tick(gh)
+    tick.run()
+    assert tick.items[0]["action"] == "round"
+    assert "build" in tick.items[0]["reason"]
+    assert "build" in launches[0]["prompt"]
+    assert len(calls) == 1
+
+
 def test_an_unreadable_page_starts_no_round(monkeypatch):
     gh, calls = paged_checks(monkeypatch, page_error=True)
     tick, launches, _ = make_tick(gh)
