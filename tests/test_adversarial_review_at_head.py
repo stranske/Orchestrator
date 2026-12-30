@@ -269,6 +269,37 @@ def _blocked_followup():
     }
 
 
+def _followup_boxes(body: str) -> tuple[list[str], list[str]]:
+    tasks_section = body.split("## Tasks\n\n", 1)[1].split("\n\n## ", 1)[0]
+    criteria_section = body.split("## Acceptance criteria\n\n", 1)[1]
+    task_boxes = [line for line in tasks_section.splitlines() if line.startswith("- [ ]")]
+    criterion_boxes = [line for line in criteria_section.splitlines() if line.startswith("- [ ]")]
+    return task_boxes, criterion_boxes
+
+
+def _assert_followup_box_wording(body: str) -> None:
+    task_boxes, criterion_boxes = _followup_boxes(body)
+    assert len(task_boxes) == 2, task_boxes
+    assert len(criterion_boxes) == 1, criterion_boxes
+    for box in task_boxes + criterion_boxes:
+        lowered = box.lower()
+        assert "merged" not in lowered, box
+        assert "closing comment" not in lowered, box
+    criterion = criterion_boxes[0].lower()
+    assert "regression test" in criterion and "before the fix" in criterion, criterion_boxes
+    assert "comment on this issue" in criterion, criterion_boxes
+
+
+def _followup_issue_body(outcome=None) -> str:
+    body = adversarial.followup_body(TARGET, "a" * 40, outcome or _blocked_followup())
+    _assert_followup_box_wording(body)
+    return body
+
+
+def test_followup_boxes_can_all_be_met_before_the_merge():
+    _assert_followup_box_wording(adversarial.followup_body(TARGET, "a" * 40, _blocked_followup()))
+
+
 class FollowupGitHub:
     """A disposable remote store; a create may commit without delivering its response."""
 
@@ -379,7 +410,7 @@ def test_followup_remote_record_is_reused_without_a_local_receipt(brain):
         {
             "number": 90,
             "title": adversarial.FOLLOWUP_TITLE.format(target=TARGET, short="a" * 7),
-            "body": adversarial.followup_body(TARGET, "a" * 40, _blocked_followup()),
+            "body": _followup_issue_body(),
         }
     ]
     out = _file_blocked(gh)
@@ -397,7 +428,7 @@ def test_followup_incomplete_or_duplicate_search_refuses_create(brain, duplicate
             {
                 "number": n,
                 "title": adversarial.FOLLOWUP_TITLE.format(target=TARGET, short="a" * 7),
-                "body": adversarial.followup_body(TARGET, "a" * 40, _blocked_followup()),
+                "body": _followup_issue_body(),
             }
             for n in (90, 91)
         ]
@@ -529,7 +560,7 @@ def test_followup_crashed_process_keeps_pending_create_and_releases_lock(brain):
             {
                 "number": 90,
                 "title": adversarial.FOLLOWUP_TITLE.format(target=TARGET, short="a" * 7),
-                "body": adversarial.followup_body(TARGET, "a" * 40, outcome),
+                "body": _followup_issue_body(outcome),
             }
         ]
         assert _file_blocked(gh)["issue"] == 90

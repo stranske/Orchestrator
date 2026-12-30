@@ -269,6 +269,39 @@ class TestAggregatePanel(unittest.TestCase):
         self.assertIn("missing tooltip", agg["evidence_gaps"])
 
 
+def test_an_unscored_dimension_is_not_zero():
+    agg = ur.aggregate_panel(
+        {
+            "claude": {
+                "scores": {
+                    "wired": 9,
+                    "usability": 8,
+                    "help_clarity": 8,
+                    "workflow_productivity": 8,
+                },
+                "overall": 8,
+                "findings": [],
+            },
+            "codex": {
+                "scores": {
+                    "wired": 9,
+                    "usability": 8,
+                    "help_clarity": 8,
+                    "workflow_productivity": 8,
+                },
+                "overall": 8,
+                "findings": [],
+            },
+        },
+        {"worst_case": "Run Demo", "findings": []},
+        n_evaluators=2,
+    )
+    assert agg["dimension_medians"]["truthfulness"] is None
+    assert ur.printable(agg)["dimension_medians"]["truthfulness"] == "not scored"
+    assert agg["overall_median"] == 8
+    assert ur.derive_findings({}, agg["dimension_medians"]) == []
+
+
 class TestPanelSubjectRegistration(unittest.TestCase):
     """The panel's evidence is only minable if the panel registers a research subject."""
 
@@ -460,3 +493,30 @@ class TestTruthfulnessSubstanceRail(unittest.TestCase):
         self.assertIn("fabricated_output", ur.build_adversarial_prompt(ur._sample_bundle()))
         self.assertIn("truthfulness", ur.DIMENSIONS)
         self.assertIn("fabricated_output", ur.FAILURE_MODES)
+
+
+def test_reviewer_credit_does_not_depend_on_the_order_of_names():
+    findings = {
+        "alice": [
+            {"screen": "A", "element": "one", "failure_mode": "confusion", "click_path": ["a"]}
+        ],
+        "bob": [
+            {"screen": "B", "element": "two", "failure_mode": "confusion", "click_path": ["b"]}
+        ],
+    }
+    marks = []
+    for names in (("alice", "bob"), ("bob", "alice")):
+        accepted, _ = ur.aggregate_accepted_findings({n: findings[n] for n in names}, [], 2)
+        marks.append(
+            {
+                n: ur.panel_arm_outcome(
+                    {"scores": {"navigation": 5}},
+                    findings[n],
+                    set(),
+                    True,
+                    ur.in_an_accepted_group(n, accepted),
+                )[1]
+                for n in names
+            }
+        )
+    assert marks == [{"alice": "durable", "bob": "durable"}] * 2

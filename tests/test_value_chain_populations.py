@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+import capabilities
 import paths
 import research_usage_guard
 import value_chain_monitor as monitor
@@ -381,9 +382,11 @@ def test_issue_preparer_demand_counts_only_issues_open_when_the_hook_went_live(
         assert monitor.situation_count(cid, inputs) == 5
 
 
+@pytest.mark.usefixtures("runtime_ac_restored")
 def test_runtime_ac_population_is_agent_prs_with_an_executable_spec(tmp_path, monkeypatch):
     """Demand: PRs whose authored spec holds a non-manual check, whether or not it ever ran.
-    Usable: those PRs whose checks returned PASS or FAIL on a head or on the merge commit."""
+    Usable: those PRs whose checks returned PASS or FAIL on a head or on the merge commit.
+    Actionable: those usable PRs with at least one failed check."""
     # The steps past usable read the hollow route's record under the state dir: never the live one.
     monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path / "state"))
     con = sqlite3.connect(tmp_path / "b.db")
@@ -435,9 +438,15 @@ def test_runtime_ac_population_is_agent_prs_with_an_executable_spec(tmp_path, mo
         )
 
     ran = [{"command": "python -m unittest", "type": "command", "status": "PASS", "returncode": 0}]
-    gate("o/r#1", spec("s1", ["command"], "o/r#11"), status="executed", evidence=ran)  # usable
+    failed = {**ran[0], "status": "FAIL", "returncode": 1}
+    gate(
+        "o/r#1",
+        spec("s1", ["command"], "o/r#11"),
+        status="executed",
+        evidence=[*ran, {**failed, "returncode": None}],
+    )  # usable, with no executed failure
     gate("o/r#2", spec("s2", ["command", "manual"], "o/r#12"))  # demand, merged later: usable
-    recheck("FAIL", "o/r#12", pr="o/r#2", evidence=[{**ran[0], "status": "FAIL", "returncode": 1}])
+    recheck("FAIL", "o/r#12", pr="o/r#2", evidence=[failed])
     gate(
         "o/r#3",
         spec("s3", ["command"], "o/r#13"),
@@ -451,14 +460,45 @@ def test_runtime_ac_population_is_agent_prs_with_an_executable_spec(tmp_path, mo
     recheck("PASS", "o/r#17", pr="o/r#7")  # legacy overall verdict, no check return code
     gate("o/r#8", spec("s8", ["command"], "o/r#12"))  # second PR, same issue as o/r#2
     recheck("PASS", "o/r#12", evidence=ran)  # legacy row without PR identity
+    gate(
+        "o/r#9",
+        spec("s9", ["command"], "o/r#19"),
+        status="executed",
+        evidence=[{"command": "python -m pytest", "status": "FAIL", "returncode": 1}],
+    )  # legacy executable head evidence
+    recheck("FAIL", "o/r#19", pr="o/r#9", evidence=[failed])
+    recheck("PASS", "o/r#19", pr="o/r#9", evidence=ran)  # still one PR that asked for action
+    gate(
+        "o/r#10",
+        spec("s10", ["command"], "o/r#20"),
+        status="executed",
+        evidence=[*ran, {**failed, "type": "non_regression"}],
+    )  # passing named check, failed regression check
+    legacy_no_tests = {"command": "python -m pytest", "status": "FAIL", "returncode": 5}
+    gate(
+        "o/r#11",
+        spec("s11", ["command"], "o/r#21"),
+        status="executed",
+        evidence=[legacy_no_tests],
+    )  # no tests collected, so no usable verdict
+    gate("o/r#12", spec("s12", ["command"], "o/r#22"))
+    recheck("FAIL", "o/r#22", pr="o/r#12", evidence=[*ran, legacy_no_tests])
+    gate("o/r#13", spec("s13-manual", ["manual"], "o/r#23"), ts=IN - 1)
+    revised = spec("s13-revised", ["command"], "o/r#23")
+    gate("o/r#13", revised, status="executed", evidence=[failed])
+    recheck("FAIL", "o/r#23", pr="o/r#13", evidence=[failed])
     got = monitor._runtime_ac_population(con, NOW - 90 * 86400, NOW)
-    assert (got["demand"], got["usable"]) == (5, 2)
+    assert (got["demand"], got["usable"], got["actionable"]) == (10, 6, 4)
     # Nothing routed on this machine: a measured zero past usable, never the generic edges.
     assert got["situation_chain"]["acted_on"] == 0
-    assert (
-        monitor.situation_count("runtime-ac-checks", {"populations": {"runtime-ac-checks": got}})
-        == 5
-    )
+    ledger = tmp_path / "capabilities.json"
+    capabilities.register("runtime-ac-checks", {"status": "canary"}, path=ledger)
+    (row,) = monitor.report(
+        now=NOW,
+        path=ledger,
+        inputs={"edges": [], "populations": {"runtime-ac-checks": got}},
+    )["rows"]
+    assert (row["situation_count"], row["usable"], row["actionable"]) == (10, 6, 4)
 
 
 def test_an_unmeasured_row_prints_what_it_would_need():
@@ -3152,3 +3192,9 @@ def test_synthesis_promotion_consistent_report_clears_inconsistent_chain_finding
     )
     assert cleared["findings"] == 0 and cleared["closed"] == 1
     assert (issues[2141]["state"], issues[2141]["state_reason"]) == ("closed", "completed")
+
+
+@pytest.fixture
+def runtime_ac_restored(monkeypatch):
+    """The check as it runs when restored; see test_runtime_ac_checks_retired.py."""
+    monkeypatch.delitem(capabilities.DECLARED_RETIREMENTS, "runtime-ac-checks", raising=False)

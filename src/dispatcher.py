@@ -49,6 +49,7 @@ import feedback
 import local_loop
 import provision
 import repo_knowledge
+import router
 import worktree_git
 
 # Loaded-source provenance marker, validated against physical signed closure.
@@ -171,12 +172,7 @@ def _persist_profile_completion(write, run_id: str, **fields) -> None:
             write(run_id, **fields, lock_timeout_s=min(0.2, remaining))
             return
         except sqlite3.OperationalError as exc:
-            code = getattr(exc, "sqlite_errorcode", None)
-            locked = (
-                isinstance(code, int)
-                and (code & 255) in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
-            ) or str(exc).lower() in {"database is locked", "database table is locked"}
-            if not locked:
+            if not feedback.is_database_locked(exc):
                 raise
         remaining = deadline - time.monotonic()
         if attempt < 7 and remaining > 0:
@@ -184,6 +180,42 @@ def _persist_profile_completion(write, run_id: str, **fields) -> None:
     raise _CompletionPersistencePending(
         {"operation": write.__name__, "run_id": run_id, "fields": fields, "reason": "sqlite_busy"}
     )
+
+
+START_SHORT_WAIT_S = 5.0
+START_TOTAL_WAIT_S = 60.0
+
+
+class _StartWrites:
+    """Give one start a shared budget across its feedback writes and their retries."""
+
+    def __init__(self, agent: str):
+        self.agent = agent
+        self.remaining = START_TOTAL_WAIT_S
+        self.recovered = False
+
+    def write(self, persist, *args, required: bool, **fields) -> None:
+        started = time.monotonic()
+        deadline = started + self.remaining
+        try:
+            try:
+                persist(*args, **fields, lock_deadline=min(started + START_SHORT_WAIT_S, deadline))
+            except sqlite3.OperationalError as exc:
+                if not feedback.is_database_locked(exc) or time.monotonic() >= deadline:
+                    raise
+                persist(*args, **fields, lock_deadline=deadline)
+                self.recovered = True
+        except sqlite3.OperationalError as exc:
+            if required and feedback.is_database_locked(exc):
+                feedback.record_start_lock_event(self.agent, "refused")
+            raise
+        finally:
+            self.remaining = max(0.0, deadline - time.monotonic())
+
+    def admitted(self) -> None:
+        if self.recovered:
+            self.recovered = False
+            feedback.record_start_lock_event(self.agent, "saved")
 
 
 ORCH_DIR = Path(__file__).resolve().parent
@@ -200,11 +232,18 @@ OFFLOAD_DIR = Path(
 AGENT_RUNTIME_DIR = Path(os.environ.get("ORCH_AGENT_RUNTIME_DIR", LOCAL_RUNTIME / "agent-runtime"))
 # Infrastructure delegates must not consume the registry-prefix opener slots.
 INFRA_REPOS = {"stranske/Workflows", "stranske/Orchestrator"}
+INFRA_BRANCH_PREFIX = "orch"
+DISPATCH_BRANCH_PREFIXES: tuple[str, ...] = (
+    INFRA_BRANCH_PREFIX,
+    *sorted(router.agent_names()),
+)
 
 
 def _dispatch_branch(target: str, lane: str, agent: str, prefix: str | None) -> str:
     repo, num = provision.parse_target(target)
-    prefix = prefix if prefix is not None else ("orch" if repo in INFRA_REPOS else agent)
+    prefix = (
+        prefix if prefix is not None else (INFRA_BRANCH_PREFIX if repo in INFRA_REPOS else agent)
+    )
     prefix = prefix.rstrip("/")
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*(?:/[A-Za-z0-9_][A-Za-z0-9_-]*)*", prefix):
         raise ValueError("branch prefix must contain nonempty alphanumeric, '_' or '-' segments")
@@ -359,8 +398,15 @@ def _owner_decision_block(target: str) -> str:
     repo = target.split("#")[0].split(" ")[0] if "/" in target else None
     try:
         decisions = feedback.owner_decisions_for(repo=repo, target=target)
-    except Exception:
-        decisions = []
+    except Exception as exc:
+        print(
+            f"warn: owner decisions could not be read for {target} from {feedback.DB_PATH}: {exc}",
+            file=sys.stderr,
+        )
+        return (
+            "OWNER DECISIONS: could not be read from "
+            f"{feedback.DB_PATH} (`owner_questions`; or `feedback.py questions`)."
+        )
     if not decisions:
         return ""
     lines = "\n".join(f"- {d['question']} -> {d['decision']}" for d in decisions)
@@ -918,11 +964,17 @@ def format_offload_retention(report: dict) -> str:
 AGENT_RUNTIME_RETENTION_DAYS_DEFAULT = 7.0
 AGENT_RUNTIME_RETENTION_ENV = "ORCH_AGENT_RUNTIME_RETENTION_DAYS"
 
+# Cursor stores chats under CURSOR_CONFIG_DIR (`config/chats/<workspace>/<chat>/`).
+# One relative path is shared by the runtime prelude and retention prune list.
+CURSOR_CONFIG_DIR_REL = "config"
+CURSOR_CHAT_HISTORY_REL = f"{CURSOR_CONFIG_DIR_REL}/chats"
+
 # Per-agent history folders that can be pruned
 # Maps agent name to list of (folder_path_relative_to_agent_base, is_session_folder)
 # Session folders contain conversation/chat history that can be pruned by age
 AGENT_HISTORY_FOLDERS: dict[str, list[tuple[str, bool]]] = {
     "cursor": [
+        (CURSOR_CHAT_HISTORY_REL, True),
         (".cursor/chats", True),
         (".cursor/projects", True),
         (".cursor/ai-tracking", True),
@@ -1054,10 +1106,106 @@ _CLAIM_SESSION_META_KEYS = (
     "log",
 )
 
+# Cap dispatch-log reads during retention: enough for chat/session harvest, not whole multi-day logs.
+_DISPATCH_LOG_HARVEST_MAX_BYTES = 2_000_000
+
+
+def _resume_tokens_from_log_lines(lines: list[str]) -> set[str]:
+    """Harvest CLI session/chat identifiers from log lines (same patterns as ledger_reconcile)."""
+    import ledger_reconcile
+
+    found: set[str] = set()
+    for line in lines:
+        for _kind, pattern in ledger_reconcile.RESUME_PATTERNS:
+            match = pattern.search(line)
+            if match:
+                found.add(match.group(1))
+    return found
+
+
+def _resume_tokens_from_dispatch_log(log_path: Path) -> set[str]:
+    """Read a live claim's dispatch log for session tokens when meta only carries orchestrator run_id."""
+    try:
+        size = log_path.stat().st_size
+    except OSError as exc:
+        raise RuntimeError(f"dispatch log unreadable: {log_path}: {exc}") from exc
+    try:
+        with log_path.open("rb") as handle:
+            if size > _DISPATCH_LOG_HARVEST_MAX_BYTES:
+                head = handle.read(_DISPATCH_LOG_HARVEST_MAX_BYTES)
+                handle.seek(-_DISPATCH_LOG_HARVEST_MAX_BYTES, os.SEEK_END)
+                tail = handle.read()
+                lines = (
+                    head.decode("utf-8", errors="replace").splitlines()
+                    + tail.decode("utf-8", errors="replace").splitlines()
+                )
+            else:
+                lines = handle.read().decode("utf-8", errors="replace").splitlines()
+    except OSError as exc:
+        raise RuntimeError(f"dispatch log unreadable: {log_path}: {exc}") from exc
+    return _resume_tokens_from_log_lines(lines)
+
+
+def _normalize_worktree_path(raw: str) -> str:
+    stripped = raw.strip()
+    if not stripped:
+        return ""
+    try:
+        return str(Path(stripped).expanduser().resolve())
+    except OSError:
+        return stripped
+
+
+def _vibe_sessions_for_worktrees(worktrees: set[str]) -> set[str]:
+    """Return Vibe session directory names whose meta.json working_directory matches a live worktree."""
+    normalized = {_normalize_worktree_path(wt) for wt in worktrees if wt.strip()}
+    normalized.discard("")
+    if not normalized or not AGENT_RUNTIME_DIR.is_dir():
+        return set()
+    try:
+        runtime_root = AGENT_RUNTIME_DIR.resolve()
+    except OSError as exc:
+        raise RuntimeError(f"runtime root unreadable during vibe session scan: {exc}") from exc
+    vibe_agent_dir = AGENT_RUNTIME_DIR / "vibe"
+    vibe_sessions_dir = vibe_agent_dir / ".vibe" / "logs" / "session"
+    if (
+        not _is_safe_runtime_path(vibe_agent_dir, runtime_root)
+        or not vibe_agent_dir.is_dir()
+        or not _is_safe_runtime_path(vibe_sessions_dir, runtime_root, stop_at=vibe_agent_dir)
+        or not vibe_sessions_dir.is_dir()
+    ):
+        return set()
+    try:
+        session_entries = list(vibe_sessions_dir.iterdir())
+    except OSError as exc:
+        raise RuntimeError(f"vibe session scan failed: {exc}") from exc
+
+    matched: set[str] = set()
+    for session_dir in session_entries:
+        if not _is_safe_runtime_path(session_dir, runtime_root) or not session_dir.is_dir():
+            continue
+        meta_path = session_dir / "meta.json"
+        if not _is_safe_runtime_path(meta_path, runtime_root) or not meta_path.is_file():
+            continue
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8", errors="ignore") or "{}")
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(meta, dict):
+            continue
+        env = meta.get("environment")
+        if not isinstance(env, dict):
+            continue
+        wd = env.get("working_directory")
+        if isinstance(wd, str) and wd.strip() and _normalize_worktree_path(wd) in normalized:
+            matched.add(session_dir.name)
+    return matched
+
 
 def _collect_active_agent_runtime_sessions(now: float) -> set[str]:
     """Collect active session/conversation tokens and paths from live claims and Brain resume_tokens."""
     tokens: set[str] = set()
+    live_vibe_worktrees: set[str] = set()
 
     cdir = claims._claims_dir()
     if cdir.is_dir():
@@ -1073,15 +1221,29 @@ def _collect_active_agent_runtime_sessions(now: float) -> set[str]:
                 or ".dead." in claim_dir.name
             ):
                 continue
-            if not claims._is_held(claim_dir, claims.CLAIM_TTL_DEFAULT, now):
+            try:
+                held = claims._is_held(claim_dir, claims.CLAIM_TTL_DEFAULT, now)
+            except (AttributeError, TypeError, ValueError, OSError) as exc:
+                raise RuntimeError(f"held claim meta unreadable: {claim_dir.name}: {exc}") from exc
+            if not held:
                 continue
             meta = claims._read_meta(claim_dir)
             if not isinstance(meta, dict):
-                continue
+                raise RuntimeError(f"held claim meta unreadable: {claim_dir.name}")
             for key in _CLAIM_SESSION_META_KEYS:
                 val = meta.get(key)
                 if isinstance(val, str) and val.strip():
                     tokens.add(val.strip())
+            log_val = meta.get("log")
+            if isinstance(log_val, str) and log_val.strip():
+                tokens.update(_resume_tokens_from_dispatch_log(Path(log_val.strip())))
+            if str(meta.get("agent") or "").strip() == "vibe":
+                wt_val = meta.get("worktree")
+                if isinstance(wt_val, str) and wt_val.strip():
+                    live_vibe_worktrees.add(wt_val.strip())
+
+    if live_vibe_worktrees:
+        tokens.update(_vibe_sessions_for_worktrees(live_vibe_worktrees))
 
     try:
         with contextlib.closing(feedback._conn()) as conn:
@@ -1167,6 +1329,42 @@ def _entry_matches_active_session(
                 if name in id_tokens or Path(name).stem in id_tokens:
                     return True
     return False
+
+
+def _history_folder_prune_entries(
+    folder: Path,
+    folder_rel: str,
+    *,
+    runtime_root: Path,
+    agent_dir: Path,
+) -> list[Path]:
+    """Return immediate or nested session entries to age-prune under a history folder."""
+    rel = folder_rel.replace("\\", "/")
+    nested = rel == CURSOR_CHAT_HISTORY_REL
+    try:
+        top_level = sorted(folder.iterdir())
+    except OSError:
+        return []
+    if not nested:
+        return [entry for entry in top_level if _is_safe_runtime_path(entry, runtime_root)]
+    entries: list[Path] = []
+    for middle in top_level:
+        if not _is_safe_runtime_path(middle, runtime_root, stop_at=agent_dir):
+            continue
+        try:
+            middle_st = middle.lstat()
+        except OSError:
+            continue
+        if not stat.S_ISDIR(middle_st.st_mode) or stat.S_ISLNK(middle_st.st_mode):
+            continue
+        try:
+            children = sorted(middle.iterdir())
+        except OSError:
+            continue
+        for entry in children:
+            if _is_safe_runtime_path(entry, runtime_root):
+                entries.append(entry)
+    return entries
 
 
 def prune_agent_runtime(
@@ -1275,12 +1473,11 @@ def prune_agent_runtime(
                 "bytes_removed": 0,
             }
 
-            try:
-                entries = sorted(folder.iterdir())
-            except OSError:
-                continue
+            entries = _history_folder_prune_entries(
+                folder, folder_rel, runtime_root=runtime_root, agent_dir=agent_dir
+            )
 
-            # Check each immediate subdirectory or regular file (session/chat/log entries)
+            # Check each session subdirectory or regular file (session/chat/log entries)
             for entry in entries:
                 if not _is_safe_runtime_path(entry, runtime_root):
                     continue
@@ -1758,14 +1955,17 @@ def _ensure_agent_runtime(agent: str) -> Path:
         cursor_home = base / ".cursor"
         for sub in ("projects", "chats", "ai-tracking"):
             (cursor_home / sub).mkdir(parents=True, exist_ok=True)
-        (base / "config").mkdir(parents=True, exist_ok=True)
+        (base / CURSOR_CONFIG_DIR_REL).mkdir(parents=True, exist_ok=True)
+        (base / CURSOR_CHAT_HISTORY_REL).mkdir(parents=True, exist_ok=True)
         (base / "node-compile-cache").mkdir(parents=True, exist_ok=True)
         _runtime_link(REAL_HOME / ".cursor" / "cursor-agent.env", cursor_home / "cursor-agent.env")
         _runtime_link(
-            REAL_HOME / ".cursor" / "cli-config.json", base / "config" / "cli-config.json"
+            REAL_HOME / ".cursor" / "cli-config.json",
+            base / CURSOR_CONFIG_DIR_REL / "cli-config.json",
         )
         _runtime_link(
-            REAL_HOME / ".cursor" / "agent-cli-state.json", base / "config" / "agent-cli-state.json"
+            REAL_HOME / ".cursor" / "agent-cli-state.json",
+            base / CURSOR_CONFIG_DIR_REL / "agent-cli-state.json",
         )
     elif agent == "vibe":
         vibe_home = base / ".vibe"
@@ -2131,7 +2331,7 @@ def _agent_runtime_prelude(agent: str) -> str:
             [
                 "export AGENT_CLI_CREDENTIAL_STORE=memory",
                 f"export CURSOR_DATA_DIR={shlex.quote(str(base / '.cursor'))}",
-                f"export CURSOR_CONFIG_DIR={shlex.quote(str(base / 'config'))}",
+                f"export CURSOR_CONFIG_DIR={shlex.quote(str(base / CURSOR_CONFIG_DIR_REL))}",
                 f"export NODE_COMPILE_CACHE={shlex.quote(str(base / 'node-compile-cache'))}",
             ]
         )
@@ -2821,7 +3021,267 @@ def _local_group_cpu(pgid: int) -> dict[int, str] | None:
         return None
 
 
-def _stop_local_group(proc: subprocess.Popen) -> None:
+def _local_process_table() -> dict[int, tuple[int, int, str]] | None:
+    """Live non-zombie processes as {pid: (ppid, pgid, lstart)}, or None if unreadable."""
+    try:
+        sample = subprocess.run(
+            ["ps", "-axo", "pid=,ppid=,pgid=,stat=,lstart="],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=5,
+            stdin=subprocess.DEVNULL,
+            env={**os.environ, "LC_ALL": "C"},
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    table: dict[int, tuple[int, int, str]] = {}
+    for row in sample.stdout.splitlines():
+        parts = row.split(None, 4)
+        if len(parts) < 5:
+            continue
+        try:
+            pid = int(parts[0])
+            ppid = int(parts[1])
+            pgid = int(parts[2])
+        except ValueError:
+            continue
+        if parts[3].startswith("Z"):
+            continue
+        table[pid] = (ppid, pgid, " ".join(parts[4].split()))
+    return table
+
+
+def _read_linux_proc_stat(pid: int) -> tuple[str, int, int, str] | None:
+    """Single /proc read: (state, ppid, pgrp, starttime_ticks) or None."""
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        if len(fields) <= 19:
+            return None
+        state = fields[0].strip() or fields[0][-1:]
+        return (state, int(fields[1]), int(fields[2]), fields[19])
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    except (OSError, ValueError):
+        return None
+
+
+def _proc_start_token(pid: int, lstart: str) -> str | None:
+    """Start-clock (Linux /proc starttime) or start-time (ps lstart) to guard against pid reuse."""
+    if sys.platform == "linux":
+        row = _read_linux_proc_stat(pid)
+        if row is None:
+            return None
+        state, _ppid, _pgrp, ticks = row
+        if state == "Z":
+            return None
+        return f"ticks:{ticks}"
+    return f"lstart:{lstart}"
+
+
+def _descendant_start_from_row(
+    pid: int,
+    row: tuple[int, int, str],
+    *,
+    expected_ppid: int | None = None,
+) -> str | None:
+    """Enroll start token only when /proc identity still matches the ps table row (and parent if given)."""
+    row_ppid, row_pgid, lstart = row
+    if sys.platform == "linux":
+        proc_row = _read_linux_proc_stat(pid)
+        if proc_row is None:
+            return None
+        state, ppid, pgrp, ticks = proc_row
+        if state == "Z":
+            return None
+        if ppid != row_ppid or pgrp != row_pgid:
+            return None
+        if expected_ppid is not None and ppid != expected_ppid:
+            return None
+        return f"ticks:{ticks}"
+    if expected_ppid is not None and row_ppid != expected_ppid:
+        return None
+    return f"lstart:{lstart}"
+
+
+def _ps_lstart_token(pid: int) -> str | None:
+    """Independent per-pid start-time lookup (`ps -p`); None when unreadable or gone."""
+    try:
+        sample = subprocess.run(
+            ["ps", "-o", "lstart=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            stdin=subprocess.DEVNULL,
+            env={**os.environ, "LC_ALL": "C"},
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    lstart = " ".join(sample.stdout.split())
+    if sample.returncode or not lstart:
+        return None
+    return f"lstart:{lstart}"
+
+
+def _current_start_token(pid: int, expected_start: str) -> str | None:
+    """The pid's start token read from the live process, never from the recorded value."""
+    if expected_start.startswith("lstart:"):
+        return _ps_lstart_token(pid)
+    return _proc_start_token(pid, "")
+
+
+def _proc_still_matches(pid: int, expected_start: str) -> bool:
+    current = _current_start_token(pid, expected_start)
+    return current is not None and current == expected_start
+
+
+def _live_by_proc_identity(descendants: set[tuple[int, str]]) -> dict[int, str]:
+    """Live recorded descendants using per-pid identity only (no ps snapshot)."""
+    self_pid = os.getpid()
+    live: dict[int, str] = {}
+    for pid, start in descendants:
+        if pid == self_pid:
+            continue
+        if _proc_still_matches(pid, start):
+            live[pid] = start
+    return live
+
+
+def _proc_matches_start(
+    pid: int, expected_start: str, table: dict[int, tuple[int, int, str]]
+) -> bool:
+    row = table.get(pid)
+    if row is None:
+        return False
+    current = _proc_start_token(pid, row[2])
+    return current is not None and current == expected_start
+
+
+def _record_local_descendants(
+    root_pid: int | None,
+    descendants: set[tuple[int, str]],
+    *,
+    table: dict[int, tuple[int, int, str]] | None = None,
+) -> dict[int, tuple[int, int, str]] | None:
+    """Record live descendants of `root_pid` (and of live recorded descendants) as (pid, start)."""
+    if table is None:
+        table = _local_process_table()
+    if table is None:
+        return None
+    self_pid = os.getpid()
+    children_by_ppid: dict[int, list[int]] = {}
+    for pid, (ppid, _pgid, _lstart) in table.items():
+        if pid != ppid:
+            children_by_ppid.setdefault(ppid, []).append(pid)
+
+    queue: list[int] = []
+    seen: set[int] = set()
+    if root_pid is not None:
+        seen.add(root_pid)
+        queue.append(root_pid)
+        for pid, row in table.items():
+            _ppid, pgid, _lstart = row
+            if pgid == root_pid and pid not in seen and pid != self_pid:
+                start = _descendant_start_from_row(pid, row)
+                if start is None:
+                    continue
+                seen.add(pid)
+                descendants.add((pid, start))
+                queue.append(pid)
+
+    for pid, expected_start in list(descendants):
+        if pid not in seen and pid != self_pid and _proc_matches_start(pid, expected_start, table):
+            seen.add(pid)
+            queue.append(pid)
+
+    while queue:
+        parent = queue.pop()
+        for child in children_by_ppid.get(parent, ()):
+            if child in seen or child == self_pid or child == root_pid:
+                continue
+            start = _descendant_start_from_row(child, table[child], expected_ppid=parent)
+            if start is None:
+                continue
+            seen.add(child)
+            descendants.add((child, start))
+            queue.append(child)
+    return table
+
+
+def _live_recorded_descendants(
+    descendants: set[tuple[int, str]],
+    *,
+    table: dict[int, tuple[int, int, str]] | None = None,
+) -> dict[int, str] | None:
+    """Live recorded descendants (plus any live children they spawned) as {pid: start}."""
+    if not descendants:
+        return {}
+    snapshot = _record_local_descendants(None, descendants, table=table)
+    if snapshot is None:
+        return None
+    self_pid = os.getpid()
+    live: dict[int, str] = {}
+    for pid, start in descendants:
+        if pid == self_pid:
+            continue
+        if _proc_matches_start(pid, start, snapshot):
+            live[pid] = start
+    return live
+
+
+def _signal_verified_pid(pid: int, expected_start: str, sig: int) -> None:
+    """Signal `pid` only when a fresh read of its start-clock or start-time still matches."""
+    current = _current_start_token(pid, expected_start)
+    if current is None:
+        if expected_start.startswith("lstart:"):
+            print(
+                f"[orchestrator] cannot verify identity of pid {pid}; not signalling it",
+                flush=True,
+            )
+        return
+    if current != expected_start:
+        return
+    try:
+        os.kill(pid, sig)
+    except ProcessLookupError:
+        pass
+    except PermissionError as exc:
+        print(f"[orchestrator] cannot signal pid {pid}: {exc}", flush=True)
+
+
+def _live_recorded_or_proc(
+    recorded: set[tuple[int, str]],
+    *,
+    unreadable_msg: str | None = None,
+) -> dict[int, str]:
+    live = _live_recorded_descendants(recorded)
+    if live is not None:
+        return live
+    if unreadable_msg:
+        print(unreadable_msg, flush=True)
+    return _live_by_proc_identity(recorded)
+
+
+def _stop_local_group(
+    proc: subprocess.Popen,
+    descendants: set[tuple[int, str]] | None = None,
+) -> None:
+    recorded: set[tuple[int, str]] = set(descendants) if descendants is not None else set()
+    if proc.returncode is None:
+        _record_local_descendants(proc.pid, recorded)
+
+    tracked: dict[int, str] = {}
+    if recorded:
+        initial = _live_recorded_descendants(recorded)
+        if initial is None:
+            print(
+                "[orchestrator] warning: process table unreadable before main-group stop; "
+                "using /proc identity for recorded descendants",
+                flush=True,
+            )
+            initial = _live_by_proc_identity(recorded)
+        tracked = dict(initial)
+
     if proc.returncode is None or _local_group_cpu(proc.pid) != {}:
         with contextlib.suppress(ProcessLookupError):
             os.killpg(proc.pid, signal.SIGTERM)
@@ -2838,6 +3298,49 @@ def _stop_local_group(proc: subprocess.Popen) -> None:
                         break
                     time.sleep(0.05)
     proc.wait()
+
+    if not recorded:
+        return
+
+    ps_unreadable = (
+        "[orchestrator] warning: process table unreadable during descendant cleanup; "
+        "using /proc identity for recorded descendants"
+    )
+    # Every recorded identity gets SIGTERM, a grace period, then SIGKILL, timed from when it
+    # was first seen alive here; one discovered late gets its own grace, never a bare SIGKILL.
+    termed_at: dict[tuple[int, str], float] = {}
+    killed_at: dict[tuple[int, str], float] = {}
+    hard_deadline = time.monotonic() + 10
+    warned = False
+    while True:
+        alive = _live_recorded_descendants(recorded)
+        if alive is None:
+            if not warned:
+                print(ps_unreadable, flush=True)
+                warned = True
+            alive = _live_by_proc_identity(recorded)
+        now = time.monotonic()
+        for pid, start in alive.items():
+            tracked.setdefault(pid, start)
+            ident = (pid, start)
+            if ident not in termed_at:
+                termed_at[ident] = now
+                _signal_verified_pid(pid, start, signal.SIGTERM)
+            elif ident not in killed_at and now - termed_at[ident] >= 2:
+                killed_at[ident] = now
+                _signal_verified_pid(pid, start, signal.SIGKILL)
+        if not alive or now >= hard_deadline:
+            break
+        if all(
+            (pid, start) in killed_at and now - killed_at[(pid, start)] >= 1
+            for pid, start in alive.items()
+        ):
+            break
+        time.sleep(0.1 if not killed_at else 0.05)
+
+    remaining = _live_recorded_or_proc(recorded, unreadable_msg=ps_unreadable)
+    stopped = sum(1 for pid in tracked if pid not in remaining)
+    print(f"[orchestrator] stopped {stopped} recorded descendant(s)", flush=True)
 
 
 def _local_work_pushed(workspace: Path, started_ts: int, deadline: float) -> bool:
@@ -2885,8 +3388,10 @@ def _supervise_local(target: str, run_id: str, started_ts: int, command: str) ->
     last_activity = time.monotonic()
     next_push_check = 0.0
     previous = None
+    descendants: set[tuple[int, str]] = set()
 
     def activity() -> tuple[dict[int, str], int, int] | None:
+        _record_local_descendants(proc.pid, descendants)
         cpu = _local_group_cpu(proc.pid)
         if cpu is None:
             return None
@@ -2943,7 +3448,7 @@ def _supervise_local(target: str, run_id: str, started_ts: int, command: str) ->
             previous = current
         return 128 + stopped_by
     finally:
-        _stop_local_group(proc)
+        _stop_local_group(proc, descendants)
 
 
 def _spawn(d: dict) -> int:
@@ -3014,60 +3519,47 @@ def _spawn(d: dict) -> int:
         "capability_version_ids": d.get("capability_version_ids"),
         "acceptance_gate_ids": d.get("acceptance_gate_ids"),
     }
-    if selected_profile:
-        # Profile attribution is causal learning data. Persist the run before
-        # the attempt or process so a DB failure cannot launch unjoinable work
-        # or leave an orphan execution_attempt.
-        try:
-            feedback.record_run(*run_args, **run_kwargs)
-            _invoke_selected_compiled_capability(d)
-            if (d.get("routing_metadata") or {}).get("selected_capability_id"):
-                feedback.record_run(
-                    *run_args,
-                    **{
-                        **run_kwargs,
-                        "routing_metadata": d["routing_metadata"],
-                        "capability_ids": d.get("capability_ids"),
-                        "capability_version_ids": d.get("capability_version_ids"),
-                    },
-                )
-        except Exception:
+    # Persist the run before the attempt or process so required lineage can always be joined.
+    start_writes = _StartWrites(d["agent"])
+    required = bool(selected_profile) or lineage_required
+    try:
+        start_writes.write(feedback.record_run, *run_args, required=required, **run_kwargs)
+        _invoke_selected_compiled_capability(d)
+        if (d.get("routing_metadata") or {}).get("selected_capability_id"):
+            start_writes.write(
+                feedback.record_run,
+                *run_args,
+                required=required,
+                **{
+                    **run_kwargs,
+                    "routing_metadata": d["routing_metadata"],
+                    "capability_ids": d.get("capability_ids"),
+                    "capability_version_ids": d.get("capability_version_ids"),
+                },
+            )
+    except Exception as exc:
+        if selected_profile:
             claims.release(d["target"], d["agent"])
             raise
-    else:
-        try:
-            feedback.record_run(*run_args, **run_kwargs)
-            _invoke_selected_compiled_capability(d)
-            if (d.get("routing_metadata") or {}).get("selected_capability_id"):
-                feedback.record_run(
-                    *run_args,
-                    **{
-                        **run_kwargs,
-                        "routing_metadata": d["routing_metadata"],
-                        "capability_ids": d.get("capability_ids"),
-                        "capability_version_ids": d.get("capability_version_ids"),
-                    },
-                )
-        except Exception as exc:
-            adapters.record_ledger(
-                d["agent"],
-                count=0,
-                cost_usd=0.0,
-                event="telemetry_error",
-                run_id=run_id,
-                target=d["target"],
-                mode=d.get("mode"),
-                model=d.get("model"),
-                task_type=d.get("task_type"),
-                log_file=str(logf),
-                started_ts=started_ts,
-                error_hash=hashlib.sha256(str(exc).encode()).hexdigest(),
-            )
-            if lineage_required:
-                claims.release(d["target"], d["agent"])
-                raise RuntimeError(
-                    f"refusing dispatch without required completion lineage for {run_id}"
-                ) from exc
+        adapters.record_ledger(
+            d["agent"],
+            count=0,
+            cost_usd=0.0,
+            event="telemetry_error",
+            run_id=run_id,
+            target=d["target"],
+            mode=d.get("mode"),
+            model=d.get("model"),
+            task_type=d.get("task_type"),
+            log_file=str(logf),
+            started_ts=started_ts,
+            error_hash=hashlib.sha256(str(exc).encode()).hexdigest(),
+        )
+        if lineage_required:
+            claims.release(d["target"], d["agent"])
+            raise RuntimeError(
+                f"refusing dispatch without required completion lineage for {run_id}"
+            ) from exc
     for rejected_role_run_id in d.get("rejected_role_run_ids") or []:
         feedback.record_influence_edge(
             target_run_id=run_id,
@@ -3080,7 +3572,14 @@ def _spawn(d: dict) -> int:
     if d.get("profile_decision"):
         # Profile telemetry is causal routing evidence, not best-effort logging.
         # Refuse to start if the replayable envelope cannot be retained.
-        feedback.record_profile_decision(d["profile_decision"])
+        try:
+            start_writes.write(
+                feedback.record_profile_decision, d["profile_decision"], required=True
+            )
+        except sqlite3.OperationalError as exc:
+            if feedback.is_database_locked(exc):
+                claims.release(d["target"], d["agent"])
+            raise
     # SAME INVARIANT AS THE OFFLOAD PATH, applied here before this path can grow the same defect.
     # It is latent today (no caller supplies `selected_profile_id`, so there are 0 worker attempts
     # on non-offload runs) -- but the shape is identical, and gemini, cursor and vibe all dispatch
@@ -3269,6 +3768,7 @@ def _spawn(d: dict) -> int:
                 error=f"process start failed: {exc}",
             )
             raise
+    start_writes.admitted()
     if d["agent"] == "muse":
         # A delegated run is detached, so its exit and duration are not known here; the row counts
         # the exec (what the plan's allowance is spent on) with rc "spawned" and 0 seconds.
@@ -3606,6 +4106,7 @@ def delegate(
         "task_type": task_type,
         "mode": mode,
         "prompt": prompt,
+        # _spawn records this mode so outcomes.ingest_outcomes(mode="local") finds the run.
         "feedback_mode": "local",
         "branch_prefix": branch_prefix,
         # Named by the caller (`delegate --agent`), not by router.plan / select_agent.
@@ -3658,33 +4159,6 @@ def delegate(
         claims.release_unlaunched(target)
         raise
     _delegate_lane_heartbeat(d)
-    # Close the feedback loop for LOCAL delegations: re-record the decision keyed by mode='local'
-    # (so outcomes.ingest_outcomes(mode='local') discovers it and resolves the resulting PR by the
-    # recorded pushed branch, with deterministic candidates as fallback) with the REAL task_type;
-    # keep the agent-mode in
-    # reasoning_level. INSERT OR REPLACE overwrites the generic row _spawn just wrote. Without this,
-    # local-agent delegations never get a success/failure signal — only remote ones did.
-    if not profile_id:
-        try:
-            feedback.record_run(
-                d["run_id"],
-                target,
-                task_type,
-                agent,
-                mode="local",
-                reasoning_level=mode,
-                rationale=rationale,
-                model=d.get("model"),
-                routing_metadata=d.get("routing_metadata"),
-                influenced_by_role_run_ids=d.get("influenced_by_role_run_ids"),
-                influenced_by_skill_event_ids=d.get("influenced_by_skill_event_ids"),
-                influenced_by_workflow_ids=d.get("influenced_by_workflow_ids"),
-                capability_ids=d.get("capability_ids"),
-                capability_version_ids=d.get("capability_version_ids"),
-                acceptance_gate_ids=d.get("acceptance_gate_ids"),
-            )
-        except Exception:
-            pass
     return {
         "pid": d["pid"],
         "log": str(DISPATCH_LOG_DIR / f"{safe}.{agent}.log"),
@@ -4882,13 +5356,16 @@ def offload(
 
     # The router's pick for this offload, so a Thompson-chosen challenger is tagged like a dispatch.
     offload_pick = {"route_decision": route_decision}
+    start_writes = _StartWrites(agent)
 
     def _record_offload_run() -> None:
-        feedback.record_run(
+        start_writes.write(
+            feedback.record_run,
             run_id,
             target,
             task_type,
             agent,
+            required=bool(profile),
             mode="offload",
             capability_ids=_exercised_capability_ids(offload_pick, agent) or None,
             experiment_id=research_round or None,
@@ -4996,7 +5473,7 @@ def offload(
             started_ts=started_ts,
             exit=exit_code,
             error=error,
-            selected_profile_id=profile_id,
+            selected_profile_id=effective_profile_id,
             requested_model=profile.get("requested_model") if profile else None,
             policy_version=execution_profiles.PROFILE_POLICY_VERSION if profile else None,
             propensity=1.0 if profile else None,
@@ -5170,7 +5647,7 @@ def offload(
                     observation={
                         "run_id": run_id,
                         "agent": agent,
-                        "profile_id": profile_id,
+                        "profile_id": effective_profile_id,
                         "provider_argv": list(argv),
                         **(
                             {"finite_frontier_id": finite_frontier_id} if finite_frontier_id else {}
@@ -5189,6 +5666,7 @@ def offload(
                     env=None,
                 )
         except ObservedOffloadFailure as exc:
+            start_writes.admitted()
             return {
                 "agent": agent,
                 "exit": 70,
@@ -5211,6 +5689,13 @@ def offload(
                 ),
             }
         except subprocess.TimeoutExpired as timeout_error:
+            # An owned request can expire before either transport creates a child.
+            if getattr(timeout_error, "observation", None) or (
+                process_started_callback is None
+                and attempt_timeout is not None
+                and attempt_timeout > 0
+            ):
+                start_writes.admitted()
             suspicious = _suspicious_net_env()
             hint = f" | ambient net env at dispatch: {'; '.join(suspicious)}" if suspicious else ""
             error = f"timed out after {timeout}s{hint}"
@@ -5320,6 +5805,8 @@ def offload(
                 setattr(interruption, "completion_error", type(completion_error).__name__)
                 raise interruption from completion_error
             raise
+        else:
+            start_writes.admitted()
         finally:
             _cleanup_stream()
         stdout, out_counts = credential_redaction.redact_with_counts(proc.stdout or "")
@@ -5825,13 +6312,17 @@ def delegate_remote(
         }
     res = subprocess.run(cmd, capture_output=True, text=True)
     applied = res.returncode == 0
+    start_writes = _StartWrites(agent)
+    feedback_locked = False
     try:  # decision capture — keepalive outcomes (merge/durability) join this by PR later
         routing_metadata = _routing_metadata(dict(routing or {})) if routing else None
-        feedback.record_run(
+        start_writes.write(
+            feedback.record_run,
             f"remote:{repo}#{num}:{agent}",
             target,
             task_type,
             agent,
+            required=False,
             mode="remote",
             rationale=rationale or "remote keepalive delegation via agent label",
             pr_number=num,
@@ -5843,8 +6334,13 @@ def delegate_remote(
             capability_ids=capability_ids,
             acceptance_gate_ids=acceptance_gate_ids,
         )
+    except sqlite3.OperationalError as exc:
+        feedback_locked = feedback.is_database_locked(exc)
     except Exception:
         pass
+    else:
+        if applied:
+            start_writes.admitted()
     return {
         "target": target,
         "agent": agent,
@@ -5852,6 +6348,7 @@ def delegate_remote(
         "applied": applied,
         "stderr": (res.stderr or "")[-300:] if not applied else "",
         "labels_read": labels_read,
+        **({"feedback_locked": True} if feedback_locked else {}),
     }
 
 
@@ -6056,6 +6553,11 @@ def _selftest() -> None:
 
 def _selftest_body() -> None:
     import inspect
+
+    chat_harvest = _resume_tokens_from_log_lines(
+        ['agent output: {"chat_id": "selftest-retention-chat", "status": "running"}']
+    )
+    assert "selftest-retention-chat" in chat_harvest
 
     # Wiring pin; behavioral stderr/log reset coverage also exercises offload in pytest.
     assert "combined_output.splitlines()" in inspect.getsource(offload)

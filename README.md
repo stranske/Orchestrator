@@ -208,6 +208,8 @@ durability, and unavailable GitHub evidence stays pending. This observes local
 state and uses read-only GitHub calls; it never labels, claims or delegates work.
 The model role uses the existing read-only offload transport and a private cwd.
 
+**`runtime-ac-checks` was retired on 2026-12-30 (`capabilities.DECLARED_RETIREMENTS`), so
+neither the shadow runs nor the post-merge recheck below run while that entry stands.**
 Keepalive ingest executes existing issue-derived shadow specs only with `ORCH_RUN_RUNTIME_AC=1`,
 on private exact-head detached checkouts shared with the panel provisioning rail. The per-ingest
 `ORCH_RUNTIME_AC_SHADOW_BUDGET` (default `12` in `orchestrate.sh`) bound includes failed provisioning; excess specs remain
@@ -534,6 +536,12 @@ capabilities, and default retirements are defined once in
   to 4 open questions to a top-level attended session, at most 8 asks a week; `questions defer
   <id>` records a skip, and `questions --funnel` prints the answered share (ARCHITECTURE.md).
 - **periodic_report.py / observability_dashboard.py** (weekly) — FYI dashboards, not action queues.
+- **fleet_doctor.py** (on demand) — read-only fleet check in sub-second time: hung local claims,
+  owner questions with cross-scope dedupe and ``test_value`` filtered (full open set, no 20-row cap),
+  and whether ``route_weights`` predates excluded outcomes. ``python3 src/fleet_doctor.py [--json]
+  [--target owner/repo#N]``; MCP ``fleet_diagnose``. Passing ``target`` (``owner/repo#N`` or
+  ``owner/repo``) adds ``target_runs`` for that target or repository without hiding fleet-wide
+  claims, loop status, or owner questions.
 
 ### Interfaces
 - **agent_auth_check.py** (CLI-only) — "can every seat actually authenticate and dispatch, right
@@ -543,8 +551,8 @@ capabilities, and default retirements are defined once in
   "Not logged in" with a live one). Prints the per-seat refresh hint; never prints secret values.
   `--json` for machines; exit 1 only when a seat is *definitively* broken, never on UNKNOWN.
 - **mcp_server.py** — exposes the fleet to any MCP client (registered user-scope as `orchestrator`):
-  capacity, fleet summary, route weights, capability advice, owner-question list/answer, resume
-  hints. Read-only plus three bounded actions — the two owner-question ones and
+  capacity, fleet summary, **fleet_diagnose** (read-only doctor), route weights, capability advice,
+  owner-question list/answer, resume hints. Read-only plus three bounded actions — the two owner-question ones and
   `capability_decline`, which records that an OFFERED capability was rejected, why, and of which
   `kind`. No dispatch through this door. A decline is append-only evidence and never a verdict: it
   cannot reach the usefulness posterior, because the capability did not run. Only the kinds that

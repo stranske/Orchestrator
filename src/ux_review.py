@@ -81,6 +81,18 @@ def median(values: list[float]) -> float:
     return (s[mid - 1] + s[mid]) / 2.0
 
 
+def dimension_median(scores: list[float]) -> float | None:
+    """Median when any evaluator scored the dimension; else None (not zero)."""
+    return None if not scores else median(scores)
+
+
+def printable(result: dict) -> dict:
+    """The review as it is printed: a dimension nobody scored says so instead of showing a number."""
+    medians = result.get("dimension_medians") or {}
+    shown = {d: "not scored" if m is None else m for d, m in medians.items()}
+    return {**result, "dimension_medians": shown}
+
+
 def consensus_flag(scores: list[float]) -> bool:
     """True when evaluator score spread is >= 3 → route to human calibration (pure; selftested).
     Uses >= (not >) so a 4-vs-7 split on a 0-10 dimension escalates: meaningful disagreement, not noise.
@@ -196,6 +208,7 @@ def aggregate_accepted_findings(
         if len(ev_sources) >= majority_needed or adv_accept:
             rep = _merge_finding_group(group)
             rep["corroboration"] = len(ev_sources)
+            rep["_sources"] = sorted(ev_sources)
             accepted.append(rep)
 
     return dedupe_findings(accepted), non_findings
@@ -498,11 +511,18 @@ def _normalize_evidence_gaps(parsed: dict | None) -> list[str]:
     return gaps
 
 
+def in_an_accepted_group(reviewer: str, accepted: list[dict]) -> bool:
+    """Did this reviewer report any accepted problem? The merged finding keeps one reviewer's wording,
+    so comparing wordings credited whoever was named first (#2281)."""
+    return any(reviewer in (f.get("_sources") or []) for f in accepted)
+
+
 def panel_arm_outcome(
     parsed: dict | None,
     arm_findings: list[dict],
     accepted_keys: set,
     panel_found_anything: bool,
+    corroborated: bool | None = None,
 ) -> tuple[str, str, str]:
     """Machine ground truth for ONE panel arm: (verdict, durability, note). Pure; selftested.
 
@@ -513,7 +533,8 @@ def panel_arm_outcome(
       not a judgement call, so it is the verdict.
     * Durability is CONTRIBUTION TO CORROBORATED CONSENSUS: did any of this arm's findings survive
       `aggregate_accepted_findings`? An arm whose every finding was rejected as a non-finding added
-      noise, not evidence.
+      noise, not evidence. The caller passes `corroborated` (`in_an_accepted_group`); without it the
+      wording of the finding is compared.
 
     The clean-app case is deliberately not penalised. When the panel corroborated nothing at all,
     every parsing arm is credited `held`. Marking an arm down for reporting no findings on a sound
@@ -523,8 +544,9 @@ def panel_arm_outcome(
         return "FAIL", "reverted", "objective:unparseable-or-unscored"
     if not panel_found_anything:
         return "PASS", "held", "objective:clean-app-consensus"
-    contributed = any(finding_key(f) in accepted_keys for f in arm_findings)
-    if contributed:
+    if corroborated is None:
+        corroborated = any(finding_key(f) in accepted_keys for f in arm_findings)
+    if corroborated:
         return "PASS", "durable", "objective:finding-corroborated"
     return "PASS", "reverted", "objective:no-finding-corroborated"
 
@@ -569,7 +591,7 @@ def aggregate_panel(
     adv_findings = list((adversarial_result or {}).get("findings") or [])
     all_gaps.extend(_normalize_evidence_gaps(adversarial_result))
 
-    dimension_medians = {d: median(dimension_scores[d]) for d in DIMENSIONS}
+    dimension_medians = {d: dimension_median(dimension_scores[d]) for d in DIMENSIONS}
     consensus_flags: dict[str, bool] = {d: consensus_flag(dimension_scores[d]) for d in DIMENSIONS}
 
     accepted, non_findings = aggregate_accepted_findings(
@@ -880,7 +902,11 @@ def review(
         # An evaluation is a SCORE; only an outcome reaches the learner. Without this the panel's
         # arms are invisible to route weights no matter how many times it runs.
         verdict_label, durability, note = panel_arm_outcome(
-            evaluator_results.get(ev), findings, accepted_keys, panel_found_anything
+            evaluator_results.get(ev),
+            findings,
+            accepted_keys,
+            panel_found_anything,
+            corroborated=in_an_accepted_group(ev, agg.get("findings") or []),
         )
         try:
             feedback.record_outcome(
@@ -1666,13 +1692,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     bundle = json.loads(Path(args.bundle).read_text())
     evs = args.evaluators.split(",") if args.evaluators else None
-    print(
-        json.dumps(
-            review(bundle, evaluators=evs, adversary=args.adversary, timeout=args.timeout),
-            indent=2,
-            default=str,
-        )
-    )
+    result = review(bundle, evaluators=evs, adversary=args.adversary, timeout=args.timeout)
+    print(json.dumps(printable(result), indent=2, default=str))
     return 0
 
 

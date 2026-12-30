@@ -27,6 +27,7 @@ CODEX_RESPONSE = dict(
     rateLimits=dict(
         primary=dict(usedPercent=14, windowDurationMins=10080, resetsAt=NOW + 600000),
         secondary=dict(usedPercent=20, windowDurationMins=300, resetsAt=NOW + 3600),
+        rateLimitReachedType=None,
     ),
     ordinaryUsageAllowed=True,
     rateLimitResetCredits=dict(
@@ -102,6 +103,24 @@ def test_claude_usage_fixture(pollers):
     assert row["buckets"][2]["label"] == "Fable"
 
 
+def test_claude_usage_text_with_window_progress_and_year(pollers):
+    """The text `claude -p /usage` printed on 2026-12-27; every poll of it failed."""
+    text = """You are currently using your subscription to power your Claude Code usage
+
+Current session: 20% used · 2h 7m of 5h · resets Dec 27 at 12:10pm (America/Chicago)
+Current week (all models): 13% used · day 1 of 7 · resets Jan 2, 2027 at 11pm (America/Chicago)
+Current week (Fable): 0% used · resets Jan 2, 2027 at 11pm (America/Chicago)
+"""
+    now = dt.datetime.fromisoformat("2026-12-27T15:16+00:00")
+    row = pollers["claude"].parse_usage(text, now)
+    assert row["weekly"]["used_percent"] == 13
+    assert row["weekly"]["resets_at"] == pacing.timestamp("2027-01-03T05:00Z")
+    assert row["session"]["used_percent"] == 20
+    assert row["session"]["resets_at"] == pacing.timestamp("2026-12-27T18:10Z")
+    assert [b["label"] for b in row["buckets"]] == ["", "all models", "Fable"]
+    assert row["warnings"] == []
+
+
 @pytest.mark.parametrize(
     "text,clock,expected",
     [
@@ -112,6 +131,7 @@ def test_claude_usage_fixture(pollers):
         ("12pm", "2026-10-17T16:00Z", "2026-10-17T17:00Z"),
         ("Jan 1 at 12am", "2026-12-31T19:00Z", "2027-01-01T06:00Z"),
         ("Dec 31 at 11:59pm", "2027-01-01T06:00Z", "2027-01-01T05:59Z"),
+        ("Jan 2, 2027 at 11pm", "2026-12-27T15:16Z", "2027-01-03T05:00Z"),
     ],
 )
 def test_claude_reset_edges(pollers, text, clock, expected):
@@ -121,7 +141,10 @@ def test_claude_reset_edges(pollers, text, clock, expected):
     ) == pacing.timestamp(expected)
 
 
-@pytest.mark.parametrize("text", ["", "0am", "13pm", "12:60am", "Oct 32 at 12am"])
+@pytest.mark.parametrize(
+    "text",
+    ["", "0am", "13pm", "12:60am", "Oct 32 at 12am", "Jan 2, 2020 at 11pm", "Jan 2, 27 at 11pm"],
+)
 def test_bad_reset_rejected(pollers, text):
     with pytest.raises(ValueError):
         pollers["claude"].parse_reset(
@@ -458,9 +481,28 @@ def test_fresh_poll_blocks_false_hand_reset_marker_release(evidence, monkeypatch
     )
     poll = json.loads((pacing_usage.POLL_DIR / "codex-usage.json").read_text())
     poll["secondary"] = None
+    poll["ordinary_usage_allowed"] = None  # the provider did not say use is open: short is unknown
     write_poll("codex", poll)
     assert capacity._shed("codex") is True
     assert marker.exists()
+
+
+@pytest.mark.parametrize(
+    "omitted,open_", [((), True), (("secondary",), False), (("rateLimitReachedType",), False)]
+)
+def test_codex_omitted_field_is_not_an_explicit_null(pollers, omitted, open_):
+    """Provider answer -> poll writer -> reader: a field the provider left out stays unknown."""
+    limits = dict(
+        primary=dict(usedPercent=1, windowDurationMins=10080, resetsAt=NOW + 600000),
+        secondary=None,
+        rateLimitReachedType=None,
+    )
+    for field in omitted:
+        del limits[field]
+    row = pollers["codex"].parse_response(dict(rateLimits=limits, ordinaryUsageAllowed=True), NOW)
+    poll = pacing_usage.polled_usage("codex", NOW + 60, data=json.loads(json.dumps(row)))["poll"]
+    assert poll["open_without_short_window"] is open_
+    assert row["warnings"] == [f"{field} not reported" for field in omitted]
 
 
 def test_stale_poll_prevents_redebiting_before_inventory_observation(evidence):

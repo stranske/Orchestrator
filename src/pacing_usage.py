@@ -457,6 +457,18 @@ def polled_usage(pool: str, now: float, directory: Path | None = None, *, data=N
                 if c["status"] == "available" and (pacing.timestamp(c["expires_at"]) or 0) > now
             ]
         poll.update(resets=entries, resets_available=len(entries) if entries is not None else None)
+        # Codex stopped reporting a five-hour window in December 2026: `secondary` is an explicit null.
+        # True only on that answer plus the provider's own word that ordinary use is open. A missing
+        # field, a window it could not parse (`warnings`) or a reached limit is unknown, never open.
+        poll["open_without_short_window"] = (
+            fresh
+            and "secondary" in data
+            and data["secondary"] is None
+            and not data.get("warnings")
+            and data.get("ordinary_usage_allowed") is True
+            and "rate_limit_reached_type" in data
+            and data["rate_limit_reached_type"] is None
+        )
     else:
         poll["all_models_used_fraction"] = used
         poll["weekly_buckets"] = [

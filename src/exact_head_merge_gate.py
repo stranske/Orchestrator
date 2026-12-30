@@ -64,6 +64,14 @@ HEAD_REF_MOVED = "head_ref_moved_at"
 NON_BOT_ACTIVITY = "last_non_bot_activity_at"
 REVIEW_SUBMITTED = "last_review_at"
 ACTIVITY_PAGE = 100
+GATE_STATUS_CONTEXT = "Gate / gate"
+GATE_WORKFLOW = "pr-00-gate.yml"
+_GATE_WORKFLOW_PATH = f".github/workflows/{GATE_WORKFLOW}"
+_GATE_RUNS_PER_PAGE = 30
+_MAX_GATE_RUN_PAGES = 100
+_WORKFLOWS_PER_PAGE = 100
+_MAX_WORKFLOW_LIST_PAGES = 100
+_GATE_PENDING_RUN_STATUSES = frozenset({"queued", "in_progress", "waiting", "requested", "pending"})
 
 _QUERY_TEMPLATE = """
 query($owner:String!,$name:String!,$number:Int!,$cursor:String){
@@ -77,7 +85,8 @@ query($owner:String!,$name:String!,$number:Int!,$cursor:String){
   readyForReview:timelineItems(last:1,itemTypes:[READY_FOR_REVIEW_EVENT]){
    nodes{... on ReadyForReviewEvent{createdAt}}
   }
-  commits(last:1){nodes{commit{oid statusCheckRollup{state}}}}
+  commits(last:1){nodes{commit{oid statusCheckRollup{state}
+   status{context(name:"Gate / gate"){state}}}}}
   reviewThreads(first:100,after:$cursor){
    totalCount pageInfo{hasNextPage endCursor} nodes{id isResolved isOutdated}
   }
@@ -174,6 +183,12 @@ def _merge_facts(pr: Any, *, expected_head: str) -> dict[str, Any]:
         commits = pr["commits"]["nodes"]
         commit = commits[0]["commit"]
         check_state = commit["statusCheckRollup"]["state"]
+        gate_state: str | None = None
+        status = commit.get("status")
+        if isinstance(status, dict):
+            context = status.get("context")
+            if isinstance(context, dict) and isinstance(context.get("state"), str):
+                gate_state = context["state"]
         head_target = head_ref["target"]["oid"]
     except (KeyError, TypeError, IndexError):
         raise ValueError("missing exact-head evidence") from None
@@ -231,6 +246,7 @@ def _merge_facts(pr: Any, *, expected_head: str) -> dict[str, Any]:
         "merge_state_status": pr.get("mergeStateStatus"),
         "commit_oid": commit.get("oid"),
         "check_state": check_state,
+        "gate_state": gate_state,
         "timestamps": timestamps,
         "ignored_timestamps": ignored,
         "activity_window_complete": activity["complete"],
@@ -375,6 +391,321 @@ def head_ref_moved_at(
             )
         }
     return {"at": moved, "activity_type": entry["activity_type"], "timestamp": entry["timestamp"]}
+
+
+def _read_gh_json(run_fn, cmd: list[str]) -> tuple[dict[str, Any] | list[Any] | None, str | None]:
+    res = run_fn(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        detail = _snippet(res.stderr or res.stdout)
+        return None, detail or "non-zero exit"
+    try:
+        parsed = json.loads(res.stdout or "null")
+    except json.JSONDecodeError:
+        return None, "malformed JSON"
+    if parsed is None:
+        return None, "empty response"
+    return parsed, None
+
+
+def _gh_not_found(detail: str | None) -> bool:
+    if not detail:
+        return False
+    return "404" in detail or "Not Found" in detail
+
+
+def _is_gate_workflow_entry(workflow: dict[str, Any]) -> bool:
+    path = workflow.get("path")
+    if not isinstance(path, str):
+        return False
+    return path in {GATE_WORKFLOW, _GATE_WORKFLOW_PATH} or path.endswith(f"/{GATE_WORKFLOW}")
+
+
+def _collect_paginated_gate_runs(
+    repo: str,
+    *,
+    expected_head: str,
+    run_fn,
+) -> tuple[list[Any], str]:
+    """Read every page of exact-head workflow runs.
+
+    Returns `(runs, status)` where status is `ok`, `not_found`, or a blocking error fragment.
+    """
+    collected: list[Any] = []
+    expected_total: int | None = None
+    page = 1
+    while page <= _MAX_GATE_RUN_PAGES:
+        parsed, err = _read_gh_json(
+            run_fn,
+            [
+                "gh",
+                "api",
+                "-X",
+                "GET",
+                f"repos/{repo}/actions/workflows/{GATE_WORKFLOW}/runs",
+                "-f",
+                f"head_sha={expected_head}",
+                "-F",
+                f"per_page={_GATE_RUNS_PER_PAGE}",
+                "-f",
+                f"page={page}",
+            ],
+        )
+        if err is not None:
+            if _gh_not_found(err):
+                if page == 1:
+                    return [], "not_found"
+                return collected, "malformed runs pagination"
+            return collected, err
+        if not isinstance(parsed, dict):
+            return collected, "malformed runs response"
+        if "total_count" in parsed:
+            observed_total = parsed["total_count"]
+            if type(observed_total) is not int or observed_total < 0:
+                return collected, "malformed runs response"
+            if expected_total is None:
+                expected_total = observed_total
+            elif observed_total != expected_total:
+                return collected, "runs count changed during pagination"
+        runs = parsed.get("workflow_runs")
+        if not isinstance(runs, list):
+            return collected, "malformed runs response"
+        if any(not isinstance(run, dict) for run in runs):
+            return collected, "malformed runs response"
+        collected.extend(runs)
+        if len(runs) < _GATE_RUNS_PER_PAGE:
+            if expected_total is not None and len(collected) != expected_total:
+                return collected, "incomplete runs pagination"
+            return collected, "ok"
+        page += 1
+    return collected, "runs pagination exceeded its page limit"
+
+
+def _workflow_inventory_lists_gate(
+    repo: str,
+    run_fn,
+) -> tuple[bool | None, str | None]:
+    """Return whether the Gate workflow is listed, or None when absence cannot be established."""
+    expected_total: int | None = None
+    collected_count = 0
+    page = 1
+    while page <= _MAX_WORKFLOW_LIST_PAGES:
+        parsed, err = _read_gh_json(
+            run_fn,
+            [
+                "gh",
+                "api",
+                "-X",
+                "GET",
+                f"repos/{repo}/actions/workflows",
+                "-F",
+                f"per_page={_WORKFLOWS_PER_PAGE}",
+                "-f",
+                f"page={page}",
+            ],
+        )
+        if err is not None:
+            return None, err
+        if not isinstance(parsed, dict):
+            return None, "malformed workflow inventory"
+        if "total_count" in parsed:
+            observed_total = parsed["total_count"]
+            if type(observed_total) is not int or observed_total < 0:
+                return None, "malformed workflow inventory"
+            if expected_total is None:
+                expected_total = observed_total
+            elif observed_total != expected_total:
+                return None, "workflow inventory count changed during pagination"
+        workflows = parsed.get("workflows")
+        if not isinstance(workflows, list):
+            return None, "malformed workflow inventory"
+        for workflow in workflows:
+            if (
+                not isinstance(workflow, dict)
+                or not isinstance(workflow.get("path"), str)
+                or not bool(workflow["path"].strip())
+            ):
+                return None, "malformed workflow inventory"
+        for workflow in workflows:
+            if _is_gate_workflow_entry(workflow):
+                return True, None
+        collected_count += len(workflows)
+        if len(workflows) < _WORKFLOWS_PER_PAGE:
+            if expected_total is not None and collected_count != expected_total:
+                return None, "incomplete workflow inventory"
+            return False, None
+        page += 1
+    return None, "workflow inventory pagination exceeded its page limit"
+
+
+def _resolve_gate_workflow_present(repo: str, run_fn) -> tuple[bool | None, str | None]:
+    wf, err = _read_gh_json(
+        run_fn,
+        ["gh", "api", "-X", "GET", f"repos/{repo}/actions/workflows/{GATE_WORKFLOW}"],
+    )
+    if err is None:
+        if not isinstance(wf, dict) or not wf.get("id"):
+            return None, "malformed workflow response"
+        return True, None
+    if not _gh_not_found(err):
+        return None, err
+    present, inv_err = _workflow_inventory_lists_gate(repo, run_fn)
+    if inv_err is not None:
+        return None, inv_err
+    return present, None
+
+
+def _eligible_gate_runs(
+    runs: list[Any], *, expected_head: str
+) -> tuple[list[dict[str, Any]], str | None]:
+    eligible: list[dict[str, Any]] = []
+    for run in runs:
+        if not isinstance(run, dict):
+            return [], "malformed runs response"
+        if run.get("head_sha") != expected_head:
+            continue
+        if run.get("event") != "pull_request":
+            continue
+        if run.get("conclusion") in {"cancelled", "skipped"}:
+            continue
+        run_id = run.get("id")
+        if type(run_id) is not int:
+            return [], "malformed run id"
+        eligible.append(run)
+    eligible.sort(
+        key=lambda item: (
+            _timestamp(str(item.get("created_at") or "")) or 0.0,
+            item["id"],
+        ),
+        reverse=True,
+    )
+    return eligible, None
+
+
+def _gate_evidence_from_eligible(
+    eligible: list[dict[str, Any]], *, expected_head: str
+) -> dict[str, Any]:
+    newest = eligible[0]
+    status = str(newest.get("status") or "")
+    conclusion = newest.get("conclusion")
+    if status in _GATE_PENDING_RUN_STATUSES or (status != "completed" and conclusion is None):
+        return {
+            "blocked": True,
+            "reason": (
+                f"the Gate / gate check is pending on {expected_head[:12]} "
+                f"(workflow run {newest.get('id')})"
+            ),
+        }
+    if status == "completed" and conclusion == "success":
+        run_id = newest.get("id")
+        if type(run_id) is not int:
+            return {"blocked": True, "reason": "the Gate could not be read (missing run id)"}
+        return {"blocked": False, "gate": f"run {run_id}"}
+    if status == "completed":
+        return {
+            "blocked": True,
+            "reason": (
+                f"the Gate / gate workflow run {newest.get('id')} on {expected_head[:12]} "
+                f"concluded {conclusion!r}"
+            ),
+        }
+    return {
+        "blocked": True,
+        "reason": (
+            f"the Gate / gate check is pending on {expected_head[:12]} "
+            f"(workflow run {newest.get('id')})"
+        ),
+    }
+
+
+def _gate_run_evidence(
+    repo: str,
+    *,
+    expected_head: str,
+    run_fn,
+) -> dict[str, Any]:
+    """Read pr-00-gate workflow runs on the exact head when the commit status is missing or pending."""
+    runs, runs_status = _collect_paginated_gate_runs(
+        repo, expected_head=expected_head, run_fn=run_fn
+    )
+    if runs_status not in {"ok", "not_found"}:
+        return {"blocked": True, "reason": f"the Gate could not be read ({runs_status})"}
+    eligible, id_err = _eligible_gate_runs(runs, expected_head=expected_head)
+    if id_err is not None:
+        return {"blocked": True, "reason": f"the Gate could not be read ({id_err})"}
+    if eligible:
+        return _gate_evidence_from_eligible(eligible, expected_head=expected_head)
+    parsed, err = _read_gh_json(
+        run_fn,
+        ["gh", "api", "-X", "GET", f"repos/{repo}/actions/permissions"],
+    )
+    if err is not None:
+        return {"blocked": True, "reason": f"the Gate could not be read ({err})"}
+    if not isinstance(parsed, dict):
+        return {
+            "blocked": True,
+            "reason": "the Gate could not be read (malformed permissions response)",
+        }
+    enabled = parsed.get("enabled")
+    if enabled is not None and not isinstance(enabled, bool):
+        return {
+            "blocked": True,
+            "reason": "the Gate could not be read (malformed permissions response)",
+        }
+    if enabled is False:
+        return {"blocked": False, "gate": "actions-off"}
+    workflow_present, workflow_err = _resolve_gate_workflow_present(repo, run_fn)
+    if workflow_err is not None:
+        return {"blocked": True, "reason": f"the Gate could not be read ({workflow_err})"}
+    if workflow_present is None:
+        return {
+            "blocked": True,
+            "reason": "the Gate could not be read (workflow absence could not be established)",
+        }
+    if runs_status == "not_found" and workflow_present:
+        return {
+            "blocked": True,
+            "reason": "the Gate could not be read (workflow runs response not found)",
+        }
+    if not workflow_present:
+        return {"blocked": False, "gate": "no-gate-workflow"}
+    return {
+        "blocked": True,
+        "reason": (
+            f"the Gate / gate check did not run on exact head {expected_head[:12]} "
+            "(no commit status and no qualifying workflow run)"
+        ),
+    }
+
+
+def _gate_merge_evidence(
+    repo: str,
+    *,
+    expected_head: str,
+    gate_state: str | None,
+    run_fn,
+) -> dict[str, Any]:
+    """Decide whether Gate / gate evidence exists for an otherwise mergeable exact head.
+
+    Latched-gate answers. (1) A green Gate commit status, a successful pr-00-gate workflow run on
+    this head, or a push that moves the head off the blocked commit clears the hold while the merge
+    is blocked. (2) The hold and its drain name the same commit SHA: finishing the Gate on this
+    head, not on another branch. (3) A repository with Actions off or no pr-00-gate workflow never
+    enters this hold. (4) A cleared Gate reports `gate` with the evidence used (`status`, `run N`,
+    `actions-off`, `no-gate-workflow`) beside an allowed merge.
+    """
+    if gate_state == "SUCCESS":
+        return {"blocked": False, "gate": "status"}
+    if gate_state in {"FAILURE", "ERROR"}:
+        return {
+            "blocked": True,
+            "reason": f"the Gate / gate commit status is {gate_state!r}",
+        }
+    if gate_state in {None, "PENDING"}:
+        return _gate_run_evidence(repo, expected_head=expected_head, run_fn=run_fn)
+    return {
+        "blocked": True,
+        "reason": f"the Gate / gate commit status is {gate_state!r}",
+    }
 
 
 def snapshot(
@@ -548,11 +879,20 @@ def snapshot(
             "reason": f"exact-head required checks are {first_facts['check_state']!r}",
             **floor,
         }
+    gate_facts = _gate_merge_evidence(
+        f"{owner}/{name}",
+        expected_head=expected_head,
+        gate_state=first_facts.get("gate_state"),
+        run_fn=run_fn,
+    )
+    if gate_facts.get("blocked"):
+        return {**gate_facts, **floor}
     return {
         "blocked": False,
         "reason": None,
         "head": expected_head,
         "active_threads": 0,
         "check_state": first_facts["check_state"],
+        "gate": gate_facts["gate"],
         **floor,
     }

@@ -61,6 +61,7 @@ def bound_surface(monkeypatch):
     return SURFACE
 
 
+@pytest.mark.usefixtures("runtime_ac_restored")
 def test_a_retired_direct_entry_target_is_not_offered(tmp_path):
     # `runtime-ac-checks` is the live control: the same branch must still offer a live target, so
     # the retired assertion cannot pass by the branch never running at all.
@@ -142,3 +143,9 @@ def test_the_text_answer_names_what_it_did_not_offer_and_is_quiet_otherwise(
     monkeypatch.setitem(ca.SURFACE_BINDINGS, SURFACE, {"bound-live": "live, so offered"})
     quiet = ca.format_advice(ca.advise(CLASSIFIES, surface=bound_surface, record=False, path=path))
     assert "not offered" not in quiet, quiet
+
+
+@pytest.fixture
+def runtime_ac_restored(monkeypatch):
+    """The check as it runs when restored; see test_runtime_ac_checks_retired.py."""
+    monkeypatch.delitem(capabilities.DECLARED_RETIREMENTS, "runtime-ac-checks", raising=False)

@@ -2258,6 +2258,7 @@ def _propensity_consult_counts(
 # prompt lanes' agents reported about themselves until 2026-11-05 (acted_on, outcome, success).
 # Demand: PRs the closer tried to merge or sent for repair since the check went live, less those a check
 # found it does not apply to. Invocation: those with a check. Usable: those where it ran and gave an answer.
+# Actionable: usable PRs with a hollow or broken proof in the window.
 # Acted on: PRs whose repair brief named the hollow tests (the invoke arm). Outcome and success: their
 # issues' next check (`break_premerge.rerun_outcome`, the trial's own reader).
 DELIBERATE_BREAK_CAPABILITY = "deliberate-break-verifier"
@@ -2271,7 +2272,12 @@ def _deliberate_break_population(
     import break_premerge  # noqa: PLC0415
     import lane_hooks  # noqa: PLC0415 - lane_hooks imports this module lazily too
 
-    unread = {"demand": None, "usable": None, "situation_chain": _chain_fields(None)}
+    unread = {
+        "demand": None,
+        "usable": None,
+        "actionable": None,
+        "situation_chain": _chain_fields(None),
+    }
     rounds = _core_journal(_state_dir() / "closer-core/rounds.jsonl", now, since=since)
     if rounds is None or not break_premerge.store_path().exists():
         return {**unread, "usable_reason": "the closer's journal or the check's store is unread"}
@@ -2291,14 +2297,19 @@ def _deliberate_break_population(
             if item.get("action") in _BREAK_CHECKED_ACTIONS and isinstance(item.get("pr"), int):
                 seen.add(f"{str(item.get('target')).rsplit('#', 1)[0]}#{item['pr']}")
     verdicts: dict[str, set[str]] = {}
+    hollow: set[str] = set()
     for r in checks:
         if _in_window(int(float(r["ts"])), now, since=since):
-            verdicts.setdefault(str(r.get("pr")), set()).add(str(r.get("verdict")))
+            pr = str(r.get("pr"))
+            verdicts.setdefault(pr, set()).add(str(r.get("verdict")))
+            if break_premerge.is_hollow(r):
+                hollow.add(pr)
     exempt = {pr for pr, got in verdicts.items() if got == {"NOT_APPLICABLE"}}
     demand = seen - exempt
     checked = demand & set(verdicts)
     answered = {pr for pr in checked if verdicts[pr] & _BREAK_ANSWERS}
-    hollow = {str(r.get("pr")) for r in checks if break_premerge.is_hollow(r)} & answered
+    hollow &= answered
+    actionable = {pr for pr in answered if pr in hollow or "FAIL_BROKEN" in verdicts[pr]}
     caps = (
         ledger
         if ledger is not None
@@ -2348,6 +2359,7 @@ def _deliberate_break_population(
             f"{len(exempt & seen)} more the check does not apply to"
         ),
         "usable": len(answered),
+        "actionable": len(actionable),
         "usable_scope": f"PRs where the check ran and answered; {len(hollow)} had a hollow test",
         "situation_chain": chain,
     }
@@ -2375,6 +2387,8 @@ def _unread_brain_population(cid: str) -> dict[str, Any]:
         return _research_usage_guard_unreadable()
     if cid == AGY_CAPABILITY:
         return {"demand": None, "usable": None, "situation_chain": _chain_fields(None)}
+    if cid == RUNTIME_AC_CAPABILITY:
+        return {"demand": None, "usable": None, "actionable": None}
     return {"demand": None, "usable": None}
 
 
@@ -2866,7 +2880,7 @@ def _research_usage_guard_population(
 # ingest saw ~260 PRs a week and authored specs for about half: the row described a path that hardly
 # carries traffic. Demand: distinct PRs the ingest authored a shadow spec for in the window whose spec
 # holds at least one non-manual check. Usable requires a check verdict with an execution code
-# on an identified PR head or merge commit.
+# on an identified PR head or merge commit. Actionable counts usable PRs with a failed verdict.
 #
 # Past usable (2026-12-19, owner decision "Count once the test is fixed"): the row is read in the
 # hollow route's situation (`runtime_ac_hollow.chain`). acted_on: a hollow finding routed to the PR's
@@ -2882,23 +2896,26 @@ RUNTIME_AC_SUCCESS_SCOPE = (
 )
 
 
-def _has_runtime_ac_verdict(evidence: Any) -> bool:
-    return any(
-        isinstance(row, dict)
+def _runtime_ac_check_verdicts(evidence: Any) -> set[str]:
+    return {
+        row["status"]
+        for row in evidence or []
+        if isinstance(row, dict)
         and row.get("status") in ("PASS", "FAIL")
         and type(row.get("returncode")) is int
         and (
-            row.get("type") in {"command", "frontend", "deliberate_break"}
+            row.get("type") in {"command", "frontend", "deliberate_break", "non_regression"}
             # The older head writer emitted only pytest command rows, without a type.
             or (row.get("type") is None and runtime_ac._invokes_pytest(row.get("command")))
         )
-        for row in evidence or []
-    )
+        # Older records could label a pytest command that never ran its tests as FAIL.
+        and not runtime_ac.pytest_unrunnable_exit(row.get("command"), row["returncode"])
+    }
 
 
 def _runtime_ac_population(con: sqlite3.Connection, since: int, now: int) -> dict[str, Any]:
-    specs: dict[str, bool] = {}
-    verdict_prs: set[str] = set()
+    demand: set[str] = set()
+    verdicts_by_pr: dict[str, set[str]] = {}
     shadow: list[dict] = []
     for payload, created_ts in con.execute(
         "SELECT payload_json, created_ts FROM completion_events WHERE producer = 'runtime_ac_gate' "
@@ -2913,6 +2930,7 @@ def _runtime_ac_population(con: sqlite3.Connection, since: int, now: int) -> dic
             return {
                 "demand": None,
                 "usable": None,
+                "actionable": None,
                 "situation_chain": _unmeasured_hollow_chain("a gate event unreadable"),
             }
         if isinstance(gate, dict):
@@ -2920,7 +2938,7 @@ def _runtime_ac_population(con: sqlite3.Connection, since: int, now: int) -> dic
         target = str(gate.get("target") or "")
         if not target or gate.get("shadow_only") is not True:
             continue
-        if target not in specs and gate.get("spec_path"):
+        if target not in demand and gate.get("spec_path"):
             try:
                 spec = json.loads(Path(str(gate["spec_path"])).read_text(encoding="utf-8"))
                 checks = [
@@ -2928,16 +2946,15 @@ def _runtime_ac_population(con: sqlite3.Connection, since: int, now: int) -> dic
                     for criterion in spec.get("acceptance_criteria") or []
                     for check in criterion.get("checks") or []
                 ]
-                specs[target] = any(c.get("type") != "manual" for c in checks)
+                if any(c.get("type") != "manual" for c in checks):
+                    demand.add(target)
             except (OSError, ValueError, TypeError, AttributeError):
                 pass  # a spec file gone since: the PR is not counted on either side
-        if (
-            gate.get("gate_status") == "executed"
-            and re.fullmatch(r"[a-fA-F0-9]{40}", str(gate.get("observed_head_sha") or ""))
-            and _has_runtime_ac_verdict(gate.get("audit_evidence"))
+        if gate.get("gate_status") == "executed" and re.fullmatch(
+            r"[a-fA-F0-9]{40}", str(gate.get("observed_head_sha") or "")
         ):
-            verdict_prs.add(target)
-    demand = {target for target, executable in specs.items() if executable}
+            if verdicts := _runtime_ac_check_verdicts(gate.get("audit_evidence")):
+                verdicts_by_pr.setdefault(target, set()).update(verdicts)
     rechecks: list[dict] = []
     unreadable_rechecks = 0
     for payload, created_ts in con.execute(
@@ -2957,12 +2974,14 @@ def _runtime_ac_population(con: sqlite3.Connection, since: int, now: int) -> dic
             result.get("result") in ("PASS", "FAIL")
             and result.get("pr")
             and re.fullmatch(r"[a-fA-F0-9]{40}", str(result.get("merge_sha") or ""))
-            and _has_runtime_ac_verdict(result.get("check_evidence"))
         ):
-            verdict_prs.add(str(result["pr"]))
+            if verdicts := _runtime_ac_check_verdicts(result.get("check_evidence")):
+                verdicts_by_pr.setdefault(str(result["pr"]), set()).update(verdicts)
+    usable = demand & verdicts_by_pr.keys()
     return {
         "demand": len(demand),
-        "usable": len(demand & verdict_prs),
+        "usable": len(usable),
+        "actionable": sum("FAIL" in verdicts_by_pr[pr] for pr in usable),
         "usable_scope": "agent PRs with an executable acceptance spec whose checks returned PASS "
         "or FAIL on the PR head or on the merge commit",
         "situation_chain": (
@@ -4866,7 +4885,6 @@ SITUATION_QUERIES: dict[str, Callable[[dict[str, Any]], int | None]] = {
     "opener-core": _opener_core_situations,
     "sync-core": _sync_core_situations,
     COVERAGE_AUTOPILOT_CAPABILITY: _coverage_autopilot_situations,
-    ROUTE_WEIGHTS_EXPORT_CAPABILITY: _route_weights_export_situations,
     COMPARATIVE_TILT_CAPABILITY: _comparative_tilt_situations,
     REVIEW_OUTCOMES_CAPABILITY: _review_outcomes_situations,
     "role-triage": _open_issues,
@@ -5754,7 +5772,12 @@ def collect_inputs(
     try:
         breaks = _deliberate_break_population(now)
     except (OSError, ValueError, KeyError, TypeError) as exc:
-        breaks = {"demand": None, "usable": None, "situation_chain": _chain_fields(None)}
+        breaks = {
+            "demand": None,
+            "usable": None,
+            "actionable": None,
+            "situation_chain": _chain_fields(None),
+        }
         inputs["errors"].append(f"deliberate-break population unread: {type(exc).__name__}")
     inputs["populations"][DELIBERATE_BREAK_CAPABILITY] = breaks
     inputs["populations"][AGY_CAPABILITY] = _agy_population_from_db(
@@ -6428,10 +6451,17 @@ def report(
                 + f"; generic success {generic_success}, not counted"
             )
         if cid == ROUTE_WEIGHTS_EXPORT_CAPABILITY:
-            counts.update(_route_weights_export_outcomes(inputs.get("policy_switches")))
-            counts["success_scope"] = (
-                "PRs the hosted policy switched from the export, merged and judged durable"
-            )
+            # Route-weights-export's own records are invocation and success events in the ledger.
+            # demand (situations), acted_on, outcome, and outcome_success have no own records
+            # from the capability itself, so leave as None. The previous reader used
+            # policy_switches (Brain records of downstream policy actions), which counted PRs,
+            # a different unit from the ledger's run-based invocation/usable counts, causing
+            # acted_on 142 > usable 64. Removing the custom reader fixes the unit mismatch:
+            # invocation (runs) -> usable (successful runs) are both from its own ledger records.
+            counts["demand"] = None
+            counts["acted_on"] = None
+            counts["outcome"] = None
+            counts["outcome_success"] = None
         if cid in CONSUMER_ACT_SCOPES:
             counts.update(consumer_act_counts(cid, inputs, cap, now))
             counts["acted_on_scope"] = CONSUMER_ACT_SCOPES[cid]
@@ -6488,6 +6518,8 @@ def report(
                     f"{counts.get('usable_scope') or 'from the population record'}; "
                     f"generic usable {generic_usable}, not counted"
                 )
+        if population is not None and "actionable" in population:
+            counts["actionable"] = population["actionable"]
         chain = (population or {}).get("situation_chain")
         if isinstance(chain, Mapping):
             # The whole row in its population's situation; what the generic counts held beside it.

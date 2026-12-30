@@ -31,6 +31,101 @@ const ROUTE_WEIGHTS_FETCH_TIMEOUT_MS = 5000;
 
 // A per-PR startup failure drains on newer provider success or time expiry.
 const AGENT_INSTALL_FAILURE_BACKOFF_HOURS = 6;
+const COOLDOWN_ROUNDS = 5;
+const COOLDOWN_CONSECUTIVE_FAIL_LIMIT = 3;
+
+function hasFiniteNumber(value) {
+  if (value === null || value === undefined || value === '') {
+    return false;
+  }
+  return Number.isFinite(Number(value));
+}
+
+function isFailedRound(round) {
+  if (!round || typeof round !== 'object') {
+    return false;
+  }
+  if ((round.commits || 0) > 0 || (round.tasks || 0) > 0) {
+    return false;
+  }
+  const runResult = String(round.run_result || '').trim().toLowerCase();
+  if (runResult) {
+    return runResult !== 'success' || round.gate === 'fail';
+  }
+  return round.gate === 'fail';
+}
+
+function countTrailingAttemptsForAgent(history = [], currentAgent = '', lastSwitchIteration = 0) {
+  if (!Array.isArray(history) || history.length === 0) {
+    return 0;
+  }
+  const normalizedCurrentAgent = String(currentAgent || '').trim().toLowerCase();
+  const switchIter = Number(lastSwitchIteration) || 0;
+  let count = 0;
+  for (let i = history.length - 1; i >= 0; i--) {
+    const round = history[i];
+    if (!round || typeof round !== 'object') {
+      break;
+    }
+    const roundAgent = String(round.agent || '').trim().toLowerCase();
+    if (roundAgent && normalizedCurrentAgent && roundAgent !== normalizedCurrentAgent) {
+      break;
+    }
+    if (!roundAgent && switchIter > 0 && hasFiniteNumber(round.iteration) && Number(round.iteration) < switchIter) {
+      break;
+    }
+    count++;
+  }
+  return count;
+}
+
+function countRoundsSinceSwitch(state = {}, currentAgent = state.current_agent) {
+  const currentIteration = Math.max(0, Number(state.iteration) || 0);
+  const lastSwitchIteration = Math.max(0, Number(state.last_switch_iteration) || 0);
+  const iterationRounds = Math.max(0, currentIteration - lastSwitchIteration);
+
+  if (hasFiniteNumber(state.attempts_since_switch)) {
+    return Math.max(0, Number(state.attempts_since_switch), iterationRounds);
+  }
+
+  const recordedAttempts = countTrailingAttemptsForAgent(
+    state.effectiveness_history,
+    currentAgent,
+    lastSwitchIteration,
+  );
+  return Math.max(iterationRounds, recordedAttempts);
+}
+
+function countConsecutiveFailedRounds(history = [], currentAgent = '', state = {}) {
+  if (!Array.isArray(history) || history.length === 0) {
+    return 0;
+  }
+  const normalizedCurrentAgent = String(currentAgent || '').trim().toLowerCase();
+  const switchIter = Number(state.last_switch_iteration) || 0;
+  const maxAttempts = hasFiniteNumber(state.attempts_since_switch)
+    ? Math.max(0, Number(state.attempts_since_switch))
+    : Infinity;
+
+  let consecutiveFailed = 0;
+  for (let i = history.length - 1; i >= 0 && consecutiveFailed < maxAttempts; i--) {
+    const round = history[i];
+    if (!round || typeof round !== 'object') {
+      break;
+    }
+    const roundAgent = String(round.agent || '').trim().toLowerCase();
+    if (roundAgent && normalizedCurrentAgent && roundAgent !== normalizedCurrentAgent) {
+      break;
+    }
+    if (!roundAgent && switchIter > 0 && hasFiniteNumber(round.iteration) && Number(round.iteration) < switchIter) {
+      break;
+    }
+    if (!isFailedRound(round)) {
+      break;
+    }
+    consecutiveFailed++;
+  }
+  return consecutiveFailed;
+}
 
 function isAgentInstallFailure(record) {
   if (!record || !['error', 'completed'].includes(record.status) ||
@@ -406,18 +501,23 @@ function selectAgentFromRouteWeights({
     };
   }
 
+  const ranking = Array.isArray(taskEntry.ranking) ? taskEntry.ranking : [];
   const exploration = routeWeights.exploration;
   const explorationRate = Number(exploration?.rate);
   if (exploration && Number.isFinite(explorationRate) && explorationRate > 0) {
     const draw = explorationDraw(seed ?? 0);
     if (draw < explorationRate) {
       const challenger = String(exploration.challengers?.[taskType] || '').toLowerCase();
+      const challengerRow = ranking.find(
+        (row) => String(row?.agent || '').trim().toLowerCase() === challenger,
+      );
       if (
         challenger &&
         challenger !== normalizedCurrentAgent &&
         !reserveSet.has(challenger) &&
         availableAgents.includes(challenger) &&
-        hasKeepaliveRunner(agents[challenger])
+        hasKeepaliveRunner(agents[challenger]) &&
+        !isAgentPoolUnavailable(routeWeights, challenger, challengerRow)
       ) {
         return {
           agent: challenger,
@@ -428,56 +528,21 @@ function selectAgentFromRouteWeights({
     }
   }
 
-  const ranking = Array.isArray(taskEntry.ranking) ? taskEntry.ranking : [];
-  
   // Check if comparative routing is enabled
   const comparativeEnabled = routeWeights?.comparative?.route_enabled === true;
-  
-  // Select agent using either comparative or posterior order
-  let sortedRanking;
-  if (comparativeEnabled && ranking.length > 0) {
-    // Sort by comparative_rank ascending, nulls last, original order as stable tiebreak
-    sortedRanking = [...ranking].sort((a, b) => {
-      const aRank = a.comparative_rank ?? null;
-      const bRank = b.comparative_rank ?? null;
-      
-      // Both null -> maintain original order (stable sort)
-      if (aRank === null && bRank === null) return 0;
-      // a is null -> a goes after b
-      if (aRank === null) return 1;
-      // b is null -> b goes after a
-      if (bRank === null) return -1;
-      // Both numeric -> sort ascending
-      return aRank - bRank;
-    });
-  } else {
-    // Use original posterior order
-    sortedRanking = ranking;
-  }
-  
-  // Find first eligible agent from the sorted ranking
-  let comparativeAgent = null;
-  for (const row of sortedRanking) {
-    const candidate = String(row?.agent || '').toLowerCase();
-    if (!candidate || candidate === normalizedCurrentAgent || reserveSet.has(candidate)) {
-      continue;
-    }
-    if (!availableAgents.includes(candidate)) {
-      continue;
-    }
-    if (!hasKeepaliveRunner(agents[candidate])) {
-      continue;
-    }
-    comparativeAgent = candidate;
-    break;
-  }
-  
-  // Determine delegation source
-  // If comparative is enabled but selected the same agent as posterior order, use 'route_weights'
-  if (comparativeAgent) {
-    // Check if posterior order would have selected the same agent
-    let posteriorAgent = null;
-    for (const row of ranking) {
+
+  const indexedRanking = ranking.map((row, index) => ({ row, index }));
+  const posteriorRanking = [...indexedRanking]
+    .sort((a, b) => comparePosteriorAndPoolState(routeWeights, a, b))
+    .map((entry) => entry.row);
+  const sortedRanking = (comparativeEnabled && ranking.length > 0)
+    ? [...indexedRanking]
+      .sort((a, b) => compareComparativeAndPoolState(routeWeights, a, b))
+      .map((entry) => entry.row)
+    : posteriorRanking;
+
+  const pickFirstEligible = (rows) => {
+    for (const row of rows) {
       const candidate = String(row?.agent || '').toLowerCase();
       if (!candidate || candidate === normalizedCurrentAgent || reserveSet.has(candidate)) {
         continue;
@@ -488,14 +553,25 @@ function selectAgentFromRouteWeights({
       if (!hasKeepaliveRunner(agents[candidate])) {
         continue;
       }
-      posteriorAgent = candidate;
-      break;
+      if (isAgentPoolUnavailable(routeWeights, candidate, row)) {
+        continue;
+      }
+      return candidate;
     }
-    
+    return null;
+  };
+
+  // Find first eligible agent from the sorted ranking
+  const comparativeAgent = pickFirstEligible(sortedRanking);
+
+  // Determine delegation source
+  // If comparative is enabled but selected the same agent as posterior order, use 'route_weights'
+  if (comparativeAgent) {
+    const posteriorAgent = pickFirstEligible(posteriorRanking);
     const delegationSource = (comparativeEnabled && comparativeAgent !== posteriorAgent)
       ? 'route_weights_comparative'
       : 'route_weights';
-    
+
     return { agent: comparativeAgent, delegationSource };
   }
 
@@ -606,9 +682,9 @@ function decideNextAgent({
     agentPrereqs[key].available && hasKeepaliveRunner(agents[key]) &&
     !activeRateLimited.has(key) && !installFailures.has(key) &&
     (!Array.isArray(runnableAgents) || runnableAgents.includes(key)) &&
-    ((currentAgent && !installFailures.has(currentAgent)) || getAgentPoolState(
-      routeWeights, key, ranking.find((row) => row?.agent === key),
-    ) === 'ok')
+    ((currentAgent && !installFailures.has(currentAgent)) || !isAgentPoolUnavailable(
+      routeWeights, key, ranking.find((row) => String(row?.agent || '').trim().toLowerCase() === key),
+    ))
   ));
 
   if (availableAgents.length === 0) {
@@ -674,7 +750,10 @@ function decideNextAgent({
       };
     }
 
-    const initialAgent = availableAgents.includes(defaultAgent) ? defaultAgent : availableAgents[0];
+    const orderedStaticAvailable = orderAgentsByPoolState(availableAgents, routeWeights, ranking);
+    const initialAgent = availableAgents.includes(defaultAgent)
+      ? defaultAgent
+      : orderedStaticAvailable[0];
     core?.info?.(`Initial agent selection: ${initialAgent}`);
     return {
       agent: initialAgent,
@@ -686,7 +765,10 @@ function decideNextAgent({
   }
 
   if (!rateLimited && !availableAgents.includes(currentAgent)) {
-    const nextAgent = availableAgents.includes(defaultAgent) ? defaultAgent : availableAgents[0];
+    const orderedStaticAvailable = orderAgentsByPoolState(availableAgents, routeWeights, ranking);
+    const nextAgent = availableAgents.includes(defaultAgent)
+      ? defaultAgent
+      : orderedStaticAvailable[0];
     core?.info?.(`Switching from unavailable ${currentAgent} to ${nextAgent}`);
     return {
       agent: nextAgent,
@@ -702,11 +784,16 @@ function decideNextAgent({
   // Current agent exists - check if we should continue or switch
   const effectiveness = calculateEffectiveness({ history, lookbackRounds: 3, core });
   const stall = detectStall({ history, threshold: 2, core });
-  const roundsSinceSwitch = currentIteration - lastSwitchIteration;
-  const inCooldown = roundsSinceSwitch < 5;
+  const roundsSinceSwitch = countRoundsSinceSwitch(state, currentAgent);
+  const consecutiveFailedRounds = countConsecutiveFailedRounds(history, currentAgent, state);
+  const inCooldown =
+    roundsSinceSwitch < COOLDOWN_ROUNDS &&
+    consecutiveFailedRounds < COOLDOWN_CONSECUTIVE_FAIL_LIMIT;
 
   core?.debug?.(`Effectiveness: ${JSON.stringify(effectiveness)}`);
-  core?.debug?.(`Stall: ${stall}, Cooldown: ${inCooldown}, Rounds since switch: ${roundsSinceSwitch}`);
+  core?.debug?.(
+    `Stall: ${stall}, Cooldown: ${inCooldown}, Rounds since switch: ${roundsSinceSwitch}, Consecutive failed rounds: ${consecutiveFailedRounds}`
+  );
 
   // Rule: Continue if effective
   if (!rateLimited && effectiveness.effective) {
@@ -723,7 +810,7 @@ function decideNextAgent({
   if (!rateLimited && inCooldown) {
     return {
       agent: currentAgent,
-      reason: `cooldown (${5 - roundsSinceSwitch} rounds remaining)`,
+      reason: `cooldown (${COOLDOWN_ROUNDS - roundsSinceSwitch} rounds remaining; ${roundsSinceSwitch} rounds waited, ${consecutiveFailedRounds} failed rounds in a row)`,
       shouldSwitch: false,
       alternatives: availableAgents.filter((a) => a !== currentAgent),
       delegationSource: 'static',
@@ -736,9 +823,9 @@ function decideNextAgent({
       .filter((label) => label.startsWith('agents:tried-'))
       .map((label) => label.slice('agents:tried-'.length)));
     const alternatives = availableAgents.filter((agent) => agent !== currentAgent &&
-      !tried.has(agent) && (!rateLimited || getAgentPoolState(
-        routeWeights, agent, ranking.find((row) => row.agent === agent),
-      ) === 'ok'));
+      !tried.has(agent) && (!rateLimited || !isAgentPoolUnavailable(
+        routeWeights, agent, ranking.find((row) => String(row?.agent || '').trim().toLowerCase() === agent),
+      )));
     const reservedAgents = new Set(getRouteWeightReserveAgents(routeWeights?.reserve, taskType));
     const weighted = selectAgentFromRouteWeights({
       routeWeights: rateLimited && routeWeights ? { ...routeWeights, exploration: null } : routeWeights,
@@ -753,9 +840,13 @@ function decideNextAgent({
     // A valid evidence-bearing export may never be bypassed to select one of
     // its explicitly reserved seats. The ordinary static fallback remains
     // unchanged when the export is absent or lacks sufficient evidence.
-    const eligibleStaticAlternatives = routeWeights?.task_types?.[taskType]?.evidence_ok === true
-      ? alternatives.filter((agent) => !reservedAgents.has(String(agent).toLowerCase()))
-      : alternatives;
+    const eligibleStaticAlternatives = orderAgentsByPoolState(
+      routeWeights?.task_types?.[taskType]?.evidence_ok === true
+        ? alternatives.filter((agent) => !reservedAgents.has(String(agent).toLowerCase()))
+        : alternatives,
+      routeWeights,
+      ranking,
+    );
     const nextAgent = weighted.agent || eligibleStaticAlternatives[0] || currentAgent;
     const delegationSource = weighted.agent ? weighted.delegationSource : 'static';
 
@@ -1027,7 +1118,13 @@ function formatDelegationSummary({ decision, effectiveness, state = {} }) {
   const switchHistory = state.delegation_log || [];
   const lastSwitch = switchHistory[switchHistory.length - 1];
   const switchCount = state.switch_count || 0;
-  const roundsSinceSwitch = (state.iteration || 0) - (state.last_switch_iteration || 0);
+  const currentAgent = state.current_agent || decision?.agent || '';
+  const roundsSinceSwitch = countRoundsSinceSwitch(state, currentAgent);
+  const consecutiveFailedRounds = countConsecutiveFailedRounds(
+    state.effectiveness_history || [],
+    currentAgent,
+    state,
+  );
 
   const lines = [];
   lines.push('## Agent Selection (auto mode)');
@@ -1064,8 +1161,13 @@ function formatDelegationSummary({ decision, effectiveness, state = {} }) {
       const switchTo = lastSwitch.chosen_agent || 'unknown';
       lines.push(`- Last switch: Round ${lastSwitch.iteration} (${switchFrom} → ${switchTo}, reason: ${switchReason})`);
     }
-    if (roundsSinceSwitch < 5) {
-      lines.push(`- Cooldown remaining: ${5 - roundsSinceSwitch} rounds`);
+    if (
+      roundsSinceSwitch < COOLDOWN_ROUNDS &&
+      consecutiveFailedRounds < COOLDOWN_CONSECUTIVE_FAIL_LIMIT
+    ) {
+      lines.push(
+        `- Cooldown remaining: ${COOLDOWN_ROUNDS - roundsSinceSwitch} rounds (${roundsSinceSwitch} rounds waited, ${consecutiveFailedRounds} failed rounds in a row)`
+      );
     }
   }
 
@@ -1118,6 +1220,12 @@ function hasIntakeRunner(agentConfig = {}) {
   return Boolean(agentConfig.runner_workflow || agentConfig.runner);
 }
 
+const POOL_STATE_RANK = {
+  ok: 0,
+  warn: 1,
+  shed: 2,
+};
+
 function getAgentPoolState(routeWeights, agent, rowOrRows) {
   const key = String(agent || '').trim().toLowerCase();
   const publishedState = (pools) => {
@@ -1139,12 +1247,87 @@ function getAgentPoolState(routeWeights, agent, rowOrRows) {
     row?.capacity_state,
     row?.state,
   ].map(normalizeState).find(Boolean));
-  // When selecting one worker for related tasks, retain a hold from either task.
+  // When selecting one worker for related tasks, retain the most restrictive state from either task.
+  const hardUnavailable = rowStates.find(
+    (state) => state && state !== 'ok' && state !== 'warn' && state !== 'shed',
+  );
+  if (hardUnavailable) return hardUnavailable;
   if (rowStates.includes('shed')) return 'shed';
+  if (rowStates.includes('warn')) return 'warn';
   return rowStates.find(Boolean)
     || normalizeState(publishedState(routeWeights?.pools))
     || normalizeState(publishedState(routeWeights?.pool_capacity))
     || 'ok';
+}
+
+/**
+ * Use the effective pool state for availability. The publisher can report
+ * `shed` for a cooldown, manual hold, or auth failure regardless of the nested
+ * pacing forecast. Only an effective `ok` or `warn` makes the pool available.
+ *
+ * @param {Object|null|undefined} routeWeights
+ * @param {string} agent
+ * @param {Object|Array<Object>} [rowOrRows]
+ * @returns {boolean}
+ */
+function isAgentPoolUnavailable(routeWeights, agent, rowOrRows) {
+  const state = getAgentPoolState(routeWeights, agent, rowOrRows);
+  return state !== 'ok' && state !== 'warn';
+}
+
+function getAgentPoolStateRank(routeWeights, agent, rowOrRows) {
+  const state = getAgentPoolState(routeWeights, agent, rowOrRows);
+  return Object.prototype.hasOwnProperty.call(POOL_STATE_RANK, state)
+    ? POOL_STATE_RANK[state]
+    : 3;
+}
+
+function comparePosteriorAndPoolState(routeWeights, a, b) {
+  const postA = Number(a.row?.posterior);
+  const postB = Number(b.row?.posterior);
+  const validA = Number.isFinite(postA);
+  const validB = Number.isFinite(postB);
+  if (validA && validB && postB !== postA) {
+    return postB - postA;
+  }
+  if (validA !== validB) {
+    return validA ? -1 : 1;
+  }
+  const rankA = getAgentPoolStateRank(routeWeights, a.row?.agent, a.row);
+  const rankB = getAgentPoolStateRank(routeWeights, b.row?.agent, b.row);
+  if (rankA !== rankB) {
+    return rankA - rankB;
+  }
+  return a.index - b.index;
+}
+
+function compareComparativeAndPoolState(routeWeights, a, b) {
+  const aRank = a.row?.comparative_rank ?? null;
+  const bRank = b.row?.comparative_rank ?? null;
+  if (aRank !== null && bRank !== null && aRank !== bRank) {
+    return aRank - bRank;
+  }
+  if ((aRank === null) !== (bRank === null)) {
+    return aRank === null ? 1 : -1;
+  }
+  return comparePosteriorAndPoolState(routeWeights, a, b);
+}
+
+function orderAgentsByPoolState(agentList, routeWeights, ranking = []) {
+  return agentList
+    .map((agent, index) => {
+      const normalized = String(agent || '').trim().toLowerCase();
+      const row = ranking.find(
+        (entry) => String(entry?.agent || '').trim().toLowerCase() === normalized,
+      );
+      return {
+        agent,
+        index,
+        rank: getAgentPoolStateRank(routeWeights, normalized, row),
+      };
+    })
+    .sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : a.index - b.index))
+    .map((entry) => entry.agent);
 }
 
 function makeIntakeDecision({
@@ -1254,19 +1437,7 @@ function chooseAgentForIntake(taskType = 'implement', routeWeights = null, regis
   const ranking = Array.isArray(taskEntry.ranking) ? taskEntry.ranking : [];
   const orderedRanking = ranking
     .map((row, index) => ({ row, index }))
-    .sort((a, b) => {
-      const postA = Number(a.row?.posterior);
-      const postB = Number(b.row?.posterior);
-      const validA = Number.isFinite(postA);
-      const validB = Number.isFinite(postB);
-      if (validA && validB && postB !== postA) {
-        return postB - postA;
-      }
-      if (validA !== validB) {
-        return validA ? -1 : 1;
-      }
-      return a.index - b.index;
-    })
+    .sort((a, b) => comparePosteriorAndPoolState(routeWeights, a, b))
     .map((entry) => entry.row);
 
   for (const row of orderedRanking) {
@@ -1278,7 +1449,7 @@ function chooseAgentForIntake(taskType = 'implement', routeWeights = null, regis
       continue;
     }
     const poolState = getAgentPoolState(routeWeights, candidate, row);
-    if (poolState !== 'ok') {
+    if (isAgentPoolUnavailable(routeWeights, candidate, row)) {
       continue;
     }
     const posterior = Number.isFinite(Number(row?.posterior)) ? Number(row.posterior) : null;
@@ -1315,7 +1486,10 @@ module.exports = {
   pickAgent,
   getRouteWeightReserveAgents,
   getAgentPoolState,
+  isAgentPoolUnavailable,
   decideNextAgent,
+  countRoundsSinceSwitch,
+  countConsecutiveFailedRounds,
   checkPrerequisites,
   calculateEffectiveness,
   detectStall,

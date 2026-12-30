@@ -2765,6 +2765,8 @@ TICK_SKIP_REASONS = {
     "unprojectable": "its artifact carried none of the declared finding keys -- a SHAPE CHANGE, "
     "reported rather than scored, because a broken parse must not read as 'nothing "
     "new'",
+    "retired": "its ledger row is retired, so crediting a regenerated report to it would read as "
+    "`retired_but_invoked`",
     "not_in_ledger": "it has no row in this machine's capability ledger, so there is nothing to "
     "record against",
     "budget_exhausted": "the run hit its wall-clock budget before reaching it; nothing is recorded "
@@ -3002,6 +3004,16 @@ def tick_evidence(
     plans: list[dict] = []
     skipped: list[dict] = []
     for cap_id in bound:
+        # The step still writes its report for other readers after a retirement (#1922).
+        if (caps.get(cap_id) or {}).get("status") == "retired":
+            skipped.append(
+                {
+                    "capability_id": cap_id,
+                    "reason": "retired",
+                    "detail": TICK_SKIP_REASONS["retired"],
+                }
+            )
+            continue
         artifact = tick_artifact(cap_id, state_dir=state_dir, steps=steps)
         if artifact is None:
             skipped.append(
@@ -3064,7 +3076,9 @@ def tick_evidence(
             "gradable": [
                 c for c in sorted(_tick_gradable(bound, caps)) if not verdict_exempt_reason(caps[c])
             ],
-            "awaiting_regeneration": sorted(_tick_gradable(bound, caps)),
+            "awaiting_regeneration": [
+                c for c in sorted(_tick_gradable(bound, caps)) if not verdict_exempt_reason(caps[c])
+            ],
             "reason": "no cadence artifact was regenerated since the last evaluation, and "
             "today's consult is already recorded — nothing to add",
         }
@@ -3308,7 +3322,7 @@ def tick_evidence(
         # Regeneration can produce a delta, without producing a usefulness verdict.
         "verdicts_recorded": verdicts,
         "gradable": gradable,
-        "awaiting_regeneration": [c for c in projectable if c not in acted],
+        "awaiting_regeneration": [c for c in gradable if c not in acted],
         "not_gradable": {s["capability_id"]: s["reason"] for s in skipped},
         "ceiling": {
             "ticks_per_day": 24,

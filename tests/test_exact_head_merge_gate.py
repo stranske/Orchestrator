@@ -27,6 +27,7 @@ def _page(
     repository_pushed_at: str | None = None,
     cross_referenced_at: str | None = None,
     check_state: str = "SUCCESS",
+    gate_state: str | None = "SUCCESS",
     mergeable: str = "MERGEABLE",
     merge_state_status: str = "CLEAN",
     total_count: int | None = None,
@@ -90,6 +91,11 @@ def _page(
                                 "commit": {
                                     "oid": head,
                                     "statusCheckRollup": {"state": check_state},
+                                    "status": {
+                                        "context": (
+                                            None if gate_state is None else {"state": gate_state}
+                                        )
+                                    },
                                 }
                             }
                         ]
@@ -143,15 +149,42 @@ def _activity(
     ]
 
 
+def _cmd_page(cmd: list[str]) -> int:
+    for index in range(len(cmd) - 1):
+        if cmd[index] == "-f" and cmd[index + 1].startswith("page="):
+            return int(cmd[index + 1].split("=", 1)[1])
+    return 1
+
+
 def _runner(
     *pages: dict[str, Any],
     activity: Any = None,
     activity_rc: int = 0,
     activity_stdout: str | None = None,
     calls: list[list[str]] | None = None,
+    gate_runs: Any | None = None,
+    gate_run_pages: list[Any] | None = None,
+    gate_runs_rc: int = 0,
+    gate_runs_stderr: str = "",
+    actions_permissions: dict[str, Any] | None = None,
+    gate_workflow: dict[str, Any] | None = None,
+    gate_workflow_rc: int = 0,
+    workflows_pages: list[dict[str, Any]] | None = None,
 ):
     remaining = list(pages)
     entries = _activity() if activity is None else activity
+    default_runs = {"workflow_runs": []}
+    permissions = actions_permissions if actions_permissions is not None else {"enabled": True}
+    workflow = gate_workflow if gate_workflow is not None else {"id": 1, "path": gate.GATE_WORKFLOW}
+    if gate_run_pages is None:
+        gate_run_pages = [gate_runs if gate_runs is not None else default_runs]
+    run_page_queue = list(gate_run_pages)
+    workflow_pages = list(
+        workflows_pages
+        if workflows_pages is not None
+        else [{"workflows": [{"id": 9, "path": ".github/workflows/ci.yml"}]}]
+    )
+    fail_gate_runs_once = gate_runs_rc != 0
 
     def run(cmd, capture_output=True, text=True):
         if calls is not None:
@@ -160,9 +193,48 @@ def _runner(
             return subprocess.CompletedProcess(
                 cmd, 0, stdout=json.dumps(remaining.pop(0)), stderr=""
             )
-        assert cmd[:4] == ["gh", "api", "-X", "GET"] and cmd[4].endswith("/activity"), cmd
-        stdout = json.dumps(entries) if activity_stdout is None else activity_stdout
-        return subprocess.CompletedProcess(cmd, activity_rc, stdout=stdout, stderr="")
+        if cmd[:4] == ["gh", "api", "-X", "GET"] and cmd[4].endswith("/activity"):
+            stdout = json.dumps(entries) if activity_stdout is None else activity_stdout
+            return subprocess.CompletedProcess(cmd, activity_rc, stdout=stdout, stderr="")
+        if len(cmd) >= 5 and cmd[4].endswith(f"/actions/workflows/{gate.GATE_WORKFLOW}/runs"):
+            nonlocal fail_gate_runs_once
+            if fail_gate_runs_once:
+                fail_gate_runs_once = False
+                return subprocess.CompletedProcess(
+                    cmd, gate_runs_rc, stdout="", stderr=gate_runs_stderr
+                )
+            if not run_page_queue:
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout=json.dumps(default_runs), stderr=""
+                )
+            spec = run_page_queue.pop(0)
+            if isinstance(spec, tuple):
+                rc, stderr, payload = spec
+                stdout = "" if payload is None else json.dumps(payload)
+                return subprocess.CompletedProcess(cmd, rc, stdout=stdout, stderr=stderr)
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(spec), stderr="")
+        if len(cmd) >= 5 and cmd[4].endswith("/actions/permissions"):
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(permissions), stderr="")
+        if len(cmd) >= 5 and cmd[4] == "repos/o/r/actions/workflows":
+            page = _cmd_page(cmd)
+            index = page - 1
+            if index >= len(workflow_pages):
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout=json.dumps({"workflows": []}), stderr=""
+                )
+            spec = workflow_pages[index]
+            if isinstance(spec, tuple):
+                rc, stderr, payload = spec
+                stdout = "" if payload is None else json.dumps(payload)
+                return subprocess.CompletedProcess(cmd, rc, stdout=stdout, stderr=stderr)
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(spec), stderr="")
+        if len(cmd) >= 5 and cmd[4].endswith(f"/actions/workflows/{gate.GATE_WORKFLOW}"):
+            if gate_workflow_rc != 0:
+                return subprocess.CompletedProcess(
+                    cmd, gate_workflow_rc, stdout='{"message":"Not Found"}', stderr=""
+                )
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(workflow), stderr="")
+        raise AssertionError(f"unexpected gh command: {cmd}")
 
     return run
 
@@ -798,6 +870,574 @@ def test_graphql_null_stdout_fails_closed() -> None:
 
     assert result["blocked"] is True
     assert result["reason"].startswith("review-thread GraphQL query failed")
+
+
+def _gate_run(
+    *,
+    run_id: int,
+    head_sha: str = HEAD,
+    conclusion: str | None = "success",
+    status: str = "completed",
+    event: str = "pull_request",
+    created_at: str = "2026-12-27T12:00:00Z",
+) -> dict[str, Any]:
+    return {
+        "id": run_id,
+        "head_sha": head_sha,
+        "status": status,
+        "conclusion": conclusion,
+        "event": event,
+        "created_at": created_at,
+    }
+
+
+def test_success_rollup_without_a_gate_blocks() -> None:
+    result = gate.snapshot(
+        "o/r#5",
+        expected_head=HEAD,
+        run_fn=_runner(
+            _page(gate_state=None),
+            gate_runs={"workflow_runs": []},
+            actions_permissions={"enabled": True},
+        ),
+        now_fn=lambda: NOW,
+    )
+
+    assert result["blocked"] is True
+    assert "Gate" in result["reason"]
+
+
+def test_green_gate_run_counts_when_its_status_was_lost() -> None:
+    allowed = gate.snapshot(
+        "o/r#5",
+        expected_head=HEAD,
+        run_fn=_runner(
+            _page(gate_state=None),
+            gate_runs={"workflow_runs": [_gate_run(run_id=9001)]},
+        ),
+        now_fn=lambda: NOW,
+    )
+    blocked = gate.snapshot(
+        "o/r#5",
+        expected_head=HEAD,
+        run_fn=_runner(
+            _page(gate_state=None),
+            gate_runs={"workflow_runs": [_gate_run(run_id=9002, head_sha="b" * 40)]},
+        ),
+        now_fn=lambda: NOW,
+    )
+
+    assert allowed["blocked"] is False, allowed
+    assert allowed["gate"] == "run 9001"
+    assert blocked["blocked"] is True
+    assert "Gate" in blocked["reason"]
+
+
+def test_repository_with_actions_off_is_not_blocked_by_the_gate_rule() -> None:
+    calls: list[list[str]] = []
+    result = gate.snapshot(
+        "o/r#5",
+        expected_head=HEAD,
+        run_fn=_runner(
+            _page(gate_state=None),
+            gate_runs={"workflow_runs": []},
+            actions_permissions={"enabled": False},
+            calls=calls,
+        ),
+        now_fn=lambda: NOW,
+    )
+
+    assert result["blocked"] is False, result
+    assert result["gate"] == "actions-off"
+    assert not any(
+        len(cmd) >= 5 and cmd[4].endswith(f"/actions/workflows/{gate.GATE_WORKFLOW}")
+        for cmd in calls
+    )
+
+
+def test_unreadable_gate_blocks() -> None:
+    result = gate.snapshot(
+        "o/r#5",
+        expected_head=HEAD,
+        run_fn=_runner(_page(gate_state=None), gate_runs_rc=1, gate_runs={"workflow_runs": []}),
+        now_fn=lambda: NOW,
+    )
+
+    assert result["blocked"] is True
+    assert "could not be read" in result["reason"]
+
+
+def test_missing_gate_workflow_when_runs_endpoint_404_is_exempt() -> None:
+    result = gate.snapshot(
+        "o/r#5",
+        expected_head=HEAD,
+        run_fn=_runner(
+            _page(gate_state=None),
+            gate_runs_rc=1,
+            gate_runs_stderr='{"message":"Not Found"}',
+            gate_workflow_rc=1,
+            workflows_pages=[{"workflows": [{"id": 9, "path": ".github/workflows/ci.yml"}]}],
+        ),
+        now_fn=lambda: NOW,
+    )
+
+    assert result["blocked"] is False, result
+    assert result["gate"] == "no-gate-workflow"
+
+
+def test_newest_eligible_gate_run_on_a_later_runs_page_allows() -> None:
+    filler = [
+        _gate_run(
+            run_id=index,
+            conclusion="failure",
+            created_at=f"2026-12-27T10:{index:02d}:00Z",
+        )
+        for index in range(30)
+    ]
+    result = gate.snapshot(
+        "o/r#5",
+        expected_head=HEAD,
+        run_fn=_runner(
+            _page(gate_state=None),
+            gate_run_pages=[
+                {"workflow_runs": filler},
+                {"workflow_runs": [_gate_run(run_id=9003, created_at="2026-12-27T13:00:00Z")]},
+            ],
+        ),
+        now_fn=lambda: NOW,
+    )
+
+    assert result["blocked"] is False, result
+    assert result["gate"] == "run 9003"
+
+
+def test_failed_later_runs_page_blocks() -> None:
+    filler = [_gate_run(run_id=index, conclusion="failure") for index in range(30)]
+    result = gate.snapshot(
+        "o/r#5",
+        expected_head=HEAD,
+        run_fn=_runner(
+            _page(gate_state=None),
+            gate_run_pages=[
+                {"workflow_runs": filler},
+                (1, "HTTP 502", {"workflow_runs": []}),
+            ],
+        ),
+        now_fn=lambda: NOW,
+    )
+
+    assert result["blocked"] is True
+    assert "could not be read" in result["reason"]
+
+
+def test_runs_404_with_present_gate_workflow_metadata_blocks() -> None:
+    result = gate.snapshot(
+        "o/r#5",
+        expected_head=HEAD,
+        run_fn=_runner(
+            _page(gate_state=None),
+            gate_runs_rc=1,
+            gate_runs_stderr='{"message":"Not Found"}',
+            gate_workflow={"id": 1, "path": gate.GATE_WORKFLOW},
+        ),
+        now_fn=lambda: NOW,
+    )
+
+    assert result["blocked"] is True
+    assert "could not be read" in result["reason"]
+
+
+def test_unconfirmed_gate_workflow_absence_blocks() -> None:
+    result = gate.snapshot(
+        "o/r#5",
+        expected_head=HEAD,
+        run_fn=_runner(
+            _page(gate_state=None),
+            gate_runs={"workflow_runs": []},
+            gate_workflow_rc=1,
+            workflows_pages=[(1, "HTTP 502", None)],
+        ),
+        now_fn=lambda: NOW,
+    )
+
+    assert result["blocked"] is True
+    assert "could not be read" in result["reason"]
+
+
+def test_malformed_gate_workflow_response_blocks() -> None:
+    result = gate.snapshot(
+        "o/r#5",
+        expected_head=HEAD,
+        run_fn=_runner(
+            _page(gate_state=None),
+            gate_runs={"workflow_runs": []},
+            gate_workflow={},
+        ),
+        now_fn=lambda: NOW,
+    )
+
+    assert result["blocked"] is True
+    assert "malformed workflow response" in result["reason"]
+
+
+def test_invalid_gate_run_id_blocks() -> None:
+    result = gate.snapshot(
+        "o/r#5",
+        expected_head=HEAD,
+        run_fn=_runner(
+            _page(gate_state=None),
+            gate_runs={
+                "workflow_runs": [{**_gate_run(run_id=1), "id": "invalid"}],
+            },
+        ),
+        now_fn=lambda: NOW,
+    )
+
+    assert result["blocked"] is True
+    assert "malformed run id" in result["reason"]
+
+
+def test_runs_short_page_with_higher_total_count_blocks() -> None:
+    run_payload = {"total_count": 2, "workflow_runs": [_gate_run(run_id=1)]}
+    runs, status = gate._collect_paginated_gate_runs(
+        "o/r",
+        expected_head=HEAD,
+        run_fn=_runner(_page(gate_state=None), gate_runs=run_payload),
+    )
+    assert len(runs) == 1
+    assert status == "incomplete runs pagination"
+
+    result = gate.snapshot(
+        "o/r#5",
+        expected_head=HEAD,
+        run_fn=_runner(_page(gate_state=None), gate_runs=run_payload),
+        now_fn=lambda: NOW,
+    )
+
+    assert result["blocked"] is True
+    assert "incomplete runs pagination" in result["reason"]
+
+
+@pytest.mark.parametrize(
+    "bad_total",
+    [True, False, -1, "1", None],
+    ids=["true", "false", "negative", "string", "none"],
+)
+def test_runs_malformed_total_count_blocks(bad_total: Any) -> None:
+    result = gate.snapshot(
+        "o/r#5",
+        expected_head=HEAD,
+        run_fn=_runner(
+            _page(gate_state=None),
+            gate_runs={"total_count": bad_total, "workflow_runs": [_gate_run(run_id=1)]},
+        ),
+        now_fn=lambda: NOW,
+    )
+
+    assert result["blocked"] is True
+    assert "malformed runs response" in result["reason"]
+
+
+def test_runs_total_count_changing_across_pages_blocks() -> None:
+    filler = [_gate_run(run_id=index, conclusion="failure") for index in range(30)]
+    result = gate.snapshot(
+        "o/r#5",
+        expected_head=HEAD,
+        run_fn=_runner(
+            _page(gate_state=None),
+            gate_run_pages=[
+                {"total_count": 31, "workflow_runs": filler},
+                {"total_count": 32, "workflow_runs": [_gate_run(run_id=9003)]},
+            ],
+        ),
+        now_fn=lambda: NOW,
+    )
+
+    assert result["blocked"] is True
+    assert "runs count changed during pagination" in result["reason"]
+
+
+def test_non_dict_gate_run_entry_blocks() -> None:
+    eligible, err = gate._eligible_gate_runs(["not-a-dict"], expected_head=HEAD)
+    assert eligible == []
+    assert err == "malformed runs response"
+
+    result = gate.snapshot(
+        "o/r#5",
+        expected_head=HEAD,
+        run_fn=_runner(
+            _page(gate_state=None),
+            gate_runs={"workflow_runs": ["not-a-dict"]},
+        ),
+        now_fn=lambda: NOW,
+    )
+
+    assert result["blocked"] is True
+    assert "malformed runs response" in result["reason"]
+
+
+@pytest.mark.parametrize(
+    "bad_entry",
+    [
+        "not-a-dict",
+        {"id": 9},
+        {"id": 9, "path": 123},
+        {"id": 9, "path": ""},
+        {"id": 9, "path": "   "},
+    ],
+    ids=["non-dict", "missing-path", "non-string-path", "empty-path", "whitespace-path"],
+)
+def test_malformed_workflow_inventory_entry_blocks(bad_entry: Any) -> None:
+    inventory_pages = [{"workflows": [bad_entry]}]
+    present, err = gate._workflow_inventory_lists_gate(
+        "o/r",
+        _runner(
+            _page(gate_state=None),
+            gate_runs={"workflow_runs": []},
+            gate_workflow_rc=1,
+            workflows_pages=inventory_pages,
+        ),
+    )
+    assert (present, err) == (None, "malformed workflow inventory")
+
+    result = gate.snapshot(
+        "o/r#5",
+        expected_head=HEAD,
+        run_fn=_runner(
+            _page(gate_state=None),
+            gate_runs={"workflow_runs": []},
+            gate_workflow_rc=1,
+            workflows_pages=inventory_pages,
+        ),
+        now_fn=lambda: NOW,
+    )
+
+    assert result["blocked"] is True
+    assert "malformed workflow inventory" in result["reason"]
+
+
+@pytest.mark.parametrize(
+    "bad_total",
+    [True, False, -1, "1", None],
+    ids=["true", "false", "negative", "string", "none"],
+)
+def test_workflow_inventory_malformed_total_count_blocks(bad_total: Any) -> None:
+    result = gate.snapshot(
+        "o/r#5",
+        expected_head=HEAD,
+        run_fn=_runner(
+            _page(gate_state=None),
+            gate_runs={"workflow_runs": []},
+            gate_workflow_rc=1,
+            workflows_pages=[
+                {
+                    "total_count": bad_total,
+                    "workflows": [{"id": 9, "path": ".github/workflows/ci.yml"}],
+                }
+            ],
+        ),
+        now_fn=lambda: NOW,
+    )
+
+    assert result["blocked"] is True
+    assert "malformed workflow inventory" in result["reason"]
+
+
+def test_workflow_inventory_short_page_with_higher_total_count_blocks() -> None:
+    result = gate.snapshot(
+        "o/r#5",
+        expected_head=HEAD,
+        run_fn=_runner(
+            _page(gate_state=None),
+            gate_runs={"workflow_runs": []},
+            gate_workflow_rc=1,
+            workflows_pages=[
+                {
+                    "total_count": 2,
+                    "workflows": [{"id": 9, "path": ".github/workflows/ci.yml"}],
+                }
+            ],
+        ),
+        now_fn=lambda: NOW,
+    )
+
+    assert result["blocked"] is True
+    assert "incomplete workflow inventory" in result["reason"]
+
+
+def test_workflow_inventory_total_count_changing_across_pages_blocks() -> None:
+    page1_workflows = [
+        {"id": index, "path": f".github/workflows/wf-{index}.yml"} for index in range(100)
+    ]
+    result = gate.snapshot(
+        "o/r#5",
+        expected_head=HEAD,
+        run_fn=_runner(
+            _page(gate_state=None),
+            gate_runs={"workflow_runs": []},
+            gate_workflow_rc=1,
+            workflows_pages=[
+                {"total_count": 101, "workflows": page1_workflows},
+                {
+                    "total_count": 102,
+                    "workflows": [{"id": 101, "path": ".github/workflows/ci.yml"}],
+                },
+            ],
+        ),
+        now_fn=lambda: NOW,
+    )
+
+    assert result["blocked"] is True
+    assert "workflow inventory count changed during pagination" in result["reason"]
+
+
+def test_multipage_workflow_inventory_finds_gate_on_page_2_and_blocks() -> None:
+    page1_workflows = [
+        {"id": index, "path": f".github/workflows/wf-{index}.yml"} for index in range(100)
+    ]
+    result = gate.snapshot(
+        "o/r#5",
+        expected_head=HEAD,
+        run_fn=_runner(
+            _page(gate_state=None),
+            gate_runs={"workflow_runs": []},
+            gate_workflow_rc=1,
+            workflows_pages=[
+                {"total_count": 101, "workflows": page1_workflows},
+                {
+                    "total_count": 101,
+                    "workflows": [{"id": 101, "path": ".github/workflows/pr-00-gate.yml"}],
+                },
+            ],
+        ),
+        now_fn=lambda: NOW,
+    )
+
+    assert result["blocked"] is True
+    assert "no qualifying workflow run" in result["reason"]
+
+
+def test_multipage_workflow_inventory_confirms_absence_across_2_pages() -> None:
+    page1_workflows = [
+        {"id": index, "path": f".github/workflows/wf-{index}.yml"} for index in range(100)
+    ]
+    result = gate.snapshot(
+        "o/r#5",
+        expected_head=HEAD,
+        run_fn=_runner(
+            _page(gate_state=None),
+            gate_runs={"workflow_runs": []},
+            gate_workflow_rc=1,
+            workflows_pages=[
+                {"total_count": 101, "workflows": page1_workflows},
+                {
+                    "total_count": 101,
+                    "workflows": [{"id": 101, "path": ".github/workflows/ci.yml"}],
+                },
+            ],
+        ),
+        now_fn=lambda: NOW,
+    )
+
+    assert result["blocked"] is False, result
+    assert result["gate"] == "no-gate-workflow"
+
+
+@pytest.mark.parametrize(
+    ("runs", "expect_blocked", "expect_fragment"),
+    [
+        (
+            [_gate_run(run_id=1, status="in_progress", conclusion=None)],
+            True,
+            "pending",
+        ),
+        (
+            [_gate_run(run_id=2, conclusion="failure")],
+            True,
+            "failure",
+        ),
+        (
+            [_gate_run(run_id=3, event="workflow_dispatch")],
+            True,
+            "no qualifying workflow run",
+        ),
+        (
+            [_gate_run(run_id=4, conclusion="skipped")],
+            True,
+            "no qualifying workflow run",
+        ),
+        (
+            [
+                _gate_run(
+                    run_id=5,
+                    conclusion="success",
+                    created_at="2026-12-27T11:00:00Z",
+                ),
+                _gate_run(
+                    run_id=6,
+                    conclusion="failure",
+                    created_at="2026-12-27T12:00:00Z",
+                ),
+            ],
+            True,
+            "concluded 'failure'",
+        ),
+        (
+            [
+                _gate_run(
+                    run_id=7,
+                    conclusion="success",
+                    created_at="2026-12-27T12:00:00Z",
+                ),
+                _gate_run(
+                    run_id=8,
+                    conclusion="failure",
+                    created_at="2026-12-27T11:00:00Z",
+                ),
+            ],
+            False,
+            "run 7",
+        ),
+        (
+            [_gate_run(run_id=9, conclusion="neutral")],
+            True,
+            "concluded 'neutral'",
+        ),
+    ],
+    ids=[
+        "pending-run",
+        "failed-run",
+        "non-pull-request-event",
+        "skipped-run-excluded",
+        "newest-failed-run-wins",
+        "newest-success-run-wins",
+        "neutral-completed-run",
+    ],
+)
+def test_gate_run_decision_branches(
+    runs: list[dict[str, Any]],
+    expect_blocked: bool,
+    expect_fragment: str,
+) -> None:
+    normalized = [
+        {**run, "created_at": run.get("created_at", "2026-12-27T12:00:00Z")} for run in runs
+    ]
+    result = gate.snapshot(
+        "o/r#5",
+        expected_head=HEAD,
+        run_fn=_runner(
+            _page(gate_state=None),
+            gate_runs={"workflow_runs": normalized},
+            actions_permissions={"enabled": True},
+        ),
+        now_fn=lambda: NOW,
+    )
+
+    assert result["blocked"] is expect_blocked, result
+    if expect_blocked:
+        assert expect_fragment in result["reason"]
+    else:
+        assert result.get("gate") == expect_fragment
 
 
 def test_graphql_persistent_transient_failure_stops_after_retry_limit() -> None:

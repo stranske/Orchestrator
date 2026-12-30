@@ -43,6 +43,9 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
+# campaign_trial's lease keeps an issue out of the opener's reach. It names no process and starts no agent, so it
+# is a claim on the target but never a used agent slot (router.local_capacity).
+CAMPAIGN_TRIAL_AGENT = "campaign-trial"
 CLAIM_TTL_DEFAULT = 1800  # seconds; matches the legacy LANE_MUTEX_MAX self-heal window
 # item 13 (2026-07-08 audit): claims hardening against the two verified races.
 # REAP_GRACE_SECONDS covers the router→dispatcher handoff window — the planner stamps its OWN pid,
@@ -421,13 +424,20 @@ def holder(target: str, *, ttl: int = CLAIM_TTL_DEFAULT) -> dict | None:
     return meta
 
 
-def active_claims(*, ttl: int = CLAIM_TTL_DEFAULT, include_meta: bool = False) -> dict:
-    """All live, stamped claims: {target: {agent, age_s}}. For the planner + dashboard."""
-    cdir = _claims_dir()
+def active_claims(
+    *,
+    ttl: int = CLAIM_TTL_DEFAULT,
+    include_meta: bool = False,
+    handoff_dir: Path | None = None,
+    now: float | None = None,
+) -> dict:
+    """All live, stamped claims in the selected handoff directory at the given time."""
+    cdir = _claims_dir() if handoff_dir is None else handoff_dir / "claims"
     out: dict = {}
     if not cdir.is_dir():
         return out
-    now = time.time()
+    if now is None:
+        now = time.time()
     for path in cdir.iterdir():
         if not path.is_dir() or ".dead." in path.name:
             continue

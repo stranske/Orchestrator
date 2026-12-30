@@ -390,7 +390,7 @@ def _journal_call(
             call.update(value)
         elif kind is inspect.Parameter.VAR_POSITIONAL:
             call[f"*{name}"] = list(value)
-        elif name != "conn":
+        elif name not in {"conn", "lock_timeout_s", "lock_deadline"}:
             call[name] = value
     if fn.__name__ == "record_influence_edge" and (bound.arguments.get("kwargs") or {}).get(
         "metadata"
@@ -1375,6 +1375,55 @@ class _ClosingConnection(sqlite3.Connection):
             self.close()
 
 
+class _StartWriteConnection(_ClosingConnection):
+    """Share a busy deadline across schema setup, statements and commit."""
+
+    deadline: float
+
+    def _refresh_busy_timeout(self) -> None:
+        remaining_ms = max(0, int((self.deadline - time.monotonic()) * 1000))
+        super().execute(f"PRAGMA busy_timeout={remaining_ms}")
+
+    def execute(self, sql, parameters=(), /):
+        self._refresh_busy_timeout()
+        return super().execute(sql, parameters)
+
+    def executescript(self, sql_script, /):
+        # A native script gives every statement the same busy timeout. Run each schema
+        # statement with the time left, preserving the script's implicit commit and autocommit.
+        if self.in_transaction:
+            self.commit()
+        isolation_level = self.isolation_level
+        self.isolation_level = None
+        try:
+            cursor = self.cursor()
+            start = 0
+            for separator in re.finditer(";", sql_script):
+                end = separator.end()
+                statement = sql_script[start:end]
+                if sqlite3.complete_statement(statement):
+                    self._refresh_busy_timeout()
+                    cursor.execute(statement)
+                    start = end
+            self._refresh_busy_timeout()
+            return cursor.execute(sql_script[start:])
+        finally:
+            self.isolation_level = isolation_level
+
+    def commit(self):
+        self._refresh_busy_timeout()
+        return super().commit()
+
+    def __exit__(self, *exc):
+        try:
+            if exc[0] is None:
+                self._refresh_busy_timeout()
+        except BaseException:
+            self.close()
+            raise
+        return super().__exit__(*exc)
+
+
 # Brain files whose schema is known to this process, by (path, device, inode). Cached files with
 # the current user_version skip DDL and migrations. On cached files both the version read and any
 # required schema work use the short timeout, so a lock can leave schema work for the next open.
@@ -1408,35 +1457,92 @@ def _read_user_version(c: sqlite3.Connection) -> int:
     return int(c.execute("PRAGMA user_version").fetchone()[0])
 
 
-def _conn(*, timeout: float = 5.0) -> sqlite3.Connection:
+def is_database_locked(exc: sqlite3.OperationalError) -> bool:
+    code = getattr(exc, "sqlite_errorcode", None)
+    if isinstance(code, int):
+        return (code & 255) in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
+    return str(exc).lower() in {"database is locked", "database table is locked"}
+
+
+def _start_lock_log() -> Path:
+    return DB_PATH.with_name(f"{DB_PATH.name}.start-locks.jsonl")
+
+
+def record_start_lock_event(program: str, event: str) -> None:
+    """Append a start disposition independently of the locked Brain."""
+    row = (json.dumps({"program": program, "event": event, "ts": int(time.time())}) + "\n").encode()
+    try:
+        fd = os.open(_start_lock_log(), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            if os.write(fd, row) != len(row):
+                raise OSError("short append")
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        print(f"[feedback] could not record start lock event: {exc}", file=sys.stderr)
+
+
+def start_lock_counts() -> dict:
+    """Return cumulative start lock counts, including the per-program breakdown."""
+    counts = {"refused": 0, "saved": 0}
+    by_program: dict[str, dict[str, int]] = {}
+    try:
+        with _start_lock_log().open(encoding="utf-8") as log:
+            for line in log:
+                row = json.loads(line)
+                event, program = row["event"], row["program"]
+                counts[event] += 1
+                by_program.setdefault(program, {"refused": 0, "saved": 0})[event] += 1
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, KeyError, TypeError):
+        return {"error": "unreadable"}
+    return {**counts, "by_program": by_program}
+
+
+def _conn(*, timeout: float = 5.0, deadline: float | None = None) -> sqlite3.Connection:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    c = sqlite3.connect(str(DB_PATH), timeout=timeout, factory=_ClosingConnection)
+    if deadline is None:
+        c = sqlite3.connect(str(DB_PATH), timeout=timeout, factory=_ClosingConnection)
+    else:
+        remaining = max(0.0, deadline - time.monotonic())
+        bounded = sqlite3.connect(str(DB_PATH), timeout=remaining, factory=_StartWriteConnection)
+        bounded.deadline = deadline
+        c = bounded
     try:
         key = _schema_key(DB_PATH)
         ensured = key is not None and key in _SCHEMA_ENSURED
-        if ensured:
+        short_schema_wait = ensured and deadline is None
+        if short_schema_wait:
             c.execute(f"PRAGMA busy_timeout={SCHEMA_RETRY_BUSY_MS}")
         try:
-            skip_schema = ensured and _read_user_version(c) == BRAIN_SCHEMA_VERSION
-            if not skip_schema:
-                c.executescript(SCHEMA)
-                _migrate_schema(c)
-                # Additive v2 profile tables live in the same durable Brain.  Import lazily
-                # to keep execution_profiles independent from this connection factory.
-                execution_profiles.ensure_schema(c)
-                c.execute(f"PRAGMA user_version = {BRAIN_SCHEMA_VERSION}")
-                c.commit()
+            # A fresh dispatcher can use the schema another process already prepared
+            # and spend its deadline on the start write. Keep the cold-open schema
+            # check for an ordinary caller, including its profile registry refresh.
+            if (ensured or deadline is not None) and _read_user_version(c) == BRAIN_SCHEMA_VERSION:
+                return c
+            c.executescript(SCHEMA)
+            _migrate_schema(c)
+            # Additive v2 profile tables live in the same durable Brain.  Import lazily
+            # to keep execution_profiles independent from this connection factory.
+            execution_profiles.ensure_schema(c)
+            c.execute(f"PRAGMA user_version = {BRAIN_SCHEMA_VERSION}")
+            c.commit()
         except sqlite3.OperationalError as exc:
-            if "locked" not in str(exc):
+            if not is_database_locked(exc):
                 raise
             c.rollback()
+            # A start can retry within its deadline. Falling back to a partly migrated
+            # schema could turn the lock into a missing-table or missing-column error.
+            if deadline is not None:
+                raise
             # Ensured earlier in this process, or by another one: the tables are there, so read
             # them as they are. The step runs again on the next open. Only a file with no schema
             # yet raises (2026-12-13: a sweep's FIRST open died here while the tick held a write).
             if not ensured and not _has_schema(c):
                 raise
         finally:
-            if ensured:
+            if short_schema_wait:
                 c.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
         key = _schema_key(DB_PATH)
         if key is not None:
@@ -3938,6 +4044,7 @@ def record_run(
     acceptance_gate_ids=None,
     *,
     conn: sqlite3.Connection | None = None,
+    lock_deadline: float | None = None,
 ):
     if conn is not None:
         _record_run_in_conn(
@@ -3967,7 +4074,11 @@ def record_run(
             acceptance_gate_ids=acceptance_gate_ids,
         )
         return
-    with _conn() as c:
+    with _conn() if lock_deadline is None else _conn(deadline=lock_deadline) as c:
+        if lock_deadline is not None:
+            # Read the retained metadata after the lock holder commits. Reading before
+            # waiting for the write lock can replace that update with stale values.
+            c.execute("BEGIN IMMEDIATE")
         _record_run_in_conn(
             c,
             run_id,
@@ -4656,7 +4767,9 @@ def record_owner_question(
     """Record a product-level owner question WITH the default the agent is proceeding on.
     Non-blocking by contract: work continues with the default; an unanswered question is
     auto-ratified at expiry (expire_owner_questions). Dedupe: the same question in the same
-    scope stays a single row while open/answered; an expired question may be re-asked."""
+    scope (`repo or target or 'fleet'`) stays a single row while open, informational, answered,
+    settled, or duplicate; an expired question (`expired_default`) or a different scope may be
+    asked independently."""
     question = str(question or "").strip()
     default_action = str(default_action or "").strip()
     if not question or not default_action or " " not in question:
@@ -5555,9 +5668,11 @@ def owner_questions_for_session(
     more than the week has left. `next_slot_ts` is when the oldest ask leaves the window (set only
     when the week's asks are used up), so a full week prints what drains it.
 
-    Repeats (same normalised text, case and spacing ignored) keep the row that can reach a later
-    run; the others are marked as repeats of it (`status='duplicate'`, `duplicate_of=<canonical>`)
-    when `mark_repeats=True`."""
+    Repeats (same normalised text, case and spacing ignored) are collapsed only within the
+    concurrent waiting (`live_rows`) set: the row that can reach a later run is kept as canonical
+    and the others are marked as repeats of it (`status='duplicate'`, `duplicate_of=<canonical>`)
+    when `mark_repeats=True`. Historical `answered` and `settled` rows are never linked across
+    scopes or time."""
     now = int(now if now is not None else time.time())
     window_start = now - OWNER_QUESTION_WINDOW_S
     check_since = now - OWNER_QUESTION_CHECK_TTL_S
@@ -5571,15 +5686,6 @@ def owner_questions_for_session(
             f"status, {dup_expr} FROM owner_questions "
             "WHERE status IN ('open','informational','duplicate','settled') AND expires_ts >= ?",
             (now,),
-        ).fetchall()
-        prior_settled_rows = c.execute(
-            "SELECT question_id, question FROM owner_questions "
-            f"WHERE status='settled'{dup_ask_filter}"
-        ).fetchall()
-        prior_answered_rows = c.execute(
-            "SELECT question_id, question FROM owner_questions "
-            f"WHERE status='answered'{dup_ask_filter} "
-            "ORDER BY COALESCE(answered_ts, ts) DESC, question_id ASC"
         ).fetchall()
         deferred = {
             q
@@ -5627,25 +5733,12 @@ def owner_questions_for_session(
     live_rows = []
     existing_dup_n = 0
     settled_n = 0
-    settled_by_norm: dict[str, str] = {}
-    for s_qid, s_question in prior_settled_rows:
-        norm_q = normalize_owner_question_text(s_question)
-        if norm_q and norm_q not in settled_by_norm:
-            settled_by_norm[norm_q] = str(s_qid)
-    answered_by_norm: dict[str, str] = {}
-    for a_qid, a_question in prior_answered_rows:
-        norm_q = normalize_owner_question_text(a_question)
-        if norm_q and norm_q not in answered_by_norm:
-            answered_by_norm[norm_q] = str(a_qid)
     for qid, ts, target, repo, question, default, options, expires, status, dup_of in rows:
         if status == "settled":
             if dup_of:
                 existing_dup_n += 1
             else:
                 settled_n += 1
-                norm_q = normalize_owner_question_text(question)
-                if norm_q and norm_q not in settled_by_norm:
-                    settled_by_norm[norm_q] = qid
             continue
         if status == "duplicate":
             existing_dup_n += 1
@@ -5703,17 +5796,7 @@ def owner_questions_for_session(
 
     open_rows: list[dict] = []
     repeat_links: list[tuple[str, str]] = []
-    for norm_q, group in groups.items():
-        if norm_q in settled_by_norm:
-            canonical_settled = settled_by_norm[norm_q]
-            for dup in group:
-                repeat_links.append((dup["question_id"], canonical_settled))
-            continue
-        if norm_q in answered_by_norm:
-            canonical_answered = answered_by_norm[norm_q]
-            for dup in group:
-                repeat_links.append((dup["question_id"], canonical_answered))
-            continue
+    for group in groups.values():
         ordered = sorted(group, key=_canonical_rank)
         canonical = ordered[0]
         open_rows.append(canonical)
@@ -7786,7 +7869,10 @@ def record_cost(run_id, tokens_in=0, tokens_out=0, cost_usd=0.0, latency_s=0.0, 
             "latency_s=CASE WHEN costs.source IN (?,?,?) "
             "THEN MAX(COALESCE(costs.latency_s,0),excluded.latency_s) ELSE excluded.latency_s END, "
             "source=excluded.source, pulled_ts=excluded.pulled_ts "
-            "WHERE COALESCE(costs.source,'') NOT IN (?,?,?) OR excluded.source=?",
+            "WHERE (COALESCE(costs.source,'') NOT IN (?,?,?) OR excluded.source=?) "
+            # One traced call never stands for the whole run (#2281).
+            "AND NOT (excluded.source='langsmith' "
+            f"AND COALESCE(costs.source,'') IN ({','.join('?' for _ in COMPLETE_COST_SOURCES)}))",
             (
                 run_id,
                 tokens_in,
@@ -7798,6 +7884,7 @@ def record_cost(run_id, tokens_in=0, tokens_out=0, cost_usd=0.0, latency_s=0.0, 
                 *CURSOR_CLI_COST_SOURCES,
                 *CURSOR_CLI_COST_SOURCES,
                 CURSOR_CLI_COST_SOURCE,
+                *sorted(COMPLETE_COST_SOURCES),
             ),
         )
 
@@ -8878,11 +8965,11 @@ def snapshot_json(path=None) -> dict:
 
 
 @_journaled
-def record_profile_decision(envelope: dict) -> str:
+def record_profile_decision(envelope: dict, *, lock_deadline: float | None = None) -> str:
     """Persist one replayable profile-selection envelope in the additive v2 plane."""
     import execution_profiles
 
-    with _conn() as c:
+    with _conn() if lock_deadline is None else _conn(deadline=lock_deadline) as c:
         execution_profiles.record_decision(c, envelope)
     return str(envelope["decision_id"])
 
@@ -10839,6 +10926,17 @@ def _selftest():
             d["decision"] == "keep it for now" and d["source"] == "default_ratified" for d in dec2
         ), dec2
         assert not open_owner_questions(), "expiry must leave no open backlog"
+        # Cross-repo isolation: an answered question in o/r must not auto-answer a later open
+        # question with identical normalised text in o/r2.
+        q_other_repo = record_owner_question(
+            "  keep   csv export default on? ", "yes, keep ON", repo="o/r2", expires_days=7
+        )
+        assert q_other_repo["status"] == "open" and not q_other_repo["deduped"], q_other_repo
+        sess_other = owner_questions_for_session()
+        assert [r["question_id"] for r in sess_other["selected"]] == [
+            q_other_repo["question_id"]
+        ], sess_other
+        assert not owner_decisions_for(repo="o/r2"), "must not inherit o/r answer into o/r2"
         assert owner_question_reachable(repo="o/r", target="o/r#1")
         assert not owner_question_reachable(repo=None, target="offload:/tmp")
         unreachable = record_owner_question(

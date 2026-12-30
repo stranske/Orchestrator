@@ -113,9 +113,7 @@ Use the [shared opener and closer](https://github.com/stranske/Workflows/blob/ma
 | `agents:format` | Issue | Direct one-step formatting |
 | `agents:optimize` | Issue | Analyze and suggest improvements |
 | `agents:apply-suggestions` | Issue | Apply optimization suggestions |
-| `agents:capability-check` | Issue | Check if agent can complete |
 | `agents:dedup` | Issue | Check for duplicates |
-| `agents:auto-label` | Issue | Apply appropriate labels |
 | `agents:paused` | PR | Pause keepalive/agent work |
 | `verify:checkbox` | PR (merged) | Verify checkboxes complete |
 | `verify:evaluate` | PR (merged) | AI code review |
@@ -144,10 +142,9 @@ Use the [shared opener and closer](https://github.com/stranske/Workflows/blob/ma
 
 | Event | Workflows That Trigger |
 |-------|----------------------|
-| Issue opened | Auto-Label Issues, Duplicate Detection, Agents Issue Format Guard and Agents Issue Intake evaluate eligibility. |
+| Issue opened | Duplicate Detection, Agents Issue Format Guard and Agents Issue Intake evaluate eligibility. |
 | Labels `agents:format`, `agents:optimize` or `agents:apply-suggestions` added | Agents Issue Optimizer selects the requested operation. |
 | Label `agent:codex` added | Agents Issue Intake evaluates the request. |
-| Label `agents:capability-check` added | Capability Check evaluates feasibility. |
 
 ### PR Events
 
@@ -234,22 +231,7 @@ Issue intake checks the live issue, labels and routing before invoking the share
 
 ---
 
-#### `agents:capability-check` - Pre-flight Check
-**Checks if an agent can complete the issue**
-
-Before assigning an agent, validates:
-- All tasks are achievable by AI
-- No external dependencies required
-- Clear acceptance criteria exist
-- No blocked/deferred tasks
-
-**Use When:** Uncertain if an issue is suitable for automation
-
-**Result:** Comment with ✅ proceed or ⚠️ concerns
-
----
-
-### Duplicate Detection & Auto-Labeling
+### Duplicate Detection
 
 #### `agents:dedup` - Check for Duplicates
 **Finds potential duplicate issues**
@@ -262,20 +244,6 @@ Searches for similar issues by:
 **Result:** If duplicate found, adds `duplicate` label and comment with link
 
 **Threshold:** 92% similarity required to flag
-
----
-
-#### `agents:auto-label` - Automatic Issue Labeling
-**Applies appropriate labels based on content**
-
-Analyzes issue text and applies:
-- `bug` for error reports, crashes, incorrect behavior
-- `enhancement` for feature requests, improvements
-- `documentation` for docs updates
-
-**Use When:** You want consistent labeling across issues
-
-**Note:** Only applies the best-matching label (not multiple)
 
 ---
 
@@ -469,8 +437,7 @@ Check the issue timeline and linked PR for an existing owner, then read the [sha
 1. Add `agents:optimize` (get suggestions)
 2. Review and edit suggestions comment if needed
 3. Add `agents:apply-suggestions` (apply formatting)
-4. Add `agents:capability-check` (verify agent can do it)
-5. If the issue is ready, add `agent:codex` to request Codex
+4. If the issue is ready, add `agent:codex` to request Codex
 ```
 
 **Pattern 2: Quick Format + Agent**

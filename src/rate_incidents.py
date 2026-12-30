@@ -166,8 +166,58 @@ def _contains_billing_refusal(text: str) -> bool:
     """
     if re.search(r'(?i)"type"\s*:\s*"billing_[a-z0-9_]*(?:exhausted|exceeded)"', text):
         return True
+    if _contains_out_of_credits_refusal(text):
+        return True
     return bool(re.search(r"(?im)^\s*status(?:\s+code)?\s*[:=]\s*402\b", text)) and bool(
         re.search(r"(?i)\bpayment\s+required\b|\bbudget\s+exhausted\b", text)
+    )
+
+
+# Mistral's notice of 2026-12-04: from 2027-01-04 pay-as-you-go use is drawn from PREPAID credits, and a request
+# made at a zero balance "returns an out of credits error until you add credits". Nothing resets that balance on
+# its own, so it is a spend refusal like the 2026-11-11 402 and takes the same billing hold (a daily probe), not a
+# timed bench. The exact wire shape was not published, so the reading stays structural, and the credit wording must
+# sit INSIDE the envelope that reports the refusal: the provider's JSON error type; the `message` of the same flat
+# `"object":"error"` body; the vibe CLI's `provider_message:` field inside its own `Error: API error from` block; or a
+# 4xx `status:` field whose own line or following `reason:`/`provider_message:`/`message:` fields carry it. Task
+# prose that quotes the phrase, or a status and the phrase from unrelated lines, is not a refusal.
+# The patterns below are module constants (no input reaches a pattern) with bounded repeats.
+_OUT_OF_CREDITS = (
+    r"(?:out\s+of\s+credits?|insufficient\s+credits?|no\s+credits?\s+(?:left|remaining))"
+)
+_OUT_OF_CREDITS_TYPE = re.compile(
+    r'(?i)"type"\s*:\s*"[a-z0-9_]{0,60}'
+    r"(?:out_of_credits?|insufficient_credits?|credits?_(?:exhausted|depleted|insufficient))"
+    r'[a-z0-9_]{0,60}"'
+)
+_FLAT_ERROR_OBJECT = re.compile(r'\{[^{}\n]{0,2000}"object"\s*:\s*"error"[^{}\n]{0,2000}\}', re.I)
+_ERROR_OBJECT_CREDIT_MESSAGE = re.compile(
+    rf'(?i)"message"\s*:\s*"[^"\n]{{0,200}}\b{_OUT_OF_CREDITS}\b'
+)
+_CLI_ERROR_BLOCK_CREDIT_MESSAGE = re.compile(
+    r"(?im)^\s*Error:\s*API error from [^\n]{0,200}\n"
+    r"(?:[ \t]+[a-z_]+\s*:[^\n]{0,400}\n){0,12}?"
+    rf"[ \t]+provider_message\s*:[^\n]{{0,400}}\b{_OUT_OF_CREDITS}\b"
+)
+_STATUS_ENVELOPE_CREDIT = re.compile(
+    r"(?im)^\s*status(?:\s+code)?\s*[:=]\s*4\d\d\b"
+    rf"(?:[^\n]{{0,200}}\b{_OUT_OF_CREDITS}\b"
+    r"|[^\n]{0,200}(?:\n[ \t]*[a-z_]+\s*:[^\n]{0,400}){0,6}?"
+    rf"\n[ \t]*(?:reason|provider_message|message)\s*:[^\n]{{0,400}}\b{_OUT_OF_CREDITS}\b)"
+)
+
+
+def _contains_out_of_credits_refusal(text: str) -> bool:
+    """A provider refusing because a prepaid credit balance is empty, in its own error envelope."""
+    if _OUT_OF_CREDITS_TYPE.search(text):
+        return True
+    if any(
+        _ERROR_OBJECT_CREDIT_MESSAGE.search(body.group(0))
+        for body in _FLAT_ERROR_OBJECT.finditer(text)
+    ):
+        return True
+    return bool(
+        _CLI_ERROR_BLOCK_CREDIT_MESSAGE.search(text) or _STATUS_ENVELOPE_CREDIT.search(text)
     )
 
 
@@ -700,7 +750,7 @@ def parse_claude_reset_at(text: str, *, now: int | None = None) -> int | None:
 
     The zone is the provider's own, named in parentheses; without one the clock is ambiguous and
     the answer is None (the default cooldown). A clock with no date is its next occurrence after
-    `now`; a date with no year is this year's, or next year's if this year's has passed. Only a
+    `now`; a date with no year rolls over only when it is more than 180 days past. Only a
     reset still in the future counts."""
     from zoneinfo import ZoneInfo, ZoneInfoNotFoundError  # noqa: PLC0415
 
@@ -727,7 +777,7 @@ def parse_claude_reset_at(text: str, *, now: int | None = None) -> int | None:
                 second=0,
                 microsecond=0,
             )
-            if candidate.timestamp() <= base:
+            if candidate.timestamp() <= base and base - candidate.timestamp() > 180 * 86400:
                 candidate = candidate.replace(year=candidate.year + 1)
         else:
             candidate = local_now.replace(hour=hour, minute=minute, second=0, microsecond=0)
@@ -1057,6 +1107,7 @@ def ensure_shed(
     model: str | None = None,
     tier_scope: str | None = None,
     hold: str | None = None,
+    created_at: int | None = None,
 ) -> bool:
     """Write or extend one JSON marker without shortening or narrowing an active shed.
 
@@ -1065,6 +1116,9 @@ def ensure_shed(
 
     A whole-seat marker (no `tier_scope`) is never narrowed to one tier while it is active; a
     tier-scoped marker is widened to the whole seat when a whole-seat incident arrives.
+
+    `created_at` is when the provider refused, for a marker restored from an older incident. Recovery needs
+    evidence newer than it, so dating a restored marker "now" discards every reading taken since the refusal.
     """
     if category == "model_rejected":
         return False  # A rejected model says nothing about the seat's remaining capacity.
@@ -1112,7 +1166,7 @@ def ensure_shed(
                         if widening and (expires_at is None or expires_at < existing_expiry):
                             expires_at = int(existing_expiry)
             payload = {
-                "created_at": int(time.time()),
+                "created_at": int(time.time()) if created_at is None else created_at,
                 "category": category,
                 "incident_id": incident_id,
             }
@@ -1284,6 +1338,14 @@ def _marker_is_manual(agent: str) -> bool:
     )
 
 
+def _incident_time(row: Mapping[str, Any], now: int) -> int:
+    """When the ledger row says the provider refused; `now` when it does not say or says the future."""
+    ts = row.get("ts")
+    if isinstance(ts, bool) or not isinstance(ts, (int, float)) or not math.isfinite(ts):
+        return now
+    return min(int(ts), now)
+
+
 def _repair_dedup_incident(
     *,
     existing_id: str,
@@ -1354,6 +1416,7 @@ def _repair_dedup_incident(
         category=row_category,
         incident_id=existing_id,
         expires_at=orig_expires_at,
+        created_at=_incident_time(existing_row, now),
         reset_at=existing_row.get("reset_at"),
         model=existing_row.get("model"),
         tier_scope=existing_row.get("tier_scope"),

@@ -298,7 +298,9 @@ homebrew/local PATH exported (ccusage, vibe, cursor-agent live outside the defau
   verifier/tool checks and gates results as `PASS`/`FAIL`/`NEEDS_REVIEW`; command/non-regression checks
   require the additional `--allow-command-checks` flag, and shell-control commands are refused. Use
   `python3 src/runtime_ac.py --results spec.json --result-json results.json` to gate externally collected
-  evidence, and `--record-run-id <run_id>` to patch `outcomes.verifier_verdict`. For closer PRs,
+  evidence, and `--record-run-id <run_id>` to patch `outcomes.verifier_verdict`.
+  **`runtime-ac-checks` was retired on 2026-12-30 (`capabilities.DECLARED_RETIREMENTS`): the merge gate described
+  next requires nothing while that entry stands.** For closer PRs,
   `merge_guard.py` treats those same labels on the PR, or a spec at
   `~/.codex/orchestrator/runtime-ac/<target-slug>.json`, as a required runtime-AC gate: a dry run
   reports it; an active merge blocks until a spec exists, `ORCH_RUN_RUNTIME_AC=1` is set, and the gate
@@ -594,25 +596,11 @@ homebrew/local PATH exported (ccusage, vibe, cursor-agent live outside the defau
 
 ---
 
-## Status-driven closer execution
+## Where the closer runs
 
-The local closer now has a repository-backed coordinator: see
-[docs/CLOSER_DISPATCHER.md](docs/CLOSER_DISPATCHER.md). It consumes the existing
-controller assignment and composes bounded private workers with guarded
-verification, review, repair, merge and source-closure transitions. A waiting item
-does not end the round. Its durable queue and postrun receipt account for every
-assignment and preserve real budget limits across interrupted work. Workers never
-supply merge or closure authority; the closer integrates source Tasks/AC evidence,
-and existing guards and native verifier remain authoritative. Source closure uses
-the independently owned supervisor actor only when normally deployed and enabled.
-The production invocation adds `--pipeline`: incremental evidence preparation
-runs before lifecycle selection even while CI is pending; current-finding
-classification uses a fresh capacity-aware low-effort route, and explicit
-exceptions reuse the existing closer allocation path. Per-target completions
-immediately re-enter the claimed queue. Pipeline receipts and action ledgers are
-sidecars, preserving any existing queue receipt; `validate-stop` checks the
-pipeline assignment when that sidecar exists. `--shadow` records preparation and
-proposals without worker dispatch or queue actions.
+**closer-core** handles merge, verification, and source issue closure on the local and hosted
+controller seats. See [Where this sits in the larger pipeline](ARCHITECTURE.md#where-this-sits-in-the-larger-pipeline-read-first)
+for the lane boundary and [the closer archive](docs/archive/closer/README.md) for retired contracts.
 
 ## Priors for *who does what* (override freely)
 

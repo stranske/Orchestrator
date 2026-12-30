@@ -170,6 +170,31 @@ def test_policy_switches_are_unevaluated():
     assert rep["held_off"][0]["criterion_state"] == "unevaluated"
 
 
+def test_switch_page_headline_matches_the_decision_ready_line():
+    section = {
+        **_ask([_held("ORCH_A", "unmet"), _held("ORCH_B", "unmet"), _held("ORCH_C", "unmet")]),
+        "apply_enabled": False,
+    }
+    report = sr.format_report(
+        {
+            "generated_at": 0,
+            "review_days": 7,
+            "held_off": [],
+            "on_but_idle": [],
+            "unconditioned": [],
+            "stale_runners": [],
+            "raise_count": 3,
+            "switch_questions": section,
+        }
+    )
+    headline = next(
+        line for line in report.splitlines() if line.startswith("  due for a decision:")
+    )
+    assert headline == "  due for a decision: 0 decision-ready, 3 not decision-ready"
+    assert headline in report
+    assert sr.switch_questions_line(section) in report
+
+
 def test_the_report_line_counts_decision_ready_questions_and_names_the_gate():
     section = {
         **_ask([_held("ORCH_A", "unmet")], [_idle("ORCH_C")]),

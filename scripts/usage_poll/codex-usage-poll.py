@@ -68,6 +68,10 @@ def parse_response(response, now):
     except ValueError:
         secondary = None
         warnings.append("secondary window invalid")
+    # An omitted field and an explicit null both read as None below, and only the null is an answer.
+    for field in ("secondary", "rateLimitReachedType"):
+        if field not in limits:
+            warnings.append(f"{field} not reported")
     return dict(
         ts=int(now),
         source="codex-app-server:account/rateLimits/read",

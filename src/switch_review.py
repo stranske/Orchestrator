@@ -168,12 +168,25 @@ CONTINUATION_LOG_MARKER = "Dispatched due Maint 71"
 GH_TIMEOUT_S = 30
 MAINT_68_PROMOTE_LOOKBACK = 40
 MAINT_82_LOG_RUN_BUDGET = 2
+# Mirror of env.REGISTERED_CONSUMER_REPOS in Workflows maint-68-sync-consumer-repos.yml.
 MAINT_68_REGISTRY_FALLBACK = [
+    "stranske/Travel-Plan-Permission",
     "stranske/Template",
+    "stranske/Counter_Risk",
+    "stranske/Pension-Data",
+    "stranske/Inv-Man-Intake",
     "stranske/Ready",
-    "stranske/Collab-Admin",
+    "stranske/trip-planner",
+    "stranske/Manager-Database",
+    "stranske/Portable-Alpha-Extension-Model",
+    "stranske/Trend_Model_Project",
     "stranske/learning-management-system",
     "stranske/Fine-Art-Archive",
+    "stranske/Orchestrator",
+    "stranske/Doc-Lineage",
+    "stranske/Deliverable-Render",
+    "stranske/Manager-Mosaic",
+    "stranske/Manager-Diagnostics",
 ]
 
 # Test-only injection for every `gh` call in this module.
@@ -563,7 +576,12 @@ def mirror_drift(*, mirror: Path | None = None, checkout: Path | None = None) ->
         behind_reason = " (git unavailable, so 'behind' is UNMEASURED, not zero)"
 
     drifted = bool(out["absent_from_mirror"] or out["differing"]) or bool(out["checkout_behind"])
-    out["status"] = "drifted" if drifted else "ok"
+    if drifted:
+        out["status"] = "drifted"
+    elif behind_reason:
+        out["status"] = "unmeasured"
+    else:
+        out["status"] = "ok"
     if drifted:
         bits = []
         if out["absent_from_mirror"]:
@@ -578,8 +596,9 @@ def mirror_drift(*, mirror: Path | None = None, checkout: Path | None = None) ->
         out["reason"] = "; ".join(bits) + behind_reason
     else:
         out["reason"] = (
-            "mirror matches the checkout and the checkout is level with its upstream"
-            + behind_reason
+            f"mirror matches the checkout{behind_reason}"
+            if behind_reason
+            else "mirror matches the checkout and the checkout is level with its upstream"
         )
     return out
 
@@ -832,7 +851,7 @@ def _fleet_pr_measures(gh, now: int, repos: list[str], *, flow: bool) -> dict:
     from backlog import _has_agent_label, _pr_issue_refs
 
     intervals = []
-    opened = merged = pending = preclosed = 0
+    opened = merged = pending = preclosed = left_out = usable_refs = 0
     issues = {}
     for repo in repos:
         for pr in _fleet_recent_prs(gh, repo, now):
@@ -882,17 +901,21 @@ def _fleet_pr_measures(gh, now: int, repos: list[str], *, flow: bool) -> dict:
                 if key not in issues:
                     issues[key] = _fleet_json(gh, ["api", f"repos/{repo}/issues/{number}"])
                 issue = issues[key]
+                if not isinstance(issue, Mapping):
+                    raise _FleetReadError("would need a GitHub issue object")
                 if "pull_request" in issue:
-                    raise _FleetReadError("would need Closes references resolving to issues")
+                    left_out += 1
+                    continue
+                usable_refs += 1
                 if flow:
                     released |= "repo-review-approved" in _fleet_labels(issue, "issue")
                     continue
                 if merged_at is None:
                     continue
-                if issue["state"] == "open":
+                if issue.get("state") == "open":
                     pending += 1
-                elif issue["state"] == "closed":
-                    closed = _fleet_stamp(issue["closed_at"])
+                elif issue.get("state") == "closed":
+                    closed = _fleet_stamp(issue.get("closed_at"))
                     if closed < merged_at:
                         preclosed += 1
                     elif closed <= now:
@@ -912,19 +935,26 @@ def _fleet_pr_measures(gh, now: int, repos: list[str], *, flow: bool) -> dict:
         f"same-repo closingIssuesReferences and {join}"
     )
     if flow:
+        if left_out and not usable_refs:
+            raise _FleetReadError(
+                f"would need issue references resolving to issues "
+                f"(0 usable references; {left_out} left out)"
+            )
         return _fleet_measured(
             f"opened {opened / 2:g}/day, merged {merged / 2:g}/day "
-            f"({opened} opened, {merged} merged; current issue approval labels)",
+            f"({opened} opened, {merged} merged; current issue approval labels; "
+            f"{left_out} left out)",
             evidence,
         )
     if not intervals:
         raise _FleetReadError(
             f"would need closed issues after agent PR merges in 48 h "
-            f"(0 observed pairs; {pending} still open; {preclosed} closed before merge)"
+            f"(0 observed pairs; {pending} still open; {preclosed} closed before merge; "
+            f"{left_out} left out)"
         )
     return _fleet_measured(
         f"median {statistics.median(intervals):g} min ({len(intervals)} PR/issue pairs; "
-        f"{pending} still open; {preclosed} closed before merge)",
+        f"{pending} still open; {preclosed} closed before merge; {left_out} left out)",
         evidence,
     )
 
@@ -1079,10 +1109,11 @@ def ci_walltime(*, now: int | None = None, gh_fn=None, repos: list[str] | None =
     since = datetime.fromtimestamp(now - 24 * 3600, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     import github_api_observer
 
-    def read_repo(repo: str) -> tuple[int, list[tuple[int, str, dict]], str | None]:
-        """One repo's completed-run count, its runs past the limit, and its read error."""
+    def read_repo(repo: str) -> tuple[int, list[tuple[int, str, dict]], str | None, int]:
+        """One repo's completed runs read, those past the limit, its read error, and how many exist."""
         count = 0
         over: list[tuple[int, str, dict]] = []
+        reported = 0
         try:
             listing = _fleet_json(gh, ["api", f"repos/{repo}/actions/workflows?per_page=100"])
             ids = [
@@ -1091,34 +1122,46 @@ def ci_walltime(*, now: int | None = None, gh_fn=None, repos: list[str] | None =
                 if w.get("name") in CI_WALLTIME_WORKFLOWS
             ]
             for workflow_id in ids:
-                runs = _fleet_json(
-                    gh,
-                    [
-                        "api",
-                        f"repos/{repo}/actions/workflows/{workflow_id}/runs"
-                        f"?per_page=100&status=completed&created=>={since}",
-                    ],
-                )
-                for run in (runs or {}).get("workflow_runs", []):
-                    start = _ci_stamp(run.get("run_started_at")) or _ci_stamp(run.get("created_at"))
-                    end = _ci_stamp(run.get("updated_at"))
-                    if start is None or end is None:
-                        continue
-                    count += 1
-                    if end - start > CI_WALLTIME_LIMIT_S:
-                        over.append((end - start, repo, run))
+                page = 1
+                while True:
+                    runs = _fleet_json(
+                        gh,
+                        [
+                            "api",
+                            f"repos/{repo}/actions/workflows/{workflow_id}/runs"
+                            f"?per_page=100&status=completed&created=>={since}&page={page}",
+                        ],
+                    )
+                    batch = (runs or {}).get("workflow_runs", [])
+                    if page == 1:
+                        reported += int((runs or {}).get("total_count", len(batch)))
+                    for run in batch:
+                        start = _ci_stamp(run.get("run_started_at")) or _ci_stamp(
+                            run.get("created_at")
+                        )
+                        end = _ci_stamp(run.get("updated_at"))
+                        if start is None or end is None:
+                            continue
+                        count += 1
+                        if end - start > CI_WALLTIME_LIMIT_S:
+                            over.append((end - start, repo, run))
+                    if len(batch) < 100:
+                        break
+                    page += 1
         except _FleetReadError as exc:
-            return count, over, str(exc)
-        return count, over, None
+            return count, over, str(exc), reported
+        return count, over, None, reported
 
     total = 0
+    runs_total = 0
     slow: list[tuple[int, str, dict]] = []
     unreadable: dict[str, str] = {}
     # Merged in repo order, so the stable sort below breaks ties exactly as the serial loop did.
-    for repo, (count, over, error) in zip(
+    for repo, (count, over, error, repo_total) in zip(
         repos, github_api_observer.map_in_order(read_repo, repos), strict=True
     ):
         total += count
+        runs_total += repo_total
         slow.extend(over)
         if error is not None:
             unreadable[repo] = error
@@ -1153,6 +1196,7 @@ def ci_walltime(*, now: int | None = None, gh_fn=None, repos: list[str] | None =
         "window_hours": 24,
         "limit_minutes": CI_WALLTIME_LIMIT_S // 60,
         "runs": total,
+        "runs_total": runs_total,
         "over_limit": len(slow),
         "slowest": details,
         "unreadable": unreadable,
@@ -1163,8 +1207,12 @@ def render_ci_walltime(data: dict) -> list[str]:
     if not data:
         return []
     lines = ["## CI wall time (24 h, Gate and CI, FYI only)", ""]
+    total_note = ""
+    if data.get("runs_total") is not None:
+        total_note = f"; read {data['runs']} of {data['runs_total']} reported by GitHub"
     lines.append(
         f"  {data['over_limit']} of {data['runs']} completed runs over {data['limit_minutes']} min"
+        + total_note
         + (
             f"; unmeasured repos: {', '.join(sorted(data['unreadable']))}"
             if data["unreadable"]
@@ -1324,21 +1372,76 @@ def _registered_consumer_repos(
             reason = f"unmeasured: maint-68 registry parse failed ({exc})"
     if not reason:
         reason = "unmeasured: maint-68 registry fetch failed"
-    # Use the same static fallback as consumer_sync_artifact_ingest.get_maint_68_repos so
-    # offline sweeps still scan the cohort rather than reporting zero repos.
+    # Static copy of Workflows' REGISTERED_CONSUMER_REPOS when the live YAML cannot be read.
     return list(MAINT_68_REGISTRY_FALLBACK), reason
 
 
-def _checks_all_green(status_check_rollup: object) -> bool:
-    if not isinstance(status_check_rollup, dict):
-        return False
-    state = str(status_check_rollup.get("state") or "").upper()
-    if state == "SUCCESS":
-        return True
-    contexts = status_check_rollup.get("contexts") or []
-    if not isinstance(contexts, list) or not contexts:
-        return False
-    return all(str((row or {}).get("state") or "").upper() == "SUCCESS" for row in contexts)
+PR_LIST_CHECKS_MAX = 100  # `gh pr list` returns at most this many checks of a pull request
+_CHECK_PASSED = {"SUCCESS", "SKIPPED", "NEUTRAL"}
+_CHECK_NOT_PASSED = {"FAILURE", "ERROR", "PENDING", "EXPECTED"}  # the other totals GitHub gives
+_CHECK_UNFINISHED = {"QUEUED", "IN_PROGRESS", "WAITING", "PENDING", "REQUESTED"}
+
+
+def _checks_all_green(status_check_rollup: object) -> bool | None:
+    """Are all checks of this `statusCheckRollup` green? None when the reply cannot say.
+
+    `gh pr list` and `gh pr view` return a LIST: check runs with `status` and `conclusion`, commit
+    statuses with `state`. As in `gh pr checks` the newest run of a check counts; checks that share a name
+    within one run (the legs of a matrix), or that started together, all count. A GraphQL reply is a
+    dictionary with the total `state`. Until #2179 only the dictionary was read, so each list read "no".
+    """
+    if isinstance(status_check_rollup, dict):
+        total = str(status_check_rollup.get("state") or "").upper()
+        if total == "SUCCESS":
+            return True
+        green = _checks_all_green(status_check_rollup.get("contexts") or None)
+        return False if green is None and total in _CHECK_NOT_PASSED else green
+    if not isinstance(status_check_rollup, list) or not status_check_rollup:
+        return None
+    checks: dict[tuple, dict[str, list[tuple[str, str]]]] = {}
+    for row in status_check_rollup:
+        if not isinstance(row, dict):
+            return None
+        result = row.get("state")
+        if result is None and "status" in row:
+            status = str(row["status"] or "").upper()
+            if status == "COMPLETED":
+                result = row.get("conclusion")
+            elif status in _CHECK_UNFINISHED:
+                result = "PENDING"
+        if not result:
+            return None
+        name = row.get("name") or row.get("context") or len(checks)
+        # A queued run has no start time yet and is the newest all the same.
+        started = "~" if result == "PENDING" else str(row.get("startedAt") or "")
+        run = re.search(r"/actions/runs/(\d+)", str(row.get("detailsUrl") or ""))
+        runs = checks.setdefault((row.get("workflowName"), name), {})
+        runs.setdefault(run[1] if run else started, []).append((started, str(result).upper()))
+    for runs in checks.values():
+        last = max(max(rows)[0] for rows in runs.values())
+        for rows in runs.values():
+            if max(rows)[0] == last and any(
+                result not in _CHECK_PASSED for _started, result in rows
+            ):
+                return False
+    return True
+
+
+def _pr_checks_green(repo: str, pr: dict, *, gh_fn) -> bool | None:
+    """`_checks_all_green` for a `gh pr list` row. A list at the limit may be cut, so unless it already
+    shows a failure the full one is read; None when that read fails."""
+    rollup = pr.get("statusCheckRollup")
+    green = _checks_all_green(rollup)
+    if green is False or not isinstance(rollup, list) or len(rollup) < PR_LIST_CHECKS_MAX:
+        return green
+    ok, out, _reason = gh_fn(
+        ["pr", "view", str(pr.get("number")), "--repo", repo, "--json", "statusCheckRollup"]
+    )
+    try:
+        reply = json.loads(out) if ok else None
+    except json.JSONDecodeError:
+        return None
+    return _checks_all_green(reply.get("statusCheckRollup")) if isinstance(reply, dict) else None
 
 
 _REVIEW_THREADS_QUERY = (
@@ -1448,12 +1551,14 @@ def _promote_age_days(*, now: int, gh_fn) -> dict:
 
 def _open_canaries(*, now: int, gh_fn, repos_fn) -> dict:
     repos, registry_reason = _registered_consumer_repos(repos_fn, gh_fn=gh_fn)
+    used_registry_fallback = bool(registry_reason)
     if not repos:
         return {
             "open": [],
             "open_count": None,
             "drainable_count": None,
             "repos_checked": 0,
+            "registry_fallback": used_registry_fallback,
             "measurement": registry_reason or "unmeasured: no registered consumer repos",
         }
     import github_api_observer
@@ -1491,12 +1596,15 @@ def _open_canaries(*, now: int, gh_fn, repos_fn) -> dict:
                 continue
             created = _parse_iso_ts(str(pr.get("createdAt") or ""))
             age_days = None if created is None else round((now - created) / 86400, 1)
-            checks_green = _checks_all_green(pr.get("statusCheckRollup"))
+            checks_green = _pr_checks_green(repo, pr, gh_fn=gh_fn)
             unresolved, thread_reason = _unresolved_review_threads(
                 repo, int(pr["number"]), gh_fn=gh_fn
             )
             drainable = (
-                checks_green and unresolved == 0 and age_days is not None and thread_reason == ""
+                checks_green is True
+                and unresolved == 0
+                and age_days is not None
+                and thread_reason == ""
             )
             rows.append(
                 {
@@ -1524,6 +1632,7 @@ def _open_canaries(*, now: int, gh_fn, repos_fn) -> dict:
             "open_count": None,
             "drainable_count": None,
             "repos_checked": len(repos),
+            "registry_fallback": used_registry_fallback,
             "measurement": "; ".join(repo_errors[:3]),
         }
     drainable_count = sum(1 for row in open_rows if row.get("drainable"))
@@ -1536,7 +1645,9 @@ def _open_canaries(*, now: int, gh_fn, repos_fn) -> dict:
         "open": open_rows,
         "open_count": len(open_rows),
         "drainable_count": drainable_count,
+        "checks_unknown_count": sum(1 for row in open_rows if row["checks_green"] is None),
         "repos_checked": len(repos),
+        "registry_fallback": used_registry_fallback,
         "measurement": measurement,
         "repo_errors": repo_errors,
     }
@@ -3239,7 +3350,9 @@ def review(
     runners = stale_runners()
     import runtime_ac_gate
 
-    runtime_ac_shadow = runtime_ac_gate.shadow_summary(now=now)
+    # A retired check has no weekly numbers to report; both sections are left out while it stands.
+    runtime_ac_live = not runtime_ac_gate.retired()
+    runtime_ac_shadow = runtime_ac_gate.shadow_summary(now=now) if runtime_ac_live else None
     value_chain = {"total": 0, "rows": [], "errors": [], "disabled": True}
     if (env if env is not None else os.environ).get("ORCH_VALUE_CHAIN_MONITOR", "1") != "0":
         import value_chain_monitor
@@ -3356,6 +3469,7 @@ def review(
         value_chain["total"] = len(shown)
     import adjudicator_live
     import adjudicator_retro
+    import playbook_miner
 
     rep = {
         "auto_renew": auto_renew,
@@ -3365,10 +3479,13 @@ def review(
         "adjudicator_shadow": adjudicator_retro.weekly_line(),
         # The live arm (M2 live, #643): new disputes certified and advised once, graded on truth.
         "adjudicator_live": adjudicator_live.weekly_line(),
+        "playbook_production_read": playbook_miner.stored_production_read_line(now=now),
         "adversarial_shape": adversarial_shape_population(now=now),
         "value_chain": value_chain,
         "runtime_ac_shadow": runtime_ac_shadow,
-        "runtime_ac_post_merge": runtime_ac_gate.post_merge_summary(),
+        "runtime_ac_post_merge": (
+            runtime_ac_gate.post_merge_summary() if runtime_ac_live else None
+        ),
         "review_days": REVIEW_DAYS,
         # The switches this report may name, and the evidence its idle rule counts. Declared so that
         # EDITING either is not graded as a finding: `capability_propensity.tick_evidence`
@@ -3571,6 +3688,16 @@ def question_position(question: str, flag: str) -> str | None:
     if text.startswith((f"{flag} is off and ", f"{flag} has been off ")):
         return "held"
     return None
+
+
+def decision_due_headline(rep: dict) -> str:
+    """Decision-ready count first, beside held rows — must match switch_questions_line."""
+    section = rep.get("switch_questions")
+    if section and not section.get("error"):
+        ready = len(list(section.get("raised") or []) + list(section.get("already_open") or []))
+        held = len(section.get("not_decision_ready") or [])
+        return f"  due for a decision: {ready} decision-ready, {held} not decision-ready"
+    return f"  due for a decision: {rep.get('raise_count', 0)}"
 
 
 def switch_questions_line(section: dict | None) -> str:
@@ -4018,7 +4145,7 @@ def format_report(rep: dict) -> str:
         "# Switch review — held switches must be revisited, not forgotten",
         "",
         f"  review window: {rep['review_days']}d",
-        f"  due for a decision: {rep['raise_count']}",
+        decision_due_headline(rep),
         switch_questions_line(rep.get("switch_questions")),
         "",
     ]
@@ -4064,9 +4191,15 @@ def format_report(rep: dict) -> str:
         lines += ["; ".join(adjudicator), ""]
     lines += [adversarial_shape_line(rep.get("adversarial_shape", {})), ""]
     lines += [*main_model_lines(now=rep.get("generated_at")), ""]
+    import playbook_miner
     import triage_shadow
 
     lines += [triage_shadow.summary_line(), ""]
+    pbm_line = rep.get("playbook_production_read")
+    if pbm_line is None:
+        pbm_line = playbook_miner.stored_production_read_line(now=rep.get("generated_at"))
+    if pbm_line:
+        lines += [pbm_line, ""]
     if rep.get("value_chain") and not rep["value_chain"].get("disabled"):
         import value_chain_monitor
 
@@ -4145,8 +4278,16 @@ def format_report(rep: dict) -> str:
         ]
     drift = rep.get("mirror_drift") or {}
     if drift.get("status") != "ok":
-        lines += ["## The deployed mirror does not carry what the checkout has", ""]
-        if drift.get("status") == "unknown":
+        unread = drift.get("status") in ("unknown", "unmeasured")
+        lines += [
+            (
+                "## The deployed mirror against the checkout"
+                if unread
+                else "## The deployed mirror does not carry what the checkout has"
+            ),
+            "",
+        ]
+        if unread:
             lines += [f"  NOT MEASURED — {drift.get('reason', 'no reason recorded')}", ""]
         else:
             absent = drift.get("absent_from_mirror") or []
@@ -4197,6 +4338,11 @@ def format_report(rep: dict) -> str:
                 f"({promote.get('display_title', 'n/a')})"
             )
         canaries = fleet.get("canaries") or {}
+        if canaries.get("registry_fallback"):
+            lines.append(
+                "  maint-68 registry: used static fallback "
+                f"({canaries.get('repos_checked', 0)} repositories)"
+            )
         if (
             canaries.get("measurement", "").startswith("unmeasured")
             and canaries.get("open_count") is None
@@ -4206,15 +4352,17 @@ def format_report(rep: dict) -> str:
             lines.append(
                 f"  sync canaries: open={canaries.get('open_count')} "
                 f"drainable={canaries.get('drainable_count')} "
+                f"checks unknown={canaries.get('checks_unknown_count')} "
                 f"(repos checked={canaries.get('repos_checked', 0)})"
             )
             for row in canaries.get("open") or []:
                 unresolved = row.get("unresolved_threads")
                 unresolved_text = "unmeasured" if unresolved is None else str(unresolved)
+                green = row.get("checks_green")
                 lines.append(
                     f"    {row.get('repo')}#{row.get('number')} "
                     f"{row.get('branch')} age={row.get('age_days')}d "
-                    f"checks_green={row.get('checks_green')} "
+                    f"checks_green={'unknown' if green is None else green} "
                     f"unresolved_threads={unresolved_text}"
                 )
         continuation = fleet.get("maint_82_continuation") or {}
@@ -4748,6 +4896,50 @@ def _selftest_fleet_gates() -> None:
     ], "SUSPECT must require a canary older than the horizon, not merely an open canary"
 
 
+def _selftest_maint_68_registry_fallback() -> None:
+    """Offline registry reads use the full Workflows static list and say so in the report."""
+    assert len(MAINT_68_REGISTRY_FALLBACK) == 17, len(MAINT_68_REGISTRY_FALLBACK)
+    assert "stranske/Orchestrator" in MAINT_68_REGISTRY_FALLBACK
+
+    def offline_gh(args, *, timeout_s=30):
+        if args[0] == "api" and "maint-68-sync-consumer-repos.yml" in args[1]:
+            return False, "", "unmeasured: offline"
+        if args[:2] == ["pr", "list"]:
+            return True, "[]", ""
+        if args[:2] == ["run", "list"]:
+            return True, "[]", ""
+        if args[:2] == ["api", "graphql"]:
+            return (
+                True,
+                json.dumps(
+                    {"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": []}}}}}
+                ),
+                "",
+            )
+        raise AssertionError(f"unexpected gh call in maint-68 fallback selftest: {args!r}")
+
+    now = 1_728_547_200  # 2024-10-10T12:00:00Z
+    repos, reason = _registered_consumer_repos(gh_fn=offline_gh)
+    assert repos == list(MAINT_68_REGISTRY_FALLBACK), repos
+    assert reason.startswith("unmeasured:"), reason
+    fleet = fleet_gates(now=now, gh_fn=offline_gh, repos_fn=None)
+    canaries = fleet["canaries"]
+    assert canaries.get("registry_fallback") is True, canaries
+    assert canaries.get("repos_checked") == 17, canaries
+    text = format_report(
+        {
+            "review_days": REVIEW_DAYS,
+            "raise_count": 0,
+            "held_off": [],
+            "on_but_idle": [],
+            "unconditioned": [],
+            "fleet_gates": fleet,
+        }
+    )
+    assert "used static fallback" in text, text
+    assert "17 repositories" in text, text
+
+
 def _selftest_fleet_delivery_readers() -> None:
     """Gate cancellation share and out-of-order PR updates."""
     import re
@@ -4790,6 +4982,7 @@ def _selftest() -> None:
     global _GH_CALL_RUNNER
     _selftest_stale_runners()
     _selftest_fleet_gates()
+    _selftest_maint_68_registry_fallback()
     _selftest_fleet_delivery_readers()
     # NO NETWORK. `review()` runs `fleet_gates` with the real `gh` unless a runner is injected, and
     # nothing in `_selftest_review` asserts on the fleet gates (`_selftest_fleet_gates` owns those,
@@ -4807,6 +5000,7 @@ def _selftest() -> None:
         _GH_CALL_RUNNER = saved_runner
     _selftest_gate_expiry()
     _selftest_capacity_shed()
+    _selftest_checks_all_green_list_form()
     _selftest_comparative_line()
     _selftest_worktree_git_refusals()
     proof: dict = {
@@ -4856,6 +5050,59 @@ def _selftest() -> None:
         "rows and states its drained and unmeasured states, the shed sweep names each marker's "
         "drain and removes none, the worktree-git section prints its zero and counts both writers)"
     )
+
+
+def _selftest_checks_all_green_list_form() -> None:
+    """#2179: `gh pr list` rolls checks up as a list; unknown when empty, not the old false negative."""
+    green = [
+        {"status": "COMPLETED", "conclusion": "SUCCESS", "name": "gate", "workflowName": "CI"},
+        {"status": "COMPLETED", "conclusion": "NEUTRAL", "name": "hdr", "workflowName": ""},
+        {"context": "Gate / gate", "state": "SUCCESS"},
+    ]
+    assert _checks_all_green(green) is True
+    # Same four kinds as tests/test_switch_review_bootstrap_drain.py REAL_CHECKS (2026-12-28 sample).
+    real = [
+        {
+            "__typename": "CheckRun",
+            "conclusion": "SUCCESS",
+            "name": "Evaluate keepalive loop",
+            "startedAt": "2026-12-28T20:16:48Z",
+            "status": "COMPLETED",
+            "workflowName": "Agents Gate Followups",
+        },
+        {
+            "__typename": "CheckRun",
+            "conclusion": "SKIPPED",
+            "name": "check",
+            "startedAt": "2026-12-28T20:02:22Z",
+            "status": "COMPLETED",
+            "workflowName": "Agents Verifier",
+        },
+        {
+            "__typename": "CheckRun",
+            "conclusion": "NEUTRAL",
+            "name": "Header rules - stranske-trip-planner",
+            "startedAt": "2026-12-28T20:02:23Z",
+            "status": "COMPLETED",
+            "workflowName": "",
+        },
+        {
+            "__typename": "StatusContext",
+            "context": "Gate / gate",
+            "startedAt": "2026-12-28T20:32:34Z",
+            "state": "SUCCESS",
+        },
+    ]
+    assert _checks_all_green(real) is True
+    assert _checks_all_green([{**real[0], "conclusion": "FAILURE"}, *real[1:]]) is False
+    assert (
+        _checks_all_green(
+            [{"status": "COMPLETED", "conclusion": "FAILURE", "name": "gate", "workflowName": "CI"}]
+        )
+        is False
+    )
+    assert _checks_all_green([]) is None
+    assert _checks_all_green(None) is None
 
 
 def _selftest_comparative_line() -> None:
@@ -5033,7 +5280,7 @@ def _selftest_review(gh_calls: list) -> None:
 
         # ALL OFF -> each with a recorded criterion is raised as a pending decision, except a switch
         # whose capability is retired: that one is decided (the bootstrap since 2026-11-28, the
-        # exploration mode since 2026-12-22).
+        # exploration mode since 2026-12-22, runtime-ac-checks since 2026-12-30).
         rep = review(now=now, env={}, path=reg, feature_goals_fn=fake_goals)
         flags = {r["flag"] for r in rep["held_off"]}
         decided = {f for f, c in SWITCH_CAPABILITY.items() if c in _not_live_capabilities(reg)[0]}
@@ -5041,6 +5288,7 @@ def _selftest_review(gh_calls: list) -> None:
             "ORCH_REDIRECT_APPLY_BOOTSTRAP",
             "ORCH_EXPLORATION_MODE",
             "ORCH_RANGE_LANE_ROLLOUT",
+            "ORCH_RUNTIME_AC_ALLOW_COMMANDS",
         }, decided
         assert flags == set(SWITCH_CAPABILITY) - decided, flags
         assert not rep["on_but_idle"], rep["on_but_idle"]
@@ -5050,21 +5298,23 @@ def _selftest_review(gh_calls: list) -> None:
         assert not rep["unconditioned"], f"a real switch lost its criterion: {rep['unconditioned']}"
         saved_map = dict(SWITCH_CAPABILITY)
         try:
-            SWITCH_CAPABILITY["ORCH_SYNTHETIC_NO_CRITERION"] = "runtime-ac-checks"
+            SWITCH_CAPABILITY["ORCH_SYNTHETIC_NO_CRITERION"] = "frontend-verifier"
             gap = review(now=now, env={}, path=reg, feature_goals_fn=fake_goals)
             assert gap["unconditioned"] == ["ORCH_SYNTHETIC_NO_CRITERION"], gap["unconditioned"]
             assert "NO recorded criterion" in format_report(gap)
         finally:
             SWITCH_CAPABILITY.clear()
             SWITCH_CAPABILITY.update(saved_map)
-        assert "ORCH_RUNTIME_AC_ALLOW_COMMANDS" not in rep["unconditioned"], rep["unconditioned"]
+        assert "ORCH_FRONTEND_VERIFY_START_BROWSER" not in rep["unconditioned"], rep[
+            "unconditioned"
+        ]
 
         # THE RANGE-LANE CASE: ON, but the capability recorded nothing -> re-raised.
-        env = {"ORCH_RUNTIME_AC_ALLOW_COMMANDS": "1"}
+        env = {"ORCH_FRONTEND_VERIFY_START_BROWSER": "1"}
         rep2 = review(now=now, env=env, path=reg, feature_goals_fn=fake_goals)
         idle = {r["flag"] for r in rep2["on_but_idle"]}
-        assert idle == {"ORCH_RUNTIME_AC_ALLOW_COMMANDS"}, idle
-        assert "ORCH_RUNTIME_AC_ALLOW_COMMANDS" not in {r["flag"] for r in rep2["held_off"]}
+        assert idle == {"ORCH_FRONTEND_VERIFY_START_BROWSER"}, idle
+        assert "ORCH_FRONTEND_VERIFY_START_BROWSER" not in {r["flag"] for r in rep2["held_off"]}
         text = format_report(
             {
                 **rep2,
@@ -5089,7 +5339,7 @@ def _selftest_review(gh_calls: list) -> None:
 
         def invoked(*events: tuple[int, str]) -> None:
             # As heartbeats record them: each invocation event, and the field the newest moves.
-            row = caps["runtime-ac-checks"]
+            row = caps["frontend-verifier"]
             row["event_history"] = [
                 {"timestamp": stamp, "type": "invocation", "ref": ref} for stamp, ref in events
             ]
@@ -5105,7 +5355,9 @@ def _selftest_review(gh_calls: list) -> None:
         # makes "turned it on and forgot" impossible.
         invoked((now - (REVIEW_DAYS + 1) * 86400, "routing-decision.json"))
         rep4 = review(now=now, env=env, path=reg, feature_goals_fn=fake_goals)
-        assert {r["flag"] for r in rep4["on_but_idle"]} == {"ORCH_RUNTIME_AC_ALLOW_COMMANDS"}, rep4
+        assert {r["flag"] for r in rep4["on_but_idle"]} == {
+            "ORCH_FRONTEND_VERIFY_START_BROWSER"
+        }, rep4
         assert rep4["on_but_idle"][0]["idle_days"] == REVIEW_DAYS + 1
         assert rep4["on_but_idle"][0]["trials_excluded"] == 0, "plain idleness, measured"
         assert "not counted" not in format_report(rep4), format_report(rep4)
@@ -5117,7 +5369,7 @@ def _selftest_review(gh_calls: list) -> None:
             (now - 86400, capabilities.ADVICE_REF_PREFIX + "0123456789ab"),
         )
         trialled = review(now=now, env=env, path=reg, feature_goals_fn=fake_goals)["on_but_idle"]
-        assert [r["flag"] for r in trialled] == ["ORCH_RUNTIME_AC_ALLOW_COMMANDS"], trialled
+        assert [r["flag"] for r in trialled] == ["ORCH_FRONTEND_VERIFY_START_BROWSER"], trialled
         assert trialled[0]["idle_days"] == REVIEW_DAYS + 1, trialled[0]
         assert (trialled[0]["trials_excluded"], trialled[0]["newest_trial_days"]) == (1, 1.0)
         assert "1 consult trial, the newest 1.0d ago, inside the" in not_counted_phrase(trialled[0])
@@ -5125,14 +5377,17 @@ def _selftest_review(gh_calls: list) -> None:
         # "0" counts as off, not on.
         rep5 = review(
             now=now,
-            env={"ORCH_RUNTIME_AC_ALLOW_COMMANDS": "0"},
+            env={"ORCH_FRONTEND_VERIFY_START_BROWSER": "0"},
             path=reg,
             feature_goals_fn=fake_goals,
         )
-        assert "ORCH_RUNTIME_AC_ALLOW_COMMANDS" in {r["flag"] for r in rep5["held_off"]}
+        assert "ORCH_FRONTEND_VERIFY_START_BROWSER" in {r["flag"] for r in rep5["held_off"]}
         # ...and does not PRINT as unset: each row names its value and where that came from.
         by_flag = {r["flag"]: r for r in rep5["held_off"]}
-        zero, unset = by_flag["ORCH_RUNTIME_AC_ALLOW_COMMANDS"], by_flag["ORCH_STRATEGY_EXPERIMENT"]
+        zero, unset = (
+            by_flag["ORCH_FRONTEND_VERIFY_START_BROWSER"],
+            by_flag["ORCH_STRATEGY_EXPERIMENT"],
+        )
         assert (zero["value"], zero["value_source"]) == ("0", "explicit"), zero
         assert (unset["value"], unset["value_source"]) == (None, "explicit"), unset
         assert value_phrase(zero) != value_phrase(unset), (value_phrase(zero), value_phrase(unset))
@@ -5142,7 +5397,7 @@ def _selftest_review(gh_calls: list) -> None:
         # held-off ones; what matters is that the idle one is not dropped.
         out = raise_questions(rep4, dry_run=True)
         assert out["dry_run"], out
-        assert "ORCH_RUNTIME_AC_ALLOW_COMMANDS" in out["raised"], out
+        assert "ORCH_FRONTEND_VERIFY_START_BROWSER" in out["raised"], out
         # Every row is either asked or named as not decision-ready, never dropped; a held row is
         # not decision-ready only when its criterion reads UNMET (no reader: never "revisited").
         ready = len(out["raised"]) + len(out["not_decision_ready"])

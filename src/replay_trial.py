@@ -210,9 +210,22 @@ def _replay_tree_size(path: Path) -> int:
     return total
 
 
+def repo_lock_path(repo: str) -> Path:
+    """The flock file `repo_lock` and `prune_replay_trial` share (beside the venv, never inside it)."""
+    return VENVS / f"{slug(repo)}.lock"
+
+
+def _venv_lock_path(venv_dir: Path) -> Path:
+    return repo_lock_path_from_slug(venv_dir.name)
+
+
+def repo_lock_path_from_slug(repo_slug: str) -> Path:
+    return VENVS / f"{repo_slug}.lock"
+
+
 def _venv_lock_held(venv_dir: Path) -> bool:
-    """True if `VENVS / f'{venv_dir.name}.lock'` is currently flocked (or unreadable)."""
-    lock_path = VENVS / f"{venv_dir.name}.lock"
+    """True if the repo's lock file is currently flocked by another process (or unreadable)."""
+    lock_path = _venv_lock_path(venv_dir)
     if not os.path.lexists(lock_path):
         return False
     if lock_path.is_symlink():
@@ -326,7 +339,10 @@ def prune_replay_trial(
 
     Only removes virtual environments (venvs) that are older than the retention period,
     not locked, not referenced by current/active trials or stored evidence, and not
-    symlinks outside `VENVS`. Calls `unseal()` before removal.
+    symlinks outside `VENVS`. Takes each environment's repo lock without waiting before removal
+    and holds it through `unseal()` and the delete; the lock file stays on disk after release.
+    When `dry_run` is true, only measures and reports removable venvs — no repo lock for delete,
+    no `unseal()`, and no `shutil.rmtree()`.
 
     The report carries: `bytes_found` (total size of venvs), `bytes_removable` (size of expired venvs),
     `bytes_removed`, `venvs_removed`, `venvs_protected`, and `dry_run` status."""
@@ -392,45 +408,72 @@ def prune_replay_trial(
         report["venvs_found"] += 1
         report["bytes_found"] += venv_size
 
-        # Protect locked venvs, current/active trials, and stored evidence
+        # Protect current/active trials and stored evidence; take the repo lock before delete.
         vid = venv_id(venv_dir)
-        if (
-            _venv_lock_held(venv_dir)
-            or venv_dir.name in protected_repos
-            or (vid is not None and vid in protected_venv_ids)
-        ):
+        if venv_dir.name in protected_repos or (vid is not None and vid in protected_venv_ids):
             report["venvs_protected"] += 1
             continue
 
-        # Get age from recursive max mtime
-        max_mtime = _replay_tree_max_mtime(venv_dir)
-        if max_mtime is None:
+        lock_path = _venv_lock_path(venv_dir)
+        if lock_path.is_symlink():
+            report["venvs_protected"] += 1
             continue
-        age_days = (now - max_mtime) / 86400.0
-        if age_days < retention_days:
-            continue
-
-        # This venv is old enough and unreferenced; eligible to remove
-        report["venvs_removable"] += 1
-        report["bytes_removable"] += venv_size
 
         if dry_run:
+            if _venv_lock_held(venv_dir):
+                report["venvs_protected"] += 1
+                continue
+            max_mtime = _replay_tree_max_mtime(venv_dir)
+            if max_mtime is None:
+                continue
+            age_days = (now - max_mtime) / 86400.0
+            if age_days < retention_days:
+                continue
+            report["venvs_removable"] += 1
+            report["bytes_removable"] += venv_size
             continue
 
-        # Unseal read-only lib/ and bin/ before removing the venv
-        errors: list[str] = []
+        lock_fh = None
         try:
-            unseal(venv_dir)
-            shutil.rmtree(venv_dir, onexc=lambda _fn, p, exc: errors.append(f"{p}: {exc}"))
-        except Exception as exc:
-            errors.append(str(exc))
+            lock_fh = lock_path.open("a")
+            fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            if lock_fh is not None:
+                with contextlib.suppress(OSError):
+                    lock_fh.close()
+            report["venvs_protected"] += 1
+            continue
 
-        if os.path.lexists(venv_dir):
-            report["failed"] += 1
-            report["failures"].append(f"{venv_dir.name}: {'; '.join(errors[:2])}")
-        else:
-            report["venvs_removed"] += 1
-            report["bytes_removed"] += venv_size
+        try:
+            max_mtime = _replay_tree_max_mtime(venv_dir)
+            if max_mtime is None:
+                continue
+            age_days = (now - max_mtime) / 86400.0
+            if age_days < retention_days:
+                continue
+
+            report["venvs_removable"] += 1
+            report["bytes_removable"] += venv_size
+
+            errors: list[str] = []
+            try:
+                unseal(venv_dir)
+                shutil.rmtree(venv_dir, onexc=lambda _fn, p, exc: errors.append(f"{p}: {exc}"))
+            except Exception as exc:
+                errors.append(str(exc))
+
+            if os.path.lexists(venv_dir):
+                report["failed"] += 1
+                report["failures"].append(f"{venv_dir.name}: {'; '.join(errors[:2])}")
+            else:
+                report["venvs_removed"] += 1
+                report["bytes_removed"] += venv_size
+        finally:
+            if lock_fh is not None:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(lock_fh, fcntl.LOCK_UN)
+                with contextlib.suppress(OSError):
+                    lock_fh.close()
 
     return report
 
@@ -1031,7 +1074,7 @@ def repo_lock(repo: str):
         tlock = _THREAD_LOCKS.setdefault(repo, threading.Lock())
     with tlock:
         VENVS.mkdir(parents=True, exist_ok=True)
-        with open(VENVS / f"{slug(repo)}.lock", "a") as fh:
+        with open(repo_lock_path(repo), "a") as fh:
             fcntl.flock(fh, fcntl.LOCK_EX)
             try:
                 yield
@@ -1361,42 +1404,148 @@ def pr_test_files(repo: str, pr: int) -> list[str]:
 # API_RESERVE of it for them and waits for the hourly reset below that. Drained by GitHub's own reset,
 # which runs while the replay waits; the wait prints both the blocking count and when it clears.
 API_RESERVE = 1500  # 1500: the lanes' floor asked for on 2026-12-10 after the 14:56Z exhaustion
+RATE_CORE_TTL = 60.0  # gh_capacity.measure("core") spends a request: at most once a minute
+RATE_CORE_SOURCE = 'gh_capacity.measure("core") real-call headers'
+RATE_CORE_REFUSAL_SOURCE = 'gh_capacity.measure("core") real-call refusal'
+_RATE_CORE_LOCK = threading.Lock()
+_RATE_CORE_CACHE: tuple[float, tuple[int, float] | None, str] | None = None
 
 
-def _rate_core() -> tuple[int, float] | None:
-    """(remaining, reset epoch) of the core REST budget; None when unreadable. The rate_limit endpoint
-    itself does not count against the budget."""
-    try:
-        r = sh(["gh", "api", "rate_limit", "-q", ".resources.core"], timeout=60, check=False)
-        core = json.loads(r.stdout or "null")
-        return int(core["remaining"]), float(core["reset"])
-    except Exception:  # noqa: BLE001 - unknown budget: proceed; a refusal is a transport failure
-        return None
+class ApiBudgetExhausted(BaseException):
+    """Raised when the core REST budget stays below API_RESERVE after all wait windows.
+
+    Subclasses BaseException (a trial-stop control signal, like KeyboardInterrupt) so broad
+    `except Exception` handlers that turn per-item failures into infra rows or skipped lookups
+    cannot swallow the stop and let the trial keep running.
+    """
+
+    def __init__(self, message: str, *, partial: list[dict] | None = None) -> None:
+        super().__init__(message)
+        self.partial = partial
+
+
+def _reset_rate_core_cache() -> None:
+    global _RATE_CORE_CACHE
+    with _RATE_CORE_LOCK:
+        _RATE_CORE_CACHE = None
+
+
+def _read_rate_core_with_source(
+    *, now: float | None = None
+) -> tuple[tuple[int, float] | None, str, bool, float]:
+    """(reading, source, cached, measured_at) from `gh_capacity.measure("core")`, at most once a
+    minute. Never calls `gh_capacity.probe()`. A refusal counts as 0 left until the time it names.
+    """
+    global _RATE_CORE_CACHE
+    import gh_capacity
+
+    ts = time.time() if now is None else now
+    with _RATE_CORE_LOCK:
+        if _RATE_CORE_CACHE is not None:
+            cached_ts, cached_val, cached_src = _RATE_CORE_CACHE
+            if cached_ts <= ts < cached_ts + RATE_CORE_TTL:
+                return cached_val, cached_src, True, cached_ts
+        try:
+            measured = gh_capacity.measure("core", runner=subprocess.run, now=ts)
+        except (
+            Exception
+        ):  # noqa: BLE001 - unknown budget: proceed; a refusal is a transport failure
+            reading: tuple[int, float] | None = None
+            source = RATE_CORE_SOURCE
+        else:
+            verdict = measured.get("verdict")
+            row = measured.get("row") if isinstance(measured.get("row"), dict) else None
+            if verdict == "rate_limited":
+                reset_raw = (row or {}).get("limited_until")
+                if reset_raw is None:
+                    reset_raw = (row or {}).get("reset")
+                reset = (
+                    float(reset_raw)
+                    if isinstance(reset_raw, (int, float))
+                    else ts + gh_capacity.SECONDARY_WAIT_S
+                )
+                reading = (0, reset)
+                detail = str(measured.get("detail") or "")
+                source = (
+                    RATE_CORE_SOURCE if detail.startswith("HTTP 200") else RATE_CORE_REFUSAL_SOURCE
+                )
+            elif verdict == "ok" and row is not None and row.get("remaining") is not None:
+                reset_raw = row.get("reset")
+                reset = (
+                    float(reset_raw)
+                    if isinstance(reset_raw, (int, float))
+                    else ts + gh_capacity.SECONDARY_WAIT_S
+                )
+                reading = (int(row["remaining"]), reset)
+                source = RATE_CORE_SOURCE
+            else:
+                reading = None
+                source = RATE_CORE_SOURCE
+        _RATE_CORE_CACHE = (ts, reading, source)
+        return reading, source, False, ts
+
+
+def _rate_core(*, now: float | None = None) -> tuple[int, float] | None:
+    """(remaining, reset epoch) of the core REST budget from a real request's headers, at most once
+    a minute; None when unreadable. A refusal counts as 0 left until the time it names."""
+    reading, _, _, _ = _read_rate_core_with_source(now=now)
+    return reading
+
+
+_DEFAULT_RATE_CORE = _rate_core
 
 
 def await_api_budget(
     read: Callable[[], tuple[int, float] | None] | None = None,
-    sleep: Callable[[float], None] = time.sleep,
-    now: Callable[[], float] = time.time,
+    sleep: Callable[[float], None] | None = None,
+    now: Callable[[], float] | None = None,
     windows: int = 3,
 ) -> int | None:
     """Wait (at most `windows` hourly resets) until the core budget is at or above API_RESERVE.
-    Returns the remaining count last read (None: unreadable, so it does not block)."""
-    read = read or _rate_core
-    got = None
-    for _ in range(windows):
-        got = read()
-        if got is None or got[0] >= API_RESERVE:
-            return None if got is None else got[0]
-        wait = min(max(5.0, got[1] - now() + 5), 3700.0)
+    Prints which source the figure comes from. Stops the trial with ApiBudgetExhausted if the
+    budget is still below API_RESERVE after `windows` waits. Returns the remaining count last read
+    (None: unreadable, so it does not block)."""
+    sleep_fn = time.sleep if sleep is None else sleep
+    now_fn = time.time if now is None else now
+    use_default = read is None and _rate_core is _DEFAULT_RATE_CORE
+    reader = _rate_core if read is None else read
+    for attempt in range(windows + 1):
+        t = now_fn()
+        if use_default:
+            got, source, cached, measured_at = _read_rate_core_with_source(now=t)
+        else:
+            got = reader()
+            name = getattr(reader, "__name__", "reader")
+            source = "custom reader" if name == "<lambda>" else name
+            cached = False
+            measured_at = t
+        if got is None:
+            return None
+        if got[0] >= API_RESERVE:
+            if not cached:
+                print(
+                    f"github api ({source}): {got[0]} left (reserve {API_RESERVE})",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            return got[0]
+        if attempt == windows:
+            msg = (
+                f"github api ({source}): {got[0]} left after {windows} waits, still below the "
+                f"lanes' reserve {API_RESERVE}; stopping trial and keeping what was read"
+            )
+            print(msg, file=sys.stderr, flush=True)
+            raise ApiBudgetExhausted(msg)
+        cache_wait = max(0.0, measured_at + RATE_CORE_TTL - t) if use_default else 0.0
+        wait = min(max(5.0, cache_wait, got[1] - t + 5), 3700.0)
         print(
-            f"github api: {got[0]} left, below the lanes' reserve {API_RESERVE}; clears at the reset "
-            f"in {wait:.0f}s",
+            f"github api ({source}): {got[0]} left, below the lanes' reserve {API_RESERVE}; clears "
+            f"at the reset in {wait:.0f}s",
             file=sys.stderr,
             flush=True,
         )
-        sleep(wait)
-    return None if got is None else got[0]
+        sleep_fn(wait)
+    return None
 
 
 # A replay's own REST calls are also capped per rolling hour, across every replay process on the machine
@@ -1740,6 +1889,8 @@ def run_controls(idx: int, c: dict) -> dict:
         row["base_nodes"] = {cmd: n["rc"] for cmd, n in at_base["nodes"].items()}
         row["merge_nodes"] = {cmd: n["rc"] for cmd, n in at_merge["nodes"].items()}
         row["usable"], row["why"] = control_verdict(at_base, at_merge)
+    except ApiBudgetExhausted:
+        raise
     except Exception as exc:  # noqa: BLE001 - a broken control drops the issue, named
         row.update(usable=False, infra_error=True, why=f"control error: {exc}"[:300])
         if not scoring and (isinstance(exc, TransportError) or is_network_failure(str(exc))):
@@ -2757,7 +2908,7 @@ def select_closer_stalls(
     rounds: Path = CLOSER_ROUNDS, since: str = STALL_SINCE, why: dict | None = None
 ) -> list[dict]:
     """S1: every merged continued PR whose issue names runnable tests the PR touched (read-only)."""
-    out = []
+    out: list[dict] = []
     for (repo, pr, target), dispatches in continuations(rounds, since).items():
         owner, name = repo.split("/")
         try:
@@ -2782,6 +2933,9 @@ def select_closer_stalls(
                     ).stdout
                 )
             got, reason = closer_stall(repo, pr, target, dispatches, d, issue)
+        except ApiBudgetExhausted as exc:
+            exc.partial = out
+            raise
         except Exception as exc:  # noqa: BLE001 - an unreadable PR is named, never guessed
             got, reason = None, f"lookup failed: {str(exc)[:120]}"
             print(f"select-stalls: {repo}#{pr}: {reason}", file=sys.stderr)
@@ -3686,8 +3840,25 @@ def main(argv: list[str] | None = None) -> int:
         return 1 if report["failed"] else 0
     if a.cmd == "select-stalls":
         why: dict[str, int] = {}
-        closer = select_closer_stalls(Path(a.rounds), a.since, why)
-        attempt = select_attempt_stalls(why)
+        try:
+            closer = select_closer_stalls(Path(a.rounds), a.since, why)
+        except ApiBudgetExhausted as exc:
+            closer = list(exc.partial or [])
+            old = load_json(_f("stall", "cands"))
+            old_closer = [c for c in old if c.get("source") == "closer"]
+            merged = merge_sources(merge_sources(closer, old_closer), old)
+            _f("stall", "cands").parent.mkdir(parents=True, exist_ok=True)
+            if merged != old:
+                _f("stall", "cands").write_text(json.dumps(merged, indent=1))
+            print(f"select-stalls stopped: {exc}", file=sys.stderr, flush=True)
+            return 2
+        stopped = ""
+        try:
+            attempt = select_attempt_stalls(why)
+        except (
+            ApiBudgetExhausted
+        ) as exc:  # keep the closer's stalls, and what an earlier read stored
+            stopped, attempt = str(exc), load_json(_f("stall", "cands"))
         found = merge_sources(closer, attempt)
         old = load_json(_f("stall", "cands"))
         _f("stall", "cands").parent.mkdir(parents=True, exist_ok=True)
@@ -3698,6 +3869,9 @@ def main(argv: list[str] | None = None) -> int:
         )
         for reason, n in sorted(why.items(), key=lambda kv: -kv[1]):
             print(f"  {n:4d}  {reason}")
+        if stopped:
+            print(f"select-stalls stopped: {stopped}", file=sys.stderr, flush=True)
+            return 2
         return 0
     if a.cmd.startswith("premerge-"):
         pcands = load_json(_f("premerge", "cands"))
@@ -3747,8 +3921,16 @@ def main(argv: list[str] | None = None) -> int:
             except Exception as exc:  # noqa: BLE001 - its controls record the error themselves
                 print(f"venv {repo}: {str(exc)[:200]}", file=sys.stderr)
         with cf.ThreadPoolExecutor(a.jobs) as ex:
-            for row in ex.map(lambda t: run_controls(*t), todo):
-                print(row["key"], row["usable"], row["why"], flush=True)
+            control_futs = [ex.submit(run_controls, *t) for t in todo]
+            try:
+                for f in cf.as_completed(control_futs):
+                    row = f.result()
+                    print(row["key"], row["usable"], row["why"], flush=True)
+            except ApiBudgetExhausted as exc:
+                for f in control_futs:
+                    f.cancel()
+                print(f"controls stopped: {exc}", file=sys.stderr, flush=True)
+                return 2
         return 0
     if a.cmd == "report":
         print("\n".join(_report_lines(a, cands, controls)))
@@ -3789,6 +3971,9 @@ def main(argv: list[str] | None = None) -> int:
             if x.get("source") == "closer":
                 try:
                     capture_snapshot(x)
+                except ApiBudgetExhausted as exc:
+                    print(f"run stopped: {exc}", file=sys.stderr, flush=True)
+                    return 2
                 except Exception as exc:  # noqa: BLE001 - its arms record the failure themselves
                     print(f"snapshot {x['repo']}#{x['issue']}: {str(exc)[:200]}", file=sys.stderr)
     runs = plan(
@@ -3826,6 +4011,12 @@ def main(argv: list[str] | None = None) -> int:
                     "" if r["changed"] else "(no change)",
                     flush=True,
                 )
+            except ApiBudgetExhausted as exc:
+                for pending in futs:
+                    pending.cancel()
+                print(f"run stopped: {exc}", file=sys.stderr, flush=True)
+                print("\n".join(_report_lines(a, cands, controls)))
+                return 2
             except Exception as exc:  # noqa: BLE001 - one broken run never stops the trial
                 i, agent, arm = futs[f]
                 append(_f(kind, "arms"), infra_row(i, cands[i], agent, arm, exc))
@@ -3855,6 +4046,67 @@ def selftest() -> int:
         }
 
     ok(abs((sign_p(18, 21) or 0) - 0.000745) < 1e-6, "sign test")
+    ok(
+        _venv_lock_path(Path("owner__repo")) == repo_lock_path_from_slug("owner__repo"),
+        "prune resolves the flock file from the venv slug beside VENVS",
+    )
+    ok(
+        repo_lock_path("owner/repo") == repo_lock_path_from_slug(slug("owner/repo")),
+        "prune and repo_lock share one lock path per repo",
+    )
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as prune_tmp:
+        global DATA, VENVS
+        prune_data = Path(prune_tmp)
+        prune_venvs = prune_data / "venvs"
+        prune_venvs.mkdir(parents=True)
+        old_data, old_venvs = DATA, VENVS
+        DATA, VENVS = prune_data, prune_venvs
+        try:
+            now_ts = 1_700_000_000.0
+            old_ts = now_ts - 45 * 86400
+            v = prune_venvs / slug("owner/dry-selftest")
+            (v / "bin").mkdir(parents=True)
+            (v / "lib" / "python3.13" / "site-packages").mkdir(parents=True)
+            (v / "bin" / "python").write_text("#!/bin/sh\n")
+            (v / ".replay-ready").write_text("pytest\n")
+            for root, dirs, files in os.walk(v, topdown=False):
+                for name in dirs + files:
+                    path = Path(root) / name
+                    if not path.is_symlink():
+                        os.utime(path, (old_ts, old_ts))
+            os.utime(v, (old_ts, old_ts))
+            seal(v)
+            g = globals()
+            saved_unseal, saved_rmtree = g["unseal"], shutil.rmtree
+
+            def dry_run_forbids_unseal(_path: Path) -> None:
+                raise AssertionError("dry_run must not call unseal")
+
+            def dry_run_forbids_rmtree(_path, *_args, **_kwargs):
+                raise AssertionError("dry_run must not call shutil.rmtree")
+
+            g["unseal"] = dry_run_forbids_unseal
+            shutil.rmtree = dry_run_forbids_rmtree  # type: ignore[assignment]  # deliberate selftest monkeypatch
+            try:
+                dry_report = prune_replay_trial(retention_days=30.0, now=now_ts, dry_run=True)
+            finally:
+                g["unseal"] = saved_unseal
+                shutil.rmtree = saved_rmtree
+            ok(dry_report.get("dry_run") is True, "prune dry_run sets dry_run on the report")
+            ok(dry_report["venvs_removable"] == 1, "prune dry_run counts removable venvs")
+            ok(
+                dry_report["venvs_removed"] == 0 and dry_report["bytes_removed"] == 0,
+                "prune dry_run removes nothing",
+            )
+            ok(v.exists(), "prune dry_run leaves expired venv on disk")
+            ok(
+                not repo_lock_path("owner/dry-selftest").exists(),
+                "prune dry_run does not create the repo lock file",
+            )
+        finally:
+            DATA, VENVS = old_data, old_venvs
     net = {"infra_error": "['git', 'fetch', '-q'] rc=128: error: RPC failed; curl 56 reset"}
     local = {"infra_error": "['git', 'fetch', '-q'] rc=128: fatal: unpack-objects failed"}
     ok(transport_failure(net) and not transport_failure(local), "only a network failure is exempt")
@@ -3939,6 +4191,12 @@ def selftest() -> int:
         "below the reserve: one wait until the reset, then go",
     )
     ok(await_api_budget(lambda: None, waits.append) is None and len(waits) == 1, "unknown: go")
+    exhausted_waits: list[float] = []
+    try:
+        await_api_budget(lambda: (10, 1060.0), exhausted_waits.append, lambda: 1000.0, windows=3)
+        ok(False, "exhausted budget stops after third wait")
+    except ApiBudgetExhausted:
+        ok(len(exhausted_waits) == 3, "exhausted budget stops after third wait")
     ok(
         is_network_failure("overlay: t.py rc=1: gh: API rate limit exceeded for user ID 1"),
         "a rate-limit refusal is not an attempt",

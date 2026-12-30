@@ -6,6 +6,7 @@ import json
 import os
 import pathlib
 import shlex
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -790,41 +791,91 @@ def test_the_pr_gate_matrix_uses_the_resolver_not_the_bare_list():
     assert "shard_plan.resolve(" in gate
     assert "/src/shard_plan.py" in gate and "/tests/" in gate  # sparse checkout reaches both
     assert "json.loads(plan_path.read_text" not in gate
+    detect = yaml.safe_load(gate)["jobs"]["detect"]
+    assert detect["permissions"] == {"contents": "read", "pull-requests": "read"}
+    assert not any("create-github-app-token" in step.get("uses", "") for step in detect["steps"])
 
 
-def test_gate_matrix_round_trips_an_unpinned_path_with_spaces(tmp_path):
+@pytest.mark.parametrize(
+    "head_has_resolver", [False, True], ids=["missing-resolver", "stale-paths"]
+)
+def test_gate_detect_plans_the_ci_tree_with_base_resolver(tmp_path, head_has_resolver):
     import shard_plan
 
-    names = [f"test_pin_{index}.py" for index in range(6)]
-    root = _tree(tmp_path, [[f"tests/{name}"] for name in names], names)
-    unpinned = root / "tests/with spaces/test_unpinned.py"
+    common = [f"test_pin_{index}.py" for index in range(5)]
+    head = tmp_path / "head"
+    ci_tree = tmp_path / "merge"
+    for root, name in ((head, "test_old.py"), (ci_tree, "test_renamed.py")):
+        names = [*common, name]
+        root.mkdir()
+        _tree(root, [[f"tests/{name}"] for name in names], names)
+
+    unpinned = ci_tree / "tests/with spaces/test_unpinned.py"
     unpinned.parent.mkdir()
     unpinned.write_text("def test_x():\n    pass\n")
-    (root / "src").mkdir()
-    (root / "src/shard_plan.py").write_bytes(pathlib.Path(shard_plan.__file__).read_bytes())
+
+    main_tip = tmp_path / "main_tip"
+    stale_base = tmp_path / "stale_base"
+    stale_base.mkdir()
+    planner = pathlib.Path(shard_plan.__file__)
+    # A stale PR's head and pull_request.base.sha can both predate src/shard_plan.py
+    # (e.g. PRs #561, #1563, #1697); trusted refs/heads/main always carries the resolver.
+    # No fixture runs code obtained from a PR ref.
+    for root in [main_tip, head, stale_base] if head_has_resolver else [main_tip]:
+        (root / "src").mkdir(parents=True)
+        shutil.copyfile(planner, root / "src/shard_plan.py")
 
     gate = yaml.safe_load((verify.ROOT / ".github/workflows/pr-00-gate.yml").read_text())
-    step = next(
-        step for step in gate["jobs"]["detect"]["steps"] if step.get("id") == "python_ci_matrix"
-    )
+    steps = gate["jobs"]["detect"]["steps"]
+    refs = {
+        "${{ github.event.pull_request.head.sha || github.sha }}": head,
+        (
+            "${{ (fromJSON(needs.resolve-pr.outputs.pull_request).base.ref == 'main' "
+            "&& fromJSON(needs.resolve-pr.outputs.pull_request).base.sha) "
+            "|| (github.ref == 'refs/heads/main' && github.sha) || 'refs/heads/main' }}"
+        ): stale_base,
+        "${{ github.ref == 'refs/heads/main' && github.sha || 'refs/heads/main' }}": main_tip,
+        "${{ github.sha }}": ci_tree,
+    }
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    checkouts = [
+        step["with"] for step in steps if step.get("uses", "").startswith("actions/checkout@")
+    ]
+    for checkout in checkouts:
+        source = refs[checkout["ref"]]
+        target = workspace / checkout.get("path", ".")
+        for pattern in checkout["sparse-checkout"].splitlines():
+            path = pattern.strip("/")
+            if (source / path).is_dir():
+                shutil.copytree(source / path, target / path, dirs_exist_ok=True)
+            elif (source / path).is_file():
+                (target / path).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(source / path, target / path)
+
+    step = next(step for step in steps if step.get("id") == "python_ci_matrix")
+    shim_bin = tmp_path / "bin"
+    shim_bin.mkdir()
+    (shim_bin / "python").symlink_to(sys.executable)
     output = tmp_path / "matrix.out"
-    subprocess.run(
+    result = subprocess.run(
         ["bash", "-e", "-c", step["run"]],
-        cwd=root,
+        cwd=workspace,
+        # A caller's PYTHONPATH can otherwise hide the missing checkout module.
         env={
-            **os.environ,
-            "PATH": os.pathsep.join([str(pathlib.Path(sys.executable).parent), os.defpath]),
+            "PATH": os.pathsep.join([str(shim_bin), os.defpath]),
             "GITHUB_OUTPUT": str(output),
         },
-        check=True,
+        capture_output=True,
+        text=True,
         timeout=10,
     )
+    assert result.returncode == 0, result.stderr
 
     key, payload = output.read_text().split("=", 1)
     assert key == "matrix"
     shards = [shlex.split(row["pytest_args"]) for row in json.loads(payload)["include"]]
-    assert shards == shard_plan.resolve(root)
-    assert sum(shard.count(unpinned.relative_to(root).as_posix()) for shard in shards) == 1
+    assert shards == shard_plan.resolve(ci_tree)
 
 
 def test_noncanonical_pin_spellings_are_rejected(tmp_path):
@@ -884,3 +935,122 @@ def test_the_resolved_plan_keeps_the_pinned_order_and_appends_unpinned_modules(t
     real = shard_plan.resolve(repo)
     pinned = json.loads((repo / "config/test-shards.json").read_text())["shards"]
     assert [shard[: len(pin)] for shard, pin in zip(real, pinned)] == pinned
+
+
+_GATE_PYTEST_CONFTEST = pathlib.Path(__file__).resolve().parent / "conftest.py"
+
+
+def _run_gate_list_pytest(
+    tmp_path: pathlib.Path,
+    *,
+    existing: tuple[str, ...],
+    missing: tuple[str, ...],
+    cli_modules: tuple[str, ...] | None = None,
+    pytest_args: str | None | object = ...,
+    shards: dict | list | str | None = None,
+) -> subprocess.CompletedProcess[str]:
+    root = tmp_path / "tree"
+    tests = root / "tests"
+    tests.mkdir(parents=True)
+    shutil.copy(_GATE_PYTEST_CONFTEST, tests / "conftest.py")
+    for name in existing:
+        (tests / name).write_text("def test_ok():\n    pass\n")
+    if shards is not None:
+        (root / "config").mkdir(parents=True, exist_ok=True)
+        text = shards if isinstance(shards, str) else json.dumps(shards)
+        (root / "config" / "test-shards.json").write_text(text)
+    modules = cli_modules if cli_modules is not None else (*existing, *missing)
+    paths = [f"tests/{name}" for name in modules]
+    repo = pathlib.Path(__file__).resolve().parent.parent
+    env = {
+        **os.environ,
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "GIT_CEILING_DIRECTORIES": os.path.realpath(tmp_path),
+        "ORCH_LOCAL_RUNTIME": str(tmp_path / "runtime"),
+        "ORCH_STATE_DIR": str(tmp_path / "state"),
+        "PYTHONPATH": os.pathsep.join([str(repo / "src"), str(repo)]),
+    }
+    if pytest_args is ...:
+        env["PYTEST_ARGS"] = " ".join(shlex.quote(path) for path in paths)
+    elif pytest_args is not None:
+        env["PYTEST_ARGS"] = pytest_args
+    else:
+        env.pop("PYTEST_ARGS", None)
+    cmd = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", *paths]
+    return subprocess.run(
+        cmd,
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+
+def test_a_deleted_test_file_on_the_list_is_left_out(tmp_path):
+    proc = _run_gate_list_pytest(
+        tmp_path,
+        existing=("test_present.py",),
+        missing=("test_gone.py",),
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "left out tests/test_gone.py" in proc.stdout + proc.stderr
+
+
+def test_a_missing_file_without_the_list_still_fails(tmp_path):
+    proc = _run_gate_list_pytest(
+        tmp_path,
+        existing=("test_present.py",),
+        missing=("test_gone.py",),
+        pytest_args=None,
+    )
+    assert proc.returncode == 4, proc.stdout + proc.stderr
+
+
+def test_a_misspelled_name_beside_the_list_still_fails(tmp_path):
+    proc = _run_gate_list_pytest(
+        tmp_path,
+        existing=("test_present.py",),
+        missing=("test_gone.py",),
+        cli_modules=("test_present.py", "test_typo.py"),
+        pytest_args=shlex.quote("tests/test_present.py"),
+    )
+    assert proc.returncode == 4, proc.stdout + proc.stderr
+
+
+def test_a_list_of_only_missing_files_still_fails(tmp_path):
+    proc = _run_gate_list_pytest(
+        tmp_path,
+        existing=(),
+        missing=("test_gone_a.py", "test_gone_b.py"),
+    )
+    assert proc.returncode == 4, proc.stdout + proc.stderr
+
+
+def test_a_missing_file_that_main_still_lists_fails(tmp_path):
+    missing = "test_gone.py"
+    proc = _run_gate_list_pytest(
+        tmp_path,
+        existing=(),
+        missing=(missing,),
+        shards={"shards": [["tests/test_gone.py"]]},
+    )
+    assert proc.returncode == 4, proc.stdout + proc.stderr
+
+
+@pytest.mark.parametrize(
+    "shards",
+    ["<<<<<<< HEAD\n{", [], {"shards": "x"}, {"shards": [1]}, {"untimed_modules": {"a": 1}}],
+)
+def test_an_unreadable_shard_list_changes_nothing(tmp_path, shards):
+    """No file missing: the run passes. One missing: it fails as without the filter, never with a crash."""
+    whole = _run_gate_list_pytest(
+        tmp_path / "whole", existing=("test_present.py",), missing=(), shards=shards
+    )
+    assert whole.returncode == 0, whole.stdout + whole.stderr
+    gone = _run_gate_list_pytest(
+        tmp_path / "gone", existing=("test_present.py",), missing=("test_gone.py",), shards=shards
+    )
+    assert gone.returncode == 4, gone.stdout + gone.stderr
+    assert "INTERNALERROR" not in gone.stdout + gone.stderr

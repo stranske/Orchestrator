@@ -512,6 +512,35 @@ def aggregate_veto(
     return out
 
 
+def _offload_refusal_text(out: Mapping | None) -> str | None:
+    """Return refusal text when dispatcher.offload refused to run the reviewer, else None."""
+    if not isinstance(out, Mapping):
+        return None
+    refused = bool(
+        out.get("refused")
+        or out.get("disabled")
+        or out.get("storage_context_refused")
+        or out.get("prompt_transport_refused")
+        or out.get("process_started") is False
+        or (out.get("run_id") is None and out.get("exit") in (None, 2))
+    )
+    if not refused:
+        return None
+    error_text = str(out.get("error") or "").strip()
+    if error_text:
+        return error_text
+    refused_val = out.get("refused")
+    if isinstance(refused_val, str) and refused_val.strip():
+        return refused_val.strip()
+    if out.get("disabled"):
+        return "offload disabled"
+    if out.get("storage_context_refused"):
+        return "storage context refused"
+    if out.get("prompt_transport_refused"):
+        return "prompt transport refused"
+    return None
+
+
 def review(
     worktree: str,
     reviewers: list[str],
@@ -536,6 +565,7 @@ def review(
     prompt = refute_prompt(context)
     verdicts: list[dict] = []
     raw: dict[str, dict | None] = {}
+    refusals: list[str] = []
     for r in reviewers:
         boundary = _git_write_boundary(r, worktree)
         if boundary is None:
@@ -550,10 +580,18 @@ def review(
             timeout=timeout,
             write_boundary=boundary,
         )
-        v = _first_json(out.get("output", ""))
-        raw[r] = v
+        v = _first_json(out.get("output") or "")
         if v:
+            raw[r] = v
             verdicts.append(v)
+            continue
+        refusal = _offload_refusal_text(out)
+        if refusal is not None:
+            reason = f"reviewer refused: {refusal}"
+            raw[r] = {"status": "refused", "reason": reason}
+            refusals.append(reason)
+        else:
+            raw[r] = None
     # reviewers_requested is the drainable population: without it the aggregate cannot tell a
     # 1-of-1 panel from a 1-of-3 panel, which is how the shortfall used to read as PASS.
     agg = aggregate_veto(
@@ -562,6 +600,16 @@ def review(
         reviewers_requested=len(reviewers),
         findings_submitted=findings_submitted,
     )
+    if refusals and agg.get("verdict") == INCONCLUSIVE:
+        suffix = " — this is NOT a pass; re-run the missing coverage"
+        base_reason = str(agg.get("inconclusive_reason") or "")
+        refusal_text = "; ".join(refusals)
+        if base_reason.endswith(suffix):
+            agg["inconclusive_reason"] = f"{base_reason[: -len(suffix)]}; {refusal_text}{suffix}"
+        elif base_reason:
+            agg["inconclusive_reason"] = f"{base_reason}; {refusal_text}"
+        else:
+            agg["inconclusive_reason"] = refusal_text
     agg["by_reviewer"] = raw
     return agg
 
@@ -1570,7 +1618,17 @@ def review_at_head(
             )
         verdict = str(outcome.get("verdict") or "").upper()
         if auto and verdict not in CONCLUSIVE_VERDICTS:
-            attempts.append({"agent": seat[0], "outcome": "no_verdict"})
+            entry = (outcome.get("by_reviewer") or {}).get(seat[0])
+            if isinstance(entry, Mapping) and entry.get("status") == "refused":
+                attempts.append(
+                    {
+                        "agent": seat[0],
+                        "outcome": "refused",
+                        "reason": entry.get("reason"),
+                    }
+                )
+            else:
+                attempts.append({"agent": seat[0], "outcome": "no_verdict"})
             continue
         attempts.append({"agent": ",".join(seat), "outcome": verdict.lower()})
         result, used = outcome, seat
@@ -1579,7 +1637,11 @@ def review_at_head(
         result = _shortfall(
             "no reviewer returned a verdict on an unchanged tree "
             f"({len(attempts)} attempt(s): "
-            + "; ".join(f"{a['agent']} {a['outcome']}" for a in attempts)
+            + "; ".join(
+                f"{a['agent']} {a['outcome']}"
+                + (f" ({a['reason']})" if a.get("outcome") == "refused" and a.get("reason") else "")
+                for a in attempts
+            )
             + ")",
             attempts,
             reviewers_requested=1 if auto else len(requested_reviewers),
@@ -1632,15 +1694,25 @@ def review_at_head(
 # GitHub may have accepted the request even when its response was lost or search still lags.
 FOLLOWUP_TITLE = "Adversarial review follow-up: {target} @ {short}"
 SECOND_READER_FOLLOWUP_TITLE = "Adversarial second-reader follow-up: {target} @ {short}"
+PASSED_FOLLOWUP_TITLE = "Adversarial passed-review follow-up: {target} @ {short}"
+PASSED_FOLLOWUP_MARKER = "adversarial-panel-passed"
+# Apart from the BLOCKED records: the value-chain monitor counts those as "a blocked review was acted on".
+PASSED_FOLLOWUP_DIR = "adversarial-pass-followups"
 FOLLOWUP_PRIORITY = {
     "critical": "priority:high",
     "fatal": "priority:high",
     "high": "priority:normal",
+    "medium": "priority:normal",
 }
 
 
 def _followup_record_path(key: str) -> Path:
     return _panel_artifact_path(key).with_suffix(".followup.json")
+
+
+def _passed_followup_record_path(key: str) -> Path:
+    record = _followup_record_path(key)
+    return record.parent.parent / PASSED_FOLLOWUP_DIR / record.name
 
 
 def _write_followup_record(path: Path, value: dict) -> None:
@@ -1707,9 +1779,39 @@ def _find_followup(
     return None
 
 
-def followup_body(target: str, head: str, outcome: dict, *, second_reader: bool = False) -> str:
+FOLLOWUP_TASKS = (
+    "- [ ] Reproduce the finding against current main (a failing test, or a cited code path).\n"
+    "- [ ] Fix it, with a regression test that fails before the fix; or, if it does not "
+    "reproduce or is intended, write the evidence as a comment on this issue.\n"
+)
+FOLLOWUP_ACCEPTANCE = (
+    "- [ ] Either a regression test in this change fails on the code before the fix and passes "
+    "with it, or a comment on this issue cites the code or the test that shows the finding is "
+    "not a defect.\n"
+)
+# One finding often names several faults. On 2026-12-27 three of four agents given the text above
+# repaired only a part, with a green test (#2168).
+PASSED_FOLLOWUP_TASKS = (
+    "- [ ] List every separate fault the finding names, one box for each, in the pull request.\n"
+    "- [ ] For each box: repaired, with a test of its own that fails before the repair; or shown not "
+    "to be a defect, with the code or the test that proves it.\n"
+)
+PASSED_FOLLOWUP_ACCEPTANCE = (
+    "- [ ] Every fault on the list has one or the other. A repair of only some of them does not "
+    "close this issue.\n"
+)
+
+
+def followup_body(
+    target: str,
+    head: str,
+    outcome: dict,
+    *,
+    second_reader: bool = False,
+    passed_findings: list[dict] | None = None,
+) -> str:
     result = outcome.get("result") or {}
-    blockers = result.get("blockers") or []
+    blockers = (result.get("blockers") or []) if passed_findings is None else passed_findings
     reviewer = ", ".join(outcome.get("reviewed_by") or []) or "unrecorded"
     findings = (
         "\n".join(
@@ -1719,7 +1821,16 @@ def followup_body(target: str, head: str, outcome: dict, *, second_reader: bool 
         or "- (the verdict carried no finding text)"
     )
     repo, num = target.split("#")
-    if second_reader:
+    tasks, acceptance = FOLLOWUP_TASKS, FOLLOWUP_ACCEPTANCE
+    if passed_findings is not None:
+        tasks, acceptance = PASSED_FOLLOWUP_TASKS, PASSED_FOLLOWUP_ACCEPTANCE
+        marker = f"<!-- {PASSED_FOLLOWUP_MARKER}:{outcome.get('key')} -->"
+        why = (
+            f"The adversarial review panel judged merged PR {repo}#{num} at head `{head}`. The review "
+            f"passed, and beside the verdict it names the following (reviewer: {reviewer}). The code "
+            "it names is still on main. It is a claim to verify, not a confirmed defect."
+        )
+    elif second_reader:
         marker = f"<!-- adversarial-second-reader:{outcome.get('key')} -->"
         evaluated = result.get("evaluated_head") or head
         why = (
@@ -1745,13 +1856,9 @@ def followup_body(target: str, head: str, outcome: dict, *, second_reader: bool 
         "## Non-Goals\n\n"
         "- Re-reviewing the rest of the PR.\n- Unrelated refactors.\n\n"
         "## Tasks\n\n"
-        "- [ ] Reproduce the finding against current main (a failing test, or a cited code path).\n"
-        "- [ ] If it reproduces: fix it, with a regression test that fails before the fix.\n"
-        "- [ ] If it does not reproduce or is intended behaviour: close this issue as not planned, "
-        "with the evidence.\n\n"
+        f"{tasks}\n"
         "## Acceptance criteria\n\n"
-        "- [ ] Either a merged fix with a regression test that fails on the pre-fix code, or a "
-        "closing comment citing the code or test that shows the finding is not a defect.\n"
+        f"{acceptance}"
     )
 
 
@@ -1763,27 +1870,31 @@ def file_followup(
     gh=None,
     close_sources: bool = True,
     second_reader: bool = False,
+    passed_findings: list[dict] | None = None,
 ) -> dict:
     """File the follow-up for a BLOCKED panel (or second-reader high-severity finding) and close
     the PR's still-open source issues, unless the merging lane still owns them
     (`close_sources=False`, `adversarial_sweep`, or second-reader follow-ups).
+    `passed_findings` are the checked findings of a PASSING review (`pass_followups`); such a review
+    never closes a source issue.
     Never raises: the merge it follows has already happened."""
     import subprocess
 
     run = gh or (
         lambda cmd: subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=60)
     )
-    if str(outcome.get("verdict") or "").upper() != "BLOCKED":
+    if str(outcome.get("verdict") or "").upper() != ("PASS" if passed_findings else "BLOCKED"):
         return {"filed": False, "reason": f"verdict {outcome.get('verdict')}, nothing to follow up"}
     key = str(outcome.get("key") or panel_key(target, head, outcome.get("reviewers") or []))
     try:
         import fcntl
 
-        record = (
-            _second_reader_followup_record_path(key)
-            if second_reader
-            else _followup_record_path(key)
-        )
+        if passed_findings:
+            record, close_sources = _passed_followup_record_path(key), False
+        elif second_reader:
+            record = _second_reader_followup_record_path(key)
+        else:
+            record = _followup_record_path(key)
         record.parent.mkdir(parents=True, exist_ok=True)
         # Never unlink this inode: another process may already have opened it. A nonblocking
         # loser reports a retry instead of holding a detached worker behind a stalled gh call.
@@ -1801,6 +1912,7 @@ def file_followup(
                 run,
                 close_sources=close_sources,
                 second_reader=second_reader,
+                passed_findings=passed_findings,
             )
     except Exception as exc:
         return {"filed": False, "error": str(exc)[:300], "key": key}
@@ -1881,6 +1993,7 @@ def _file_followup_locked(
     *,
     close_sources: bool = True,
     second_reader: bool = False,
+    passed_findings: list[dict] | None = None,
 ) -> dict:
     try:
         prior = json.loads(record.read_text(encoding="utf-8"))
@@ -1900,13 +2013,13 @@ def _file_followup_locked(
         if prior.get("state") != "create_pending":
             raise RuntimeError("invalid follow-up state; no create permitted")
     repo, num = target.split("#")
-    title_template = SECOND_READER_FOLLOWUP_TITLE if second_reader else FOLLOWUP_TITLE
+    title_template, marker_prefix = FOLLOWUP_TITLE, "adversarial-panel"
+    if passed_findings:
+        title_template, marker_prefix = PASSED_FOLLOWUP_TITLE, PASSED_FOLLOWUP_MARKER
+    elif second_reader:
+        title_template, marker_prefix = SECOND_READER_FOLLOWUP_TITLE, "adversarial-second-reader"
     title = title_template.format(target=target, short=head[:7])
-    existing = (
-        _find_followup(run, repo, title, key, marker_prefix="adversarial-second-reader")
-        if second_reader
-        else _find_followup(run, repo, title, key)
-    )
+    existing = _find_followup(run, repo, title, key, marker_prefix=marker_prefix)
     if existing is None and prior is not None:
         return {
             "filed": False,
@@ -1918,11 +2031,9 @@ def _file_followup_locked(
     if existing is None:
         severities = [
             str(b.get("severity", "")).lower()
-            for b in (outcome.get("result") or {}).get("blockers") or []
+            for b in passed_findings or (outcome.get("result") or {}).get("blockers") or []
         ]
-        wanted = next(
-            (FOLLOWUP_PRIORITY[s] for s in ("critical", "fatal", "high") if s in severities), None
-        )
+        wanted = next((FOLLOWUP_PRIORITY[s] for s in FOLLOWUP_PRIORITY if s in severities), None)
         labels_out = run(
             ["gh", "label", "list", "-R", repo, "--search", "priority", "--json", "name"]
         )
@@ -1944,7 +2055,13 @@ def _file_followup_locked(
             "--title",
             title,
             "--body",
-            followup_body(target, head, {**outcome, "key": key}, second_reader=second_reader),
+            followup_body(
+                target,
+                head,
+                {**outcome, "key": key},
+                second_reader=second_reader,
+                passed_findings=passed_findings,
+            ),
         ]
         if label:
             cmd += ["--label", label]
@@ -2392,6 +2509,10 @@ def _selftest_followup() -> None:
     import tempfile
 
     target, head = "o/r#7", "a" * 40
+    blocked_prefix = FOLLOWUP_TITLE.partition(":")[0]
+    for template in (SECOND_READER_FOLLOWUP_TITLE, PASSED_FOLLOWUP_TITLE):
+        rendered = template.format(target=target, short=head[:7])
+        assert blocked_prefix.lower() not in rendered.lower(), rendered
     key = panel_key(target, head, [AUTO_REVIEWER])
     outcome = {"key": key, "verdict": "BLOCKED", "result": {"blockers": []}}
     saved_state = os.environ.get("ORCH_STATE_DIR")
@@ -2432,7 +2553,7 @@ def _selftest_followup() -> None:
         try:
             assert file_followup(target, head, outcome, gh=failed_search).get("error")
             assert not calls, calls
-            globals()["_find_followup"] = lambda *args: None
+            globals()["_find_followup"] = lambda *args, **kwargs: None
             file_followup(target, head, outcome, gh=failed_search)
             assert any(cmd[1:3] == ["issue", "create"] for cmd in calls), "vacuous break"
             globals()["_find_followup"] = saved_find
@@ -2697,6 +2818,35 @@ def _selftest():
         is None
     )
     assert high_stakes_label_reason({"labels": ["risk:major"]})
+    # Refusal propagation: offload refusals carry `reviewer refused: <text>`, distinct from a
+    # reviewer that ran and returned unparseable output.
+    assert _offload_refusal_text({"refused": True}) is None
+    assert _offload_refusal_text({"disabled": True}) == "offload disabled"
+    assert _offload_refusal_text({"exit": 0, "output": "x", "run_id": "r1"}) is None
+    _saved_offload = dispatcher.offload
+    _saved_gwb = _git_write_boundary
+    try:
+        globals()["_git_write_boundary"] = lambda _agent, wt: {"protect": [wt], "allow": []}
+        dispatcher.offload = lambda *_a, **_k: {
+            "agent": "gemini",
+            "exit": 2,
+            "output": "",
+            "error": "refusing gemini: boundary check",
+            "run_id": None,
+        }
+        _refused_out = review("/private/selftest", ["gemini"], "ctx", veto_threshold=1)
+        assert _refused_out["verdict"] == INCONCLUSIVE, _refused_out
+        assert _refused_out["by_reviewer"]["gemini"] == {
+            "status": "refused",
+            "reason": "reviewer refused: refusing gemini: boundary check",
+        }, _refused_out
+        assert (
+            "reviewer refused: refusing gemini: boundary check"
+            in _refused_out["inconclusive_reason"]
+        ), _refused_out
+    finally:
+        dispatcher.offload = _saved_offload
+        globals()["_git_write_boundary"] = _saved_gwb
 
     print(
         "adversarial.py selftest: OK (refute prompt, minority-veto aggregation, reviewer-shortfall "

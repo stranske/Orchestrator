@@ -96,6 +96,12 @@ with `window_minutes=300`. Rollout secondary and desktop `u.fh` remain fallback
 evidence. The short-window timestamp is checked independently: a newer weekly
 reading cannot freshen an older short-window reading. Unknown/full/stale short
 windows preserve the marker, as do unreadable/manual/auth/model holds.
+Codex stopped reporting a short window in December 2026. A fresh post-incident Codex
+poll that answers `secondary: null` with no warning, `ordinary_usage_allowed: true` and
+no `rate_limit_reached_type` therefore counts as the short-window evidence; if any of
+those is missing the short window is unknown and the marker stands. A marker restored
+from an older incident keeps that incident's time as `created_at`, so readings taken
+since the refusal still count.
 Diagnostics give marker age, both usage quantities and the fresh-evidence or
 cooldown drain condition. A fresh Codex poll also prevents a historical hand-file
 consumption timestamp from bypassing this rule.

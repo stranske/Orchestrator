@@ -9,7 +9,13 @@
 
 ![Orchestrator loop: deterministic rails vs. callable agent-roles](orchestrator-loop.svg)
 
-Dated architecture history and retired components (legacy `src/closer_*.py` modules and caller inventory, retired `RedirectAgent` / `PromptAgent` / `DecomposerAgent` notes, and retired tick/premerge notes): [`docs/archive/2026-12-24-architecture-history.md`](docs/archive/2026-12-24-architecture-history.md).
+## Where the closer runs
+
+**closer-core** runs outside this repository on the local and hosted controller seats. It handles
+merge, verification, and source issue closure. See [Where this sits in the larger pipeline](#where-this-sits-in-the-larger-pipeline-read-first)
+for the lane boundary.
+
+Dated notes on retired roles, ticks, and premerge checks, and the index of retired closer coordinator contracts, are in the [architecture history](docs/archive/2026-12-24-architecture-history.md).
 
 ## Where this sits in the larger pipeline (READ FIRST)
 
@@ -119,24 +125,33 @@ Owner decision 2026-11-08: mirror the hosted keepalive loop for local agents, ro
 offload to GitHub when local load would hurt performance. Two rails, no role:
 
 - **`router.choose_mode(task_type, cap, tried=, needs_local=)`** — the mode is the router's output, like
-  the agent. Local while `router.local_capacity()` is ok: fewer than `LOCAL_AGENT_CAP` (3) live local
-  delegate claims AND 1-minute load < 2 x cores. Offload to hosted keepalive (`select_remote_agent`)
-  when local is full, loaded, or no untried agent can run locally; work that needs local (a
-  workflow-file edit a hosted token cannot push) waits for a slot instead. The cap is measured: merge
-  rate of 905 local delegations (14 days) by OTHER local agents running at start was 71% (0), 74% (1),
-  68% (2), 57% (3), 65% (4+). The answer carries a reason, and `dispatcher.delegate(rationale=)` /
+  the agent. Local while `router.local_capacity()` is ok, which follows what the machine has left (owner
+  decision 2026-12-28; a fixed three before): 1-minute load, plus the load held for agents started in the last
+  5 minutes, under 2 x cores; macOS memory pressure normal; free disk above `storage_lifecycle`'s floor; no
+  GitHub budget measured as spent (`gh_capacity`). `LOCAL_AGENT_CAP` (10) is a fuse for a blind reading, not a
+  target. Offload to hosted keepalive (`select_remote_agent`) when something is short or no untried agent can
+  run locally; work that needs local (a workflow-file edit a hosted token cannot push) waits instead. Which
+  AGENT has subscription room is the router's pacing, not this gate. The answer carries a reason, and `dispatcher.delegate(rationale=)` /
   `delegate_remote(rationale=)` record it on the run row, so durability compares by mode and by why.
-  `local_capacity` prints blocking and drainable together (`local agents 3/3 (drainable 3)`); the claims
-  it counts are the claims that drain it (released by each agent's wrapper on exit).
+  `local_capacity` names each short resource and what clears it, and prints the count with its drainable
+  part (`local agents 10/10 (drainable 10)`); the claims it counts are the claims that drain it (released by
+  each agent's wrapper on exit).
   A host with no local agents says so with `ORCH_LOCAL_AGENT_CAP=0` (`router.local_agent_cap`; the hosted
   GitHub seat, `lane-seat.yml`, owner decision 2026-11-24): every start offloads to hosted keepalive,
   local-only work waits for a seat that has local agents, and closer-core gives its repairs to hosted
   keepalive too (owner decision 2026-12-23), deferring only a workflow-file repair. That
   line prints `local agents 0/0, drainable 0 here` and names the setting, because nothing on that host drains
-  it. Unset or unparseable keeps the measured cap of 3. Without it a runner's absent claims file read as
+  it. Unset or unparseable keeps the fuse of 10. Without it a runner's absent claims file read as
   unknown and failed toward LOCAL mode.
-- **`local_loop.py tick`** (controller pass, ~15 min) — one GraphQL search per tick for open PRs labelled
-  `agents:local-loop`; a PR whose head and check rollup were already acted on costs nothing more. When CI
+- **`local_loop.py tick`** (controller pass, ~15 min) — a paginated GraphQL search for open PRs labelled
+  `agents:local-loop`. The loop reads all check pages for a red head before deciding and defers the PR
+  if a page is unreadable. It judges each check by its newest completed non-cancelled run. A GitHub
+  `FAILURE` with cancelled checks and no failed or running checks triggers one rerun request per
+  affected workflow run, recorded before sending and attempted once per PR head. While GitHub still shows
+  the same cancelled jobs, the loop waits, for at most 60 minutes. It hands off
+  with `only cancelled checks: <names>` if a run ID is missing, GitHub refuses a rerun (the error is
+  named), the rerun does not appear within that hour, or the finished
+  rollup stays red with no failed check. When CI
   reports on the head the last round pushed: red -> re-run the agent on the PR's head branch (lane
   `closer` worktree via `dispatcher.delegate`) with the failing checks and their error lines (job logs,
   REST, max 3, never while the shared REST reset is in the future); green -> the issue's acceptance
@@ -144,7 +159,9 @@ offload to GitHub when local load would hurt performance. Two rails, no role:
   unchecked or acceptance fails. Every prompt injects Scope/Tasks/Acceptance from the source issue and
   `Progress: k/n`. Boxes in the source issue are ticked from evidence: the agent's `LOOP-TASKS-DONE:`
   claim against a green head, acceptance boxes on an acceptance PASS. A round is productive if it pushed,
-  ticked or turned red -> green; 2 unproductive rounds rotate to an untried agent. A recorded provider
+  ticked or turned red -> green; 1 unproductive round brings the next agent (A B C A B C, untried ones first) and
+  the PR hands off once each has stalled twice; a round sent because the acceptance checks could not run
+  changes neither the count nor the agent. A recorded provider
   refusal or a nonzero exit within 120 seconds, classified from its done marker after a 120-second
   ledger grace period, closes the round without changing the stall count or using the round cap.
   A tick that sees a short failed exit during the grace period leaves the round open until a later
@@ -255,6 +272,9 @@ from the same route (2026-12-19, owner decision "Count once the test is fixed";
 routed finding, success a later head or the merge passing the routed break check, a later head or
 merge still hollow a terminal failure, and a merge whose recheck could not grade the break excluded,
 never a failure. Until then those steps came from two October delivery edges, another consumer.
+
+**`runtime-ac-checks` was retired on 2026-12-30 (`capabilities.DECLARED_RETIREMENTS`): the shadow runs above
+and the recheck below are off while that entry stands.**
 
 Durability sweep also rechecks existing issue specs on the exact merge commit, at most
 three disposable executions per sweep. It reuses the runtime runner, compares deliberate
@@ -433,7 +453,12 @@ The panel moved from the Delegate stage to the Monitor + verify gate, so the dia
 **The panel is on by default for eligible high-stakes merges, after the merge, with one reviewer
 and a consumer (2026-10-12).** `ORCH_RUN_ADVERSARIAL_REVIEW=0` prevents new panel runs.
 Scheduling requires determinable high-stakes status, an exact head, passing merge gates, and a
-successful merge. A retrospective concept test replayed the panel on the 33 high-stakes agent PRs merged
+successful merge. `merge_guard`'s exact-head preflight (`exact_head_merge_gate.snapshot`) requires
+`Gate / gate` evidence on the commit it will merge—commit status `SUCCESS`, or a successful
+`pr-00-gate.yml` `pull_request` run on that SHA when the status was lost—except in repositories
+where Actions is off or the Gate workflow does not exist; there it reports `gate: actions-off` or
+`gate: no-gate-workflow` and leaves the merge to the closer lane's own local tests. A rollup
+`SUCCESS` with no Gate behind it still blocks. A retrospective concept test replayed the panel on the 33 high-stakes agent PRs merged
 2026-07-07..10-05, each at its final head in a checkout holding only that head's ancestors. Both PRs
 that later broke were BLOCKED with the defect named; BLOCKED PRs were later broken or repaired 6 of 16
 times against 1 of 14 PASS. Three mechanism defects came with it. Vibe vetoed 30 of 33, so the
@@ -1350,6 +1375,17 @@ the lane that merged. `merge_guard` still starts its own panel at once for the c
 switch: `ORCH_DISABLE_STEPS=adversarial-sweep`. (A trigger of the existing panel; the diagram's panel
 box is unchanged apart from its description.)
 
+**What a passing review found is filed too (2026-12-28, #2168).** A medium or high finding beside a PASS
+was stored and read by nobody: 52 of 115 passing reviews carried one, and 36 of 48 checked by another
+model were real. The same hourly step now calls `pass_followups.step`. It files one issue for each merge
+when the named line is still on main, no open issue names it and the second reader does not file it.
+At most five a day over all repos, high before medium, then the newest; one a day while fewer than five
+of the last ten closed ones were repaired by a merged change. A merge not filed within seven days leaves
+the list as too old. The step's second line prints filed, waiting, fileable now, left out and too old,
+zeros included. State: `adversarial-pass-followups.json`; receipts: `adversarial-pass-followups/`, apart
+from the BLOCKED ones, which the value-chain monitor counts. Whether it helps: `repaired N of the first
+10 closed`; the finding rate of real defects says seven or more.
+
 
 ## The feedback loop closes over both surfaces
 
@@ -1912,6 +1948,13 @@ commands into the brief ahead of the delivery rules. Demand (2026-11-01..29): 29
 2026-11-15..29, the preparer had something to add for 71; 10 more name shell commands it does not read
 (it reads literal pytest nodes only), e.g. stranske/Workflows#5557, the first live call, `not_applicable`.
 Switched on 2026-11-29 (`lane_hooks: true` in closer-core's `config.json`; `false` turns it off).
+
+**2026-12-30: `runtime-ac-checks` is retired (owner decision) and unbound from `closer:repair` and
+`closer:salvage`.** Its repair hint did not help: 145 of 165 repairs succeeded with it, 51 of 54 without.
+`runtime_ac_gate.retired` reads the one record, `capabilities.DECLARED_RETIREMENTS`, and while the entry stands
+no labelled PR is required to prove anything at merge, and the keepalive shadow runs, the pre-merge check and
+the post-merge recheck do not run. `recheck_merged` stays: `deliberate-break-verifier` and the supervisor's
+closure check call it. The restore steps are beside the entry.
 
 **Second hook: `opener:start` (2026-12-03).** opener-core `Round.start` calls it after the router picks
 the agent and before the start; a LOCAL start's invoke-arm text is appended to the brief. A remote
@@ -3804,7 +3847,8 @@ cannot repair a missed admission deadline, and timely evidence remains creditabl
 the weekly view. Missing Brain evidence remains unmeasured. Reads are cached per Brain path,
 hour, and first-invocation binding; this change does not activate the installed mirror.
 
-Native wrapper capability: `closer_native_observer.py` implements the separately versioned native-handoff mechanism, with canonical configured pause policy, owned-process observations, signed durable worker handoffs, and no-effect qualification. It never substitutes wrapper provenance for Desktop scheduler events. The preview exporter and deployment contract are documented in `docs/CLOSER_NATIVE_HANDOFF.md`. Exact admitted-domain continuation retains global stop and acceptance as false.
+The retired native wrapper contract (listed in the architecture history's closer index) documents the
+in-tree preview exporter and deployment procedure used before the closer moved out of this repository.
 
 ### Verification events and native control IO
 
@@ -3834,5 +3878,5 @@ control-plane-only report grants no model capacity. Exact pending execution reco
 requires a terminal attempt, complete authenticated jobs and skipped evaluator proof;
 uncertain execution remains scoped recovery. Existing operation receipts prevent
 repeating accepted requests. Request deadlines bound attribution/reservation locks,
-without clearing holders or changing concurrent reservation accounting. See
-`docs/CLOSER_EVIDENCE_RECOVERY.md` for the producer/consumer rollout contract.
+without clearing holders or changing concurrent reservation accounting. The archived closer evidence recovery contract, listed in the architecture history's closer
+index, records the earlier rollout.

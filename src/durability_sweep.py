@@ -35,6 +35,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -885,11 +886,29 @@ class _ReaderOffloadBudget:
 
     def __init__(self, *, max_offloads: int, wall_seconds: int) -> None:
         self._remaining = max(0, int(max_offloads))
-        self._deadline = (
-            time.monotonic() + wall_seconds if wall_seconds and wall_seconds > 0 else None
-        )
+        self._wall_limit = float(wall_seconds) if wall_seconds and wall_seconds > 0 else None
+        self._reading_seconds = 0.0
         self.exhausted = False
         self.offloads_used = 0
+        self.answered = 0
+        self.unanswered: Counter[str] = Counter()  # "agent: reason" -> times
+
+    def note(self, agent: str, result: dict | None) -> None:
+        relation, reason = stated_repair_reader.answer_or_reason(result)
+        if relation:
+            self.answered += 1
+        else:
+            self.unanswered[f"{agent}: {reason}"] += 1
+
+    def _over_reading_wall(self) -> bool:
+        return self._wall_limit is not None and self._reading_seconds >= self._wall_limit
+
+    def record_reading(self, seconds: float) -> None:
+        if seconds <= 0:
+            return
+        self._reading_seconds += seconds
+        if self._over_reading_wall():
+            self.exhausted = True
 
     def take(self) -> bool:
         if self.exhausted:
@@ -897,7 +916,7 @@ class _ReaderOffloadBudget:
         if self._remaining <= 0:
             self.exhausted = True
             return False
-        if self._deadline is not None and time.monotonic() >= self._deadline:
+        if self._over_reading_wall():
             self.exhausted = True
             return False
         self._remaining -= 1
@@ -912,7 +931,13 @@ def _gated_reader_fn(reader_fn, budget: _ReaderOffloadBudget):
         if not budget.take():
             return None
         fn = reader_fn or stated_repair_reader._default_offload
-        return fn(agent, prompt)
+        started = time.monotonic()
+        try:
+            result = fn(agent, prompt)
+        finally:
+            budget.record_reading(time.monotonic() - started)
+        budget.note(agent, result)
+        return result
 
     return gated
 
@@ -2169,6 +2194,8 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
     root = runtime_ac_gate.spec_path("", spec_dir=spec_dir).parent
     if dry_run:
         summary["off"] = "dry run"
+    elif runtime_ac_gate.retired():
+        summary["off"] = "runtime-ac-checks is retired"
     elif os.environ.get("ORCH_RUN_RUNTIME_AC") != "1":
         summary["off"] = "ORCH_RUN_RUNTIME_AC is not 1"
     elif not root.is_dir():
@@ -2817,6 +2844,8 @@ def sweep_durability(
             "stuck": 0,
             "deferred": 0,
             "offloads_used": 0,
+            "answered": 0,
+            "unanswered": {},
         },
         "review_followup": {
             "selected": 0,
@@ -3153,6 +3182,8 @@ def sweep_durability(
             how=found.get("how"),
         )
     summary["reader_backfill"]["offloads_used"] = reader_budget.offloads_used
+    summary["reader_backfill"]["answered"] = reader_budget.answered
+    summary["reader_backfill"]["unanswered"] = dict(reader_budget.unanswered)
     for run in role_runs:
         acting = _acting_runs(run["run_id"])
         if _current_durability(run["run_id"]) != "pending":
@@ -4238,6 +4269,19 @@ def summary_line(summary: dict) -> str:
         f"waiting {readers.get('waiting', 0)}"
     )
     backfill = summary.get("reader_backfill") or {}
+    deferred = int(backfill.get("deferred") or 0)
+    offloads_used = int(backfill.get("offloads_used") or 0)
+    per_change = len(stated_repair_reader.READER_AGENTS)
+    next_readable = (
+        min(deferred, READER_OFFLOADS_PER_RUN // per_change) if deferred and per_change else 0
+    )
+    unanswered = Counter(backfill.get("unanswered") or {})
+    why = "".join(f"; unanswered {times}x {reason}" for reason, times in unanswered.most_common(2))
+    head += (
+        f"; stated-repair reader offloads used {offloads_used}, "
+        f"answered {int(backfill.get('answered') or 0)}{why}, "
+        f"deferred {deferred}, next sweep up to {next_readable}"
+    )
     if backfill.get("remaining") is None:
         head += f"; stated-repair backfill off ({READER_RECHECK_SWITCH}=0)"
     elif not backfill.get("remaining"):
