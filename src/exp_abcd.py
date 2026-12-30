@@ -833,6 +833,8 @@ def prepare_arms(
                 base_sha,
                 root=edir,
             )
+        except experiment_producer.TestEnvironmentError:
+            raise
         except Exception as exc:
             raise experiment_producer.FrozenTestError(
                 f"could not freeze named test: {exc}"
