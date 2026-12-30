@@ -422,6 +422,13 @@ def head_commit(pr: dict) -> dict:
     return ((nodes[-1] or {}).get("commit") or {}) if nodes else {}
 
 
+def _check_context_nodes(page: dict) -> list[dict]:
+    nodes = page.get("nodes")
+    if not isinstance(nodes, list) or not all(isinstance(node, dict) for node in nodes):
+        raise ValueError("invalid check contexts")
+    return nodes
+
+
 def rollup(pr: dict, contexts: list[dict] | None = None) -> dict:
     """Classify checks on the PR's last commit using its complete contexts when supplied.
 
@@ -437,8 +444,6 @@ def rollup(pr: dict, contexts: list[dict] | None = None) -> dict:
     runs: dict[tuple, dict[object, list[dict]]] = {}
     latest: dict[tuple, tuple[tuple[str, str], object]] = {}
     for check in contexts:
-        if not isinstance(check, dict):
-            continue
         if check.get("__typename") == "CheckRun":
             name = check.get("name")
             if check.get("status") != "COMPLETED":
@@ -448,7 +453,7 @@ def rollup(pr: dict, contexts: list[dict] | None = None) -> dict:
             if conclusion == "CANCELLED" and conclusion not in FAILED_CONCLUSIONS:
                 cancelled.append({"name": name, "url": check.get("detailsUrl") or ""})
                 continue
-            finished = check.get("completedAt") or "", check.get("startedAt") or ""
+            timestamps = check.get("startedAt") or "", check.get("completedAt") or ""
             run = (check.get("checkSuite") or {}).get("workflowRun") or {}
             key = ((run.get("workflow") or {}).get("databaseId"), name)
             run_id = run.get("databaseId") or id(
@@ -457,8 +462,8 @@ def rollup(pr: dict, contexts: list[dict] | None = None) -> dict:
             # Keep every leg until the winning run is known. Legs of different runs can
             # finish in between one another and arrive on different pages.
             runs.setdefault(key, {}).setdefault(run_id, []).append(check)
-            if key not in latest or finished >= latest[key][0]:
-                latest[key] = finished, run_id
+            if key not in latest or timestamps >= latest[key][0]:
+                latest[key] = timestamps, run_id
         elif check.get("__typename") == "StatusContext":
             if check.get("state") in {"FAILURE", "ERROR"}:
                 failing.append({"name": check.get("context"), "url": check.get("targetUrl") or ""})
@@ -1110,9 +1115,7 @@ class Tick:
         check_rollup = commit.get("statusCheckRollup") or {}
         contexts = None
         if check_rollup.get("state") in {"FAILURE", "ERROR"}:
-            page = check_rollup.get("contexts") or {}
-            if (page.get("pageInfo") or {}).get("hasNextPage"):
-                contexts = self.read_check_contexts(commit, page)
+            contexts = self.read_check_contexts(commit, check_rollup.get("contexts") or {})
         ci = rollup(pr, contexts)
         if ci["state"] == "FAILURE" and not ci["failing"]:
             if ci["running"]:
@@ -1196,10 +1199,13 @@ class Tick:
         return self.next_round(st, pr, issue, repo, labels, cause, failures, acceptance, threads)
 
     def read_check_contexts(self, commit: dict, page: dict) -> list[dict]:
-        """Read the remaining pages for a red head before allowing any CI disposition."""
-        contexts = list(page["nodes"])
+        """Read every check page for a red head before allowing any CI disposition."""
+        try:
+            contexts = list(_check_context_nodes(page))
+        except ValueError as exc:
+            raise RuntimeError(f"could not read checks page 1 on {commit['oid']}: {exc}") from exc
         seen: set[str] = set()
-        while page["pageInfo"]["hasNextPage"]:
+        while (page.get("pageInfo") or {}).get("hasNextPage"):
             number = len(seen) + 2
             try:
                 cursor = page["pageInfo"]["endCursor"]
@@ -1207,9 +1213,7 @@ class Tick:
                     raise ValueError("missing or repeated cursor")
                 seen.add(cursor)
                 page = self.gh.check_contexts_page(commit, cursor)
-                nodes = page["nodes"]
-                if not isinstance(nodes, list) or not all(isinstance(node, dict) for node in nodes):
-                    raise ValueError("invalid check contexts")
+                nodes = _check_context_nodes(page)
                 if not isinstance(page["pageInfo"]["hasNextPage"], bool):
                     raise ValueError("invalid pagination information")
             except (

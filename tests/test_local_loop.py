@@ -441,6 +441,20 @@ def test_an_unreadable_page_starts_no_round(monkeypatch):
     assert len(calls) == 1 and not launches
 
 
+@pytest.mark.parametrize("state", ["FAILURE", "ERROR"])
+def test_invalid_first_check_page_starts_no_round(state):
+    pr = pr_node(state=state)
+    check_contexts(pr)["nodes"] = [None, check_run("build", "FAILURE")]
+    commit = pr["commits"]["nodes"][0]["commit"]
+    tick, launches, _ = make_tick(FakeGH([pr]))
+    tick.run()
+    assert tick.items[0]["action"] == "error"
+    assert tick.items[0]["reason"] == (
+        f"could not read checks page 1 on {commit['oid']}: invalid check contexts"
+    )
+    assert not launches
+
+
 @pytest.mark.parametrize("state", ["SUCCESS", "PENDING"])
 def test_green_and_pending_heads_do_not_read_extra_pages(monkeypatch, state):
     gh, calls = paged_checks(monkeypatch, state=state)
@@ -477,6 +491,22 @@ def test_only_a_newer_run_of_the_same_workflow_replaces_a_failure():
     assert failing(
         (1, 11, "SUCCESS", late), (1, 12, "FAILURE", early), (1, 12, "SUCCESS", latest)
     ) == ["run-12"]
+
+
+def test_later_started_run_wins_even_if_it_finishes_first():
+    pr = pr_node()
+    older = {
+        **check_run("build", "SUCCESS", url="run-11", completed_at="2026-12-27T10:05:00Z"),
+        "startedAt": "2026-12-27T10:00:00Z",
+        "checkSuite": {"workflowRun": {"databaseId": 11, "workflow": {"databaseId": 1}}},
+    }
+    newer = {
+        **check_run("build", "FAILURE", url="run-12", completed_at="2026-12-27T10:02:00Z"),
+        "startedAt": "2026-12-27T10:01:00Z",
+        "checkSuite": {"workflowRun": {"databaseId": 12, "workflow": {"databaseId": 1}}},
+    }
+    check_contexts(pr)["nodes"] = [older, newer]
+    assert ll.rollup(pr)["failing"] == [{"name": "build", "url": "run-12"}]
 
 
 def test_a_real_failure_beside_a_cancelled_run_is_named():
