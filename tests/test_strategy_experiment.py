@@ -47,6 +47,27 @@ def isolated_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     assert attempted == [], f"unexpected external calls: {attempted}"
 
 
+def test_an_unobserved_arm_has_no_totals(isolated_runtime: Path) -> None:
+    spec = isolated_runtime / "spec.md"
+    spec.write_text("spec\n", encoding="utf-8")
+    plan = se.build_strategy_plan(
+        "stranske/Workflows",
+        str(spec),
+        "exp-none",
+        [
+            {"strategy": "single", "agents": ["claude"]},
+            {"strategy": "single", "agents": ["codex"]},
+        ],
+        exp_dir=isolated_runtime / "experiments",
+    )
+    costs = se.strategy_arm_costs(plan, [])
+    empty = costs[plan["arms"][1]["arm_id"]]
+    assert empty["observed_attempt_count"] == 0
+    assert empty["tokens_in"] is None
+    assert empty["tokens_out"] is None
+    assert empty["latency_s"] is None
+
+
 def test_normalize_arm_enforces_single_parallel_and_pair_agent_arity() -> None:
     with pytest.raises(ValueError, match="single strategy must name exactly one agent"):
         se.normalize_arm({"strategy": "single", "agents": ["claude", "cursor"]})

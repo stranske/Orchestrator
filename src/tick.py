@@ -1538,7 +1538,16 @@ def _research_text(research: Any) -> str:
     return text + ")"
 
 
+_USAGE = "usage: tick.py [-h | --help] | --selftest | [--active] [--summary]"
+
+
 def main(argv):
+    for arg in argv:
+        if arg == "--":
+            break
+        if arg in ("-h", "--help"):
+            print(_USAGE)
+            return 0
     if "--selftest" in argv:
         _selftest()
         return 0

@@ -47,7 +47,9 @@ def test_invalid_numeric_configuration_uses_the_callers_default(monkeypatch, hel
     assert helper("ORCH_TEST_NUMBER", 17) == 17
 
 
-def test_owner_decisions_preserve_explicit_authority_and_fail_open_on_unreadable_store(monkeypatch):
+def test_owner_decisions_preserve_explicit_authority_and_fail_open_on_unreadable_store(
+    monkeypatch, capsys
+):
     seen = []
 
     def decisions(**kwargs):
@@ -62,7 +64,36 @@ def test_owner_decisions_preserve_explicit_authority_and_fail_open_on_unreadable
         raise OSError("fixture database unavailable")
 
     monkeypatch.setattr(d.feedback, "owner_decisions_for", broken)
-    assert d._owner_decision_block("o/r#7") == ""
+    block = d._owner_decision_block("o/r#7")
+    assert "OWNER DECISIONS: could not be read" in block
+    assert str(d.feedback.DB_PATH) in block
+    assert "\n" not in block
+    assert "fixture database unavailable" in capsys.readouterr().err
+
+
+def test_unreadable_owner_decisions_are_named_in_the_prompt(monkeypatch, capsys):
+    monkeypatch.setattr(d.repo_knowledge, "append_context", lambda detail, *_a, **_k: detail)
+
+    def broken(**_kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(d.feedback, "owner_decisions_for", broken)
+    prompt = d.build_prompt("implement", "o/r#7", "detail")
+    matching_lines = [
+        line
+        for line in prompt.splitlines()
+        if line.startswith("OWNER DECISIONS: could not be read")
+    ]
+    assert len(matching_lines) == 1
+    assert str(d.feedback.DB_PATH) in matching_lines[0]
+    err = capsys.readouterr().err
+    assert "database is locked" in err
+    assert str(d.feedback.DB_PATH) in err
+
+    monkeypatch.setattr(d.feedback, "owner_decisions_for", lambda **_kwargs: [])
+    empty_prompt = d.build_prompt("implement", "o/r#7", "detail")
+    assert "OWNER DECISIONS" not in empty_prompt
+    assert capsys.readouterr().err == ""
 
 
 def test_runtime_link_tolerates_a_concurrent_creator_without_replacing_it(tmp_path, monkeypatch):

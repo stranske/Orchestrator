@@ -184,7 +184,9 @@ export ORCH_ROLE_MAX_PER_CYCLE="${ORCH_ROLE_MAX_PER_CYCLE:-1}"
 # is template-built, and its agent-authored `test_cmd` reaches local_verify via shlex.split with
 # shell=False after every shell control character has been rejected. Aligns with the owner
 # constraint: prefer machine gates over human review. Export ORCH_RUN_RUNTIME_AC=0 to pause.
-export ORCH_RUN_RUNTIME_AC="${ORCH_RUN_RUNTIME_AC:-1}"
+# RETIRED 2026-12-30 by owner decision (capabilities.DECLARED_RETIREMENTS["runtime-ac-checks"], which
+# carries the restore steps); this switch alone does not bring it back.
+export ORCH_RUN_RUNTIME_AC="${ORCH_RUN_RUNTIME_AC:-0}"
 # Disposable exact-head executions per keepalive ingest and per post-merge sweep (one flag, read by
 # runtime_ac_gate.execution_budget). Three a day measured 9 of 166 shadow specs in a week
 # (2026-10-17); twelve covers about half a day's new specs at a few minutes each.
@@ -834,6 +836,12 @@ if _cadence_due capability-outcome-bridge && _attempt_ok capability-outcome-brid
   # local join — so it needs no budget gate. Idempotent: safe to re-run.
   echo "  [cadence] capability outcome bridge (daily; run outcomes -> capability ledger)"
   if python3 "$ORCH/capability_outcome_bridge.py" >> "$STAMP_DIR/capability-outcome-bridge.log" 2>&1; then _mark_success capability-outcome-bridge; else _mark_fail capability-outcome-bridge "see $STAMP_DIR/capability-outcome-bridge.log"; fi
+fi
+if _cadence_due dev-tool-lint-baseline-wake && _attempt_ok dev-tool-lint-baseline-wake; then
+  if _gh_gate search && _gh_gate core; then
+    echo "  [cadence] dev-tool lint baseline park wake (#2072 state_json evidence)"
+    if python3 "$ORCH/dev_tool_lint_baseline_wake.py" >> "$STAMP_DIR/dev-tool-lint-baseline-wake.log" 2>&1; then _mark_success dev-tool-lint-baseline-wake; else _mark_fail dev-tool-lint-baseline-wake "see $STAMP_DIR/dev-tool-lint-baseline-wake.log"; fi
+  else echo "  [cadence] dev-tool lint baseline park wake SKIPPED — gh search/core budget shed or gh deferred (stamp untouched; retry next tick)"; fi
 fi
 if _cadence_due redirect-apply-link && _attempt_ok redirect-apply-link; then
   # The consumer redirect_plan.apply_plan never had. TWO parts, and no budget gate, but --apply reaches

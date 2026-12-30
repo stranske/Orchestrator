@@ -47,11 +47,11 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  # Check whether a pull request or push to main changes .github/workflows/autofix-versions.env
-  # so that lint-baseline runs ONLY when the pin file changed.
+  # Check pin changes on pull requests and main pushes, and check whether the recorded baseline
+  # matches the pins on those runs and main dispatches.
   detect-pins:
     name: detect autofix-versions change
-    if: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+    if: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -59,6 +59,7 @@ jobs:
       pull-requests: read
     outputs:
       pins_changed: ${{ steps.check_pr.outputs.pins_changed || steps.check_push.outputs.pins_changed || 'false' }}
+      baseline_stale: ${{ steps.check_stale.outputs.baseline_stale || 'false' }}
     steps:
       - name: Check whether autofix-versions.env changed in the PR diff
         id: check_pr
@@ -104,15 +105,33 @@ jobs:
           else
             echo "pins_changed=false" >> "$GITHUB_OUTPUT"
           fi
+      - name: Check out tree to compare pins against the recorded baseline doc
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check whether the recorded baseline doc matches the pins
+        id: check_stale
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, sys
+          sys.path.insert(0, "scripts")
+          from ci_lint_baseline import doc_matches_pins, read_pins
+          from pathlib import Path
+          doc = Path("docs/CI_LINT_BASELINE.md").read_text(encoding="utf-8")
+          stale = not doc_matches_pins(doc, read_pins())
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"baseline_stale={'true' if stale else 'false'}\n")
+          print(f"baseline_stale={stale}")
+          PY
 
-  # Runs ONLY on pull requests or pushes to main whose diff changes
-  # .github/workflows/autofix-versions.env. Installs the exact pinned versions from that file,
+  # Runs when detect-pins finds changed pins or a stale baseline. Installs the exact pinned versions,
   # measures the lint baseline, and uploads the JSON report so test_ci_gate_config.py accepts the
   # clean measurement without a manual PR and record-lint-baseline reuses the same artifact on main.
   lint-baseline:
     name: measure lint baseline
     needs: detect-pins
-    if: ${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && needs.detect-pins.outputs.pins_changed == 'true' }}
+    if: ${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && (needs.detect-pins.outputs.pins_changed == 'true' || needs.detect-pins.outputs.baseline_stale == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -680,7 +699,7 @@ jobs:
   record-lint-baseline:
     name: record lint baseline PR (main only)
     needs: [detect-pins, lint-baseline]
-    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.detect-pins.outputs.pins_changed == 'true' && needs.lint-baseline.result == 'success' }}
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && (needs.detect-pins.outputs.pins_changed == 'true' || needs.detect-pins.outputs.baseline_stale == 'true') && needs.lint-baseline.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -729,16 +748,31 @@ jobs:
             git diff --name-only -- . ':!docs/CI_LINT_BASELINE.md'
             exit 1
           fi
-          short_sha="${GITHUB_SHA:0:12}"
-          branch="chore/lint-baseline-${short_sha}"
+          branch="chore/lint-baseline"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -B "$branch"
           git add docs/CI_LINT_BASELINE.md
           git commit -m "chore(ci): record lint baseline for ${GITHUB_SHA:0:8}"
-          git push --force-with-lease "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/${branch}"
+          remote_url="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          expected="$(git ls-remote "$remote_url" "refs/heads/${branch}" | awk '{print $1}')"
+          git push --force-with-lease="refs/heads/${branch}:${expected}" "$remote_url" "HEAD:refs/heads/${branch}"
           existing="$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$branch" --state open --json number --jq '.[0].number // empty')"
           if [ -n "$existing" ]; then
+            # Keep earlier measurement lines: dev_tool_lint_baseline_wake matches the docs PR by
+            # the pin-changing sync merge SHA in its body, so an edit must never drop an older SHA.
+            line="Automated measurement of \`.github/workflows/autofix-versions.env\` after \`${GITHUB_SHA}\` landed on \`main\`. Generated by \`ci.yml\` (\`record-lint-baseline\`) from the \`lint-baseline\` artifact."
+            body="$(gh pr view "$existing" --repo "$GITHUB_REPOSITORY" --json body --jq '.body // ""')"
+            if ! printf '%s' "$body" | grep -qF "$GITHUB_SHA"; then
+              if [ -n "$body" ]; then
+                body="${body}"$'\n\n'"${line}"
+              else
+                body="$line"
+              fi
+            fi
+            gh pr edit "$existing" --repo "$GITHUB_REPOSITORY" \
+              --title "chore(ci): record lint baseline for ${GITHUB_SHA:0:8}" \
+              --body "$body"
             echo "Updated existing lint baseline PR #${existing}."
             exit 0
           fi

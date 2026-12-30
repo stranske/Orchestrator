@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 import tempfile
 import time
 from collections.abc import Mapping
@@ -791,6 +792,21 @@ def _selftest() -> None:
         assert verify_rollback(binding, registry_path=root / "targets.json")["verified"]
 
 
-if __name__ == "__main__":
+_USAGE = "usage: capability_targets.py [-h | --help] | [--selftest]"
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    for arg in args:
+        if arg == "--":
+            break
+        if arg in ("-h", "--help"):
+            print(_USAGE)
+            return 0
     _selftest()
     print("capability_targets.py selftest: OK")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

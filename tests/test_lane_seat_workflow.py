@@ -97,7 +97,7 @@ def test_install_steps_receive_no_secrets():
     for step in install_steps:
         step_name = step.get("name", "unnamed step")
         if _step_has_secret_in_env(step):
-            raise AssertionError(f"Install step '{step_name}' has secret in env. " f"Step: {step}")
+            raise AssertionError(f"Install step '{step_name}' has secret in env. Step: {step}")
 
 
 def test_cli_install_is_pinned():
@@ -256,3 +256,39 @@ def test_judge_check_treats_a_missing_log_as_unmeasured(tmp_path: Path):
     result = _run_judge_check(tmp_path, None)
     assert result.returncode == 1
     assert "UNMEASURED" in result.stdout
+
+
+def test_pull_requests_do_not_share_the_scheduled_queue():
+    """Verify that pull_request events use a unique queue group different from schedule/workflow_dispatch."""
+    workflow = _load_workflow()
+    concurrency = workflow.get("concurrency", {})
+
+    group_expr = concurrency.get("group")
+    assert group_expr is not None, "Workflow should have a concurrency group"
+
+    # The group expression should be conditional based on event_name
+    assert (
+        "github.event_name" in group_expr
+    ), f"Concurrency group should check event_name, got: {group_expr}"
+
+    # For pull_request events, the group should include the PR number
+    assert (
+        "github.event.pull_request.number" in group_expr
+    ), f"Pull request group should include PR number, got: {group_expr}"
+
+    # The expression should use 'lane-seat' as the default for non-PR events
+    # and a unique group for PR events
+    assert (
+        "lane-seat-pr-" in group_expr or "'lane-seat'" in group_expr
+    ), f"Group should differentiate between PR and scheduled groups, got: {group_expr}"
+
+    # Verify cancel-in-progress remains false
+    assert (
+        concurrency.get("cancel-in-progress") is False
+    ), "cancel-in-progress should remain false for scheduled runs"
+
+    # Parse the expression to verify the logic:
+    # For pull_request: should produce lane-seat-pr-<number>
+    # For schedule/workflow_dispatch: should produce lane-seat
+    # We'll check the structure contains both patterns
+    assert "lane-seat" in group_expr, f"Default group should contain 'lane-seat', got: {group_expr}"

@@ -1247,3 +1247,15 @@ def test_escalation_is_per_agent(incident_paths, monkeypatch):
         rate_incidents._cooldown_seconds("capacity", "vibe", ts2 + 12 * hour, None)
         == 2 * rate_incidents.DEFAULT_COOLDOWN_S
     )
+
+
+def test_a_reset_date_just_past_is_not_next_year():
+    from datetime import datetime, timezone
+
+    def at(*when):
+        return int(datetime(*when, tzinfo=timezone.utc).timestamp())
+
+    parse = rate_incidents.parse_claude_reset_at
+    assert parse("resets Nov 15 at 11pm (UTC)", now=at(2026, 12, 12)) is None
+    # Across the turn of the year the date still rolls over.
+    assert parse("resets Jan 2 at 11pm (UTC)", now=at(2026, 12, 30)) == at(2027, 1, 2, 23)
