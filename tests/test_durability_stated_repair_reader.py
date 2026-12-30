@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import inspect
 import json
+from pathlib import Path
 
 import pytest
 from test_durability_fix_search_coverage import (
@@ -44,6 +46,7 @@ def _row(run_id: str):
 def brain(monkeypatch, tmp_path):
     monkeypatch.setattr(feedback, "DB_PATH", tmp_path / "t.db")
     monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    monkeypatch.delenv(stated_repair_reader.JUDGMENTS_PATH_ENV)
     monkeypatch.setenv("ORCH_RELEARN_HALF_LIFE_DAYS", "0")
     monkeypatch.setattr(durability_sweep, "_run_json", lambda args, **_kw: [])
     return tmp_path
@@ -694,3 +697,60 @@ def test_reader_offload_budget_defers_remaining_backfill(brain, monkeypatch):
     assert backfill["offloads_used"] == 2, backfill
     assert backfill["deferred"] == 1, backfill
     assert backfill["rejected"] == 1, backfill
+
+
+def test_the_default_question_reaches_an_agent(monkeypatch):
+    """The real `dispatcher.offload` entry must let the readers' call through.
+
+    Every other test here replaces the call, which is how a retired transport went unseen: it
+    refuses before any process starts. The first step behind that refusal is stubbed, so nothing
+    is launched, and the call must arrive there.
+    """
+    import dispatcher
+
+    arrived = []
+
+    def launch(agent, prompt, **kwargs):
+        arrived.append((agent, prompt, kwargs["cwd"], kwargs["mode"]))
+        return {"exit": 0, "output": '{"relation": "left_out"}'}
+
+    # The guard in front of `offload`, rebuilt around a stub with the real signature.
+    launch.__signature__ = inspect.signature(dispatcher.offload)
+    monkeypatch.setattr(dispatcher, "offload", dispatcher._offload_entry(launch))
+    for agent in stated_repair_reader.READER_AGENTS:
+        result = stated_repair_reader._default_offload(agent, "the question")
+        assert stated_repair_reader.answer_or_reason(result) == ("left_out", ""), result
+    assert [row[0] for row in arrived] == list(stated_repair_reader.READER_AGENTS)
+    assert all(row[1] == "the question" and row[3] == "assess" for row in arrived)
+    # An empty folder of its own, never the program's working tree.
+    assert all(row[2] != "." and not Path(row[2]).exists() for row in arrived)
+
+
+def test_the_sweep_line_counts_answers_and_names_why_the_rest_failed(brain):
+    merged_at = NOW - 40 * DAY
+    _backfill_row("run-refused", 1297, merged_at)
+    refusal = "old Closer controlled data-only transport is retired"
+    res = _sweep(
+        PrView({(ORCH, 1297): _merged_pr(1297, merged_at)}),
+        FixSearch({ORCH: [_fix(1301, merged_at + DAY, TEXT_1297)]}),
+        _reader_fn=lambda _agent, _prompt: {"exit": 2, "output": "", "error": refusal},
+    )
+    line = durability_sweep.summary_line(res)
+    assert f"offloads used 1, answered 0; unanswered 1x gemini: {refusal}, deferred" in line, line
+
+
+def test_the_sweep_line_counts_two_answers(brain):
+    merged_at = NOW - 40 * DAY
+    _backfill_row("run-answered", 1297, merged_at)
+    res = _sweep(
+        PrView({(ORCH, 1297): _merged_pr(1297, merged_at)}),
+        FixSearch({ORCH: [_fix(1301, merged_at + DAY, TEXT_1297)]}),
+        _reader_fn=_offload_answer(stated_repair_reader.RELATION_LEFT_OUT),
+    )
+    assert "offloads used 2, answered 2, deferred 0" in durability_sweep.summary_line(res)
+
+
+def test_a_test_without_a_state_folder_cannot_touch_the_live_answers():
+    # No `brain` here on purpose: this is the situation of a test that forgets it.
+    live = stated_repair_reader._state_dir() / stated_repair_reader.JUDGMENTS_FILE
+    assert stated_repair_reader._judgments_path() != live

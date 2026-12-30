@@ -12,6 +12,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -21,6 +22,7 @@ import durability_sweep
 READER_AGENTS = ("gemini", "cursor")
 CONTEXT_LIMIT = 1300
 JUDGMENTS_FILE = "stated-repair-judgments.json"
+JUDGMENTS_PATH_ENV = "ORCH_STATED_REPAIR_JUDGMENTS"
 
 RELATION_FAULT = "fault_repaired"
 RELATION_LEFT_OUT = "left_out"
@@ -35,6 +37,8 @@ def _state_dir() -> Path:
 
 
 def _judgments_path() -> Path:
+    if override := os.environ.get(JUDGMENTS_PATH_ENV):
+        return Path(override)
     return _state_dir() / JUDGMENTS_FILE
 
 
@@ -151,18 +155,24 @@ def _save_judgments(data: dict[str, dict[str, Any]]) -> None:
 
 
 def _default_offload(agent: str, prompt: str) -> dict | None:
+    """One read-only question in an empty folder: the prompt carries all there is to read.
+
+    Not `data_only=True`: that transport is retired and refuses before any process starts, so
+    from the readers' first sweep to 2026-12-30 no reader ever answered (40 of 40 refused)."""
     import dispatcher  # noqa: PLC0415
+    import partitioned_review  # noqa: PLC0415
 
     try:
-        return dispatcher.offload(
-            agent,
-            prompt,
-            cwd=".",
-            mode="assess",
-            timeout=120,
-            data_only=True,
-            task_type="review",
-        )
+        with tempfile.TemporaryDirectory(prefix="stated-repair-") as scratch:
+            return dispatcher.offload(
+                agent,
+                prompt,
+                cwd=scratch,
+                mode="assess",
+                timeout=120,
+                write_boundary=partitioned_review.diff_review_boundary(agent),
+                task_type="review",
+            )
     except Exception as exc:  # noqa: BLE001 - a failed reader is an unavailable reader
         print(
             f"stated_repair_reader: reader {agent} failed ({type(exc).__name__})",
@@ -171,16 +181,19 @@ def _default_offload(agent: str, prompt: str) -> dict | None:
         return None
 
 
-def _ask_reader(agent: str, prompt: str, _offload_fn: Callable[..., dict | None]) -> str | None:
-    result = _offload_fn(agent, prompt)
+def answer_or_reason(result: dict | None) -> tuple[str | None, str]:
+    """(the relation, "") or (None, why there is none), for the asker and for the sweep's count."""
     if not result:
-        return None
+        return None, "no result"
     exit_code = result.get("exit")
-    if exit_code is None:
-        exit_code = 1
-    if int(exit_code) != 0:
-        return None
-    return _parse_answer(str(result.get("output") or ""))
+    if exit_code is None or int(exit_code) != 0:
+        return None, str(result.get("error") or f"exit {exit_code}")[:90]
+    relation = _parse_answer(str(result.get("output") or ""))
+    return relation, "" if relation else "no single valid answer in the output"
+
+
+def _ask_reader(agent: str, prompt: str, _offload_fn: Callable[..., dict | None]) -> str | None:
+    return answer_or_reason(_offload_fn(agent, prompt))[0]
 
 
 def _combine(answers: dict[str, str]) -> str:
