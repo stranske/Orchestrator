@@ -1622,6 +1622,130 @@ def test_repeated_start_errors_hand_off():
     )
 
 
+_HOLD_AGENTS = ("codex", "claude", "gemini")
+_HOLD_REFUSAL = {"refused": "capacity_shed", "exit": 2}
+_HOLD_MSG = "codex is held by billing"
+
+
+def test_an_agent_on_hold_is_replaced_in_the_same_pass():
+    gh = FakeGH([pr_node(labels=("agent:codex", ll.LABEL))])
+    launches: list = []
+    decision = {"chosen": "gemini", "route_source": "route_weights", "policy": "posterior*pacing"}
+
+    def rotate(_task, tried):
+        nxt = next((a for a in _HOLD_AGENTS if a not in tried), None)
+        if nxt == "gemini":
+            rotate.last_decision = decision  # type: ignore[attr-defined]
+        return nxt
+
+    tick, launches, _clock = make_tick(gh, launches=launches, rotate=rotate)
+    held = set(_HOLD_AGENTS[:2])
+
+    def launch(agent, target, prompt, rationale, route_decision=None):
+        launches.append(
+            {
+                "agent": agent,
+                "target": target,
+                "prompt": prompt,
+                "rationale": rationale,
+                "route_decision": route_decision,
+            }
+        )
+        if agent in held:
+            return {**_HOLD_REFUSAL, "error": _HOLD_MSG}
+        run_id = f"o__r_3-{agent}-hold-test"
+        return {"pid": 1, "log": "/tmp/round.log", "run_id": run_id}
+
+    tick.launch = launch
+    tick.run()
+    assert tick.items[0]["action"] == "round"
+    state = ll.load_state("o/r#3")
+    assert state["start_errors"] == 0
+    assert launches[-1]["agent"] == "gemini"
+    assert launches[-1]["route_decision"] == decision
+    assert len([item for item in launches if item["agent"] in held]) == 2
+
+
+def test_no_other_agent_hands_off_with_the_hold_named():
+    gh = FakeGH([pr_node(labels=("agent:codex", ll.LABEL))])
+    tick, _launches, _clock = make_tick(
+        gh,
+        rotate=lambda _task, tried: next((a for a in _HOLD_AGENTS if a not in tried), None),
+    )
+    tick.launch = lambda *a, **_k: {**_HOLD_REFUSAL, "error": _HOLD_MSG}
+    tick.run()
+    assert tick.items[0]["action"] == "handed-off"
+    assert "codex, claude, gemini on hold" in tick.items[0]["reason"]
+    assert _HOLD_MSG in tick.items[0]["reason"]
+
+
+def test_treating_capacity_shed_like_start_error_fails_hold_rotation(monkeypatch):
+    """Deliberate-break guard: hold rotation requires _launch_result_is_capacity_hold."""
+    monkeypatch.setattr(ll, "_launch_result_is_capacity_hold", lambda _res: False)
+    gh = FakeGH([pr_node(labels=("agent:codex", ll.LABEL))])
+    tick, _launches, _clock = make_tick(
+        gh,
+        rotate=lambda _task, tried: next((a for a in _HOLD_AGENTS if a not in tried), None),
+    )
+    tick.launch = lambda *a, **_k: {**_HOLD_REFUSAL, "error": _HOLD_MSG}
+    tick.run()
+    assert tick.items[0]["action"] == "start-error"
+    state = ll.load_state("o/r#3")
+    assert state["start_errors"] == 1
+
+
+def _hold_pass(held, *, agents=_HOLD_AGENTS, **state):
+    """One pass over a PR whose agents in `held` refuse: (item, agents asked)."""
+    gh = FakeGH([pr_node(labels=("agent:codex", ll.LABEL))])
+    asked: list = []
+    tick, _, _ = make_tick(
+        gh, rotate=lambda _task, tried: next((a for a in agents if a not in tried), None)
+    )
+
+    def launch(agent, *_a, **_k):
+        asked.append(agent)
+        if agent in held:
+            return {**_HOLD_REFUSAL, "error": f"{agent} is held"}
+        return {"pid": 1, "log": "/tmp/round.log", "run_id": f"o__r_3-{agent}-hold"}
+
+    tick.launch = launch
+    if state:
+        first = tick.new_state(gh.prs[0], "o/r#3", {"number": 7, "body": ""}, "o/r")
+        ll.STATE_DIR.mkdir(parents=True, exist_ok=True)
+        ll.state_path("o/r#3").write_text(
+            json.dumps({**first, "rounds": [{**EMPTY, "n": 1}], **state})
+        )
+    tick.run()
+    return tick.items[0], asked
+
+
+def test_no_more_than_max_agents_are_asked_on_hold():
+    five = ("codex", "claude", "gemini", "cursor", "vibe")
+    item, asked = _hold_pass(set(five), agents=five)
+    assert item["action"] == "handed-off" and len(asked) == ll.MAX_AGENTS
+
+
+def test_only_the_agents_on_hold_are_called_on_hold():
+    item, asked = _hold_pass(
+        {"gemini"},
+        agent="gemini",
+        tried=["codex", "claude", "gemini"],
+        agent_stalls={"codex": 2, "claude": 2},
+    )
+    assert asked == ["gemini"] and item["action"] == "handed-off"
+    assert "gemini on hold (gemini is held); codex, claude had 2 unproductive" in item["reason"]
+
+
+def test_a_tried_agent_with_a_try_left_steps_in_for_one_on_hold():
+    item, asked = _hold_pass(
+        {"gemini"},
+        agent="gemini",
+        tried=["codex", "claude", "gemini"],
+        agent_stalls={"codex": 2, "claude": 1},
+    )
+    assert item["action"] == "round" and asked == ["gemini", "claude"]
+
+
 def test_hand_off_adds_the_hosted_owner_before_removing_the_local_one(monkeypatch):
     monkeypatch.setattr(ll, "ROUND_CAP", 1)
     gh = FakeGH([pr_node(labels=("agent:codex", ll.LABEL, "agents:keepalive"))])
