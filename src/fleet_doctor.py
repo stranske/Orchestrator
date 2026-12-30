@@ -137,7 +137,7 @@ def _inspect_claim(handoff: Path, target: str, meta: dict, *, now: float) -> dic
     age_s = int(now - ts)
     agent = str(meta.get("agent") or "")
     log_paths = _log_paths(handoff, target, agent, meta)
-    observed: list[tuple[Path, int, int]] = []
+    observed: list[tuple[Path, int, float]] = []
     log_error: str | None = None
     for path in log_paths:
         try:
@@ -149,7 +149,7 @@ def _inspect_claim(handoff: Path, target: str, meta: dict, *, now: float) -> dic
             if log_error is None:
                 log_error = f"{type(exc).__name__}: {exc}"
         else:
-            observed.append((path, int(st.st_size), int(now - st.st_mtime)))
+            observed.append((path, int(st.st_size), now - st.st_mtime))
 
     log_path: Path | None = log_paths[0] if log_paths else None
     log_bytes: int | None = None
@@ -162,7 +162,7 @@ def _inspect_claim(handoff: Path, target: str, meta: dict, *, now: float) -> dic
         )
         log_path = freshest_path
         log_bytes = freshest_bytes
-        log_age_s = freshest_age
+        log_age_s = int(freshest_age)
         silent_log = (
             log_error is None
             and freshest_age >= HUNG_AGE_S

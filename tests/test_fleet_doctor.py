@@ -13,6 +13,8 @@ import time
 from contextlib import closing
 from pathlib import Path
 
+import pytest
+
 import claims
 import fleet_doctor
 import paths
@@ -1139,3 +1141,23 @@ def test_multi_log_research_claims_track_freshest_log_and_errors(tmp_path, monke
     assert slot_unreadable["log_error"] and "Permission denied" in slot_unreadable["log_error"]
     assert slot_unreadable["silent_log"] is False
     assert slot_unreadable["hung"] is False
+
+
+@pytest.mark.parametrize(
+    ("older", "newer", "large"),
+    [
+        (30.9, 30.1, 4096),  # the same whole second: the size must not pick the older one
+        (4 * 3600, 3 * 3600, 2048),  # a newer small log beside an older one with output
+    ],
+)
+def test_the_freshest_log_is_chosen_before_its_age_is_rounded(tmp_path, older, newer, large):
+    big, small = tmp_path / "big.log", tmp_path / "small.log"
+    big.write_bytes(b"b" * large)
+    small.write_bytes(b"s" * 100)
+    os.utime(big, (NOW - older, NOW - older))
+    os.utime(small, (NOW - newer, NOW - newer))
+    meta = {"agent": "research", "ts": NOW - 5 * 3600, "logs": [str(big), str(small)]}
+    row = fleet_doctor._inspect_claim(tmp_path, "o/r#1", meta, now=NOW)
+    assert (row["log"], row["log_bytes"], row["log_age_s"]) == (str(small), 100, int(newer))
+    assert row["silent_log"] is False
+    assert row["hung"] is (newer >= fleet_doctor.HUNG_AGE_S)
