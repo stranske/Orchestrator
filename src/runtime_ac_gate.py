@@ -87,7 +87,16 @@ def _all_label_names(item: dict) -> list[str]:
     return out
 
 
+def retired() -> bool:
+    """The owner retired this check on 2026-12-30. `capabilities.DECLARED_RETIREMENTS` is the one
+    record: deleting its entry brings every caller below back. Nothing is required while it stands, so
+    a labelled PR merges as if unlabelled instead of waiting on a proof that no longer runs."""
+    return "runtime-ac-checks" in capabilities.DECLARED_RETIREMENTS
+
+
 def required(item: dict, path: Path) -> bool:
+    if retired():
+        return False
     labels = {label.lower() for label in _all_label_names(item)}
     normalized = labels | {label.split(":", 1)[1].strip() for label in labels if ":" in label}
     return bool(normalized & RUNTIME_AC_REQUIRED_LABELS) or _enforcing_spec(path)
@@ -108,6 +117,8 @@ def _enforcing_spec(path: Path) -> bool:
 
 def eligibility(item: dict, path: Path) -> dict:
     """Return exact, target-local evidence that makes a closer gate eligible."""
+    if retired():
+        return {"required": False, "source": "retired", "refs": []}
     raw_labels = _all_label_names(item)
     matched_labels = []
     for raw in raw_labels:
@@ -3373,7 +3384,7 @@ def gate_status(
     The gate remains a hard opt-in safety gate: a required active closer blocks
     on a missing spec, disabled execution, errors, or any verdict except PASS.
     """
-    if item.get("lane") != "closer":
+    if item.get("lane") != "closer" or retired():
         return None
     resolved_env: Mapping[str, Any] = os.environ if env is None else env
     target = str(item.get("target") or "")
@@ -4144,6 +4155,17 @@ def _command_spec(worktree: str, command: str) -> dict:
 
 
 def _selftest() -> None:
+    """The gate as it runs when restored: its retirement (2026-12-30) is lifted for the self-test only."""
+    from unittest.mock import patch
+
+    declared = {
+        k: v for k, v in capabilities.DECLARED_RETIREMENTS.items() if k != "runtime-ac-checks"
+    }
+    with patch.dict(capabilities.DECLARED_RETIREMENTS, declared, clear=True):
+        _selftest_body()
+
+
+def _selftest_body() -> None:
     import sys
     import tempfile
 
@@ -4615,6 +4637,8 @@ def premerge_status(
     the closer treats like `off` (merge as before)."""
     resolved = os.environ if env is None else env
     now = time.time() if now is None else float(now)
+    if retired():
+        return {"state": "off"}
     if str(resolved.get("ORCH_RUN_RUNTIME_AC", "1")).strip() == "0":
         return {"state": "off"}
     if str(resolved.get(PREMERGE_FLAG, "1")).strip() == "0":

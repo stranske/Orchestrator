@@ -1605,6 +1605,8 @@ def ingest_keepalive_outcomes(
 
     def observe_shadow(repo, pr, run_id, *, deferred=False):
         nonlocal shadow_execution_attempts
+        if _runtime_ac_gate.retired():
+            return  # no spec is authored, observed or run for a retired check
         target = f"{repo}#{int(pr['number'])}"
         if not deferred and str(pr.get("state") or "").upper() != "OPEN":
             deferred_shadow.append((repo, pr, run_id))

@@ -4,10 +4,20 @@ import json
 import sqlite3
 from pathlib import Path
 
+import pytest
+
+import capabilities
 import feedback
 import runtime_ac
 import runtime_ac_flow_monitor as monitor
 import runtime_ac_gate
+
+
+@pytest.fixture(autouse=True)
+def _runtime_ac_restored(monkeypatch):
+    """These tests cover the check as it runs when restored; its retirement (2026-12-30) has its own
+    file, test_runtime_ac_checks_retired.py."""
+    monkeypatch.delitem(capabilities.DECLARED_RETIREMENTS, "runtime-ac-checks", raising=False)
 
 
 def _new_monitor_db(path: Path) -> sqlite3.Connection:

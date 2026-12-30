@@ -367,3 +367,9 @@ def test_fact_missing_keeps_event_without_advancing_offer_liveness(
         "missing-fact-fixture", "match", ref="advice:actual-offer", timestamp=101, path=ledger
     )
     assert capabilities.load(ledger)["missing-fact-fixture"]["last_match"] == 101
+
+
+@pytest.fixture(autouse=True)
+def _runtime_ac_restored(monkeypatch):
+    """The check as it runs when restored; see test_runtime_ac_checks_retired.py."""
+    monkeypatch.delitem(capabilities.DECLARED_RETIREMENTS, "runtime-ac-checks", raising=False)

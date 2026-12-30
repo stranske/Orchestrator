@@ -1112,7 +1112,9 @@ PREDICATE_FIXTURES: tuple[dict[str, Any], ...] = (
     },
     {
         "capability": "runtime-ac-flag",
-        "check": lambda: _predicate_flag("ORCH_RUN_RUNTIME_AC"),
+        "check": lambda: _predicate_retired(
+            "runtime-ac-checks", live=lambda: _predicate_flag("ORCH_RUN_RUNTIME_AC")
+        ),
         "source": "orchestrate.sh exports this; checked here as the tick would see it.",
     },
     # ---- the 19 previously-uncovered capabilities ------------------------------------------------
@@ -1429,6 +1431,9 @@ def replay(*, offline: bool = False) -> dict:
                 # No spec file on disk, so this tests LABEL-driven eligibility only.
                 elig = runtime_ac_gate.eligibility(item, _P("/nonexistent/spec.json"))
                 row.update({"eligibility": elig, "fires": bool(elig.get("required"))})
+                if runtime_ac_gate.retired():
+                    # Decided, not broken: print the retirement beside the miss.
+                    row.update(_predicate_retired("runtime-ac-checks", live=dict))
             except Exception as exc:  # noqa: BLE001
                 row.update({"fires": False, "eligibility": {"error": str(exc)[:80]}})
 
