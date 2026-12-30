@@ -448,6 +448,17 @@ def test_cancelled_in_failed_conclusions_is_not_held_for_repeat(monkeypatch):
     assert launches
 
 
+def test_cancelled_exclusion_flag_off_skips_repeat_path(monkeypatch):
+    """Behavioral deliberate-break (#2167): rollup must consult _CANCELLED_EXCLUDED_FROM_FAILED."""
+    monkeypatch.setattr(ll, "_CANCELLED_EXCLUDED_FROM_FAILED", False)
+    pr = cancelled_pr()
+    tick, launches, _ = make_tick(FakeGH([pr]))
+    tick.run()
+    assert tick.items[0]["action"] == "round"
+    assert launches
+    assert not ll.rollup(pr)["cancelled"]
+
+
 def test_a_failure_after_the_first_page_is_named(monkeypatch):
     gh, calls = paged_checks(monkeypatch)
     tick, launches, _ = make_tick(gh)
