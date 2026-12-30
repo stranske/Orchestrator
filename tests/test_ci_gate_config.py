@@ -661,6 +661,11 @@ def test_ci_workflows_measure_baseline_when_recorded_doc_is_stale():
     dispatch_main = "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'"
     for job in (detect, ci["jobs"]["lint-baseline"]):
         assert f"|| ({dispatch_main})" in job["if"]
+    # Regression #2304: record-lint-baseline must follow lint-baseline on dispatched main runs.
+    record = ci["jobs"]["record-lint-baseline"]
+    assert "baseline_stale" in record["if"]
+    assert f"({dispatch_main})" in record["if"]
+    assert "needs.lint-baseline.result == 'success'" in record["if"]
     steps = {step["id"]: step for step in detect["steps"] if "id" in step}
     assert steps["check_pr"]["if"] == "github.event_name == 'pull_request'"
     assert "github.event_name == 'push'" in steps["check_push"]["if"]
@@ -675,6 +680,29 @@ def test_ci_workflows_measure_baseline_when_recorded_doc_is_stale():
     assert BASELINE_REPORT_ENV in suite_runs
 
 
+def test_ci_jobs_never_follow_a_sparse_checkout_with_a_full_one():
+    """actions/checkout v7 cannot undo an earlier sparse checkout of the same path in one job.
+
+    It runs `git sparse-checkout disable`, then unsets `extensions.worktreeConfig`, which revives the
+    first step's `core.sparseCheckout=true`. The second checkout then has only the sparse files, so
+    detect-pins could not import `ci_lint_baseline` and every push run on main failed from #2276 on.
+    """
+    require_checkout()
+    offenders = []
+    for job_name, job in yaml.safe_load(CI_WORKFLOW.read_text(encoding="utf-8"))["jobs"].items():
+        sparse_paths = set()
+        for step in job.get("steps") or []:
+            if not str(step.get("uses", "")).startswith("actions/checkout@"):
+                continue
+            inputs = step.get("with") or {}
+            target = str(inputs.get("path") or ".")
+            if inputs.get("sparse-checkout"):
+                sparse_paths.add(target)
+            elif target in sparse_paths:
+                offenders.append(f"{job_name}:{target}")
+    assert offenders == []
+
+
 def test_ci_workflow_records_lint_baseline_pr_after_merge():
     """After a pin-change PR merges to main, ci.yml reuses the measured artifact to open a PR."""
     require_checkout()
@@ -683,6 +711,8 @@ def test_ci_workflow_records_lint_baseline_pr_after_merge():
     assert set(job["needs"]) == {"detect-pins", "lint-baseline"}
     assert "github.event_name == 'push'" in job["if"]
     assert "github.ref == 'refs/heads/main'" in job["if"]
+    dispatch_main = "(github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')"
+    assert dispatch_main in job["if"]
     assert "needs.detect-pins.outputs.pins_changed == 'true'" in job["if"]
     assert "needs.detect-pins.outputs.baseline_stale == 'true'" in job["if"]
     assert "needs.lint-baseline.result == 'success'" in job["if"]
@@ -703,6 +733,26 @@ def test_ci_workflow_records_lint_baseline_pr_after_merge():
     assert '--force-with-lease="refs/heads/${branch}:${expected}"' in runs
     assert "gh pr create" in runs
     assert "--draft" not in runs
+
+
+def test_record_lint_baseline_executes_on_main_workflow_dispatch_when_baseline_stale():
+    """#2304: dispatched main runs record-lint-baseline when baseline_stale and lint-baseline succeed."""
+    require_checkout()
+    record = yaml.safe_load(CI_WORKFLOW.read_text(encoding="utf-8"))["jobs"]["record-lint-baseline"]
+    job_if = record["if"]
+    assert job_if.startswith("${{") and job_if.endswith("}}")
+    inner = job_if[4:-2].strip()
+    assert inner.startswith("!cancelled()")
+    assert (
+        "((github.event_name == 'push' && github.ref == 'refs/heads/main') || "
+        "(github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))"
+    ) in inner
+    assert (
+        "(needs.detect-pins.outputs.pins_changed == 'true' || "
+        "needs.detect-pins.outputs.baseline_stale == 'true')"
+    ) in inner
+    assert inner.endswith("&& needs.lint-baseline.result == 'success'")
+    assert set(record["needs"]) == {"detect-pins", "lint-baseline"}
 
 
 def test_record_lint_baseline_pushes_twice_from_shallow_checkouts(tmp_path):

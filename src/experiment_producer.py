@@ -1061,8 +1061,28 @@ def _red_sandbox(argv, wt, canon, root):
     profile += f"(deny file-read* (subpath {quote(str(Path.home()))}))"
     for path in {str(Path(wt).resolve()), str(Path(canon).resolve()), sys.prefix}:
         profile += f"(allow file-read* (subpath {quote(path)}))"
+    # A consumer's .venv often links to a uv interpreter under HOME (denied above). Allow each link on the
+    # way, the interpreter and its library folder, read-only, or sandbox-exec cannot start the runner. Never the
+    # whole folder around them: for a program in ~/.local/bin that would open all of ~/.local.
+    program = Path(argv[0])
+    if program.is_absolute():
+        hop = program
+        for _ in range(8):
+            for link in (hop, *hop.parents):
+                if link.is_symlink():
+                    profile += f"(allow file-read* (literal {quote(str(link))}))"
+            if not hop.is_symlink():
+                break
+            hop = hop.parent / os.readlink(hop)
+        real = program.resolve()
+        if real.parent.name == "bin":
+            prefix = real.parent.parent
+            for path in (real, real.parent, prefix):
+                profile += f"(allow file-read* (literal {quote(str(path))}))"
+            profile += f"(allow file-read* (subpath {quote(str(prefix / 'lib'))}))"
     for path in {str(Path(wt).resolve()), str(Path(root).resolve()), "/private/tmp"}:
         profile += f"(allow file-read* file-write* (subpath {quote(path)}))"
+    profile += f"(allow file-read* file-write* (literal {quote('/dev/null')}))"
     return [sandbox, "-p", profile, *argv]
 
 
@@ -1182,7 +1202,11 @@ def freeze_test(repo, spec, exp_id, agent, base_sha, *, root, derive_fn=None):
             timeout=120,
             check=False,
         )
-        (Path(root) / "test-spec-red.log").write_text(red.stdout + red.stderr)
+        output = red.stdout + red.stderr
+        (Path(root) / "test-spec-red.log").write_text(output)
+        if not report.is_file():
+            tail = "\n".join(output.splitlines()[-20:]) or "(no output)"
+            raise ValueError(f"test runner crashed (exit {red.returncode}): {tail}")
         import xml.etree.ElementTree as ET
 
         cases = list(ET.parse(report).getroot().iter("testcase"))
@@ -1463,6 +1487,17 @@ def main():
             assert env["HOME"] == str(canon)
             assert env["GIT_CONFIG_VALUE_0"] == "file:///dev/null/orch-no-push"
             assert "GH_TOKEN" not in env and "META_API_KEY" not in env
+            import exp_abcd
+
+            sandbox = canon / "sandbox-exec"
+            sandbox.touch()
+            prior_sandbox = exp_abcd.adapters.SANDBOX_EXEC
+            try:
+                exp_abcd.adapters.SANDBOX_EXEC = str(sandbox)
+                profile = _red_sandbox(["pytest", "tests/x.py"], canon, canon, canon)[2]
+                assert '(literal "/dev/null")' in profile
+            finally:
+                exp_abcd.adapters.SANDBOX_EXEC = prior_sandbox
         print(
             "experiment_producer.py selftest: OK (cap, frozen named test, runner, RED environment)"
         )

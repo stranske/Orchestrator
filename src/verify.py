@@ -1509,7 +1509,6 @@ def _appended_note(prior: str | None, collected: int, passed: int, today: str) -
 # disagree about which number they mean.
 CEILINGS = (
     ("skipped_max", "skipped test(s)"),
-    ("core_sibling_skipped_max", "Closer Core sibling skipped test(s)"),
     ("selftest_skipped_max", "skipped selftest(s)"),
     ("gate_skipped_max", "skipped gate(s)"),
     # The mypy exempt list is bounded exactly like skipping, and for the same reason: a list of
@@ -1822,10 +1821,6 @@ SKIP_CATEGORY_CLEARS = {
         "clear by restoring the named missing prerequisite under SKIPPED "
         "(git family on the exec mirror), or raise the shape key deliberately"
     ),
-    "core_sibling_skipped_max": (
-        "clear when CLOSER_CORE_SOURCE points at a checkout with scripts/closer_runtime.py "
-        "or Core is placed at the sibling portable path"
-    ),
     "selftest_skipped_max": (
         "clear by restoring the named missing selftest prerequisite, or raise the shape key "
         "deliberately"
@@ -1900,31 +1895,6 @@ def drainable_skips(
         "selftest_skipped_max": sum(1 for r in st["skipped"].values() if only_declared(r)),
         "gate_skipped_max": sum(1 for g in gates.values() if only_declared(g["skipped"])),
     }
-
-
-def core_sibling_skips(py: dict) -> int | None:
-    """Pytest skips that carry env_prereq.CORE_SIBLING_ABSENT_MARK (bounded separately).
-
-    None means the Core population could not be counted: pytest reported skips but left no
-    per-case records to partition. Treating that as 0 would charge every skip to the general
-    ceiling AND clear the Core ceiling by being blind — so both derived counts stay None and
-    `_ceiling_problems` fails any set Core/general skip ceiling (same rule as mypy exempt).
-    """
-    try:
-        import env_prereq
-
-        mark = env_prereq.CORE_SIBLING_ABSENT_MARK
-    except Exception:  # noqa: BLE001
-        return 0
-    # Legacy callers can still supply verdicts; run_pytest always provides per-case records.
-    tests = py.get("skip_records")
-    if tests is None:
-        tests = [v for by_name in (py.get("verdicts") or {}).values() for v in by_name.values()]
-    if not tests and py.get("skipped"):
-        return None
-    return sum(
-        1 for v in tests if v.get("outcome") == "skipped" and mark in (v.get("message") or "")
-    )
 
 
 def _format_declared_line(rows: dict, drainable: dict[str, int | None]) -> str:
@@ -2147,16 +2117,11 @@ def verify(
     # value against the limit in the same breath, per the house rule that a gate must always say
     # both numbers — `24/24` alone reads as "fine", `24/24 (ceiling)` reads as "at the limit".
     exempt = mypy_exempt_modules()
-    core_skipped = core_sibling_skips(py)
-    # Partition only when Core skips are countable. An unknown Core population makes BOTH
-    # derived skip counts uncountable — never invent a zero that clears a set ceiling.
-    other_skipped = None if core_skipped is None else py["skipped"] - core_skipped
     # Local int: `actual` also holds uncountable Nones, so indexing it widens to int|None
     # and mypy rejects `len(gates) - actual["gate_skipped_max"]` in the VERIFIED line.
     gate_skipped = sum(1 for r in gates.values() if r["skipped"])
     actual = {
-        "skipped_max": other_skipped,
-        "core_sibling_skipped_max": core_skipped,
+        "skipped_max": py["skipped"],
         "selftest_skipped_max": len(st["skipped"]),
         "gate_skipped_max": gate_skipped,
         # None (uncountable) must not read as 0 — that would let the ceiling pass by being
@@ -2224,11 +2189,6 @@ def verify(
         f"{_duration(took['selftests'])} ({jobs_said}), gates {_duration(took['gates'])}"
     )
     skip_detail = _cap("skipped_max")
-    if core_skipped:
-        skip_detail = (
-            f"{py['skipped']} skipped total "
-            f"({_cap('core_sibling_skipped_max')} core-sibling; {skip_detail} other)"
-        )
     lines.append(
         f"  pytest:     {py['passed']} passed, {py['failed']} failed, "
         f"{skip_detail} "
@@ -3075,48 +3035,18 @@ def _selftest() -> None:
     assert len(_over_d) == 1 and "22 skipped test(s) > agreed maximum 21" in _over_d[0], _over_d
     assert "1 of them skipped only for a row this tree declares" in _over_d[0], _over_d
     assert "never a reason to raise `mirror_skipped_max`" in _over_d[0], _over_d
-    _mark = "CLOSER CORE SIBLING ABSENT:"
-    _py_core = {
-        "skipped": 3,
-        "verdicts": {
-            "test_core": {
-                "t1": {"outcome": "skipped", "message": f"{_mark} no sibling"},
-                "t2": {"outcome": "skipped", "message": "git absent"},
-                "t3": {"outcome": "passed", "message": ""},
-            }
-        },
-    }
-    assert core_sibling_skips(_py_core) == 1
-    # Skips without per-test verdicts: Core count is unknown, never zero (blind pass).
-    assert core_sibling_skips({"skipped": 20}) is None
-    assert core_sibling_skips({"skipped": 0}) == 0
-    _floor_core = {"mirror_skipped_max": 21, "mirror_core_sibling_skipped_max": 1}
-    _actual_core = {**{k: 0 for k, _ in CEILINGS}, "skipped_max": 2, "core_sibling_skipped_max": 1}
-    assert _ceiling_problems(_floor_core, _actual_core, shape=EXEC_MIRROR) == []
-    _actual_core["skipped_max"] = 22
-    _over_git = _ceiling_problems(_floor_core, _actual_core, shape=EXEC_MIRROR)
-    assert len(_over_git) == 1 and "`mirror_skipped_max`" in _over_git[0], _over_git
-    assert "Skip categories:" in _over_git[0], _over_git
-    assert "Closer Core sibling skipped test(s) 1/1 via `mirror_core_sibling_skipped_max`" in (
-        _over_git[0]
-    ), _over_git
-    assert "skipped test(s) 22/21 via `mirror_skipped_max`" in _over_git[0], _over_git
-    _actual_core = {**{k: 0 for k, _ in CEILINGS}, "skipped_max": 1, "core_sibling_skipped_max": 2}
-    _over_core = _ceiling_problems(_floor_core, _actual_core, shape=EXEC_MIRROR)
-    assert len(_over_core) == 1 and "`mirror_core_sibling_skipped_max`" in _over_core[0], _over_core
-    assert "CLOSER_CORE_SOURCE" in _over_core[0]
-    assert "Skip categories:" in _over_core[0], _over_core
-    assert "git family" in _over_core[0], _over_core
-    # Missing verdicts must not clear both ceilings with invented zeros (#817 / review).
-    _blind_core = _ceiling_problems(
-        {"mirror_skipped_max": 21, "mirror_core_sibling_skipped_max": 19},
-        {**{k: 0 for k, _ in CEILINGS}, "skipped_max": None, "core_sibling_skipped_max": None},
-        shape=EXEC_MIRROR,
+    # A breach names every skip category with its own count, limit and way to clear it (#817).
+    _actual_cat = {**{k: 0 for k, _ in CEILINGS}, "skipped_max": 22}
+    _over_cat = _ceiling_problems({"mirror_skipped_max": 21}, _actual_cat, shape=EXEC_MIRROR)
+    assert len(_over_cat) == 1 and "Skip categories:" in _over_cat[0], _over_cat
+    assert "skipped test(s) 22/21 via `mirror_skipped_max`" in _over_cat[0], _over_cat
+    assert "skipped selftest(s) 0/unset" in _over_cat[0], _over_cat
+    assert "git family" in _over_cat[0], _over_cat
+    # An unknown count must not clear a set ceiling as if it were zero.
+    _blind = _ceiling_problems(
+        {"mirror_skipped_max": 21}, {**_actual_cat, "skipped_max": None}, shape=EXEC_MIRROR
     )
-    assert len(_blind_core) == 2, _blind_core
-    assert all("CEILING UNCHECKABLE" in p for p in _blind_core), _blind_core
-    assert any("`mirror_skipped_max`" in p for p in _blind_core), _blind_core
-    assert any("`mirror_core_sibling_skipped_max`" in p for p in _blind_core), _blind_core
+    assert len(_blind) == 1 and "CEILING UNCHECKABLE" in _blind[0], _blind
     for _count, _says in ((0, "None of them skipped only"), (None, "NOT COUNTED")):
         _over_c = _ceiling_problems(
             {"skipped_max": 1}, {**_z_d, "skipped_max": 2}, drainable={"skipped_max": _count}

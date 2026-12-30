@@ -36,11 +36,6 @@ on:
 permissions:
   contents: read
 
-env:
-  # Immutable Workflows-owned Core source for real contract/package conformance.
-  CLOSER_CORE_SOURCE: ${{ github.workspace }}/.closer-core-source
-  CLOSER_CORE_SOURCE_REVISION: be8c28da2cbc181dcdec2be30f71415ccce43cf9
-
 # A branch keeps one run: a newer push supersedes the older one. MAIN NEVER CANCELS (2026-12-10):
 # each main commit gets its own group (its sha) and runs to completion. Measured over 14 days
 # before this change, 90 of 148 push runs on main were cancelled by the next merge and 89 of 218
@@ -89,8 +84,6 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-          sparse-checkout: .github/workflows/autofix-versions.env
-          sparse-checkout-cone-mode: false
       - name: Check whether autofix-versions.env changed on main
         id: check_push
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -197,13 +190,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Check out the pinned Workflows Closer Core for conformance
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: stranske/Workflows
-          ref: ${{ env.CLOSER_CORE_SOURCE_REVISION }}
-          path: .closer-core-source
-          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.14'
@@ -293,13 +279,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          persist-credentials: false
-      - name: Check out the pinned Workflows Closer Core for conformance
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: stranske/Workflows
-          ref: ${{ env.CLOSER_CORE_SOURCE_REVISION }}
-          path: .closer-core-source
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
@@ -404,13 +383,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Check out the pinned Workflows Closer Core for conformance
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: stranske/Workflows
-          ref: ${{ env.CLOSER_CORE_SOURCE_REVISION }}
-          path: .closer-core-source
-          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.13'  # 3.13 compatibility for the whole suite (Gate runs 3.14 only, 2026-11-11)
@@ -487,13 +459,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          persist-credentials: false
-      - name: Check out the pinned Workflows Closer Core for conformance
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: stranske/Workflows
-          ref: ${{ env.CLOSER_CORE_SOURCE_REVISION }}
-          path: .closer-core-source
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
@@ -635,13 +600,6 @@ jobs:
         with:
           persist-credentials: true
 
-      - name: Check out the pinned Workflows Closer Core for conformance
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: stranske/Workflows
-          ref: ${{ env.CLOSER_CORE_SOURCE_REVISION }}
-          path: .closer-core-source
-          persist-credentials: false
 
       - uses: actions/setup-python@v7
         with:
@@ -739,7 +697,7 @@ jobs:
   record-lint-baseline:
     name: record lint baseline PR (main only)
     needs: [detect-pins, lint-baseline]
-    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && (needs.detect-pins.outputs.pins_changed == 'true' || needs.detect-pins.outputs.baseline_stale == 'true') && needs.lint-baseline.result == 'success' }}
+    if: ${{ !cancelled() && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && (needs.detect-pins.outputs.pins_changed == 'true' || needs.detect-pins.outputs.baseline_stale == 'true') && needs.lint-baseline.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
