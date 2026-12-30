@@ -3101,7 +3101,8 @@ def test_synthesis_promotion_consistent_report_clears_inconsistent_chain_finding
     d.mkdir()
     (d / "meta.json").write_text(json.dumps({"launched_ts": IN}))
     (d / "eval-maps.json").write_text("{}")
-    (d / "synthesis-promotion.json").write_text(
+    promotion_path = d / "synthesis-promotion.json"
+    promotion_path.write_text(
         json.dumps({"delivery_phase": "durable", "delivery": {"run_id": "keepalive:o/r#9:codex"}})
     )
     db = tmp_path / "brain.db"
@@ -3238,6 +3239,19 @@ def test_synthesis_promotion_consistent_report_clears_inconsistent_chain_finding
     publish_weekly_review(NOW, tmp_path / "absent")
     held = reconcile_weekly_review()
     assert held["held_unread"] == 1 and held["closed"] == 0 and issues[2141]["state"] == "open"
+
+    # A symlink loop makes both stat and read fail without relying on filesystem permissions.
+    saved_promotion = promotion_path.rename(d / "promotion-backup.json")
+    for unread_path in (promotion_path, d / "producer-delivery.json"):
+        unread_path.symlink_to(unread_path.name)
+        unread_report = publish_weekly_review(NOW + 30, exp_dir)
+        unread = findings_mod.unread_columns(unread_report)
+        assert "invocation_count" in unread[monitor.SYNTHESIS_CAPABILITY]
+        held = reconcile_weekly_review()
+        assert held["held_unread"] == 1 and held["closed"] == 0
+        assert issues[2141]["state"] == "open"
+        unread_path.unlink()
+    saved_promotion.rename(promotion_path)
 
     report = publish_weekly_review(NOW + 60, exp_dir)
     row = next(

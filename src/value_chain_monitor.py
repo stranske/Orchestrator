@@ -2039,18 +2039,19 @@ def _synthesis_population(
             # A failed existence check cannot prove the experiment was unevaluated.
             return unread
         demand += 1
-        state_path = edir / "synthesis-promotion.json"
-        if state_path.exists():
-            try:
-                state = json.loads(state_path.read_text())
-                if not isinstance(state, dict):
-                    raise ValueError("non-object promotion state")
-            except (OSError, ValueError):
-                # An unread promotion state is unknown, never "not invoked" or "not promoted".
-                invoked = None
-                usable = None
-                acted_runs = None
-                continue
+        try:
+            state = json.loads((edir / "synthesis-promotion.json").read_text())
+            if not isinstance(state, dict):
+                raise ValueError("non-object promotion state")
+        except FileNotFoundError:
+            state = None
+        except (OSError, ValueError):
+            # An unread promotion state can change each of these counts.
+            invoked = None
+            usable = None
+            acted_runs = None
+            continue
+        if state is not None:
             if invoked is not None:
                 invoked += 1
             acted = _synthesis_reached(state, SYNTHESIS_ACTED_PHASES)
@@ -2060,18 +2061,19 @@ def _synthesis_population(
             if acted and acted_runs is not None:
                 acted_runs.append(_synthesis_delivery_run_id(state))
             continue
-        delivery_path = edir / "producer-delivery.json"
-        if delivery_path.exists():
-            try:
-                delivery = json.loads(delivery_path.read_text())
-                if not isinstance(delivery, dict):
-                    raise ValueError("non-object producer delivery")
-            except (OSError, ValueError):
-                invoked = None
-                continue
-            if delivery.get("candidate_id") or isinstance(delivery.get("local_verify"), Mapping):
-                if invoked is not None:
-                    invoked += 1
+        try:
+            delivery = json.loads((edir / "producer-delivery.json").read_text())
+            if not isinstance(delivery, dict):
+                raise ValueError("non-object producer delivery")
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            invoked = None
+            continue
+        if invoked is not None and (
+            delivery.get("candidate_id") or isinstance(delivery.get("local_verify"), Mapping)
+        ):
+            invoked += 1
     chain: dict[str, Any] = _chain_fields(None)
     chain["invocation_count"] = invoked
     chain["invocation_scope"] = (
@@ -6731,7 +6733,7 @@ def format_lines(section: dict) -> list[str]:
 
 
 def _synthesis_promotion_usable_fixture() -> bool:
-    """synthesis-promotion: production invocation with no success is usable=0, one success is 1."""
+    """Synthesis usability from ledger events and from readable promotion records."""
     capability = "synthesis-promotion"
     now = 1791183600
     with tempfile.TemporaryDirectory() as tmp:
@@ -6751,6 +6753,22 @@ def _synthesis_promotion_usable_fixture() -> bool:
             if r["capability"] == capability
         )
         assert row["usable"] == 1, row
+
+        exp = Path(tmp) / "experiment"
+        exp.mkdir()
+        (exp / "meta.json").write_text(json.dumps({"launched_ts": now}))
+        (exp / "eval-maps.json").write_text("{}")
+        state_path = exp / f"{capability}.json"
+        state_path.write_text(json.dumps({"delivery_phase": "candidate_ready"}))
+        measured = _synthesis_population(now, Path(tmp))
+        assert (measured["demand"], measured["situation_chain"]["invocation_count"]) == (1, 1)
+        assert measured["usable"] == 1
+        state_path.unlink()
+        state_path.symlink_to(state_path.name)
+        unread = _synthesis_population(now, Path(tmp))
+        assert unread["demand"] == 1
+        assert unread["situation_chain"]["invocation_count"] is None
+        assert unread["usable"] is None
     return True
 
 
