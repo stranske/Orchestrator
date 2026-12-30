@@ -253,6 +253,46 @@ PROFILE_REGISTRY: dict[str, dict[str, Any]] = {
             pool="claude-subscription",
             adapter_version="claude-cli-profile-v2",
         ),
+        # 2026-12-30 (Workflows#6600, owner decision 2026-12-06 "every model moves to its current
+        # version"): Sonnet and Opus 5.6. The 5.5 definitions above stay for their history;
+        # PROFILE_RETIREMENTS sends automatic selection here. `claude-sonnet-5-5-high-v2` keeps
+        # its own evidence and has no successor: qualification does not carry over to a new model.
+        _profile(
+            "claude-sonnet-5-6-high",
+            "claude-sonnet-5-6",
+            "high",
+            agent="claude",
+            provider="anthropic",
+            pool="claude-subscription",
+            adapter_version="claude-cli-profile-v2",
+        ),
+        _profile(
+            "claude-sonnet-5-6-low",
+            "claude-sonnet-5-6",
+            "low",
+            agent="claude",
+            provider="anthropic",
+            pool="claude-subscription",
+            adapter_version="claude-cli-profile-v2",
+        ),
+        _profile(
+            "claude-opus-5-6-high",
+            "claude-opus-5-6",
+            "high",
+            agent="claude",
+            provider="anthropic",
+            pool="claude-subscription",
+            adapter_version="claude-cli-profile-v2",
+        ),
+        _profile(
+            "claude-opus-5-6-low",
+            "claude-opus-5-6",
+            "low",
+            agent="claude",
+            provider="anthropic",
+            pool="claude-subscription",
+            adapter_version="claude-cli-profile-v2",
+        ),
         # Every seat's model is NAMED, each from the seat's own authority: codex/claude from the
         # tier research, vibe from its CLI config, gemini from agy's
         # advertised-models probe, cursor from its known default. None is a routing tag, so no seat
@@ -545,6 +585,10 @@ PROFILE_RETIREMENTS: dict[str, str] = {
     "codex-6-astra-high": "codex-6.2-astra-high",
     "codex-6.2-astra-medium": "codex-6.3-astra-medium",
     "codex-6.2-astra-high": "codex-6.3-astra-high",
+    "claude-sonnet-5-5-high": "claude-sonnet-5-6-high",
+    "claude-sonnet-5-5-low": "claude-sonnet-5-6-low",
+    "claude-opus-5-5-high": "claude-opus-5-6-high",
+    "claude-opus-5-5-low": "claude-opus-5-6-low",
     "codex-5.6-luna-high": "codex-6-luna-high",
     "codex-5.6-luna-low": "codex-6-luna-low",
     "codex-5.6-terra-high": "codex-6.1-terra-high",
@@ -597,8 +641,8 @@ CLOSER_CANDIDATE_MODELS = (
     _closer_candidate("codex", "Codex Sol", "gpt-6.2-sol"),
     _closer_candidate("codex", "Codex Astra", "gpt-6.3-astra"),
     _closer_candidate("claude", "Claude Haiku", "claude-haiku-5-5"),
-    _closer_candidate("claude", "Claude Sonnet", "claude-sonnet-5-5"),
-    _closer_candidate("claude", "Claude Opus", "claude-opus-5-5"),
+    _closer_candidate("claude", "Claude Sonnet", "claude-sonnet-5-6"),
+    _closer_candidate("claude", "Claude Opus", "claude-opus-5-6"),
     _closer_candidate("gemini", "Gemini Hydrogen low", "gemini-4-hydrogen-low"),
     _closer_candidate("gemini", "Gemini Hydrogen high", "gemini-4-hydrogen-high"),
     _closer_candidate("gemini", "Gemini Argon", "gemini-4-argon-high"),
