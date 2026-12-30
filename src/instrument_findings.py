@@ -156,14 +156,6 @@ def live_state_refusal(
     )
 
 
-def _resolved_live(state_dir: Path | None) -> Path | None:
-    target = Path(state_dir) if state_dir is not None else _state_dir()
-    try:
-        return target if target.resolve() == LIVE_STATE_DIR.resolve() else None
-    except OSError:
-        return None
-
-
 def live_artifact_refusal(
     instrument: str,
     state_dir: Path | None = None,
@@ -174,20 +166,30 @@ def live_artifact_refusal(
     environ = os.environ if env is None else env
     if environ.get(CHECKOUT_OVERRIDE, "").strip() == "1":
         return None
-    if _resolved_live(state_dir) is None:
-        return None
+    target = Path(state_dir) if state_dir is not None else _state_dir()
+    try:
+        if target.resolve() != LIVE_STATE_DIR.resolve():
+            return None
+    except OSError as exc:
+        # Unknown is not "not live": a path that cannot be resolved must not license a write.
+        return f"refused: could not resolve the state dir ({exc}); set {CHECKOUT_OVERRIDE}=1 to override"
     if mirror_shape is None:
         import env_prereq  # noqa: PLC0415
 
         mirror_shape = env_prereq.exec_mirror_shape
     shape = mirror_shape()
     if shape is None:
-        return None
-    path = (state_dir or _state_dir()) / ARTIFACTS[instrument]
+        return (
+            "refused: a checkout may not reconcile the live state dir (only the deployed tick does, "
+            f"right after its own observer run); set {CHECKOUT_OVERRIDE}=1 to override"
+        )
+    path = target / ARTIFACTS[instrument]
     try:
         artifact = json.loads(path.read_text())
     except (OSError, ValueError) as exc:
         return f"refused: {path.name} unread ({type(exc).__name__})"
+    if not isinstance(artifact, dict):
+        return f"refused: {path.name} unread (not a JSON object)"
     if artifact.get(OBSERVER_EXEC_MIRROR) != shape:
         return (
             f"refused: {path.name} was not stamped by the deployed observer "
@@ -221,6 +223,8 @@ def stamp_observer_artifact(
         artifact = json.loads(path.read_text())
     except (OSError, ValueError) as exc:
         return {**result, "skipped": f"{path.name} unread ({type(exc).__name__})"}
+    if not isinstance(artifact, dict):
+        return {**result, "skipped": f"{path.name} unread (not a JSON object)"}
     artifact[OBSERVER_EXEC_MIRROR] = shape
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(artifact, indent=1, sort_keys=True) + "\n")

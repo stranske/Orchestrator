@@ -6,6 +6,7 @@ finding issues, four of them ones it never worked on.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import instrument_findings as inf
@@ -60,6 +61,7 @@ def test_a_dry_run_never_consults_the_guard_and_never_writes(monkeypatch):
         raise AssertionError("a dry run must not consult the live-state guard")
 
     monkeypatch.setattr(inf, "live_state_refusal", guard)
+    monkeypatch.setattr(inf, "live_artifact_refusal", guard)
     monkeypatch.setattr(
         inf,
         "read_findings",
@@ -102,6 +104,36 @@ def test_a_checkout_cannot_stamp_a_live_observer_artifact(monkeypatch, tmp_path)
     assert inf.OBSERVER_EXEC_MIRROR not in (tmp_path / inf.ARTIFACTS[inf.FIRING]).read_text()
 
 
+def test_live_artifact_refusal_and_stamp_fail_closed(monkeypatch, tmp_path):
+    monkeypatch.setattr(inf, "LIVE_STATE_DIR", tmp_path)
+    artifact_path = tmp_path / inf.ARTIFACTS[inf.FIRING]
+    artifact_path.write_text("[]")
+
+    checkout_reason = inf.live_artifact_refusal(
+        inf.FIRING, state_dir=tmp_path, env={}, mirror_shape=CHECKOUT
+    )
+    assert checkout_reason and checkout_reason.startswith("refused:")
+
+    non_obj_reason = inf.live_artifact_refusal(
+        inf.FIRING, state_dir=tmp_path, env={}, mirror_shape=MIRROR
+    )
+    assert non_obj_reason and "not a JSON object" in non_obj_reason
+
+    non_obj_stamp = inf.stamp_observer_artifact(
+        inf.FIRING, state_dir=tmp_path, env={}, mirror_shape=MIRROR
+    )
+    assert "not a JSON object" in non_obj_stamp["skipped"]
+
+    def boom(self, strict=False):
+        raise OSError("loop")
+
+    monkeypatch.setattr(Path, "resolve", boom)
+    unresolvable = inf.live_artifact_refusal(
+        inf.FIRING, state_dir=Path("/somewhere"), env={}, mirror_shape=MIRROR
+    )
+    assert unresolvable and unresolvable.startswith("refused: could not resolve")
+
+
 def test_the_december_20_sequence_checkout_reconcile_and_poisoned_artifacts(monkeypatch, tmp_path):
     """2026-12-20: checkout observer output + reconcile closed live issues; poison must not repeat."""
     from test_instrument_findings import ENV, NOW, FakeGH, _firing
@@ -117,23 +149,53 @@ def test_the_december_20_sequence_checkout_reconcile_and_poisoned_artifacts(monk
     )
     inf.reconcile(inf.FIRING, gh=gh, now=NOW, state_dir=tmp_path, env=ENV, mirror_shape=MIRROR)
     (issue,) = gh.issues.values()
+    finding_key = inf.key(inf.FIRING, "adversarial-review", "regressed")
     assert issue["state"] == "open"
+    record = inf.load_record(tmp_path)
+    assert record is not None and record["findings"][finding_key]["cleared_ts"] is None
 
+    # Unmerged checkout overwrites live observer artifact and tries to reconcile directly.
+    calls_before = len(gh.calls)
     _firing(tmp_path, ts=NOW + 60, regressed=())
     refused = inf.reconcile(
         inf.FIRING, gh=gh, now=NOW + 60, state_dir=tmp_path, env=ENV, mirror_shape=CHECKOUT
     )
     assert refused["skipped"].startswith("refused:")
     assert issue["state"] == "open"
+    assert len(gh.calls) == calls_before
+    record = inf.load_record(tmp_path)
+    assert record is not None and record["findings"][finding_key]["cleared_ts"] is None
 
+    # Later deployed tick tries to reconcile that unstamped artifact: must refuse without closing
+    # the issue or recording a clearance.
     blocked = inf.reconcile(
         inf.FIRING, gh=gh, now=NOW + 60, state_dir=tmp_path, env=ENV, mirror_shape=MIRROR
     )
     assert inf.OBSERVER_EXEC_MIRROR in blocked["skipped"]
     assert issue["state"] == "open"
+    assert len(gh.calls) == calls_before
+    record = inf.load_record(tmp_path)
+    assert record is not None and record["findings"][finding_key]["cleared_ts"] is None
 
+    # Stale or mismatched stamp is also refused.
+    artifact_path = tmp_path / inf.ARTIFACTS[inf.FIRING]
+    payload = json.loads(artifact_path.read_text())
+    payload[inf.OBSERVER_EXEC_MIRROR] = "stale-or-other-tree"
+    artifact_path.write_text(json.dumps(payload))
+    stale_blocked = inf.reconcile(
+        inf.FIRING, gh=gh, now=NOW + 60, state_dir=tmp_path, env=ENV, mirror_shape=MIRROR
+    )
+    assert inf.OBSERVER_EXEC_MIRROR in stale_blocked["skipped"]
+    assert issue["state"] == "open"
+    assert len(gh.calls) == calls_before
+    record = inf.load_record(tmp_path)
+    assert record is not None and record["findings"][finding_key]["cleared_ts"] is None
+
+    # Deployed tick stamps its own artifact and reconciles: reaches both closure and clearance.
     inf.stamp_observer_artifact(inf.FIRING, state_dir=tmp_path, env={}, mirror_shape=MIRROR)
     cleared = inf.reconcile(
         inf.FIRING, gh=gh, now=NOW + 60, state_dir=tmp_path, env=ENV, mirror_shape=MIRROR
     )
     assert (cleared["findings"], cleared["closed"], issue["state"]) == (0, 1, "closed")
+    record = inf.load_record(tmp_path)
+    assert record is not None and record["findings"][finding_key]["cleared_ts"] == NOW + 60
