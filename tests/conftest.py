@@ -1100,6 +1100,19 @@ def _admission_preflight_runs_stay_in_the_test(tmp_path, monkeypatch):
     )
 
 
+@pytest.fixture(autouse=True)
+def _stated_repair_judgments_stay_in_the_test(tmp_path, monkeypatch):
+    """A sweep a test runs keeps its readers' answers in a scratch file, never in the live one.
+
+    `durability_sweep.sweep` saves the whole answer file at its end. Three test files replace the
+    Brain but not the state dir, so a local run of them replaced the paid answers in
+    `$ORCH_STATE_DIR/stated-repair-judgments.json` with `{}` or with a fixture row (2026-12-30).
+    """
+    monkeypatch.setenv(
+        "ORCH_STATED_REPAIR_JUDGMENTS", str(tmp_path / "stated-repair-judgments.json")
+    )
+
+
 @pytest.fixture(scope="session")
 def _claude_token_test_root(tmp_path_factory):
     return tmp_path_factory.mktemp("claude-token-fixtures")
