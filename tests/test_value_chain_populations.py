@@ -12,6 +12,7 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -3051,10 +3052,12 @@ def test_synthesis_outcomes_reads_outcomes_row_without_runs_row(tmp_path):
 
 @pytest.mark.parametrize("legacy_clear", [False, True])
 def test_synthesis_promotion_consistent_report_clears_inconsistent_chain_finding(
-    tmp_path, monkeypatch, legacy_clear
+    tmp_path, monkeypatch, capsys, legacy_clear
 ):
-    """Orchestrator#2141: the weekly artifact drives closure and retries a failed GitHub update."""
+    """Orchestrator#2141: the weekly CLI output drives closure and retries a failed GitHub update."""
+    import adversarial
     import exp_abcd
+    import feedback
     import instrument_findings as findings_mod
     import switch_review
 
@@ -3090,7 +3093,23 @@ def test_synthesis_promotion_consistent_report_clears_inconsistent_chain_finding
     state_dir.mkdir()
     monkeypatch.setenv("ORCH_STATE_DIR", str(state_dir))
     monkeypatch.setenv("ORCH_LOCAL_RUNTIME", str(state_dir))
+    monkeypatch.setenv("ORCH_VALUE_CHAIN_MONITOR", "1")
+    monkeypatch.setenv("ORCH_CAPABILITY_HEARTBEATS", "0")
+    monkeypatch.setenv("ORCH_CAPABILITY_AUTO_RENEW", "0")
+    monkeypatch.setenv(findings_mod.KILL_SWITCH, "1")
+    monkeypatch.setattr(capabilities, "REG", ledger)
+    monkeypatch.setattr(feedback, "DB_PATH", db)
+    monkeypatch.setattr(adversarial, "record_shape_measurement", lambda *a, **kw: False)
+    now = NOW
+    clock = SimpleNamespace(time=lambda: now)
+    monkeypatch.setattr(switch_review, "time", clock)
+    monkeypatch.setattr(findings_mod, "time", clock)
     for name, reader in (
+        ("_gh_call", lambda *a, **kw: (False, "", "offline fixture")),
+        ("credential_exposure", lambda: None),
+        ("fleet_delivery_measures", lambda **kw: {}),
+        ("_unowned_section", lambda stamp: {"status": "disabled"}),
+        ("lane_hooks_section", lambda: {}),
         ("switch_states", lambda **kw: {"held_off": [], "on_but_idle": []}),
         ("stale_runners", lambda: []),
         ("mirror_drift", lambda: {"status": "ok"}),
@@ -3101,15 +3120,19 @@ def test_synthesis_promotion_consistent_report_clears_inconsistent_chain_finding
         monkeypatch.setattr(switch_review, name, reader)
 
     artifact = state_dir / findings_mod.ARTIFACTS[findings_mod.VALUE_CHAIN]
+    text_report = state_dir / "switch-review.md"
 
     def publish_weekly_review(at, experiments):
+        nonlocal now
+        now = at
         monkeypatch.setattr(exp_abcd, "EXP_DIR", experiments)
-        inputs = monitor.collect_inputs(
-            now=at, gh_fn=lambda args: (False, "", "offline fixture"), repos=[], db=db
+        assert (
+            switch_review.main(["--json", "--env", "process", "--text-out", str(text_report)]) == 0
         )
-        report = switch_review.review(now=at, env={}, path=ledger, value_chain_inputs=inputs)
-        artifact.write_text(json.dumps(report))
-        return report
+        # Preserve the stdout payload exactly as the tick's redirection does.
+        payload = capsys.readouterr().out
+        artifact.write_text(payload, encoding="utf-8")
+        return json.loads(payload)
 
     mark = findings_mod.marker(
         findings_mod.VALUE_CHAIN, monitor.SYNTHESIS_CAPABILITY, "inconsistent_chain"
@@ -3145,6 +3168,12 @@ def test_synthesis_promotion_consistent_report_clears_inconsistent_chain_finding
             issues[n]["state_reason"] = fields.get("state_reason")
         return True, "{}", ""
 
+    monkeypatch.setattr(findings_mod, "_default_gh", fake_gh)
+
+    def reconcile_weekly_review():
+        assert findings_mod.main(["reconcile", "--instrument", findings_mod.VALUE_CHAIN]) == 0
+        return json.loads(capsys.readouterr().out)
+
     fkey = findings_mod.key(
         findings_mod.VALUE_CHAIN, monitor.SYNTHESIS_CAPABILITY, "inconsistent_chain"
     )
@@ -3173,13 +3202,7 @@ def test_synthesis_promotion_consistent_report_clears_inconsistent_chain_finding
 
     # An unread experiment directory holds the finding open.
     publish_weekly_review(NOW, tmp_path / "absent")
-    held = findings_mod.reconcile(
-        findings_mod.VALUE_CHAIN,
-        gh=fake_gh,
-        now=NOW,
-        state_dir=state_dir,
-        env={findings_mod.KILL_SWITCH: "1"},
-    )
+    held = reconcile_weekly_review()
     assert held["held_unread"] == 1 and held["closed"] == 0 and issues[2141]["state"] == "open"
 
     report = publish_weekly_review(NOW + 60, exp_dir)
@@ -3196,30 +3219,21 @@ def test_synthesis_promotion_consistent_report_clears_inconsistent_chain_finding
         1,
     )
     assert findings_mod.value_chain_findings(report) == []
+    text = text_report.read_text(encoding="utf-8")
+    assert "synthesis-promotion: demand 1;" in text
+    assert "inconsistent: synthesis-promotion" not in text
     if legacy_clear:
         record = findings_mod.load_record(state_dir)
         record["findings"][fkey]["cleared_ts"] = NOW + 60
         findings_mod.record_path(state_dir).write_text(json.dumps(record))
-    failed = findings_mod.reconcile(
-        findings_mod.VALUE_CHAIN,
-        gh=fake_gh,
-        now=NOW + 60,
-        state_dir=state_dir,
-        env={findings_mod.KILL_SWITCH: "1"},
-    )
+    failed = reconcile_weekly_review()
     assert (failed["findings"], failed["closed"], failed["open"], failed["errors"]) == (0, 0, 1, 1)
     assert issues[2141]["state"] == "open"
     assert findings_mod.load_record(state_dir)["findings"][fkey]["cleared_ts"] is None
 
     fail_close = False
     publish_weekly_review(NOW + 120, exp_dir)
-    cleared = findings_mod.reconcile(
-        findings_mod.VALUE_CHAIN,
-        gh=fake_gh,
-        now=NOW + 120,
-        state_dir=state_dir,
-        env={findings_mod.KILL_SWITCH: "1"},
-    )
+    cleared = reconcile_weekly_review()
     assert (cleared["findings"], cleared["closed"], cleared["open"], cleared["errors"]) == (
         0,
         1,
