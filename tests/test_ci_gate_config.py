@@ -680,6 +680,56 @@ def test_ci_workflows_measure_baseline_when_recorded_doc_is_stale():
     assert BASELINE_REPORT_ENV in suite_runs
 
 
+def _detect_pins_step_runs(step: dict, *, event_name: str, ref: str) -> bool:
+    """Whether a detect-pins step runs for the given GitHub event (only ``if`` shapes in that job)."""
+    cond = step.get("if")
+    if cond is None:
+        return True
+    if cond == "github.event_name == 'pull_request'":
+        return event_name == "pull_request"
+    if cond == "github.event_name == 'push' && github.ref == 'refs/heads/main'":
+        return event_name == "push" and ref == "refs/heads/main"
+    if cond == "github.event_name != 'push' || github.ref != 'refs/heads/main'":
+        return event_name != "push" or ref != "refs/heads/main"
+    raise AssertionError(f"detect-pins step if not modeled by this test: {cond!r}")
+
+
+def test_detect_pins_has_the_whole_tree_for_the_baseline_check():
+    """Before ``check_stale``, every CI surface must reach a full checkout with no sparse step first."""
+    require_checkout()
+    steps = yaml.safe_load(CI_WORKFLOW.read_text(encoding="utf-8"))["jobs"]["detect-pins"]["steps"]
+    stale_idx = next(i for i, step in enumerate(steps) if step.get("id") == "check_stale")
+    scenarios = (
+        ("push to main", "push", "refs/heads/main"),
+        ("pull request", "pull_request", "refs/pull/1/merge"),
+        ("dispatched run", "workflow_dispatch", "refs/heads/main"),
+    )
+    for label, event_name, ref in scenarios:
+        prefix = steps[:stale_idx]
+        running = [
+            step for step in prefix if _detect_pins_step_runs(step, event_name=event_name, ref=ref)
+        ]
+        sparse_before = [
+            step["name"]
+            for step in running
+            if str(step.get("uses", "")).startswith("actions/checkout@")
+            and (step.get("with") or {}).get("sparse-checkout")
+        ]
+        full_before = [
+            step["name"]
+            for step in running
+            if str(step.get("uses", "")).startswith("actions/checkout@")
+            and not (step.get("with") or {}).get("sparse-checkout")
+        ]
+        assert (
+            not sparse_before
+        ), f"{label}: sparse checkout runs before check_stale: {sparse_before}"
+        assert full_before, f"{label}: no full checkout runs before check_stale in detect-pins"
+        assert full_before == [
+            full_before[-1]
+        ], f"{label}: expected exactly one full checkout before check_stale, got {full_before}"
+
+
 def test_ci_jobs_never_follow_a_sparse_checkout_with_a_full_one():
     """actions/checkout v7 cannot undo an earlier sparse checkout of the same path in one job.
 
