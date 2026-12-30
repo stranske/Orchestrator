@@ -96,6 +96,10 @@ LEDGER_ENV = "ORCH_CAPABILITIES_PATH"
 # switch_review's weekly admission section runs capability_admission.report over the whole ledger
 # (~20 s); the many tests that drive switch_review.main() skip it. Its own tests set it back to 1.
 os.environ.setdefault("ORCH_SWITCH_REVIEW_ADMISSION", "0")
+# #2177: no test sees this machine's stored experiments.
+_EXP_TEST_DIR = Path(tempfile.mkdtemp(prefix="orch-test-exp-"))
+os.environ["ORCH_EXP_DIR"] = str(_EXP_TEST_DIR)
+atexit.register(shutil.rmtree, _EXP_TEST_DIR, True)
 # ledger_reconcile's owner-question settlement check runs two read-only models; unrelated tests
 # that call reconcile() skip live model calls. Its own tests set it back to 1.
 os.environ.setdefault("ORCH_OWNER_QUESTION_CHECK", "0")
@@ -243,6 +247,218 @@ def ledger_summary_line(writers: int, *, not_isolated: str | None = None) -> str
         else f"capability ledger isolation: NOT ISOLATED, {not_isolated}"
     )
     return f"{head}; tests that tried to write the real ledger {REAL_LEDGER}: {writers}"
+
+
+_SHELL_NAMES = {"sh", "bash", "zsh", "dash"}
+# Shell words that only dispatch the next word, so `exec gh ...` launches gh.
+_LAUNCH_PREFIXES = {"exec", "command", "builtin"}
+# `env` options that take the next word as their value (GNU and BSD).
+_ENV_VALUE_OPTIONS = {"-u", "--unset", "-C", "--chdir", "-P"}
+
+
+def _guard_note(what: str, exc: Exception, fallback: str) -> None:
+    """Name a failed lookup in the test's captured stderr; the launch itself goes on."""
+    print(
+        f"real-gh guard: {what} failed ({type(exc).__name__}: {exc}); {fallback}", file=sys.stderr
+    )
+
+
+def _temp_roots(extra_roots=()) -> list[Path]:
+    roots = []
+    for candidate in (tempfile.gettempdir(), os.environ.get("TMPDIR"), *extra_roots):
+        if candidate:
+            try:
+                roots.append(Path(candidate).resolve())
+            except Exception as exc:  # noqa: BLE001 -- classification must never break a launch
+                _guard_note(f"temporary root {candidate!r}", exc, "that root is left out")
+    return roots
+
+
+def _exe_is_real_gh(exe: str, *, path=None, cwd=None, extra_roots=()) -> bool:
+    if os.path.basename(exe) != "gh":
+        return False
+    if exe == "gh" or os.path.basename(exe) == exe:
+        # Resolve the way the child will: through the PATH it is handed, not
+        # the test process's PATH. A test that puts a stub gh first on the
+        # child's PATH (env=... or a monkeypatched PATH) launches that stub.
+        found = shutil.which(exe, path=path)
+        if not found:
+            return False  # missing on the child's PATH → FileNotFoundError, not real gh
+    else:
+        found = exe
+    try:
+        resolved = Path(found)
+        if not resolved.is_absolute():
+            resolved = Path(cwd or os.getcwd()) / resolved
+        resolved = resolved.resolve()
+        if any(resolved.is_relative_to(root) for root in _temp_roots(extra_roots)):
+            return False
+    except Exception as exc:  # noqa: BLE001 -- an unresolvable path is not proven a stub
+        _guard_note(f"path of {found!r}", exc, "treated as the real gh")
+    return True
+
+
+def _effective_path(env) -> str | None:
+    if env is None:
+        return None  # the child inherits this process's PATH; which() reads it
+    try:
+        if "PATH" in env:
+            return os.fsdecode(env["PATH"])
+    except Exception as exc:  # noqa: BLE001
+        _guard_note("the child's PATH", exc, "the system default path is used")
+    return os.defpath
+
+
+def _segment_words(text: str) -> list[str]:
+    """The words a shell command segment launches, past dispatch words."""
+    tokens = text.split()
+    while tokens and (tokens[0] in _LAUNCH_PREFIXES or _is_env_assignment(tokens[0])):
+        tokens = tokens[1:]
+    return tokens
+
+
+def _is_env_assignment(token: str) -> bool:
+    name, sep, _ = token.partition("=")
+    return bool(sep) and name.replace("_", "").isalnum() and not name[0].isdigit()
+
+
+def _past_env(argv: list[str], path, cwd) -> tuple[list[str], str | None, object]:
+    """What `env [options] [NAME=value ...] command ...` launches, with the PATH and folder it gives it."""
+    words = argv[1:]
+    while words:
+        word = words[0]
+        name, sep, value = word.partition("=")
+        if word in _ENV_VALUE_OPTIONS or word in {"-S", "--split-string"}:
+            name, value, words = word, "".join(words[1:2]), words[2:]
+        elif word.startswith("--") and sep:
+            words = words[1:]
+        elif word.startswith("-S"):
+            name, value, words = "-S", word[2:], words[1:]
+        elif word.startswith("-"):
+            words = words[1:]
+            continue
+        elif _is_env_assignment(word):
+            words = words[1:]
+            if name == "PATH":
+                path = value
+            continue
+        else:
+            break
+        if name in {"-S", "--split-string"}:
+            words = [*shlex.split(value), *words]
+        elif name in {"-C", "--chdir"}:
+            cwd = os.path.join(cwd or os.getcwd(), value)
+        elif name == "-P":
+            path = value
+    return words, path, cwd
+
+
+def _is_real_gh_words(argv: list[str], *, path, cwd, extra_roots) -> bool:
+    if argv and os.path.basename(argv[0]) == "env":
+        argv, path, cwd = _past_env(argv, path, cwd)
+    if not argv:
+        return False
+    if os.path.basename(argv[0]) in _SHELL_NAMES and "-c" in argv[:-1]:
+        script = argv[argv.index("-c") + 1]
+        return _is_real_gh_text(script, path=path, cwd=cwd, extra_roots=extra_roots)
+    return _exe_is_real_gh(argv[0], path=path, cwd=cwd, extra_roots=extra_roots)
+
+
+def _is_real_gh_text(text: str, *, path, cwd, extra_roots) -> bool:
+    # First token of each command segment (`a && gh ...`, `x; gh ...`) is a launch.
+    segments = (
+        text.replace("&&", ";").replace("||", ";").replace("|", ";").replace("\n", ";")
+    ).split(";")
+    return any(
+        _is_real_gh_words(_segment_words(s), path=path, cwd=cwd, extra_roots=extra_roots)
+        for s in segments
+    )
+
+
+def _is_real_gh_call(argv, executable=None, *, env=None, cwd=None, extra_roots=()) -> bool:
+    path = _effective_path(env)
+    where = {"path": path, "cwd": cwd, "extra_roots": extra_roots}
+    try:
+        if executable is not None:
+            return _exe_is_real_gh(os.fsdecode(executable), **where)
+        if isinstance(argv, (str, bytes)):
+            return _is_real_gh_text(os.fsdecode(argv).strip(), **where)
+        return _is_real_gh_words([os.fsdecode(word) for word in argv or ()], **where)
+    except Exception as exc:  # noqa: BLE001 -- the launch itself reports a malformed command
+        _guard_note(f"command {argv!r}", exc, "not treated as the real gh")
+        return False
+
+
+_REAL_GH_MSG = (
+    "test called the real `gh` program; inject a fake reader (gh_fn=...) "
+    "or mark the test @pytest.mark.allows_real_gh (tests/conftest.py, #2177)"
+)
+
+
+@pytest.fixture(autouse=True)
+def _block_real_gh(request, monkeypatch):
+    if request.node.get_closest_marker("allows_real_gh") is not None:
+        return
+    real_run, real_popen = subprocess.run, subprocess.Popen
+    real_call, real_check_call = subprocess.call, subprocess.check_call
+    real_check_output, real_system = subprocess.check_output, os.system
+
+    def _cmd(a, k):
+        return a[0] if a else k.get("args", k.get("command"))
+
+    # A stub gh a test installs under its own pytest temp root is not the real
+    # program, even where CI's runner-owned basetemp is outside $TMPDIR.
+    extra_roots = ()
+    try:
+        extra_roots = (request.config._tmp_path_factory.getbasetemp(),)
+    except Exception as exc:  # noqa: BLE001 -- classification falls back to $TMPDIR alone
+        _guard_note("pytest's temporary root", exc, "only $TMPDIR counts as temporary")
+
+    def _blocked(a, k) -> bool:
+        return _is_real_gh_call(
+            _cmd(a, k),
+            executable=k.get("executable"),
+            env=k.get("env"),
+            cwd=k.get("cwd"),
+            extra_roots=extra_roots,
+        )
+
+    def guarded_run(*a, **k):
+        if _blocked(a, k):
+            raise AssertionError(_REAL_GH_MSG)
+        return real_run(*a, **k)
+
+    def guarded_popen(*a, **k):
+        if _blocked(a, k):
+            raise AssertionError(_REAL_GH_MSG)
+        return real_popen(*a, **k)
+
+    def guarded_call(*a, **k):
+        if _blocked(a, k):
+            raise AssertionError(_REAL_GH_MSG)
+        return real_call(*a, **k)
+
+    def guarded_check_call(*a, **k):
+        if _blocked(a, k):
+            raise AssertionError(_REAL_GH_MSG)
+        return real_check_call(*a, **k)
+
+    def guarded_check_output(*a, **k):
+        if _blocked(a, k):
+            raise AssertionError(_REAL_GH_MSG)
+        return real_check_output(*a, **k)
+
+    def guarded_system(command, *a, **k):
+        if _is_real_gh_call(command, extra_roots=extra_roots):
+            raise AssertionError(_REAL_GH_MSG)
+        return real_system(command, *a, **k)
+
+    monkeypatch.setattr(subprocess, "run", guarded_run)
+    monkeypatch.setattr(subprocess, "Popen", guarded_popen)
+    monkeypatch.setattr(subprocess, "call", guarded_call)
+    monkeypatch.setattr(subprocess, "check_call", guarded_check_call)
+    monkeypatch.setattr(subprocess, "check_output", guarded_check_output)
+    monkeypatch.setattr(os, "system", guarded_system)
 
 
 @pytest.fixture(autouse=True)
@@ -712,6 +928,10 @@ def pytest_configure(config: pytest.Config) -> None:
         "markers",
         "needs_xdist: runs pytest with `-n`; skipped where pytest-xdist is not installed (a local "
         "interpreter), a failure on CI, where every job installs it",
+    )
+    config.addinivalue_line(
+        "markers",
+        "allows_real_gh: may call the real gh program (tests/conftest.py, #2177)",
     )
     config.addinivalue_line(
         "markers",
