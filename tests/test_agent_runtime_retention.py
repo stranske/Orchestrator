@@ -286,6 +286,32 @@ def test_dispatch_log_head_tail_slice_keeps_line_boundary(
     assert fabricated_id not in tokens
 
 
+def test_a_resume_mark_protects_its_chat_only_as_long_as_the_retention(isolated_runtime_state):
+    """Nothing deletes a mark, so on 2026-12-30 all 514 chats past the limit were kept for good (#2181)."""
+    _parent, agent_runtime, _handoff, _db_path = isolated_runtime_state
+    chats = agent_runtime / "cursor" / ".cursor" / "chats"
+    now = time.time()
+    for name, marked_days_ago in (
+        ("old-mark-chat-1", 8),
+        ("new-mark-chat-1", 1),
+        ("no-time-chat-1", None),
+    ):
+        (chats / name).mkdir(parents=True)
+        (chats / name / "data.json").write_text("{}")
+        _set_tree_mtime(chats / name, now - 8 * 86400)
+        feedback.record_resume_token(
+            f"run-{name}", "cursor", "cursor_chat", name, cwd="/tmp/unrelated"
+        )
+        with feedback._conn() as conn:
+            conn.execute(
+                "UPDATE resume_tokens SET captured_ts=? WHERE token=?",
+                (None if marked_days_ago is None else int(now - marked_days_ago * 86400), name),
+            )
+    report = prune_agent_runtime(now=now, retention_days=7)
+    assert {p.name for p in chats.iterdir()} == {"new-mark-chat-1", "no-time-chat-1"}, report
+    assert "2 entries kept" in format_agent_runtime_retention(report)
+
+
 def test_without_dispatch_log_harvest_pre_fix_prunes_resumed_session(
     isolated_runtime_state, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
