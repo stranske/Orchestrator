@@ -413,6 +413,7 @@ def paged_checks(monkeypatch, *, state="FAILURE", page_error=False):
 
 def test_cancelled_is_not_a_failed_conclusion():
     """#2167 deliberate-break pin: restoring CANCELLED to FAILED_CONCLUSIONS breaks repeat/holdoff."""
+    assert ll._CANCELLED_EXCLUDED_FROM_FAILED
     assert "CANCELLED" not in ll.FAILED_CONCLUSIONS
 
 

@@ -89,6 +89,8 @@ UNRUNNABLE_HANDOFF_RECHECK_S = 14 * 24 * 3600  # re-probe handed-off PRs after a
 PR_OUTCOME_CHUNK = 25  # batched direct PR reads in local_loop status (stranske/Orchestrator#1976)
 PENDING = {None, "PENDING", "EXPECTED"}
 FAILED_CONCLUSIONS = {"FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED"}
+# #2167: cancelled workflow jobs are repeated/hand-held, not treated as merge failures.
+_CANCELLED_EXCLUDED_FROM_FAILED = True
 PIN_RULE = (
     "Never edit dependency pins: `.github/workflows/autofix-versions.env`, `requirements.lock`, "
     "`*.lock`, or version pins in `pyproject.toml`. They have ONE writer "
