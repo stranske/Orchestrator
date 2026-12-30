@@ -44,6 +44,7 @@ def test_db_error_is_named_not_zero(tmp_path, monkeypatch):
     assert failed["drainable"] == "repair the Brain read"
     assert "repair the Brain read" in exploration_review.format_human(failed)
 
+    monkeypatch.setattr(switch_review, "_gh_call", lambda *a, **k: (False, "", "offline"))
     monkeypatch.setattr(switch_review, "SWITCH_CAPABILITY", {})
     monkeypatch.setattr(switch_review, "_capability_heartbeat", lambda: None)
     monkeypatch.setattr(switch_review, "stale_runners", lambda: [])
@@ -104,6 +105,7 @@ def test_unexpected_exploration_report_error_has_distinct_remediation(monkeypatc
         raise RuntimeError("unexpected report failure")
 
     monkeypatch.setattr(exploration_review, "build_report", fail_report)
+    monkeypatch.setattr(switch_review, "_gh_call", lambda *a, **k: (False, "", "offline"))
     gate = switch_review._exploration_gate()
     assert gate["status"] == "exploration_report_error"
     assert gate["suspect"] is True

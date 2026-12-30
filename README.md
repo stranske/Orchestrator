@@ -208,6 +208,8 @@ durability, and unavailable GitHub evidence stays pending. This observes local
 state and uses read-only GitHub calls; it never labels, claims or delegates work.
 The model role uses the existing read-only offload transport and a private cwd.
 
+**`runtime-ac-checks` was retired on 2026-12-30 (`capabilities.DECLARED_RETIREMENTS`), so
+neither the shadow runs nor the post-merge recheck below run while that entry stands.**
 Keepalive ingest executes existing issue-derived shadow specs only with `ORCH_RUN_RUNTIME_AC=1`,
 on private exact-head detached checkouts shared with the panel provisioning rail. The per-ingest
 `ORCH_RUNTIME_AC_SHADOW_BUDGET` (default `12` in `orchestrate.sh`) bound includes failed provisioning; excess specs remain

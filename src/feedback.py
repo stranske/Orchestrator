@@ -4767,7 +4767,9 @@ def record_owner_question(
     """Record a product-level owner question WITH the default the agent is proceeding on.
     Non-blocking by contract: work continues with the default; an unanswered question is
     auto-ratified at expiry (expire_owner_questions). Dedupe: the same question in the same
-    scope stays a single row while open/answered; an expired question may be re-asked."""
+    scope (`repo or target or 'fleet'`) stays a single row while open, informational, answered,
+    settled, or duplicate; an expired question (`expired_default`) or a different scope may be
+    asked independently."""
     question = str(question or "").strip()
     default_action = str(default_action or "").strip()
     if not question or not default_action or " " not in question:
@@ -5666,9 +5668,11 @@ def owner_questions_for_session(
     more than the week has left. `next_slot_ts` is when the oldest ask leaves the window (set only
     when the week's asks are used up), so a full week prints what drains it.
 
-    Repeats (same normalised text, case and spacing ignored) keep the row that can reach a later
-    run; the others are marked as repeats of it (`status='duplicate'`, `duplicate_of=<canonical>`)
-    when `mark_repeats=True`."""
+    Repeats (same normalised text, case and spacing ignored) are collapsed only within the
+    concurrent waiting (`live_rows`) set: the row that can reach a later run is kept as canonical
+    and the others are marked as repeats of it (`status='duplicate'`, `duplicate_of=<canonical>`)
+    when `mark_repeats=True`. Historical `answered` and `settled` rows are never linked across
+    scopes or time."""
     now = int(now if now is not None else time.time())
     window_start = now - OWNER_QUESTION_WINDOW_S
     check_since = now - OWNER_QUESTION_CHECK_TTL_S
@@ -5682,15 +5686,6 @@ def owner_questions_for_session(
             f"status, {dup_expr} FROM owner_questions "
             "WHERE status IN ('open','informational','duplicate','settled') AND expires_ts >= ?",
             (now,),
-        ).fetchall()
-        prior_settled_rows = c.execute(
-            "SELECT question_id, question FROM owner_questions "
-            f"WHERE status='settled'{dup_ask_filter}"
-        ).fetchall()
-        prior_answered_rows = c.execute(
-            "SELECT question_id, question FROM owner_questions "
-            f"WHERE status='answered'{dup_ask_filter} "
-            "ORDER BY COALESCE(answered_ts, ts) DESC, question_id ASC"
         ).fetchall()
         deferred = {
             q
@@ -5738,25 +5733,12 @@ def owner_questions_for_session(
     live_rows = []
     existing_dup_n = 0
     settled_n = 0
-    settled_by_norm: dict[str, str] = {}
-    for s_qid, s_question in prior_settled_rows:
-        norm_q = normalize_owner_question_text(s_question)
-        if norm_q and norm_q not in settled_by_norm:
-            settled_by_norm[norm_q] = str(s_qid)
-    answered_by_norm: dict[str, str] = {}
-    for a_qid, a_question in prior_answered_rows:
-        norm_q = normalize_owner_question_text(a_question)
-        if norm_q and norm_q not in answered_by_norm:
-            answered_by_norm[norm_q] = str(a_qid)
     for qid, ts, target, repo, question, default, options, expires, status, dup_of in rows:
         if status == "settled":
             if dup_of:
                 existing_dup_n += 1
             else:
                 settled_n += 1
-                norm_q = normalize_owner_question_text(question)
-                if norm_q and norm_q not in settled_by_norm:
-                    settled_by_norm[norm_q] = qid
             continue
         if status == "duplicate":
             existing_dup_n += 1
@@ -5814,17 +5796,7 @@ def owner_questions_for_session(
 
     open_rows: list[dict] = []
     repeat_links: list[tuple[str, str]] = []
-    for norm_q, group in groups.items():
-        if norm_q in settled_by_norm:
-            canonical_settled = settled_by_norm[norm_q]
-            for dup in group:
-                repeat_links.append((dup["question_id"], canonical_settled))
-            continue
-        if norm_q in answered_by_norm:
-            canonical_answered = answered_by_norm[norm_q]
-            for dup in group:
-                repeat_links.append((dup["question_id"], canonical_answered))
-            continue
+    for group in groups.values():
         ordered = sorted(group, key=_canonical_rank)
         canonical = ordered[0]
         open_rows.append(canonical)
@@ -7897,7 +7869,10 @@ def record_cost(run_id, tokens_in=0, tokens_out=0, cost_usd=0.0, latency_s=0.0, 
             "latency_s=CASE WHEN costs.source IN (?,?,?) "
             "THEN MAX(COALESCE(costs.latency_s,0),excluded.latency_s) ELSE excluded.latency_s END, "
             "source=excluded.source, pulled_ts=excluded.pulled_ts "
-            "WHERE COALESCE(costs.source,'') NOT IN (?,?,?) OR excluded.source=?",
+            "WHERE (COALESCE(costs.source,'') NOT IN (?,?,?) OR excluded.source=?) "
+            # One traced call never stands for the whole run (#2281).
+            "AND NOT (excluded.source='langsmith' "
+            f"AND COALESCE(costs.source,'') IN ({','.join('?' for _ in COMPLETE_COST_SOURCES)}))",
             (
                 run_id,
                 tokens_in,
@@ -7909,6 +7884,7 @@ def record_cost(run_id, tokens_in=0, tokens_out=0, cost_usd=0.0, latency_s=0.0, 
                 *CURSOR_CLI_COST_SOURCES,
                 *CURSOR_CLI_COST_SOURCES,
                 CURSOR_CLI_COST_SOURCE,
+                *sorted(COMPLETE_COST_SOURCES),
             ),
         )
 
@@ -10950,6 +10926,17 @@ def _selftest():
             d["decision"] == "keep it for now" and d["source"] == "default_ratified" for d in dec2
         ), dec2
         assert not open_owner_questions(), "expiry must leave no open backlog"
+        # Cross-repo isolation: an answered question in o/r must not auto-answer a later open
+        # question with identical normalised text in o/r2.
+        q_other_repo = record_owner_question(
+            "  keep   csv export default on? ", "yes, keep ON", repo="o/r2", expires_days=7
+        )
+        assert q_other_repo["status"] == "open" and not q_other_repo["deduped"], q_other_repo
+        sess_other = owner_questions_for_session()
+        assert [r["question_id"] for r in sess_other["selected"]] == [
+            q_other_repo["question_id"]
+        ], sess_other
+        assert not owner_decisions_for(repo="o/r2"), "must not inherit o/r answer into o/r2"
         assert owner_question_reachable(repo="o/r", target="o/r#1")
         assert not owner_question_reachable(repo=None, target="offload:/tmp")
         unreachable = record_owner_question(

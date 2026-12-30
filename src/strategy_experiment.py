@@ -1138,12 +1138,20 @@ def strategy_arm_costs(
             "sources": {
                 run_id: by_run[run_id].get("source") for run_id in attempt_ids if run_id in by_run
             },
-            "tokens_in": sum(int(row.get("tokens_in") or 0) for row in observed),
-            "tokens_out": sum(int(row.get("tokens_out") or 0) for row in observed),
+            "tokens_in": (
+                None if not observed else sum(int(row.get("tokens_in") or 0) for row in observed)
+            ),
+            "tokens_out": (
+                None if not observed else sum(int(row.get("tokens_out") or 0) for row in observed)
+            ),
             "cost_usd": (
                 None if unmeasured else round(sum(float(row["cost_usd"]) for row in observed), 8)
             ),
-            "latency_s": sum(float(row.get("latency_s") or 0.0) for row in observed),
+            "latency_s": (
+                None
+                if not observed
+                else sum(float(row.get("latency_s") or 0.0) for row in observed)
+            ),
             "final_artifact_id": arm.get("final_artifact_id"),
         }
     return out

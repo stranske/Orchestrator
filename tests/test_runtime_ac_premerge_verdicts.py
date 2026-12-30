@@ -24,9 +24,18 @@ from contextlib import closing
 
 import pytest
 
+import capabilities
 import feedback
 import runtime_ac
 import runtime_ac_gate as g
+
+
+@pytest.fixture(autouse=True)
+def _runtime_ac_restored(monkeypatch):
+    """These tests cover the check as it runs when restored; its retirement (2026-12-30) has its own
+    file, test_runtime_ac_checks_retired.py."""
+    monkeypatch.delitem(capabilities.DECLARED_RETIREMENTS, "runtime-ac-checks", raising=False)
+
 
 HEAD = "a" * 40
 BODY = """## Tasks
@@ -274,6 +283,8 @@ UNPROVEN_CASES = [
         [g.UNPROVEN_BREAK_UNRECORDED],
     ),
     ({**_green(), "status": "ERROR"}, ["status ERROR"]),
+    # nothing but a break that had nothing to break: no check proved anything
+    (_break("AC9-BREAK", "NOT_APPLICABLE", None, ""), ["deliberate break: verdict NOT_APPLICABLE"]),
 ]
 
 
@@ -291,6 +302,44 @@ def test_unproven_agrees_with_the_pass_rule(row, causes):
     `executable_checks_passed` exactly when `unproven_checks` names nothing."""
     run = {"gate": {"verdict": "NEEDS_REVIEW"}, "check_results": [row, MANUAL]}
     assert g.executable_checks_passed(run) is (not g.unproven_checks(run))
+
+
+def _with_a_break_that_does_not_apply(*others):
+    row = _break("AC5-BREAK", "NOT_APPLICABLE", None, "")
+    return {"gate": {"verdict": "NEEDS_REVIEW"}, "check_results": [row, *others, MANUAL]}
+
+
+def test_a_break_that_does_not_apply_neither_blocks_nor_proves():
+    """Orchestrator#2225 (2026-12-29) only adds tests: its named tests passed, and the merge gate
+    refused it because `local_verify` answers NOT_APPLICABLE when no source file changed."""
+    passed = _with_a_break_that_does_not_apply(_green())
+    assert g.executable_checks_passed(passed) is True
+    assert g.unproven_checks(passed) == []
+
+    alone = _with_a_break_that_does_not_apply()
+    assert g.executable_checks_passed(alone) is False
+    assert [u["id"] for u in g.unproven_checks(alone)] == ["AC5-BREAK"]
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {**_green(), "status": "FAIL"},
+        _break("AC6-BREAK", "FAIL_HOLLOW"),
+        {**_green(), "stdout_tail": "1 skipped"},
+    ],
+)
+def test_a_break_that_does_not_apply_hides_no_other_fault(bad):
+    run = _with_a_break_that_does_not_apply(_green(), bad)
+    assert g.executable_checks_passed(run) is False
+    assert [u["id"] for u in g.unproven_checks(run)] == [bad["id"]]
+
+
+def test_a_failed_break_is_not_excused_as_not_applicable():
+    row = {**_break("AC5-BREAK", "NOT_APPLICABLE", 1, "1 failed"), "status": "FAIL"}
+    run = {"gate": {"verdict": "NEEDS_REVIEW"}, "check_results": [row, _green(), MANUAL]}
+    assert g.executable_checks_passed(run) is False
+    assert g.unproven_checks(run)[0]["id"] == "AC5-BREAK"
 
 
 def test_the_no_verdict_reason_names_every_unproven_check():

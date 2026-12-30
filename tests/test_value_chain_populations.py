@@ -379,6 +379,7 @@ def test_issue_preparer_demand_counts_only_issues_open_when_the_hook_went_live(
         assert monitor.situation_count(cid, inputs) == 5
 
 
+@pytest.mark.usefixtures("runtime_ac_restored")
 def test_runtime_ac_population_is_agent_prs_with_an_executable_spec(tmp_path, monkeypatch):
     """Demand: PRs whose authored spec holds a non-manual check, whether or not it ever ran.
     Usable: those PRs whose checks returned PASS or FAIL on a head or on the merge commit.
@@ -2723,3 +2724,9 @@ def test_acted_on_index_matches_the_row_for_testgen(tmp_path, monkeypatch):
     assert want == 1
     # If we fell through to Brain edges, we'd get 0 (empty edges) instead of 1
     assert index[monitor.TESTGEN_CAPABILITY] != 0
+
+
+@pytest.fixture
+def runtime_ac_restored(monkeypatch):
+    """The check as it runs when restored; see test_runtime_ac_checks_retired.py."""
+    monkeypatch.delitem(capabilities.DECLARED_RETIREMENTS, "runtime-ac-checks", raising=False)

@@ -13,12 +13,21 @@ from contextlib import contextmanager
 
 import pytest
 
+import capabilities
 import feedback
 import keepalive_outcomes
 import provision
 import runtime_ac
 import runtime_ac_gate as gate
 import runtime_ac_hollow as hollow
+
+
+@pytest.fixture(autouse=True)
+def _runtime_ac_restored(monkeypatch):
+    """These tests cover the check as it runs when restored; its retirement (2026-12-30) has its own
+    file, test_runtime_ac_checks_retired.py."""
+    monkeypatch.delitem(capabilities.DECLARED_RETIREMENTS, "runtime-ac-checks", raising=False)
+
 
 EXECUTABLE_BODY = """## Tasks
 - [ ] Do the thing.
@@ -252,12 +261,18 @@ def test_every_route_call_is_counted_so_zero_routed_says_why(ingest_env, monkeyp
         lambda *_a, **_k: {"gate": {"verdict": "PASS"}, "check_results": [_break("PASS")]},
     )
     store = Bodies()
+    gh_stub = {
+        "_closure_context_fn": lambda *_a: "",
+        "_policy_at_dispatch_fn": lambda *_a: None,
+        "_revert_fn": lambda _pr: (False, ""),
+    }
     out = keepalive_outcomes.ingest_keepalive_outcomes(
         ["o/r"],
         _pr_fetch_fn=lambda *_: [_pr(60, head), _pr(61, head, state="MERGED")],
         _issue_fetch_fn=lambda *_: EXECUTABLE_BODY,
         _spec_dir=tmp / "specs",
         _hollow_body_fns=(store.read, store.write),
+        **gh_stub,
     )
     counts = out["runtime_ac_hollow_tasks"]
     assert sorted(calls) == ["o/r#60", "o/r#61"]
@@ -276,6 +291,7 @@ def test_every_route_call_is_counted_so_zero_routed_says_why(ingest_env, monkeyp
         _issue_fetch_fn=lambda *_: EXECUTABLE_BODY,
         _spec_dir=tmp / "specs",
         _hollow_body_fns=(store.read, store.write),
+        **gh_stub,
     )
     assert closed["runtime_ac_hollow_tasks"]["not_open"] == 1
     assert store.reads == 0 and store.writes == 0
@@ -305,6 +321,9 @@ def test_open_prs_take_the_slots_before_closed_ones(ingest_env, monkeypatch):
         _issue_fetch_fn=lambda *_: EXECUTABLE_BODY,
         _spec_dir=tmp / "specs",
         _hollow_body_fns=(store.read, store.write),
+        _closure_context_fn=lambda *_a: "",
+        _policy_at_dispatch_fn=lambda *_a: None,
+        _revert_fn=lambda _pr: (False, ""),
     )
     assert calls == ["o/r#61"]
     assert out["runtime_ac_shadow_slots"]["used"] == 1

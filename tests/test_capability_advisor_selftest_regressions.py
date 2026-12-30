@@ -5,11 +5,14 @@ Process and network calls are blocked by the suite guard in ``tests/conftest.py`
 
 from __future__ import annotations
 
+import re
+
 import advisor_hermetic
 import pytest
 
-_modules = advisor_hermetic.import_under_temporary_runtime("capability_advisor")
+_modules = advisor_hermetic.import_under_temporary_runtime("capability_advisor", "feedback")
 advisor = _modules["capability_advisor"]
+feedback = _modules["feedback"]
 
 
 @pytest.mark.parametrize(
@@ -66,3 +69,48 @@ def test_front_door_reports_missing_ledger_rows_and_returns(monkeypatch, tmp_pat
     assert len(gaps) == 1, gaps
     for row in ("offload", "codemod-campaign", "testgen-lane"):
         assert row in gaps[0], (row, gaps[0])
+
+
+def _accepted_feedback_commands(usage: str) -> set[str]:
+    body = usage.split("feedback.py", 1)[1]
+    commands: set[str] = set()
+    for part in body.replace("\n", " ").split("|"):
+        tokens = part.strip().lstrip("[").split()
+        if not tokens:
+            continue
+        token = tokens[0].rstrip("]")
+        if token and not token.startswith("<"):
+            commands.add(token)
+    return commands
+
+
+def test_advice_names_only_existing_feedback_commands(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(feedback, "DB_PATH", tmp_path / "feedback.db")
+    accepted = _accepted_feedback_commands(feedback._USAGE)
+
+    texts: list[tuple[str, str]] = [
+        (f"HOW_TO_USE[{cap_id}]", text) for cap_id, text in advisor.HOW_TO_USE.items()
+    ]
+    for surface, bindings in advisor.SURFACE_BINDINGS.items():
+        for cap_id, text in bindings.items():
+            texts.append((f"SURFACE_BINDINGS[{surface}][{cap_id}]", text))
+    for cap_id, spec in advisor.CAPABILITY_PRECONDITIONS.items():
+        for value in spec.values():
+            if isinstance(value, str):
+                texts.append((f"CAPABILITY_PRECONDITIONS[{cap_id}]", value))
+
+    seen_commands: list[str] = []
+    for label, text in texts:
+        for match in re.finditer(r"feedback\.py\s+([^\n,;.)`]+)", text):
+            for part in match.group(1).split("/"):
+                tokens = part.strip().split()
+                if not tokens:
+                    continue
+                cmd = tokens[0]
+                seen_commands.append(cmd)
+                assert cmd in accepted, (label, cmd, sorted(accepted))
+                if cmd == "completion-events":
+                    assert feedback.main([cmd, "--json"]) == 0
+                    assert "feedback store:" not in capsys.readouterr().out
+
+    assert seen_commands

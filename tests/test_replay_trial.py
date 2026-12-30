@@ -2,16 +2,18 @@
 
 import hashlib
 import json
+import os
 import runpy
 import shlex
 import subprocess
+import sys
 
 import pytest
 
 import replay_trial as rt
 
 # Taken before the no-spawn guard replaces it, for tests with local-only subprocess fixtures.
-_REAL_RUN, _REAL_POPEN = subprocess.run, subprocess.Popen
+_REAL_RUN, _REAL_POPEN, _REAL_RATE_CORE = subprocess.run, subprocess.Popen, rt._rate_core
 
 
 @pytest.fixture(autouse=True)
@@ -1789,3 +1791,335 @@ def test_stall_verdict_still_leaves_out_infra_failures(monkeypatch, tmp_path):
     ]
     retried = rt.compare(retry_rows, (), ("stall-watcher",), count_no_change=True)
     assert (retried["pairs"], retried["better"], retried["worse"], retried["infra"]) == (2, 1, 1, 0)
+
+
+def test_the_budget_comes_from_the_headers_of_a_real_request(monkeypatch, tmp_path, capsys):
+    import gh_capacity
+
+    monkeypatch.setattr(subprocess, "run", _REAL_RUN)
+    monkeypatch.setattr(subprocess, "Popen", _REAL_POPEN)
+    monkeypatch.setattr(rt, "_rate_core", _REAL_RATE_CORE)
+    monkeypatch.setattr(gh_capacity, "HANDOFF", tmp_path)
+    monkeypatch.setattr(gh_capacity, "GH_LEDGER", tmp_path / "gh-rate-ledger.ndjson")
+    getattr(rt, "_reset_rate_core_cache", lambda: None)()
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    calls_log = tmp_path / "gh-calls.log"
+    count_file = tmp_path / "user-count"
+    fake_gh = bin_dir / "gh"
+    fake_gh.write_text(
+        f"#!{sys.executable}\n"
+        "import json, pathlib, sys\n"
+        f"calls = pathlib.Path({str(calls_log)!r})\n"
+        f"counter = pathlib.Path({str(count_file)!r})\n"
+        "args = sys.argv[1:]\n"
+        "with calls.open('a', encoding='utf-8') as fh:\n"
+        "    fh.write(' '.join(args) + '\\n')\n"
+        "if 'rate_limit' in args:\n"
+        "    if '-q' in args or '--jq' in args:\n"
+        "        print(json.dumps({'remaining': 3530, 'limit': 5000, 'reset': 1120}))\n"
+        "    else:\n"
+        "        print(json.dumps({'resources': {'core': {'remaining': 3530, 'limit': 5000, 'reset': 1120}}}))\n"
+        "    sys.exit(0)\n"
+        "n = int(counter.read_text()) + 1 if counter.exists() else 1\n"
+        "counter.write_text(str(n))\n"
+        "if n == 1:\n"
+        "    print('HTTP/2 200\\n'\n"
+        "          'x-ratelimit-limit: 5000\\n'\n"
+        "          'x-ratelimit-remaining: 0\\n'\n"
+        "          'x-ratelimit-reset: 1120\\n'\n"
+        "          'x-ratelimit-resource: core\\n\\n'\n"
+        '          \'{"login": "tester"}\')\n'
+        "    sys.exit(0)\n"
+        "print('HTTP/2 200\\n'\n"
+        "      'x-ratelimit-limit: 5000\\n'\n"
+        "      'x-ratelimit-remaining: 4999\\n'\n"
+        "      'x-ratelimit-reset: 4720\\n'\n"
+        "      'x-ratelimit-resource: core\\n\\n'\n"
+        '      \'{"login": "tester"}\')\n',
+        encoding="utf-8",
+    )
+    fake_gh.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ.get('PATH', '')}")
+
+    clock = [1000.0]
+    waits: list[float] = []
+
+    def snooze(seconds: float) -> None:
+        waits.append(seconds)
+        clock[0] += seconds
+
+    remaining = rt.await_api_budget(sleep=snooze, now=lambda: clock[0])
+    err = capsys.readouterr().err
+    calls = calls_log.read_text(encoding="utf-8").splitlines()
+
+    assert waits == [125.0]
+    assert remaining == 4999
+    assert calls and all("rate_limit" not in call for call in calls)
+    assert 'gh_capacity.measure("core") real-call headers' in err
+
+
+def test_rate_core_counts_http_refusal_as_zero_until_lift_time(monkeypatch, tmp_path, capsys):
+    import gh_capacity
+
+    monkeypatch.setattr(subprocess, "run", _REAL_RUN)
+    monkeypatch.setattr(subprocess, "Popen", _REAL_POPEN)
+    monkeypatch.setattr(rt, "_rate_core", _REAL_RATE_CORE)
+    monkeypatch.setattr(gh_capacity, "HANDOFF", tmp_path)
+    monkeypatch.setattr(gh_capacity, "GH_LEDGER", tmp_path / "gh-rate-ledger.ndjson")
+    rt._reset_rate_core_cache()
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    count_file = tmp_path / "refusal-count"
+    fake_gh = bin_dir / "gh"
+    fake_gh.write_text(
+        f"#!{sys.executable}\n"
+        "import pathlib, sys\n"
+        f"counter = pathlib.Path({str(count_file)!r})\n"
+        "n = int(counter.read_text()) + 1 if counter.exists() else 1\n"
+        "counter.write_text(str(n))\n"
+        "if n == 1:\n"
+        "    print('HTTP/2 403\\n'\n"
+        "          'x-ratelimit-limit: 5000\\n'\n"
+        "          'x-ratelimit-remaining: 4800\\n'\n"
+        "          'x-ratelimit-reset: 4600\\n'\n"
+        "          'retry-after: 90\\n'\n"
+        "          'x-ratelimit-resource: core\\n\\n'\n"
+        '          \'{"message": "You have exceeded a secondary rate limit."}\')\n'
+        "    sys.exit(1)\n"
+        "print('HTTP/2 200\\n'\n"
+        "      'x-ratelimit-limit: 5000\\n'\n"
+        "      'x-ratelimit-remaining: 4999\\n'\n"
+        "      'x-ratelimit-reset: 4600\\n'\n"
+        "      'x-ratelimit-resource: core\\n\\n'\n"
+        '      \'{"login": "tester"}\')\n',
+        encoding="utf-8",
+    )
+    fake_gh.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ.get('PATH', '')}")
+
+    clock = [1000.0]
+    waits: list[float] = []
+
+    def snooze(seconds: float) -> None:
+        waits.append(seconds)
+        clock[0] += seconds
+
+    remaining = rt.await_api_budget(sleep=snooze, now=lambda: clock[0])
+    err = capsys.readouterr().err
+
+    assert waits == [95.0]
+    assert remaining == 4999
+    assert 'gh_capacity.measure("core") real-call refusal' in err
+
+
+def test_rate_core_throttles_measure_to_once_a_minute_and_counts_refusal_as_zero(
+    monkeypatch, tmp_path
+):
+    import gh_capacity
+
+    monkeypatch.setattr(rt, "_rate_core", _REAL_RATE_CORE)
+    monkeypatch.setattr(gh_capacity, "HANDOFF", tmp_path)
+    monkeypatch.setattr(gh_capacity, "GH_LEDGER", tmp_path / "gh-rate-ledger.ndjson")
+    rt._reset_rate_core_cache()
+
+    calls: list[tuple[str, float | None]] = []
+    answers = iter(
+        [
+            {
+                "how": "real call",
+                "verdict": "ok",
+                "detail": "HTTP 200",
+                "row": {"remaining": 2500, "reset": 4600},
+            },
+            {
+                "how": "real call",
+                "verdict": "rate_limited",
+                "detail": "HTTP 403: secondary rate limit",
+                "row": {"remaining": None, "reset": None, "limited_until": 1150},
+            },
+        ]
+    )
+
+    def fake_measure(resource: str, *, runner=None, now=None, timeout_s=10):
+        calls.append((resource, now))
+        return next(answers)
+
+    monkeypatch.setattr(gh_capacity, "measure", fake_measure)
+    monkeypatch.setattr(
+        gh_capacity,
+        "probe",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("probe() must not be called")),
+    )
+
+    assert rt._rate_core(now=1000.0) == (2500, 4600.0)
+    assert rt._rate_core(now=1030.0) == (2500, 4600.0)
+    assert rt._rate_core(now=1059.9) == (2500, 4600.0)
+    assert len(calls) == 1
+    assert rt._rate_core(now=1060.0) == (0, 1150.0)
+    assert len(calls) == 2
+    assert calls == [("core", 1000.0), ("core", 1060.0)]
+
+
+def test_await_api_budget_stops_trial_after_third_wait_and_keeps_what_was_read(
+    monkeypatch, tmp_path, capsys
+):
+    monkeypatch.setattr(rt, "DATA", tmp_path / "data")
+
+    assert issubclass(rt.ApiBudgetExhausted, BaseException)
+    assert not issubclass(rt.ApiBudgetExhausted, Exception)
+
+    waits: list[float] = []
+    with pytest.raises(rt.ApiBudgetExhausted, match="stopping trial"):
+        rt.await_api_budget(
+            read=lambda: (25, 1060.0),
+            sleep=waits.append,
+            now=lambda: 1000.0,
+            windows=3,
+        )
+    assert waits == [65.0, 65.0, 65.0]
+    err = capsys.readouterr().err
+    assert "custom reader" in err and "stopping trial" in err
+
+    # fetch_files keeps blobs already downloaded when a subsequent file stops on budget exhaustion.
+    fetched = [0]
+
+    def budget_then_stop():
+        fetched[0] += 1
+        if fetched[0] == 2:
+            raise rt.ApiBudgetExhausted("exhausted on second file")
+        return 2000
+
+    monkeypatch.setattr(rt, "await_api_budget", budget_then_stop)
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: _Done(0, b"first-blob", b""))
+    with pytest.raises(rt.ApiBudgetExhausted):
+        rt.fetch_files("o/r", "m1", ["tests/a.py", "tests/b.py"])
+    assert rt.blob_cache("o/r", "m1", "tests/a.py").read_bytes() == b"first-blob"
+
+    # Real run_controls propagates ApiBudgetExhausted without writing a bogus infra control row.
+    monkeypatch.setattr(rt, "venv", lambda repo: tmp_path / "venv")
+    monkeypatch.setattr(rt, "venv_id", lambda v: "5")
+    monkeypatch.setattr(
+        rt,
+        "await_api_budget",
+        lambda *a, **k: (_ for _ in ()).throw(rt.ApiBudgetExhausted("exhausted in run_controls")),
+    )
+    with pytest.raises(rt.ApiBudgetExhausted, match="exhausted in run_controls"):
+        rt.run_controls(
+            0, {**issue(1), "pr": 10, "base": "b1", "merge": "m1", "commands": ["pytest t.py"]}
+        )
+    assert rt.load(rt._f("opener", "controls")) == []
+
+    # controls stops with a message and keeps previously recorded control rows.
+    cands = [
+        {**issue(1), "pr": 10, "base": "b1", "merge": "m1", "commands": ["pytest tests/a.py"]},
+        {**issue(2), "pr": 11, "base": "b2", "merge": "m2", "commands": ["pytest tests/b.py"]},
+    ]
+    rt._f("opener", "cands").parent.mkdir(parents=True, exist_ok=True)
+    rt._f("opener", "cands").write_text(json.dumps(cands))
+
+    def fake_control(idx, c):
+        if idx == 0:
+            row_ok = {"idx": 0, "key": "o/r#1", "usable": True, "why": "ok"}
+            rt.append(rt._f("opener", "controls"), row_ok)
+            return row_ok
+        raise rt.ApiBudgetExhausted("exhausted during controls")
+
+    monkeypatch.setattr(rt, "run_controls", fake_control)
+    rc = rt.main(["controls", "--jobs", "1"])
+    assert rc != 0
+    assert "controls stopped: exhausted during controls" in capsys.readouterr().err
+    stored_controls = rt.load(rt._f("opener", "controls"))
+    assert [r["key"] for r in stored_controls] == ["o/r#1"]
+
+    # select-stalls saves partial closer stalls without invoking select_attempt_stalls, while
+    # preserving previously stored closer and attempt stalls.
+    existing = [
+        {**issue(9), "kind": "stall", "source": "closer"},
+        {**issue(10), "kind": "stall", "source": "attempt"},
+    ]
+    rt._f("stall", "cands").parent.mkdir(parents=True, exist_ok=True)
+    rt._f("stall", "cands").write_text(json.dumps(existing))
+
+    def partial_stalls(rounds, since, why=None):
+        raise rt.ApiBudgetExhausted(
+            "exhausted during select-stalls",
+            partial=[{**issue(12), "kind": "stall", "source": "closer"}],
+        )
+
+    monkeypatch.setattr(rt, "select_closer_stalls", partial_stalls)
+    monkeypatch.setattr(
+        rt,
+        "select_attempt_stalls",
+        lambda why=None: (_ for _ in ()).throw(
+            AssertionError("select_attempt_stalls must not run after budget stop")
+        ),
+    )
+    rc_stalls = rt.main(["select-stalls"])
+    assert rc_stalls != 0
+    assert "select-stalls stopped: exhausted during select-stalls" in capsys.readouterr().err
+    kept_rows = rt.load_json(rt._f("stall", "cands"))
+    kept_stalls = {c["issue"]: c["source"] for c in kept_rows}
+    assert kept_stalls == {9: "closer", 10: "attempt", 12: "closer"}
+
+    # Real run_arm -> fetch_files -> await_api_budget propagates ApiBudgetExhausted cleanly,
+    # stops `run` with a message, records no bogus infra row, and keeps arms already scored.
+    run_cands = [
+        {**issue(1), "pr": 10, "base": "b1", "merge": "m1", "commands": ["pytest tests/a.py"]},
+        {**issue(2), "pr": 11, "base": "b2", "merge": "m2", "commands": ["pytest tests/b.py"]},
+    ]
+    rt._f("opener", "cands").write_text(json.dumps(run_cands))
+    monkeypatch.setattr(
+        rt,
+        "current_controls",
+        lambda *a, **k: {
+            "o/r#1": {"key": "o/r#1", "usable": True, "test_files": ["tests/a.py"]},
+            "o/r#2": {"key": "o/r#2", "usable": True, "test_files": ["tests/b.py"]},
+        },
+    )
+    monkeypatch.setattr(rt, "environment_status", lambda *a, **k: [])
+    monkeypatch.setattr(rt, "brief", lambda *a, **k: "brief")
+
+    real_run_arm = rt.run_arm
+
+    def arm_then_real_exhaust(idx, c, agent, caps, test_files):
+        if idx == 0:
+            saved = row("o/r#1", agent, list(caps), True)
+            rt.append(rt._f("opener", "arms"), saved)
+            return saved
+        return real_run_arm(idx, c, agent, caps, test_files)
+
+    monkeypatch.setattr(
+        rt,
+        "await_api_budget",
+        lambda *a, **k: (_ for _ in ()).throw(rt.ApiBudgetExhausted("exhausted during run")),
+    )
+    monkeypatch.setattr(rt, "run_arm", arm_then_real_exhaust)
+    rc_run = rt.main(["run", "--baseline-only", "--agents", "cursor", "--jobs", "1"])
+    assert rc_run != 0
+    assert "run stopped: exhausted during run" in capsys.readouterr().err
+    stored_arms = rt.load(rt._f("opener", "arms"))
+    assert [r["key"] for r in stored_arms] == ["o/r#1"]
+    assert all("infra_error" not in r for r in stored_arms)
+
+
+def test_a_stop_in_the_second_stall_reader_keeps_the_first_ones_result(
+    monkeypatch, tmp_path, capsys
+):
+    monkeypatch.setattr(rt, "DATA", tmp_path / "data")
+    stored = {**issue(9), "kind": "stall", "source": "attempt"}
+    rt._f("stall", "cands").parent.mkdir(parents=True, exist_ok=True)
+    rt._f("stall", "cands").write_text(json.dumps([stored]))
+    fresh = {**issue(1), "kind": "stall", "source": "closer"}
+    monkeypatch.setattr(rt, "select_closer_stalls", lambda *a, **k: [fresh])
+
+    def stop(why=None):
+        raise rt.ApiBudgetExhausted("exhausted in the second reader")
+
+    monkeypatch.setattr(rt, "select_attempt_stalls", stop)
+    assert rt.main(["select-stalls"]) == 2
+    assert "select-stalls stopped: exhausted in the second reader" in capsys.readouterr().err
+    kept = json.loads(rt._f("stall", "cands").read_text())
+    assert sorted(c["issue"] for c in kept) == [1, 9]

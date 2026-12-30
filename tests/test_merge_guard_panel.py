@@ -21,8 +21,17 @@ from types import SimpleNamespace
 
 import pytest
 
+import capabilities
 import feedback
 import merge_guard
+
+
+@pytest.fixture(autouse=True)
+def _runtime_ac_restored(monkeypatch):
+    """These tests cover the check as it runs when restored; its retirement (2026-12-30) has its own
+    file, test_runtime_ac_checks_retired.py."""
+    monkeypatch.delitem(capabilities.DECLARED_RETIREMENTS, "runtime-ac-checks", raising=False)
+
 
 HEAD = "a" * 40
 ON: dict[str, str] = {}  # on by default since 2026-10-12: one router-chosen reviewer

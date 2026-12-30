@@ -87,7 +87,16 @@ def _all_label_names(item: dict) -> list[str]:
     return out
 
 
+def retired() -> bool:
+    """The owner retired this check on 2026-12-30. `capabilities.DECLARED_RETIREMENTS` is the one
+    record: deleting its entry brings every caller below back. Nothing is required while it stands, so
+    a labelled PR merges as if unlabelled instead of waiting on a proof that no longer runs."""
+    return "runtime-ac-checks" in capabilities.DECLARED_RETIREMENTS
+
+
 def required(item: dict, path: Path) -> bool:
+    if retired():
+        return False
     labels = {label.lower() for label in _all_label_names(item)}
     normalized = labels | {label.split(":", 1)[1].strip() for label in labels if ":" in label}
     return bool(normalized & RUNTIME_AC_REQUIRED_LABELS) or _enforcing_spec(path)
@@ -108,6 +117,8 @@ def _enforcing_spec(path: Path) -> bool:
 
 def eligibility(item: dict, path: Path) -> dict:
     """Return exact, target-local evidence that makes a closer gate eligible."""
+    if retired():
+        return {"required": False, "source": "retired", "refs": []}
     raw_labels = _all_label_names(item)
     matched_labels = []
     for raw in raw_labels:
@@ -3071,6 +3082,27 @@ def _tests_skipped(row) -> bool:
     return bool(SKIPPED_TESTS.search(output))
 
 
+def _break_not_applicable(row) -> bool:
+    """A deliberate break that had nothing to break: the change edits no source file.
+
+    `local_verify` answers NOT_APPLICABLE there and `runtime_ac` maps it to a non-blocking PASS (owner
+    decision 2026-12-12). It is no proof either, so it is passed over, never counted as one."""
+    if row.get("type") != "deliberate_break" or row.get("status") != "PASS":
+        return False
+    proof = _deliberate_break_proof(row)
+    return (
+        proof is not None
+        and proof["verdict"] == "NOT_APPLICABLE"
+        and not proof["error"]
+        and proof["green"]["returncode"] in (None, 0)
+    )
+
+
+def _only_not_applicable(executable) -> bool:
+    """Nothing but breaks that had nothing to break: no check of the run proved anything."""
+    return all(_break_not_applicable(r) for r in executable)
+
+
 def executable_checks_passed(run) -> bool:
     """Every executable check of a verification run PASSED and ran its proof: the one PASS rule of
     the post-merge recheck and the pre-merge check.
@@ -3081,7 +3113,8 @@ def executable_checks_passed(run) -> bool:
     manual NEEDS_REVIEW keeps a run from PASS, and so does a test the runner reports skipped or
     xfailed, a failed or hollow deliberate break, or no executable check at all. A check whose
     status reads PASS can still be one of the last three, so the gate's per-check statuses alone
-    do not decide it.
+    do not decide it. A break that does not apply (`_break_not_applicable`) neither blocks nor
+    proves: another executable check has to pass.
     """
     if not isinstance(run, dict):
         return False
@@ -3092,10 +3125,12 @@ def executable_checks_passed(run) -> bool:
     ]
     return bool(
         executable
+        and not _only_not_applicable(executable)
         and all(
             r.get("status") == "PASS"
             and (
                 r.get("type") != "deliberate_break"
+                or _break_not_applicable(r)
                 or (
                     (proof := _deliberate_break_proof(r)) is not None
                     and proof["verdict"] == "PASS"
@@ -3128,9 +3163,13 @@ def unproven_checks(run) -> list[dict]:
     if not isinstance(run, dict):
         return []
     found: list[dict] = []
-    for r in run.get("check_results") or []:
-        if not isinstance(r, dict) or r.get("type") == "manual":
-            continue
+    executable = [
+        r
+        for r in run.get("check_results") or []
+        if isinstance(r, dict) and r.get("type") != "manual"
+    ]
+    nothing_proved = _only_not_applicable(executable)
+    for r in executable:
         causes: list[str] = []
         if r.get("status") != "PASS":
             causes.append(f"status {r.get('status')}")
@@ -3145,7 +3184,7 @@ def unproven_checks(run) -> list[dict]:
                     causes.append(UNPROVEN_BREAK_GREEN_FAILED)
                 elif verdict.startswith("FAIL_HOLLOW"):
                     causes.append(UNPROVEN_BREAK_HOLLOW)
-                elif verdict != "PASS":
+                elif verdict != "PASS" and (nothing_proved or not _break_not_applicable(r)):
                     causes.append(f"deliberate break: verdict {verdict or 'none'}")
                 if proof.get("error"):
                     causes.append(f"deliberate break: error {str(proof['error'])[:80]}")
@@ -3345,7 +3384,7 @@ def gate_status(
     The gate remains a hard opt-in safety gate: a required active closer blocks
     on a missing spec, disabled execution, errors, or any verdict except PASS.
     """
-    if item.get("lane") != "closer":
+    if item.get("lane") != "closer" or retired():
         return None
     resolved_env: Mapping[str, Any] = os.environ if env is None else env
     target = str(item.get("target") or "")
@@ -4116,6 +4155,17 @@ def _command_spec(worktree: str, command: str) -> dict:
 
 
 def _selftest() -> None:
+    """The gate as it runs when restored: its retirement (2026-12-30) is lifted for the self-test only."""
+    from unittest.mock import patch
+
+    declared = {
+        k: v for k, v in capabilities.DECLARED_RETIREMENTS.items() if k != "runtime-ac-checks"
+    }
+    with patch.dict(capabilities.DECLARED_RETIREMENTS, declared, clear=True):
+        _selftest_body()
+
+
+def _selftest_body() -> None:
     import sys
     import tempfile
 
@@ -4587,6 +4637,8 @@ def premerge_status(
     the closer treats like `off` (merge as before)."""
     resolved = os.environ if env is None else env
     now = time.time() if now is None else float(now)
+    if retired():
+        return {"state": "off"}
     if str(resolved.get("ORCH_RUN_RUNTIME_AC", "1")).strip() == "0":
         return {"state": "off"}
     if str(resolved.get(PREMERGE_FLAG, "1")).strip() == "0":

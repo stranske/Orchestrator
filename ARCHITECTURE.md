@@ -143,8 +143,15 @@ offload to GitHub when local load would hurt performance. Two rails, no role:
   line prints `local agents 0/0, drainable 0 here` and names the setting, because nothing on that host drains
   it. Unset or unparseable keeps the fuse of 10. Without it a runner's absent claims file read as
   unknown and failed toward LOCAL mode.
-- **`local_loop.py tick`** (controller pass, ~15 min) — one GraphQL search per tick for open PRs labelled
-  `agents:local-loop`; a PR whose head and check rollup were already acted on costs nothing more. When CI
+- **`local_loop.py tick`** (controller pass, ~15 min) — a paginated GraphQL search for open PRs labelled
+  `agents:local-loop`. The loop reads all check pages for a red head before deciding and defers the PR
+  if a page is unreadable. It judges each check by its newest completed non-cancelled run. A GitHub
+  `FAILURE` with cancelled checks and no failed or running checks triggers one rerun request per
+  affected workflow run, recorded before sending and attempted once per PR head. While GitHub still shows
+  the same cancelled jobs, the loop waits, for at most 60 minutes. It hands off
+  with `only cancelled checks: <names>` if a run ID is missing, GitHub refuses a rerun (the error is
+  named), the rerun does not appear within that hour, or the finished
+  rollup stays red with no failed check. When CI
   reports on the head the last round pushed: red -> re-run the agent on the PR's head branch (lane
   `closer` worktree via `dispatcher.delegate`) with the failing checks and their error lines (job logs,
   REST, max 3, never while the shared REST reset is in the future); green -> the issue's acceptance
@@ -267,6 +274,9 @@ from the same route (2026-12-19, owner decision "Count once the test is fixed";
 routed finding, success a later head or the merge passing the routed break check, a later head or
 merge still hollow a terminal failure, and a merge whose recheck could not grade the break excluded,
 never a failure. Until then those steps came from two October delivery edges, another consumer.
+
+**`runtime-ac-checks` was retired on 2026-12-30 (`capabilities.DECLARED_RETIREMENTS`): the shadow runs above
+and the recheck below are off while that entry stands.**
 
 Durability sweep also rechecks existing issue specs on the exact merge commit, at most
 `ORCH_RUNTIME_AC_SHADOW_BUDGET` disposable executions per sweep (`12` under `orchestrate.sh`, three
@@ -1373,6 +1383,17 @@ the lane that merged. `merge_guard` still starts its own panel at once for the c
 switch: `ORCH_DISABLE_STEPS=adversarial-sweep`. (A trigger of the existing panel; the diagram's panel
 box is unchanged apart from its description.)
 
+**What a passing review found is filed too (2026-12-28, #2168).** A medium or high finding beside a PASS
+was stored and read by nobody: 52 of 115 passing reviews carried one, and 36 of 48 checked by another
+model were real. The same hourly step now calls `pass_followups.step`. It files one issue for each merge
+when the named line is still on main, no open issue names it and the second reader does not file it.
+At most five a day over all repos, high before medium, then the newest; one a day while fewer than five
+of the last ten closed ones were repaired by a merged change. A merge not filed within seven days leaves
+the list as too old. The step's second line prints filed, waiting, fileable now, left out and too old,
+zeros included. State: `adversarial-pass-followups.json`; receipts: `adversarial-pass-followups/`, apart
+from the BLOCKED ones, which the value-chain monitor counts. Whether it helps: `repaired N of the first
+10 closed`; the finding rate of real defects says seven or more.
+
 
 ## The feedback loop closes over both surfaces
 
@@ -1932,6 +1953,13 @@ commands into the brief ahead of the delivery rules. Demand (2026-11-01..29): 29
 2026-11-15..29, the preparer had something to add for 71; 10 more name shell commands it does not read
 (it reads literal pytest nodes only), e.g. stranske/Workflows#5557, the first live call, `not_applicable`.
 Switched on 2026-11-29 (`lane_hooks: true` in closer-core's `config.json`; `false` turns it off).
+
+**2026-12-30: `runtime-ac-checks` is retired (owner decision) and unbound from `closer:repair` and
+`closer:salvage`.** Its repair hint did not help: 145 of 165 repairs succeeded with it, 51 of 54 without.
+`runtime_ac_gate.retired` reads the one record, `capabilities.DECLARED_RETIREMENTS`, and while the entry stands
+no labelled PR is required to prove anything at merge, and the keepalive shadow runs, the pre-merge check and
+the post-merge recheck do not run. `recheck_merged` stays: `deliberate-break-verifier` and the supervisor's
+closure check call it. The restore steps are beside the entry.
 
 **Second hook: `opener:start` (2026-12-03).** opener-core `Round.start` calls it after the router picks
 the agent and before the start; a LOCAL start's invoke-arm text is appended to the brief. A remote

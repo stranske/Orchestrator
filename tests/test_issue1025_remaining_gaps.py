@@ -17,6 +17,7 @@ import json
 import os
 import signal
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -161,6 +162,33 @@ def test_trigger_write_failure_skips_the_capability_before_a_verdict(
     assert report["evaluated"] == []
     assert report["skipped"][0]["reason"] == "trigger_failed"
     assert report["skipped"][0]["detail"] == "RuntimeError: ledger locked"
+
+
+def test_exempt_rows_do_not_await_regeneration(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    ledger = tmp_path / "capabilities.json"
+    _observer(ledger)
+    state = tmp_path / "state"
+    state.mkdir(exist_ok=True)
+    _bind(monkeypatch, CAP)
+    monkeypatch.setattr(propensity, "TICK_FINDING_FIELDS", {CAP: {"a": ("id",)}})
+    monkeypatch.setattr(propensity, "verdict_exempt_reason", lambda _cap: "observer")
+    day = time.strftime("%Y-%m-%d", time.gmtime(NOW))
+    steps = {CAP: {"artifact": "obs.json", "cadence_days": 1}}
+    _artifact(state, {"a": [{"id": "same"}]}, NOW)
+    (state / propensity.TICK_EVIDENCE_STATE).write_text(
+        json.dumps(
+            {
+                "schema": 1,
+                "capabilities": {CAP: {"artifact_mtime": NOW}},
+                "last_consult_day": day,
+            }
+        ),
+        encoding="utf-8",
+    )
+    report = propensity.tick_evidence(now=NOW, state_dir=state, path=ledger, steps=steps)
+    assert report["awaiting_regeneration"] == []
 
 
 def test_nonexempt_observer_records_one_usefulness_verdict(
