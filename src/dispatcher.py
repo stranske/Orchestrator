@@ -1135,12 +1135,14 @@ def _resume_tokens_from_dispatch_log(log_path: Path) -> set[str]:
                 head = handle.read(_DISPATCH_LOG_HARVEST_MAX_BYTES)
                 handle.seek(-_DISPATCH_LOG_HARVEST_MAX_BYTES, os.SEEK_END)
                 tail = handle.read()
-                payload = head + tail
+                lines = (
+                    head.decode("utf-8", errors="replace").splitlines()
+                    + tail.decode("utf-8", errors="replace").splitlines()
+                )
             else:
-                payload = handle.read()
+                lines = handle.read().decode("utf-8", errors="replace").splitlines()
     except OSError as exc:
         raise RuntimeError(f"dispatch log unreadable: {log_path}: {exc}") from exc
-    lines = payload.decode("utf-8", errors="replace").splitlines()
     return _resume_tokens_from_log_lines(lines)
 
 

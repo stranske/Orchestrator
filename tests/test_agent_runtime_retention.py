@@ -257,6 +257,35 @@ def test_large_dispatch_log_harvests_startup_chat_id_at_log_head(
     ), "Startup chat id in a >2 MB dispatch log head must survive retention prune"
 
 
+def test_dispatch_log_head_tail_slice_keeps_line_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Head/tail harvest must not glue partial lines across the slice seam."""
+    harvest_max = 140
+    monkeypatch.setattr(disp_module, "_DISPATCH_LOG_HARVEST_MAX_BYTES", harvest_max)
+
+    valid_chat_id = "valid-head-chat01"
+    fabricated_id = "12345678abcd"
+    line1 = (f'agent output: {{"chat_id": "{valid_chat_id}", "status": "running"}}\n').encode(
+        "utf-8"
+    )
+    partial_at_head_end = b'noise {"chat_id": "12345678'
+    tail_prefix = b'abcd"}\n'
+    pad_len = harvest_max - len(line1) - len(partial_at_head_end)
+    assert pad_len > 0
+    head_region = line1 + (b"x" * pad_len) + partial_at_head_end
+    assert len(head_region) == harvest_max
+
+    middle_gap = b"y" * (harvest_max + 200)
+    tail_region = tail_prefix + (b"z" * (harvest_max - len(tail_prefix)))
+    log_file = tmp_path / "seam.log"
+    log_file.write_bytes(head_region + middle_gap + tail_region)
+
+    tokens = disp_module._resume_tokens_from_dispatch_log(log_file)
+    assert valid_chat_id in tokens
+    assert fabricated_id not in tokens
+
+
 def test_without_dispatch_log_harvest_pre_fix_prunes_resumed_session(
     isolated_runtime_state, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
