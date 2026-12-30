@@ -2379,14 +2379,18 @@ def test_the_sandbox_shows_only_the_names_of_the_parent_folders(tmp_path, monkey
         assert f'(allow file-read-metadata (literal "{canon}"))' not in profile
         assert f'(allow file-read-metadata (literal "{wt}"))' not in profile
 
-        outside_canon = (tmp_path / "outside/canon").resolve()
-        outside_wt = (tmp_path / "outside/wt").resolve()
+        outside_root = Path("/tmp") / f".orch-2316-outside-{uuid.uuid4().hex[:10]}"
+        outside_canon = outside_root / "canon"
+        outside_wt = outside_root / "wt"
         outside_canon.mkdir(parents=True)
         outside_wt.mkdir(parents=True)
-        outside_profile = producer._red_sandbox(
-            ["pytest", "tests/test_x.py"], outside_wt, outside_canon, root
-        )[2]
-        assert "file-read-metadata" not in outside_profile
+        try:
+            outside_profile = producer._red_sandbox(
+                ["pytest", "tests/test_x.py"], outside_wt, outside_canon, root
+            )[2]
+            assert "file-read-metadata" not in outside_profile
+        finally:
+            shutil.rmtree(outside_root, ignore_errors=True)
     finally:
         shutil.rmtree(layout, ignore_errors=True)
 
