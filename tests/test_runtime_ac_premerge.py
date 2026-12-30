@@ -336,7 +336,7 @@ def test_every_disposition_counted_met_matures_through_the_same_reopen_window(tm
         ],
     )
     early = lh.premerge_outcome(path, post_merge=[], now=100 + 5 * day)
-    assert [early(f"o/r#{i}", 50) for i in (1, 2, 3)] == [None, False, None]
+    assert [early(f"o/r#{i}", 50) for i in (1, 2, 3)] == [None, None, None]  # failures mature too
     late = lh.premerge_outcome(path, post_merge=[], now=100 + 15 * day)
     assert [late(f"o/r#{i}", 50) for i in (1, 2, 3)] == [True, False, True]
 
@@ -611,6 +611,61 @@ def test_a_trial_that_stopped_short_stays_short():
     assert lh.preregistered_readout(hook, cid, full, now=1840000000, entry={}).endswith("PASS")
 
 
+def test_preregistered_readout_does_not_freeze_a_maturation_skewed_pool(tmp_path):
+    """Failures used to judge at 48 h while successes waited out the 14-day reopen window, so the
+    first read at 56 judged per arm froze recent failures in place of pending successes (a true
+    34/56 vs 21/56, p=0.011 froze as 24/56 vs 15/56, p=0.056 NOT MET)."""
+    day = 86400
+    t0 = 1_800_000_000
+    rows, events = [], []
+    for arm in ("invoke", "hold"):
+        for i in range(80):
+            target = f"o/r#{arm}-{i}"
+            ts = t0 if i < 40 else t0 + 18 * day
+            events.append(
+                {
+                    "timestamp": ts,
+                    "metadata": {
+                        "lane_hook": lh.CLOSER_PRE_MERGE_HOOK,
+                        "arm": arm,
+                        "target": target,
+                    },
+                }
+            )
+            met = i % 5 < 3 if arm == "invoke" else i % 8 < 3
+            rows.append(
+                {
+                    "issue": target,
+                    "ts": ts + day,
+                    "disposition": "met" if met else "followup",
+                    "pr": 1,
+                }
+            )
+    path = _outcomes(tmp_path, rows)
+    ledger = {"runtime-ac-checks": {"event_history": events}}
+    hook, cid = lh.CLOSER_PRE_MERGE_HOOK, "runtime-ac-checks"
+    entry: dict = {}
+    early = lh.compare(
+        hook,
+        cid,
+        outcome=lh.premerge_outcome(path, post_merge=[], now=t0 + 20 * day),
+        ledger=ledger,
+        now=t0 + 20 * day,
+    )
+    assert "short" in lh.preregistered_readout(hook, cid, early, now=0, entry=entry)
+    assert "preregistered" not in entry
+    late = lh.compare(
+        hook,
+        cid,
+        outcome=lh.premerge_outcome(path, post_merge=[], now=t0 + 40 * day),
+        ledger=ledger,
+        now=t0 + 40 * day,
+    )
+    final = lh.preregistered_readout(hook, cid, late, now=0, entry=entry)
+    assert final.endswith("PASS") and entry["preregistered"]["invoke"] == [34, 56]
+    assert entry["preregistered"]["hold"] == [21, 56]
+
+
 def test_review_persists_the_frozen_decision(monkeypatch):
     hook, cid = lh.CLOSER_PRE_MERGE_HOOK, "runtime-ac-checks"
     cmps = iter(
@@ -780,7 +835,8 @@ def test_the_outcome_reader_sees_only_evidence_up_to_the_review_clock(tmp_path):
         ],
     )
     assert lh.premerge_outcome(path2, post_merge=[], now=100 + 8 * day)("o/r#2", 50) is None
-    assert lh.premerge_outcome(path2, post_merge=[], now=100 + 11 * day)("o/r#2", 50) is False
+    assert lh.premerge_outcome(path2, post_merge=[], now=100 + 11 * day)("o/r#2", 50) is None
+    assert lh.premerge_outcome(path2, post_merge=[], now=100 + 15 * day)("o/r#2", 50) is False
 
 
 def test_compare_hands_its_clock_to_a_reader_that_takes_one(monkeypatch):
