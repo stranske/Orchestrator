@@ -732,6 +732,7 @@ def test_weekly_collection_errors_remain_visible(monkeypatch, capsys):
         assert "fixture collection failure" in capsys.readouterr().out
 
 
+@pytest.mark.usefixtures("runtime_ac_restored")
 def test_input_off_reads_nested_declared_defaults(tmp_path, monkeypatch):
     # The one declaration with nested defaults was retired 2026-12-23; read it as a live row here.
     monkeypatch.delitem(monitor.capabilities.DECLARED_RETIREMENTS, "range-lane-rollout")
@@ -749,6 +750,7 @@ def test_input_off_reads_nested_declared_defaults(tmp_path, monkeypatch):
     assert rows["range-lane-rollout"]["input_off"] == ["input_off:ORCH_RANGE_LANE_ROLLOUT"]
 
 
+@pytest.mark.usefixtures("runtime_ac_restored")
 def test_nested_default_off_flag_requires_observed_disabled_input(tmp_path):
     path = ledger(tmp_path, ("runtime-ac-checks",))
     for env in ({}, {"ORCH_RUNTIME_AC_ALLOW_COMMANDS": "1"}):
@@ -1810,3 +1812,11 @@ def test_route_weights_export_old_reader_inconsistent():
         capabilities.load_declared = original_load
         monitor._brain = original_brain
         monitor.SITUATION_QUERIES = original_situation_queries
+
+
+@pytest.fixture
+def runtime_ac_restored(monkeypatch):
+    """The check as it runs when restored; see test_runtime_ac_checks_retired.py."""
+    monkeypatch.delitem(
+        monitor.capabilities.DECLARED_RETIREMENTS, "runtime-ac-checks", raising=False
+    )

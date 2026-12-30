@@ -109,10 +109,10 @@ def test_switches_called_default_off_are_off_in_orchestrate(
 def test_on_by_default_switch_in_paragraph_is_rejected(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Naming an on-by-default switch (ORCH_RUN_RUNTIME_AC) in the paragraph fails the guard."""
+    """Naming an on-by-default switch (ORCH_RUN_ADVERSARIAL_REVIEW) in the paragraph fails the guard."""
     paragraph = _safety_switches_paragraph(CLAUDE_MD.read_text(encoding="utf-8"))
-    broken = paragraph + " Also `ORCH_RUN_RUNTIME_AC`."
-    with pytest.raises(AssertionError, match="ORCH_RUN_RUNTIME_AC"):
+    broken = paragraph + " Also `ORCH_RUN_ADVERSARIAL_REVIEW`."
+    with pytest.raises(AssertionError, match="ORCH_RUN_ADVERSARIAL_REVIEW"):
         _assert_default_off_paragraph(broken, monkeypatch)
 
 
@@ -133,8 +133,8 @@ def test_ambient_env_overrides_do_not_mask_orchestrate_defaults(
     """Ambient ORCH_* env vars must neither hide an ON default nor break an OFF default."""
     monkeypatch.setenv("ORCH_DISPATCH_LANE", "1")
     monkeypatch.setenv("ORCH_RESEARCH_ARM", "1")
-    monkeypatch.setenv("ORCH_RUN_RUNTIME_AC", "0")
+    monkeypatch.setenv("ORCH_RUN_ADVERSARIAL_REVIEW", "0")
     paragraph = _safety_switches_paragraph(CLAUDE_MD.read_text(encoding="utf-8"))
     _assert_default_off_paragraph(paragraph, monkeypatch)
-    with pytest.raises(AssertionError, match="ORCH_RUN_RUNTIME_AC"):
-        _assert_default_off_paragraph(paragraph + " `ORCH_RUN_RUNTIME_AC`.", monkeypatch)
+    with pytest.raises(AssertionError, match="ORCH_RUN_ADVERSARIAL_REVIEW"):
+        _assert_default_off_paragraph(paragraph + " `ORCH_RUN_ADVERSARIAL_REVIEW`.", monkeypatch)
