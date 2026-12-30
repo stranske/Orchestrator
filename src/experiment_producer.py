@@ -1061,6 +1061,10 @@ def _red_sandbox(argv, wt, canon, root):
     profile += f"(deny file-read* (subpath {quote(str(Path.home()))}))"
     for path in {str(Path(wt).resolve()), str(Path(canon).resolve()), sys.prefix}:
         profile += f"(allow file-read* (subpath {quote(path)}))"
+    # pytest asks of each folder above the test whether it is a file. A denied answer ends the collection, so
+    # the folders above the worktree may be asked for (never listed or read).
+    for parent in Path(wt).resolve().parents:
+        profile += f"(allow file-read-metadata (literal {quote(str(parent))}))"
     # A consumer's .venv often links to a uv interpreter under HOME (denied above). Allow each link on the
     # way, the interpreter and its library folder, read-only, or sandbox-exec cannot start the runner. Never the
     # whole folder around them: for a program in ~/.local/bin that would open all of ~/.local.
