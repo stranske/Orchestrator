@@ -43,6 +43,7 @@ _WORDS = {3: "three", 10: "ten", 12: "twelve"}
 
 def _read_raw() -> dict[str, str]:
     names = ("ARCHITECTURE.md", "README.md", "CLAUDE.md", "ORCHESTRATOR.md")
+    # The exec mirror is flat, so the module is read from where it was imported.
     files = {n: REPO / n for n in names} | {"src/adapters.py": Path(adapters.__file__)}
     return {n: p.read_text(encoding="utf-8") for n, p in files.items()}
 
@@ -134,6 +135,13 @@ _SWEEP_ANCHOR = "disposable executions per sweep"
 _TICK_PHASE_ANCHOR = "off unless `ORCH_TICK_PHASE_CONSULT=1` in `orchestrate.sh`"
 _README_RUNTIME_ANCHOR = "runtime_ac_gate.reopen_policy"
 _OFFLOAD_ANCHOR = "an offload takes"
+# ORCHESTRATOR.md passages that are one source line each: (line anchor, words in its sentence).
+_ORCHESTRATOR_LINES = (
+    ("codex/claude default OK + 429-shed", "cursor="),
+    ("| mechanical (format", "cursor(composer, "),
+    ("| review (advisory", "eyes first"),
+    ("Never give it small/mechanical/polish work", "flat seats"),
+)
 
 
 def _paragraph_required(raw: dict[str, str], required: list[tuple[str, str]]) -> list[str]:
@@ -207,6 +215,12 @@ def _paragraph_required(raw: dict[str, str], required: list[tuple[str, str]]) ->
         for sentence in need["ORCHESTRATOR.md"]:
             if "ORCH_OFFLOAD_TIER" in sentence and sentence not in offload_para:
                 faults.append(f"ORCHESTRATOR.md: offload paragraph missing {sentence!r}")
+
+    for anchor, words in _ORCHESTRATOR_LINES:
+        line = next((ln for ln in raw["ORCHESTRATOR.md"].splitlines() if anchor in ln), "")
+        (sentence,) = (s for s in need["ORCHESTRATOR.md"] if words in s)
+        if sentence not in line:
+            faults.append(f"ORCHESTRATOR.md: line {anchor!r} missing {sentence!r}")
 
     module_para = _paragraph_flat(raw["src/adapters.py"], "cursor has TWO modes")
     build_para = _paragraph_flat(raw["src/adapters.py"], "cursor: mode None")
