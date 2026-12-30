@@ -155,11 +155,7 @@ def _paragraph_required(raw: dict[str, str], required: list[tuple[str, str]]) ->
         ),
         "reopen": (
             reopen,
-            [
-                s
-                for s in need["ARCHITECTURE.md"]
-                if "allows reopen" in s or "kill switch" in s
-            ],
+            [s for s in need["ARCHITECTURE.md"] if "allows reopen" in s or "kill switch" in s],
         ),
     }
     for label, (para, sentences) in arch_by_para.items():
@@ -301,6 +297,4 @@ def test_deliberate_break_reopen_defaults_off_fails_the_guard(
     broken = dict(documents)
     broken["ARCHITECTURE.md"] = " ".join(broken_arch.split())
     assert "unset or" in broken["ARCHITECTURE.md"]
-    assert any(
-        "defaults OFF" in fault for fault in _faults(broken, _required(), raw=raw_broken)
-    )
+    assert any("defaults OFF" in fault for fault in _faults(broken, _required(), raw=raw_broken))
