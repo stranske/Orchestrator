@@ -2194,6 +2194,8 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
     root = runtime_ac_gate.spec_path("", spec_dir=spec_dir).parent
     if dry_run:
         summary["off"] = "dry run"
+    elif runtime_ac_gate.retired():
+        summary["off"] = "runtime-ac-checks is retired"
     elif os.environ.get("ORCH_RUN_RUNTIME_AC") != "1":
         summary["off"] = "ORCH_RUN_RUNTIME_AC is not 1"
     elif not root.is_dir():

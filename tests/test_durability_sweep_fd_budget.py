@@ -27,10 +27,19 @@ import resource
 import pytest
 
 import backlog
+import capabilities
 import durability_sweep
 import feedback
 import provision
 import runtime_ac_gate
+
+
+@pytest.fixture(autouse=True)
+def _runtime_ac_restored(monkeypatch):
+    """These tests cover the check as it runs when restored; its retirement (2026-12-30) has its own
+    file, test_runtime_ac_checks_retired.py."""
+    monkeypatch.delitem(capabilities.DECLARED_RETIREMENTS, "runtime-ac-checks", raising=False)
+
 
 NOW = 1_790_000_000  # 2026-09-21T14:13:20Z
 DAY = 86400

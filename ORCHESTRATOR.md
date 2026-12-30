@@ -298,7 +298,9 @@ homebrew/local PATH exported (ccusage, vibe, cursor-agent live outside the defau
   verifier/tool checks and gates results as `PASS`/`FAIL`/`NEEDS_REVIEW`; command/non-regression checks
   require the additional `--allow-command-checks` flag, and shell-control commands are refused. Use
   `python3 src/runtime_ac.py --results spec.json --result-json results.json` to gate externally collected
-  evidence, and `--record-run-id <run_id>` to patch `outcomes.verifier_verdict`. For closer PRs,
+  evidence, and `--record-run-id <run_id>` to patch `outcomes.verifier_verdict`.
+  **`runtime-ac-checks` was retired on 2026-12-30 (`capabilities.DECLARED_RETIREMENTS`): the merge gate described
+  next requires nothing while that entry stands.** For closer PRs,
   `merge_guard.py` treats those same labels on the PR, or a spec at
   `~/.codex/orchestrator/runtime-ac/<target-slug>.json`, as a required runtime-AC gate: a dry run
   reports it; an active merge blocks until a spec exists, `ORCH_RUN_RUNTIME_AC=1` is set, and the gate
