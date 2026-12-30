@@ -584,6 +584,8 @@ def cancelled_pr():
 
 
 def test_only_cancelled_checks_are_repeated_once(monkeypatch):
+    # Gate deliberate-break (#2167): reverting _CANCELLED_EXCLUDED_FROM_FAILED fails here on base.
+    assert ll._CANCELLED_EXCLUDED_FROM_FAILED
     pr = cancelled_pr()
     check_contexts(pr)["nodes"].extend(
         [
