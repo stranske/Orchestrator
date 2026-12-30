@@ -318,3 +318,96 @@ def test_auto_reconcile_tasks_longer_code_fence_does_not_close_on_shorter_fence(
     assert lines[1] == f"- [x] {task}", "Tasks copy is checked"
     assert lines[5] == f"- [ ] {task}", "checkbox inside 4-backtick block stays unchecked"
     assert lines[8] == f"- [ ] {task}", "second checkbox inside block stays unchecked"
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["lf", "crlf"])
+def test_auto_reconcile_tasks_commented_heading_keeps_acceptance_protection(newline: str) -> None:
+    """A peer heading inside an HTML comment does not end the Acceptance Criteria section."""
+    task = "Add widget.js"
+    body = newline.join(
+        [
+            "### Tasks",
+            f"- [ ] {task}",
+            "",
+            "### Acceptance Criteria",
+            "<!--",
+            "### Notes",
+            "-->",
+            f"- [ ] {task}",
+            f"<!-- - [ ] {task} -->",
+            "<!-- ## Notes --> trailing",
+            f"- [ ] {task}",
+        ]
+    )
+    outcome = _run_auto_reconcile(body, [task])
+    lines = outcome["body"].split(newline)
+    assert outcome["result"]["updated"] is True, outcome["result"]
+    assert lines[1] == f"- [x] {task}", "Tasks copy is checked"
+    assert lines[7] == f"- [ ] {task}", "commented heading does not clear acceptance protection"
+    assert lines[10] == f"- [ ] {task}", "inline-commented heading does not clear protection"
+
+
+def test_auto_reconcile_tasks_never_checks_a_commented_checkbox() -> None:
+    """A checkbox inside an HTML comment outside acceptance stays untouched; trailing notes survive."""
+    task = "Add widget.js"
+    body = "\n".join(
+        [
+            "### Tasks",
+            f"- [ ] {task} <!-- note -->",
+            "<!--",
+            f"- [ ] {task}",
+            "-->",
+            f"<!-- - [ ] {task} -->",
+        ]
+    )
+    outcome = _run_auto_reconcile(body, [task])
+    lines = outcome["body"].splitlines()
+    assert outcome["result"]["updated"] is True, outcome["result"]
+    assert lines[1] == f"- [x] {task} <!-- note -->", "visible checkbox is checked, comment kept"
+    assert lines[3] == f"- [ ] {task}", "multi-line commented checkbox stays unchecked"
+    assert lines[5] == f"<!-- - [ ] {task} -->", "inline commented checkbox stays unchecked"
+
+
+@pytest.mark.parametrize(
+    ("acceptance", "peer", "nested"),
+    [
+        ("### Acceptance", "### Tasks", "#### Functional checks"),
+        ("**Acceptance Criteria**", "**Tasks**", "### Subchecks"),
+        ("__Acceptance__", "__Tasks__", "**Functional checks**"),
+        ("Acceptance Criteria:", "Tasks:", "#### Functional checks"),
+        ("Acceptance:", "Tasks:", "**Functional checks**"),
+        ("Definition of Done:", "Tasks:", "### Subchecks"),
+    ],
+    ids=["h3_acceptance", "bold_ac", "underline_acceptance", "colon_ac", "colon_acc", "colon_dod"],
+)
+@pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["lf", "crlf"])
+def test_auto_reconcile_tasks_recognizes_scope_parser_acceptance_heading_forms(
+    acceptance: str, peer: str, nested: str, newline: str
+) -> None:
+    """Every acceptance heading form issue_scope_parser.js accepts protects its checkboxes."""
+    task = "Add widget.js"
+    body = newline.join(
+        [
+            acceptance,
+            f"- [ ] {task}",
+            nested,
+            f"- [ ] {task}",
+            "",
+            peer,
+            f"- [ ] {task}",
+        ]
+    )
+    outcome = _run_auto_reconcile(body, [task])
+    lines = outcome["body"].split(newline)
+    assert outcome["result"]["updated"] is True, outcome["result"]
+    assert lines[1] == f"- [ ] {task}", "acceptance copy stays unchecked"
+    assert lines[3] == f"- [ ] {task}", "nested acceptance copy stays unchecked"
+    assert lines[6] == f"- [x] {task}", "Tasks copy is checked"
+
+
+def test_auto_reconcile_tasks_acceptance_notes_heading_is_not_acceptance() -> None:
+    """`### Acceptance notes` is not an acceptance heading, so its copies are reconciled."""
+    task = "Add widget.js"
+    body = "\n".join(["### Acceptance notes", f"- [ ] {task}"])
+    outcome = _run_auto_reconcile(body, [task])
+    assert outcome["body"].splitlines()[1] == f"- [x] {task}"

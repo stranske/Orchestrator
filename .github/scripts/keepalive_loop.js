@@ -1594,10 +1594,12 @@ const ACCEPTANCE_HEADING_PATTERNS = [
   /acceptance\s*criteria/i,
   /definition\s*of\s*done/i,
   /done\s*criteria/i,
+  // A bare `Acceptance` heading (issue_scope_parser alias), anchored so `Acceptance notes` does not match.
+  /^acceptance$/i,
 ];
 
 function isAcceptanceHeading(line) {
-  const stripped = line.replace(/^#{1,6}\s+/, '').replace(/\*\*/g, '').replace(/:?\s*$/, '').trim();
+  const stripped = line.replace(/^\s*#{1,6}\s+/, '').replace(/\*\*|__/g, '').replace(/:?\s*$/, '').trim();
   return ACCEPTANCE_HEADING_PATTERNS.some(pattern => pattern.test(stripped));
 }
 
@@ -6907,6 +6909,30 @@ async function analyzeTaskCompletion({ github: rawGithub, context, prNumber, bas
  * @param {object} [params.core] - Optional core for logging
  * @returns {Promise<{updated: boolean, tasksChecked: number, details: string}>}
  */
+// Section labels issue_scope_parser.js accepts (its SECTION_DEFS aliases), as `Label:` or bold.
+const RECONCILE_COLON_HEADING_LABELS = new Set([
+  'scope', 'issue scope', 'why', 'background', 'context', 'overview',
+  'tasks', 'task', 'task list', 'implementation', 'implementation notes', 'to do', 'todo', 'to-do',
+  'acceptance criteria', 'acceptance', 'definition of done', 'done criteria',
+]);
+
+// ATX headings keep their level; bold/underline and `Label:` section headings count as level 2.
+// Any other bold line is a subheading (level 7): it can never end an acceptance section.
+function parseReconcileHeading(line) {
+  const atx = parseHeading(line);
+  if (atx !== null) return atx;
+  const bold = line.match(/^\s*(?:\*\*|__)(.+?)(?:\*\*|__)\s*:?\s*$/);
+  if (bold && bold[1].trim()) {
+    const title = bold[1].trim().replace(/\s*:\s*$/, '');
+    return { level: RECONCILE_COLON_HEADING_LABELS.has(title.toLowerCase()) ? 2 : 7, title };
+  }
+  const colon = line.match(/^\s*([A-Za-z][A-Za-z -]*?)\s*:\s*$/);
+  if (colon && RECONCILE_COLON_HEADING_LABELS.has(colon[1].toLowerCase())) {
+    return { level: 2, title: colon[1] };
+  }
+  return null;
+}
+
 async function autoReconcileTasks({ github: rawGithub, context, prNumber, baseSha, headSha, llmCompletedTasks, core }) {
   // Wrap github client with rate-limit-aware retry
   let github;
@@ -7015,13 +7041,15 @@ async function autoReconcileTasks({ github: rawGithub, context, prNumber, baseSh
     // `Add x` (#2117).
     const pattern = new RegExp(`^(\\s*(?:[-*+]|\\d+[.)])\\s*)\\[\\s*\\](\\s*${escaped}\\s*)$`, 'i');
     let codeFence = null;
+    let inHtmlComment = false;
     let acceptanceLevel = null;
     let replaced = false;
     const lines = updatedBody.split('\n');
     for (let index = 0; index < lines.length; index++) {
       const line = lines[index].replace(/\r$/, '');
       if (codeFence === null) {
-        const fenceMatch = line.match(/^\s*(`{3,}|~{3,})(.*)$/);
+        // Fence markers inside an open HTML comment are not fences (issue_scope_parser.js).
+        const fenceMatch = !inHtmlComment && line.match(/^\s*(`{3,}|~{3,})(.*)$/);
         if (fenceMatch) {
           if (!(fenceMatch[1][0] === '`' && fenceMatch[2].includes('`'))) {
             codeFence = { char: fenceMatch[1][0], length: fenceMatch[1].length };
@@ -7035,17 +7063,42 @@ async function autoReconcileTasks({ github: rawGithub, context, prNumber, baseSh
         }
         continue;
       }
-      const heading = parseHeading(line);
+      // Drop <!-- ... --> spans (which may span lines) so commented headings and checkboxes are inert.
+      let visibleLine = '';
+      let offset = 0;
+      while (offset < line.length) {
+        if (inHtmlComment) {
+          const end = line.indexOf('-->', offset);
+          if (end < 0) break;
+          inHtmlComment = false;
+          offset = end + 3;
+        } else {
+          const start = line.indexOf('<!--', offset);
+          if (start < 0) {
+            visibleLine += line.slice(offset);
+            break;
+          }
+          visibleLine += line.slice(offset, start);
+          inHtmlComment = true;
+          offset = start + 4;
+        }
+      }
+      const heading = parseReconcileHeading(visibleLine);
       if (heading !== null) {
-        if (isAcceptanceHeading(line)) {
+        if (isAcceptanceHeading(visibleLine)) {
           acceptanceLevel = acceptanceLevel === null ? heading.level : Math.min(acceptanceLevel, heading.level);
         } else if (acceptanceLevel !== null && heading.level <= acceptanceLevel) {
           acceptanceLevel = null;
         }
+        continue;
       }
-      if (acceptanceLevel !== null || !pattern.test(line)) continue;
+      if (acceptanceLevel !== null) continue;
+      const visibleMatch = visibleLine.match(pattern);
+      // Rewrite only when the visible checkbox sits at the same offset in the original line.
+      if (!visibleMatch || !line.startsWith(`${visibleMatch[1]}[`)) continue;
       const cr = lines[index].endsWith('\r') ? '\r' : '';
-      lines[index] = line.replace(pattern, '$1[x]$2') + cr;
+      const prefix = visibleMatch[1];
+      lines[index] = prefix + line.slice(prefix.length).replace(/^\[\s*\]/, '[x]') + cr;
       replaced = true;
     }
 
