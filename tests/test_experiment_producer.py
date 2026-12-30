@@ -1744,6 +1744,7 @@ def test_the_sandbox_can_start_a_linked_interpreter_under_home(tmp_path, monkeyp
     stub = tmp_path / "sandbox-exec"
     stub.touch()
     monkeypatch.setattr(exp_abcd.adapters, "SANDBOX_EXEC", str(stub))
+    monkeypatch.setenv("HOME", str(home))
     monkeypatch.setattr(producer.Path, "home", classmethod(lambda cls: home))
     profile = producer._red_sandbox([str(python), "-m", "pytest"], canon, canon, tmp_path)[2]
     for link in (python, alias):
@@ -1780,6 +1781,7 @@ def test_a_runner_in_a_broad_home_folder_does_not_open_that_folder(tmp_path):
     canon = tmp_path / "repo"
     canon.mkdir()
     with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("HOME", str(home))
         patch.setattr(producer.Path, "home", classmethod(lambda cls: home))
         if not real_sandbox:
             stub = tmp_path / "sandbox-exec"
@@ -2346,6 +2348,7 @@ def test_the_sandbox_shows_only_the_names_of_the_parent_folders(tmp_path, monkey
     stub = tmp_path / "sandbox-exec"
     stub.touch()
     monkeypatch.setattr(exp_abcd.adapters, "SANDBOX_EXEC", str(stub))
+    monkeypatch.setenv("HOME", str(home))
     monkeypatch.setattr(producer.Path, "home", classmethod(lambda cls: home))
 
     profile = producer._red_sandbox(["pytest", "tests/test_x.py"], wt, canon, root)[2]
