@@ -729,7 +729,8 @@ def append_context(
     if os.environ.get("ORCH_REPO_PLAYBOOK", "").strip() == "0":
         return prompt
     # PBM-P1's hold arm (playbook_miner.production_arm, pre-registered 2026-12-12): the mined section
-    # is left out, the registry's own playbook still goes in.
+    # is left out while the test has no stored verdict; once a verdict is stored, production_arm()
+    # returns "invoke" and stops holding rules back. The registry's own playbook always goes in.
     try:
         import playbook_miner
 
