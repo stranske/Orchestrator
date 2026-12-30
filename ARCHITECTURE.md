@@ -2807,7 +2807,8 @@ Fine-Art-Archive audit documented *why*: its useful content is gated behind
 of which is factually wrong — it tells auditors a repository's default branch is something it is not.
 Demotion silences that. A repair proposal names it, with the words attached.
 
-`capability_propensity.propose_repair` reads two inputs:
+`capability_propensity.propose_repair` reads two inputs, for capabilities that can earn a usefulness
+verdict; the report counts the exempt ones it leaves out (#2282):
 
 1. **`not_useful` verdicts, with their evidence carried forward.** That is the whole difference
    between a flag and a repair: *"0.5, one bad verdict"* is a number, *"308 characters, one clause
@@ -3030,7 +3031,9 @@ success 81), was days from retirement with nothing to hold it. Now the weekly sw
 `capabilities.auto_renew_on_outcomes` before its gate-expiry notice: every row inside the notice window,
 or already retired by its expiry, whose value-chain row shows `outcome_success > 0` in the trailing
 window renews through the same `renew` (reason generated, the monitor row quoted as the evidence ref);
-a row with no outcomes is left alone and expires on schedule. The monitor reads expiry-retired rows on
+a row with no outcomes is left alone and expires on schedule. A row whose success is not measured (None,
+never 0) is held on its use in the same window, its acts or, where those cannot be measured, its usable
+runs, and the line names it (#2282). The monitor reads expiry-retired rows on
 request (`report(include_expired=True)`), so a timed-out row's own outcomes can still bring it back.
 The section prints `renewed N; refused N; no outcome N (expire on schedule); delivering inside the
 notice window and not renewed N` together. It renews only on the live weekly run or an explicit ledger

@@ -380,7 +380,11 @@ def test_the_drained_line_states_coverage_by_count(brain):
         "stated-repair reader offloads used 0, answered 0, deferred 0, next sweep up to 0; "
         "stated-repair backfill fully drained; bare-reference 0; "
         "same-issue backfill fully drained; post-merge " in empty["line"]
-        and "; review-followup backfill fully drained" in empty["line"]
+        and (
+            "; review-followup backfill fully drained, re-read 0 "
+            "(broke_later 0, confirmed 0, closed 0, waiting 0, unread 0, role runs 0)"
+        )
+        in empty["line"]
     ), empty["line"]
     assert empty["line"].endswith("; pending 0, fully drained"), empty["line"]
     _merged("judged", "o/r", 101, NOW - 20 * DAY)
@@ -391,7 +395,11 @@ def test_the_drained_line_states_coverage_by_count(brain):
         "stated-repair reader offloads used 0, answered 0, deferred 0, next sweep up to 0; "
         "stated-repair backfill fully drained; bare-reference 0; "
         "same-issue backfill fully drained; post-merge " in judged["line"]
-        and "; review-followup backfill fully drained" in judged["line"]
+        and (
+            "; review-followup backfill fully drained, re-read 0 "
+            "(broke_later 0, confirmed 0, closed 0, waiting 0, unread 0, role runs 0)"
+        )
+        in judged["line"]
     ), judged["line"]
     assert judged["line"].endswith("; pending 0, fully drained"), judged["line"]
     read = judged["fix_search"]["repos"]["o/r"]
