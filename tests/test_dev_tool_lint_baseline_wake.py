@@ -298,8 +298,8 @@ def test_park_triage_probe_points_at_ready_flag():
     }
 
 
-def _expected_docs_head_branch(merge_sha: str) -> str:
-    return f"chore/lint-baseline-{merge_sha[:12]}"
+def _expected_docs_head_branches(merge_sha: str) -> tuple[str, str]:
+    return ("chore/lint-baseline", f"chore/lint-baseline-{merge_sha[:12]}")
 
 
 def _b64(text: str) -> dict[str, str]:
@@ -316,7 +316,7 @@ def _maybe_merged_pr_pulls(argv: list[str]) -> list[dict[str, object]] | None:
     return None
 
 
-def _happy_gh(head: str):
+def _happy_gh(head: str, docs_branch: str | None = None):
     def gh(argv: list[str]):
         if argv[0] == "api" and f"path={wake.PIN_PATH}" in argv[1]:
             return [
@@ -358,8 +358,10 @@ def _happy_gh(head: str):
             state = argv[argv.index("--state") + 1]
             if state == "open":
                 head_idx = argv.index("--head")
-                assert argv[head_idx + 1] == _expected_docs_head_branch(head)
+                assert argv[head_idx + 1] in _expected_docs_head_branches(head)
                 assert ":" not in argv[head_idx + 1]
+                if docs_branch is not None and argv[head_idx + 1] != docs_branch:
+                    return []
                 return [
                     {
                         "number": 99,
@@ -392,6 +394,43 @@ def test_evaluate_happy_path_with_stubbed_github():
     result = wake.evaluate(gh_fn=_happy_gh(head))
     assert result["ready"] is True
     assert result["docs_pr"]["number"] == 99
+
+
+@pytest.mark.parametrize("branch_kind", ["stable", "per_sha"])
+def test_evaluate_matches_docs_pr_on_stable_or_per_sha_branch(branch_kind):
+    head = "cafebabe" + "0" * 32
+    stable, per_sha = _expected_docs_head_branches(head)
+    branch = stable if branch_kind == "stable" else per_sha
+    result = wake.evaluate(gh_fn=_happy_gh(head, docs_branch=branch))
+    assert result["ready"] is True, result
+    assert result["docs_pr"]["number"] == 99
+
+
+def test_automated_docs_pr_queries_stable_and_per_sha_branches():
+    head = "d" * 40
+    heads: list[str] = []
+    row = {
+        "number": 7,
+        "isDraft": False,
+        "state": "MERGED",
+        "createdAt": "2026-12-30T13:00:00Z",
+        "body": f"After `{head}`. `{wake.RECORDER_MARKER}`",
+    }
+
+    def gh(argv: list[str]):
+        heads.append(argv[argv.index("--head") + 1])
+        state = argv[argv.index("--state") + 1]
+        if argv[argv.index("--head") + 1] == f"chore/lint-baseline-{head[:12]}" and (
+            state == "merged"
+        ):
+            return [row]
+        return []
+
+    found = wake._automated_docs_pr(gh_fn=gh, after_merge_at=None, merge_sha=head)
+    assert found is row
+    assert "chore/lint-baseline" in heads
+    assert f"chore/lint-baseline-{head[:12]}" in heads
+    assert wake.docs_pr_head_branches(head) == _expected_docs_head_branches(head)
 
 
 def test_evaluate_rejects_failed_ci():
@@ -620,7 +659,7 @@ def test_refresh_does_not_latch_when_recorder_pr_closes(tmp_path):
 
     def gh_closed(argv: list[str]):
         if argv[:2] == ["pr", "list"] and "--head" in argv:
-            assert argv[argv.index("--head") + 1] == _expected_docs_head_branch(head)
+            assert argv[argv.index("--head") + 1] in _expected_docs_head_branches(head)
             if argv[argv.index("--state") + 1] == "closed":
                 return [
                     {

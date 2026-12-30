@@ -403,6 +403,14 @@ def _docs_pr_matches_merge(
     return True
 
 
+STABLE_DOCS_BRANCH = "chore/lint-baseline"
+
+
+def docs_pr_head_branches(merge_sha: str) -> tuple[str, str]:
+    """Head branches record-lint-baseline may have used for the docs PR of ``merge_sha``."""
+    return (STABLE_DOCS_BRANCH, f"{STABLE_DOCS_BRANCH}-{merge_sha[:12]}")
+
+
 def _automated_docs_pr(
     *,
     gh_fn: Callable[[list[str]], Any],
@@ -411,33 +419,35 @@ def _automated_docs_pr(
     states: tuple[str, ...] = ("OPEN", "MERGED"),
 ) -> dict[str, Any] | None:
     # gh pr list --head takes a bare branch name, not owner:branch (see gh pr list --help).
-    head_branch = f"chore/lint-baseline-{merge_sha[:12]}"
-    for state in states:
-        items = _gh_json(
-            [
-                "pr",
-                "list",
-                "-R",
-                REPO,
-                "--head",
-                head_branch,
-                "--state",
-                state.lower(),
-                "--json",
-                "number,title,isDraft,body,createdAt,state,mergedAt",
-            ],
-            gh_fn=gh_fn,
-        )
-        if not isinstance(items, list):
-            continue
-        for row in items:
-            if _docs_pr_matches_merge(
-                row,
-                after_merge_at=after_merge_at,
-                merge_sha=merge_sha,
-                states=states,
-            ):
-                return row
+    # record-lint-baseline pushes the stable chore/lint-baseline branch (one PR, edited on each
+    # main push); older recorder runs used chore/lint-baseline-<sha12>. Accept either.
+    for head_branch in docs_pr_head_branches(merge_sha):
+        for state in states:
+            items = _gh_json(
+                [
+                    "pr",
+                    "list",
+                    "-R",
+                    REPO,
+                    "--head",
+                    head_branch,
+                    "--state",
+                    state.lower(),
+                    "--json",
+                    "number,title,isDraft,body,createdAt,state,mergedAt",
+                ],
+                gh_fn=gh_fn,
+            )
+            if not isinstance(items, list):
+                continue
+            for row in items:
+                if _docs_pr_matches_merge(
+                    row,
+                    after_merge_at=after_merge_at,
+                    merge_sha=merge_sha,
+                    states=states,
+                ):
+                    return row
     return None
 
 
@@ -716,6 +726,7 @@ def refresh(
 
 def _selftest() -> None:
     calls: list[list[str]] = []
+    docs_head = [STABLE_DOCS_BRANCH]
 
     head = "bbbb" + "0" * 36
     anchor = AFTER_MERGE_SHA + "0" * 32
@@ -773,7 +784,7 @@ def _selftest() -> None:
             }
         if argv[:2] == ["pr", "list"] and "--state" in argv:
             state = argv[argv.index("--state") + 1]
-            if state == "open":
+            if state == "open" and argv[argv.index("--head") + 1] == docs_head[0]:
                 return [
                     {
                         "number": 2400,
@@ -798,18 +809,24 @@ def _selftest() -> None:
             return {"content": base64.b64encode(b"# outdated baseline\n").decode()}
         raise AssertionError(f"unexpected gh call: {argv}")
 
-    good = evaluate(gh_fn=gh)
-    assert good["ready"] is True, good
-    assert good["docs_pr"]["number"] == 2400
-    open_pr_lists = [
-        c
-        for c in calls
-        if c[:2] == ["pr", "list"] and "--state" in c and c[c.index("--state") + 1] == "open"
-    ]
-    assert len(open_pr_lists) == 1
-    head_idx = open_pr_lists[0].index("--head")
-    assert open_pr_lists[0][head_idx + 1] == f"chore/lint-baseline-{head[:12]}"
-    assert ":" not in open_pr_lists[0][head_idx + 1]
+    # The docs PR is found on the stable chore/lint-baseline branch and on the legacy per-SHA one.
+    for branch in docs_pr_head_branches(head):
+        docs_head[0] = branch
+        calls.clear()
+        good = evaluate(gh_fn=gh)
+        assert good["ready"] is True, (branch, good)
+        assert good["docs_pr"]["number"] == 2400
+        open_heads = [
+            c[c.index("--head") + 1]
+            for c in calls
+            if c[:2] == ["pr", "list"] and "--state" in c and c[c.index("--state") + 1] == "open"
+        ]
+        assert branch in open_heads, (branch, open_heads)
+        assert all(":" not in h for h in open_heads)
+    assert docs_pr_head_branches(head) == (
+        "chore/lint-baseline",
+        f"chore/lint-baseline-{head[:12]}",
+    )
 
     def gh_no_merge(argv: list[str]) -> Any:
         if argv[0] == "api" and argv[1].startswith(f"repos/{REPO}/commits?"):
