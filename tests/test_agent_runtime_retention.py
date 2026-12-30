@@ -211,6 +211,52 @@ def test_live_claim_run_id_harvests_chat_id_from_dispatch_log(
     ), "Resumed old chat tied to a live claim must survive lowered retention age"
 
 
+def test_large_dispatch_log_harvests_startup_chat_id_at_log_head(
+    isolated_runtime_state, tmp_path: Path
+):
+    """>2 MB dispatch logs carry startup chat_id/session lines only in the head slice."""
+    _parent, agent_runtime, _handoff, _db_path = isolated_runtime_state
+
+    chats_dir = agent_runtime / "cursor" / ".cursor" / "chats"
+    chats_dir.mkdir(parents=True)
+    chat_id = "startup-head-chat99"
+    session = chats_dir / chat_id
+    session.mkdir()
+    (session / "data.json").write_text('{"resumed": true}')
+
+    now = time.time()
+    old_time = now - (40 * 86400)
+    _set_tree_mtime(session, old_time)
+
+    log_dir = tmp_path / "dispatch-logs"
+    log_dir.mkdir()
+    log_file = log_dir / "stranske__Orchestrator_2273.cursor.log"
+    harvest_max_bytes = getattr(disp_module, "_DISPATCH_LOG_HARVEST_MAX_BYTES", 2_000_000)
+    startup_line = f'agent output: {{"chat_id": "{chat_id}", "status": "running"}}\n'
+    padding_size = harvest_max_bytes - len(startup_line.encode("utf-8")) + 50_000
+    log_file.write_bytes(startup_line.encode("utf-8") + (b"x" * padding_size))
+
+    target = "stranske/Orchestrator#2273"
+    assert claims.claim(target, "cursor", pid=os.getpid())
+    prod_run_id = "stranske__Orchestrator_2273-cursor-1735512345678901234"
+    assert claims.update_metadata(
+        target,
+        "cursor",
+        run_id=prod_run_id,
+        log=str(log_file),
+    )
+
+    harvested = _collect_active_agent_runtime_sessions(now)
+    assert chat_id in harvested, "dispatch log must supply the chat id when meta.run_id does not"
+    assert prod_run_id in harvested
+
+    report = prune_agent_runtime(retention_days=30.0, now=now, dry_run=False)
+    assert report["failed"] == 0
+    assert (
+        session.exists()
+    ), "Startup chat id in a >2 MB dispatch log head must survive retention prune"
+
+
 def test_without_dispatch_log_harvest_pre_fix_prunes_resumed_session(
     isolated_runtime_state, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):

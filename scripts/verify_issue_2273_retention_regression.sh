@@ -7,7 +7,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PRE_FIX_SHA="a5c5c77a14bc0df8c5cbcda1cef887b795e8c6dc"
-TEST="tests/test_agent_runtime_retention.py::test_live_claim_run_id_harvests_chat_id_from_dispatch_log"
+TEST="tests/test_agent_runtime_retention.py::test_large_dispatch_log_harvests_startup_chat_id_at_log_head"
 
 if ! git -C "$ROOT" rev-parse --verify "${PRE_FIX_SHA}^{commit}" >/dev/null 2>&1; then
   echo "pinned pre-fix commit ${PRE_FIX_SHA} is not present in ${ROOT}" >&2
@@ -36,8 +36,14 @@ set +e
 pre_out="$(cd "$WORKDIR/pre" && python3 -m pytest -p no:cov "$TEST" -m "not slow" -q 2>&1)"
 pre_rc=$?
 set -e
-if [ "$pre_rc" -eq 0 ]; then
-  echo "expected regression test to FAIL on pre-fix dispatcher (${PRE_FIX_SHA})" >&2
+if [ "$pre_rc" -ne 1 ]; then
+  echo "expected regression test to exit 1 on pre-fix dispatcher (${PRE_FIX_SHA}), got ${pre_rc}" >&2
+  printf '%s\n' "$pre_out" | tail -40 >&2
+  exit 1
+fi
+if ! printf '%s' "$pre_out" | grep -q '1 failed'; then
+  echo "pre-fix pytest output did not show '1 failed'" >&2
+  printf '%s\n' "$pre_out" | tail -40 >&2
   exit 1
 fi
 if ! printf '%s' "$pre_out" | grep -q 'dispatch log must supply the chat id'; then

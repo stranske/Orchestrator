@@ -1132,8 +1132,12 @@ def _resume_tokens_from_dispatch_log(log_path: Path) -> set[str]:
     try:
         with log_path.open("rb") as handle:
             if size > _DISPATCH_LOG_HARVEST_MAX_BYTES:
+                head = handle.read(_DISPATCH_LOG_HARVEST_MAX_BYTES)
                 handle.seek(-_DISPATCH_LOG_HARVEST_MAX_BYTES, os.SEEK_END)
-            payload = handle.read()
+                tail = handle.read()
+                payload = head + tail
+            else:
+                payload = handle.read()
     except OSError as exc:
         raise RuntimeError(f"dispatch log unreadable: {log_path}: {exc}") from exc
     lines = payload.decode("utf-8", errors="replace").splitlines()
