@@ -24,6 +24,7 @@ of the standard suite so a normal verification run cannot pass while the set is 
 from __future__ import annotations
 
 import sys
+from typing import Any
 
 import pytest
 
@@ -45,7 +46,9 @@ _EMPTY_LABEL_INDEX = {
 }
 
 
-def _empty_label_index(use_cache=True):
+def _empty_label_index(
+    *, use_cache: bool = True, runner: Any = None, now: float | None = None
+) -> dict:
     """The checks below never ask GitHub for the fleet's labels, under pytest or run by hand."""
     return dict(_EMPTY_LABEL_INDEX)
 
