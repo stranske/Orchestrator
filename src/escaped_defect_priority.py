@@ -684,12 +684,15 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 cov = json.loads(ns.coverage_json.read_text(encoding="utf-8"))
                 n = len(uncovered_by_file(cov))
-                tier3 = (
-                    f"{n} file(s) with missing statements"
-                    if n
-                    else f"UNAVAILABLE — {ns.coverage_json} parsed but names no in-repo file "
-                    "with missing statements (wrong report, or wrong path root?)"
-                )
+                if n:
+                    tier3 = f"{n} file(s) with missing statements"
+                elif measured_files(cov):
+                    tier3 = "0 files with missing statements"
+                else:
+                    tier3 = (
+                        f"UNAVAILABLE — {ns.coverage_json} parsed but names no in-repo file "
+                        "with missing statements (wrong report, or wrong path root?)"
+                    )
             except (OSError, json.JSONDecodeError) as exc:
                 tier3 = f"UNAVAILABLE — {ns.coverage_json} unreadable: {exc}"
     ranked = rank(ns.repo, cov, lookback_days=ns.lookback_days, limit=ns.limit)
