@@ -134,9 +134,11 @@ only this file will make you confidently wrong about it — that has now happene
 
 **What this tool's live role actually is.** The lanes consume it NARROWLY: `capacity.py` to choose
 which agent gets an advisory review, and an `orchestrator_review` fallback path for reviews. Its own
-`tick.py --active` additionally applies `agent:*` labels to drive keepalive on remote capacity. It is
-a capacity advisor, a review router and a keepalive driver — **it is not the fleet's work-discovery
-engine**, and `backlog._is_ready()` is this tool's own private discovery path, not the fleet's.
+`tick.py --active` applies `agent:*` labels and writes the dispatch heartbeat only when
+`ORCH_DISPATCH_LANE=1` (`orchestrate.sh` defaults `ORCH_DISPATCH_LANE` to `0`: no claims, no heartbeat).
+It is a capacity advisor, a review router and, when the dispatch lane is on, a keepalive driver — **it
+is not the fleet's work-discovery engine**, and `backlog._is_ready()` is this tool's own private
+discovery path, not the fleet's.
 
 **"ORCHESTRATOR" IS AN OVERLOADED WORD HERE, AND THE COLLISION IS LOAD-BEARING.** The keepalive
 contract doc in `Workflows` has a section titled *"Orchestrator Invariants"* — that means the GitHub
@@ -144,11 +146,13 @@ Actions concurrency/round orchestration (concurrency groups, run summaries, bail
 DIFFERENT SYSTEM from this repository. When a Workflows doc says "the orchestrator", assume it means
 the Actions workflow until proven otherwise.
 
-**Double-dispatch is prevented by a heartbeat, not by a lock.** When `orchestrate.sh --active` runs it
-writes a freshness heartbeat to the handoff dir; the lanes' prerun reads it and halts that round
-("legacy cron yields this tick"). Fail-open: absent, stale or malformed → the lanes proceed as
-normal. So at any moment one side drives, not both — but the exclusion is COARSE (whole round,
-~15-minute freshness), not per-target. Do not add a second dispatch path assuming per-issue locking.
+**Double-dispatch is prevented by a heartbeat, not by a lock — when the dispatch lane is on.**
+With `ORCH_DISPATCH_LANE=1`, `orchestrate.sh --active` writes a freshness heartbeat to the handoff
+dir and the lanes' prerun reads it and halts that round ("legacy cron yields this tick"). With the
+default `ORCH_DISPATCH_LANE=0` there is no heartbeat and the tick does not delegate remotely.
+Fail-open: absent, stale or malformed → the lanes proceed as normal. So at any moment one side
+drives, not both — but the exclusion is COARSE (whole round, ~15-minute freshness), not per-target.
+Do not add a second dispatch path assuming per-issue locking.
 
 ### The rule
 

@@ -625,6 +625,11 @@ def _waiting_since(state: dict | None) -> float | None:
     return None
 
 
+def _launch_result_is_capacity_hold(res: dict) -> bool:
+    """True when launch refused because the seat is on hold (dispatcher capacity_shed)."""
+    return res.get("refused") == "capacity_shed"
+
+
 def _wake_if_waiting() -> None:
     """Request a single applied pass if any active PR is waiting for a slot."""
     for path in STATE_DIR.glob("*.json"):
@@ -1457,9 +1462,12 @@ class Tick:
             return self.rotate(task_type, tried, simulate=not self.apply)
         return self.rotate(task_type, tried)
 
-    def next_agent(self, st: dict) -> tuple[str | None, dict | None]:
-        """(agent, router decision) after an unproductive round: an untried agent of the router's
-        choice, then the tried ones in order, then the same one again; None once each had its two.
+    def next_agent(
+        self, st: dict, held: frozenset[str] = frozenset()
+    ) -> tuple[str | None, dict | None]:
+        """(agent, router decision) after an unproductive round or a refusal: an untried agent of the
+        router's choice, then the tried ones in order, then the same one again; None once each had its
+        two. An agent in `held` is on hold and is passed over.
         """
         tried, stalls = list(st["tried"]), agent_stalls(st)
         if len(tried) < MAX_AGENTS:
@@ -1469,7 +1477,16 @@ class Tick:
                 chosen = isinstance(decision, dict) and decision.get("chosen") == nxt
                 return nxt, decision if chosen else None
         order = [a for a in tried if a != st["agent"]] + [st["agent"]]
-        return next((a for a in order if stalls.get(a, 0) < STALL_ROUNDS), None), None
+        free = (a for a in order if a not in held and stalls.get(a, 0) < STALL_ROUNDS)
+        return next(free, None), None
+
+    @staticmethod
+    def switch_agent(st: dict, agent: str, decision: dict | None) -> None:
+        """Make `agent` the one that runs next, with the router's decision when it made one."""
+        st.update(agent=agent, tried=list(dict.fromkeys([*st["tried"], agent])))
+        st.pop("route_decision", None)
+        if decision:
+            st["route_decision"] = decision
 
     def next_round(
         self,
@@ -1515,11 +1532,7 @@ class Tick:
                     f"({', '.join(st['tried'])})",
                 )
             if nxt != st["agent"]:
-                tried = st["tried"] if nxt in st["tried"] else [*st["tried"], nxt]
-                st.update(agent=nxt, tried=tried)
-                st.pop("route_decision", None)
-                if decision:
-                    st["route_decision"] = decision
+                self.switch_agent(st, nxt, decision)
                 cause = "agent rotated after an unproductive round. " + cause
         cap = self.cap()
         if not cap["ok"]:
@@ -1544,14 +1557,35 @@ class Tick:
         rationale = f"local-loop round {n}/{ROUND_CAP}: {cause[:160]}; {cap['reason']}"
         if not self.apply:
             return {"action": "would-round", "reason": cause[:200]}
-        decision = st.get("route_decision")
-        res = self.launch(
-            st["agent"],
-            st["target"],
-            prompt,
-            rationale,
-            **({"route_decision": decision} if decision else {}),
-        )
+        held: list[str] = []
+        while True:
+            decision = st.get("route_decision")
+            res = self.launch(
+                st["agent"],
+                st["target"],
+                prompt,
+                rationale,
+                **({"route_decision": decision} if decision else {}),
+            )
+            if not _launch_result_is_capacity_hold(res):
+                break
+            # On hold: not a failed start (#2180). The next agent starts in this pass; each launch adds
+            # one of the at most MAX_AGENTS tried agents to `held`, so this ends.
+            held.append(st["agent"])
+            nxt, chosen = self.next_agent(st, frozenset(held))
+            if not nxt:
+                spent = [a for a in st["tried"] if a not in held]
+                others = f"; {', '.join(spent)} had {STALL_ROUNDS} unproductive rounds each"
+                return self.handoff(
+                    st,
+                    pr,
+                    repo,
+                    labels,
+                    f"no local agent left: {', '.join(held)} on hold "
+                    f"({str(res.get('error') or 'no reason given')[:150]})"
+                    + (others if spent else ""),
+                )
+            self.switch_agent(st, nxt, chosen)
         if not res.get("error"):
             # Only the rotated-to round was a router decision; later rounds continue the same agent.
             st.pop("route_decision", None)
