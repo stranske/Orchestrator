@@ -43,6 +43,58 @@ def test_unmarked_real_gh_via_shell_dash_c_is_rejected():
         subprocess.run(["sh", "-c", "gh api repos/o/r"], capture_output=True)
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["sh", "-ec", "gh --version"],
+        ["sh", "-ec", "/opt/nonexistent/gh api repos/o/r"],
+        ["bash", "-lc", "gh --version"],
+        ["bash", "-lc", "/opt/nonexistent/gh api repos/o/r"],
+        ["/bin/bash", "-euc", "gh --version"],
+        ["dash", "-ce", "gh --version"],
+        ["zsh", "-lc", "gh --version"],
+        ["sh", "+ec", "gh --version"],
+        ["sh", "-c", "--", "gh --version"],
+        ["sh", "-ec", "--", "gh --version"],
+        ["sh", "-c", "-e", "gh --version"],
+        ["sh", "-co", "errexit", "gh --version"],
+        ["sh", "-oc", "errexit", "gh --version"],
+        ["bash", "-O", "extglob", "-ec", "gh --version"],
+        ["bash", "--login", "-ec", "gh --version"],
+        ["bash", "--rcfile", "/dev/null", "-lc", "gh --version"],
+        ["env", "sh", "-ec", "gh --version"],
+    ],
+)
+def test_unmarked_real_gh_via_shell_combined_or_separated_c_is_rejected(command):
+    with pytest.raises(AssertionError, match="called the real `gh` program"):
+        subprocess.run(command, capture_output=True)
+
+
+def test_unmarked_real_gh_api_via_combined_shell_flags_is_classified_as_real_gh():
+    import conftest
+
+    assert conftest._is_real_gh_call(["sh", "-ec", "gh api repos/o/r"])
+    assert conftest._is_real_gh_call(["bash", "-lc", "gh api repos/o/r"])
+
+
+def test_shell_combined_c_without_gh_or_with_fake_gh_is_allowed(fake_gh_dir, tmp_path):
+    proc = subprocess.run(["sh", "-ec", "echo ok"], capture_output=True, text=True)
+    assert proc.stdout.strip() == "ok"
+
+    env = {**os.environ, "PATH": f"{fake_gh_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
+    proc = subprocess.run(["bash", "-lc", "gh api x"], env=env, capture_output=True, text=True)
+    assert proc.stdout.strip() == "fake-gh"
+
+    # `-c` passed as an argument to a script file is not a shell `-c` flag.
+    script = tmp_path / "echo_args.sh"
+    script.write_text('#!/bin/sh\nprintf "%s\\n" "$*"\n')
+    proc = subprocess.run(
+        ["sh", str(script), "-c", "gh api repos/o/r"], capture_output=True, text=True
+    )
+    assert proc.returncode == 0
+    assert proc.stdout.strip() == "-c gh api repos/o/r"
+
+
 def test_unmarked_real_gh_via_os_system_is_rejected():
     with pytest.raises(AssertionError, match="called the real `gh` program"):
         os.system("gh api repos/o/r")
