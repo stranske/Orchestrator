@@ -48,7 +48,7 @@ homebrew/local PATH exported (ccusage, vibe, cursor-agent live outside the defau
 `export PATH="/opt/homebrew/bin:$HOME/.local/bin:$HOME/.cursor/bin:$PATH"`
 
 - **Assess capacity** — `python3 src/capacity.py` → per-agent `{ok|warn|shed}`. Who has headroom right
-  now? (codex/claude default OK + 429-shed; cursor=free/unlimited; vibe=subscription; muse=subscription, late seat.)
+  now? (codex/claude default OK + 429-shed; cursor=metered monthly; vibe=subscription; muse=subscription, late seat.)
   A shed seat's reason says what clears it: the expiry (UTC), incident and category of a cooldown or
   a provider's stated reset, or, for a marker with no readable expiry, that it is manual and the path
   to remove. The weekly `switch_review` names every marker the same way.
@@ -104,9 +104,9 @@ homebrew/local PATH exported (ccusage, vibe, cursor-agent live outside the defau
   pass the isolated copy via absolute `--add-dir`. Every agent's `XDG_CONFIG_HOME` moves into its runtime,
   but its gh keeps the config the dispatcher's gh reads (`GH_CONFIG_DIR`, `dispatcher.gh_config_dir`), so
   `gh` uses the same credential source when its credential store is accessible. Relative config
-  paths are anchored to the dispatcher's cwd, and the prelude exports only that path. Gemini/AGY print mode passes an explicit requested model
-  (`ORCH_GEMINI_MODEL`, default the shared model table's `full` tier, `gemini-4-neon-high`) because Antigravity 1.0.10 can otherwise exit 0 with no
-  stdout and only log "neither PlanModel nor RequestedModel specified". Gemini offloads also fail closed
+  paths are anchored to the dispatcher's cwd, and the prelude exports only that path. Gemini/AGY print mode passes an explicit requested model:
+  an offload takes `adapters.DEFAULT_OFFLOAD_TIER` (`ORCH_OFFLOAD_TIER`, default `mid`), `build_command("gemini", ..., mode=None)` falls back to the full tier (`gemini_model()`), and `ORCH_GEMINI_MODEL` controls that full-tier model, because Antigravity 1.0.10 can otherwise exit 0 with no stdout and only
+  log "neither PlanModel nor RequestedModel specified". Gemini offloads also fail closed
   when stdout is only a progress/deferred-status update (for example, "waiting for pytest; I will inspect
   later" or "waiting for task-85 to finish"); the CLI exits nonzero, records the error in the dispatch
   log/ledger, and the orchestrator must retry or use another lane instead of treating that text as review
@@ -626,19 +626,19 @@ The older high-effort trial IDs remain available explicitly.
 
 | work | lean toward | why |
 |---|---|---|
-| mechanical (format, lint, deps, docstrings, codemods) | cursor(composer, free) → vibe → codex(Terra Medium) | cheap seats first; Codex handles bounded execution with its routine profile |
+| mechanical (format, lint, deps, docstrings, codemods) | cursor(composer, metered) → vibe → codex(Terra Medium) | cheap seats first; Codex handles bounded execution with its routine profile |
 | implement (needs real reasoning) | claude → codex → **gemini** → cursor → vibe | premium reasoning seats first; gemini is a strong reasoning fallback and has a separate windowed-prepaid clock; frontier pool LATE |
 | bounded polish (small follow-ups) | cursor(composer) → vibe → codex(Terra Medium) | cheap seats first, then routine Codex execution |
-| review (advisory, **non-gating**) | cursor(composer) → vibe → **gemini** (Google = 5th family); idle codex/claude only | free cross-family eyes first; gemini adds a distinct family but costs a unit |
+| review (advisory, **non-gating**) | cursor(composer) → vibe → **gemini** (Google = 5th family); idle codex/claude only | metered/flat cross-family eyes first; gemini adds a distinct family but costs a unit |
 
 **When to spend a cross-family review (learned 2026-06-14, Scorecard run):** an independent review earns its cost on *ambiguous or reasoning-heavy* work, where a second family catches real issues. For tightly-specified mechanical work (a config file authored to an exact spec), your own integration check *against that spec* is enough — don't spend a review unit (and your coordination overhead) re-confirming a checklist. Reserve cross-family review for where judgment can differ.
 
 **When you DO review, ADJUDICATE — don't obey (learned 2026-06-14, cross-repo-smoke run):** give the reviewer the repo-convention context + the validation results you already have (e.g. "sync-manifest uses consumer-relative `source:` paths; `--strict` passed"), or it will confidently false-flag conventions it can't know — vibe "BLOCKED" on a sync-manifest path that was correct. Treat a lone reviewer's "blocker" as a flag to VERIFY against ground truth (the validator, the repo's actual convention, the designer's repo-read), never a verdict. The loop should record the *adjudicated* outcome, not the raw review.
 
 **Gemini / Antigravity — read before routing to it (this is the economics, your job):** it's a *reasoning* seat (≈ second tier; not for the hardest problems), but it is **compute-metered** (cost scales with complexity/history length) and runs on a **prepaid-compute model**: a 5-hour refresh window plus a broader weekly soft budget. `capacity.py` has no provider usage API, so it estimates units from the local ledger, exposes `steady` / `reserve` / `drain` policy metadata, and treats an observed 429/rate-limit shed flag as authoritative. Therefore:
-- **Never give it small/mechanical/polish work** — free seats (composer/vibe) do those.
+- **Never give it small/mechanical/polish work** — metered/flat seats (cursor(composer) metered, vibe flat) do those.
 - **Give it substantial, self-contained reasoning tasks** that justify a unit, keeping context tight.
-- `ORCH_GEMINI_MODEL` controls the requested AGY model; the default is the shared model table's `full` tier (`src/model_table.py`, currently `gemini-4-neon-high`). Name `gemini-4-argon-high`, `gemini-4-neon-xhigh`, or `gemini-pro-orchestrator-neon` with `--profile` to select one explicitly.
+- `ORCH_GEMINI_MODEL` controls the requested AGY model of the full tier only (`mid` and `cheap` come from the table); the default is the shared model table's `full` tier (`src/model_table.py`, currently `gemini-4-neon-high`). Name `gemini-4-argon-high`, `gemini-4-neon-xhigh`, or `gemini-pro-orchestrator-neon` with `--profile` to select one explicitly.
 - **Under the drain policy**, it is promoted for good-fit `implement`, `testgen`, `epic`, `cross_repo`, `runtime_ac`, and reasoning `review` work so prepaid window headroom is not wasted.
 - **Under the reserve policy**, it is demoted behind normal `ok` seats but remains available before late/pay-go fallback lanes when the task is a good fit.
 - Soft caps are `warn`, not hard unavailability. When Gemini is `warn` for `window-soft-cap`,

@@ -318,9 +318,9 @@ capabilities, and default retirements are defined once in
   `artifact` are both required (a claimed find with no artifact is worth nothing), and the
   correlated-arm discount is the real guard: ten artifact-backed finds from one judge arm are still
   one observation, so volume cannot inflate a capability and only an independent arm moves it.
-- **The tick is sub-surfaced by phase, and every phase has a caller**
-  (`capability_advisor.py --consult-tick-phases`, every tick, immediately below the step above at
-  `ORCH-ANCHOR: tick-phase-consult`). 18 of the 43 capabilities live on this tick, and binding all
+- **The tick is sub-surfaced by phase, and every phase has a caller when enabled**
+  (`capability_advisor.py --consult-tick-phases` at `ORCH-ANCHOR: tick-phase-consult`; off unless
+  `ORCH_TICK_PHASE_CONSULT=1` in `orchestrate.sh`). 18 of the 43 capabilities live on this tick, and binding all
   18 to one `tick` surface would recreate inside the tick the too-many-tools problem the binding
   exists to remove. So the tick declares five phases — `tick:capacity`, `tick:dispatch`,
   `tick:experiments`, `tick:redirect`, `tick:learning`, named from `orchestrate.sh`'s own
@@ -355,10 +355,12 @@ capabilities, and default retirements are defined once in
   outcome linkage in the existing `completion_events` plane. Range-lane specs are installed only by
   `runtime_ac_gate.py --materialize-range-spec <artifact> --target owner/repo#N`; cross-target or
   invalid artifacts terminate as non-installed evidence instead of becoming gate inputs.
-  Durability sweep rechecks existing specs on exact merge commits (three per sweep) and
-  reports rechecked/failed/reopened/unrunnable counts. FAIL comments its transcript and
-  reopens only with default-OFF `ORCH_RUNTIME_AC_REOPEN=1`, expiring after 2026-10-27;
-  unset the flag to roll back. UNRUNNABLE never reopens. Existing execution switches apply.
+  Durability sweep rechecks existing specs on exact merge commits and
+  reports rechecked/failed/reopened/unrunnable counts. One switch bounds a sweep and an ingest alike:
+  `ORCH_RUNTIME_AC_SHADOW_BUDGET` (default `12` in `orchestrate.sh`; three on calls without it).
+  FAIL comments its transcript; reopen follows `runtime_ac_gate.reopen_policy`: unset or `auto`
+  reopens after ten executed rechecks, `ORCH_RUNTIME_AC_REOPEN=1` forces it, and `=0` stops it
+  with no end date. UNRUNNABLE never reopens. Existing execution switches apply.
 
 - **Verified synthesis delivery lifecycle** — each evaluated experiment can persist
   `synthesis-promotion.json` through `evaluated → synth_running → synth_complete → synth_verified →
