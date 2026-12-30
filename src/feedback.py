@@ -1500,6 +1500,20 @@ def start_lock_counts() -> dict:
     return {**counts, "by_program": by_program}
 
 
+def _exec_statements(c: sqlite3.Connection, sql_script: str) -> None:
+    """Run each SQL statement in `sql_script` inside the caller's open transaction."""
+    start = 0
+    for separator in re.finditer(";", sql_script):
+        end = separator.end()
+        statement = sql_script[start:end]
+        if sqlite3.complete_statement(statement):
+            c.execute(statement)
+            start = end
+    tail = sql_script[start:].strip()
+    if tail:
+        c.execute(tail)
+
+
 def _conn(*, timeout: float = 5.0, deadline: float | None = None) -> sqlite3.Connection:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     if deadline is None:
@@ -1516,12 +1530,15 @@ def _conn(*, timeout: float = 5.0, deadline: float | None = None) -> sqlite3.Con
         if short_schema_wait:
             c.execute(f"PRAGMA busy_timeout={SCHEMA_RETRY_BUSY_MS}")
         try:
-            # A fresh dispatcher can use the schema another process already prepared
-            # and spend its deadline on the start write. Keep the cold-open schema
-            # check for an ordinary caller, including its profile registry refresh.
-            if (ensured or deadline is not None) and _read_user_version(c) == BRAIN_SCHEMA_VERSION:
+            # Take the write lock only when migration may run. An up-to-date user_version is set
+            # atomically at the end of schema work, so a matching read needs no BEGIN IMMEDIATE.
+            if _read_user_version(c) == BRAIN_SCHEMA_VERSION:
+                key = _schema_key(DB_PATH)
+                if key is not None:
+                    _SCHEMA_ENSURED.add(key)
                 return c
-            c.executescript(SCHEMA)
+            c.execute("BEGIN IMMEDIATE")
+            _exec_statements(c, SCHEMA)
             _migrate_schema(c)
             # Additive v2 profile tables live in the same durable Brain.  Import lazily
             # to keep execution_profiles independent from this connection factory.
@@ -3239,8 +3256,10 @@ def _record_influence_edge_in_conn(
 
 
 @_journaled
-def record_influence_edge(**kwargs) -> dict:
-    with _conn() as c:
+def record_influence_edge(*, lock_deadline: float | None = None, **kwargs) -> dict:
+    with _conn() if lock_deadline is None else _conn(deadline=lock_deadline) as c:
+        if lock_deadline is not None:
+            c.execute("BEGIN IMMEDIATE")
         edge = _record_influence_edge_in_conn(c, **kwargs)
         _propagate_outcome_lineage_in_conn(c, kwargs["target_run_id"])
         return edge
@@ -8281,6 +8300,7 @@ def record_execution_attempt(
     started_ts: int | None = None,
     completed_ts: int | None = None,
     conn: sqlite3.Connection | None = None,
+    lock_deadline: float | None = None,
 ) -> str:
     """Record a non-trace or trace-linked execution attempt additively."""
     role = validate_operation_role(operation_role)
@@ -8323,7 +8343,9 @@ def record_execution_attempt(
             completed_ts=completed_ts,
         )
         return key
-    with _conn() as c:
+    with _conn() if lock_deadline is None else _conn(deadline=lock_deadline) as c:
+        if lock_deadline is not None:
+            c.execute("BEGIN IMMEDIATE")
         _record_execution_attempt_in_conn(
             c,
             run_id=run_id,
@@ -9299,11 +9321,17 @@ def ingest_relay_pacing(log: Path, *, now: int | None = None) -> dict:
 
 
 @_journaled
-def attach_profile_attempt_to_decision(decision_id: str, attempt_id: str) -> list[str]:
+def attach_profile_attempt_to_decision(
+    decision_id: str, attempt_id: str, *, lock_deadline: float | None = None
+) -> list[str]:
     """Persist the real profile-attempt ID on its replayable route decision."""
     import execution_profiles
 
-    with _conn() as c:
+    with _conn() if lock_deadline is None else _conn(deadline=lock_deadline) as c:
+        if lock_deadline is not None:
+            # Read the latest attached attempts after the lock holder commits so a retry
+            # waits on the write lock and does not overwrite concurrent attachments.
+            c.execute("BEGIN IMMEDIATE")
         return execution_profiles.attach_profile_attempt(c, decision_id, attempt_id)
 
 

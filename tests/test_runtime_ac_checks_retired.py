@@ -3,7 +3,9 @@ deliberate-break check, which shares its runner, is untouched."""
 
 from __future__ import annotations
 
+import contextlib
 import inspect
+import json
 
 import pytest
 
@@ -12,6 +14,7 @@ import capabilities
 import capability_advisor
 import durability_sweep
 import merge_guard
+import provision
 import runtime_ac_gate
 
 ROW = "runtime-ac-checks"
@@ -80,6 +83,124 @@ def test_no_premerge_run_is_started(tmp_path):
         spawn=spawn,
     )
     assert status == {"state": "off"}
+
+
+def test_detached_premerge_run_worker_stops_when_retired(tmp_path, monkeypatch):
+    head = "a" * 40
+    env = {"ORCH_STATE_DIR": str(tmp_path), "ORCH_RUN_RUNTIME_AC": "1"}
+    record_path = runtime_ac_gate.premerge_path("o/r#5", head, env)
+    record_path.parent.mkdir(parents=True, exist_ok=True)
+    record_path.write_text(
+        json.dumps(
+            {
+                "target": "o/r#5",
+                "head": head,
+                "issue": "o/r#1",
+                "state": "running",
+                "started_at": 100.0,
+                "pid": 4242,
+            }
+        ),
+        encoding="utf-8",
+    )
+    own_spec = runtime_ac_gate.spec_path(
+        "o/r#5", spec_dir=runtime_ac_gate.premerge_spec_dir("o/r#5", head, env), env=env
+    )
+    own_spec.parent.mkdir(parents=True, exist_ok=True)
+    own_spec.write_text("{}", encoding="utf-8")
+
+    gh_calls: list[list[str]] = []
+    checkouts: list[tuple[str, str]] = []
+    observed: list[tuple[tuple, dict]] = []
+    brain_events: list[dict] = []
+
+    class Prov:
+        @staticmethod
+        @contextlib.contextmanager
+        def temporary_exact_head_worktree(target, sha):
+            checkouts.append((target, sha))
+            yield str(tmp_path / "wt")
+
+    def fake_observe(*args, **kwargs):
+        observed.append((args, kwargs))
+        return {
+            "status": "executed",
+            "verdict": "PASS",
+            "pending_brain_event": {"target": "o/r#5"},
+        }
+
+    monkeypatch.setattr(runtime_ac_gate, "observe_shadow_spec", fake_observe)
+    monkeypatch.setattr(
+        runtime_ac_gate,
+        "record_gate_event_waiting",
+        lambda event, **_k: brain_events.append(event),
+    )
+
+    result = runtime_ac_gate.premerge_run(
+        "o/r#5",
+        head,
+        "o/r#1",
+        env=env,
+        gh=lambda args: gh_calls.append(args) or "{}",
+        provision_mod=Prov,
+    )
+    assert gh_calls == []
+    assert checkouts == []
+    assert observed == []
+    assert brain_events == []
+    assert result["state"] == "no_verdict"
+    assert result["reason"] == "runtime-ac-checks is retired"
+    assert result["started_at"] == 100.0
+    assert "pid" not in result
+    stored = json.loads(record_path.read_text(encoding="utf-8"))
+    assert stored["state"] == "no_verdict"
+    assert stored["reason"] == "runtime-ac-checks is retired"
+    assert "pid" not in stored
+
+
+def test_premerge_run_cli_stops_when_retired(tmp_path, monkeypatch, capsys):
+    head = "b" * 40
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    monkeypatch.setenv("ORCH_RUN_RUNTIME_AC", "1")
+    authored: list[tuple] = []
+    checkouts: list[tuple[str, str]] = []
+    observed: list[tuple] = []
+    brain_events: list[dict] = []
+
+    @contextlib.contextmanager
+    def fake_worktree(target, sha):
+        checkouts.append((target, sha))
+        yield str(tmp_path / "wt")
+
+    monkeypatch.setattr(
+        runtime_ac_gate,
+        "author_keepalive_spec",
+        lambda *a, **k: authored.append(a) or {"status": "authored"},
+    )
+    monkeypatch.setattr(provision, "temporary_exact_head_worktree", fake_worktree)
+    monkeypatch.setattr(
+        runtime_ac_gate,
+        "observe_shadow_spec",
+        lambda *a, **k: observed.append(a)
+        or {"status": "executed", "verdict": "PASS", "pending_brain_event": {"target": "o/r#5"}},
+    )
+    monkeypatch.setattr(
+        runtime_ac_gate,
+        "record_gate_event_waiting",
+        lambda event, **_k: brain_events.append(event),
+    )
+
+    rc = runtime_ac_gate.main(["--premerge-run", "o/r#5", head, "o/r#1"])
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    assert payload["state"] == "no_verdict"
+    assert authored == []
+    assert checkouts == []
+    assert observed == []
+    assert brain_events == []
+    stored = json.loads(runtime_ac_gate.premerge_path("o/r#5", head).read_text(encoding="utf-8"))
+    assert stored["state"] == "no_verdict"
+    assert stored["reason"] == "runtime-ac-checks is retired"
 
 
 def test_post_merge_recheck_says_why_it_is_off(tmp_path, monkeypatch):

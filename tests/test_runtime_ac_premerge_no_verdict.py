@@ -19,8 +19,17 @@ from contextlib import closing
 
 import pytest
 
+import capabilities
 import feedback
 import runtime_ac_gate as g
+
+
+@pytest.fixture(autouse=True)
+def _runtime_ac_restored(monkeypatch):
+    """These tests cover the check as it runs when restored; its retirement (2026-12-30) has its own
+    file, test_runtime_ac_checks_retired.py."""
+    monkeypatch.delitem(capabilities.DECLARED_RETIREMENTS, "runtime-ac-checks", raising=False)
+
 
 BODY = """## Tasks
 - [ ] Show the recorded result.

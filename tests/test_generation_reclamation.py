@@ -543,3 +543,111 @@ def test_install_pins_superseded_even_if_utime_fails(tmp_path, monkeypatch):
     )
     assert not g0.exists(), f"expired superseded generation {g0.name} was not reclaimed: {later}"
     assert _names(mirror) == {g4.name, g5.name, g6.name}
+
+
+def _linked_tree_with_code(tmp_path: Path) -> tuple[Path, list[Path]]:
+    """The live tree links into the oldest one, which holds code, documents and results."""
+    mirror, trees = _mirror(tmp_path, 6)
+    old = trees[0]
+    for relative in (
+        "orchestrate.sh",
+        "tests/test_module.py",
+        "scripts/tool.py",
+        "__pycache__/module.pyc",
+        "docs/guide/shipped.md",
+        "docs/guide/written-while-live.md",
+        "experiments/tick-1/result.json",
+        "notes.txt",
+    ):
+        (old / relative).parent.mkdir(parents=True, exist_ok=True)
+        (old / relative).write_text(relative)
+    (old / ".docs-shipped.txt").write_text("docs/guide/shipped.md\n")
+    os.utime(old, (NOW - 168 * HOUR, NOW - 168 * HOUR))
+    _link(trees[-1], "experiments/tick-1", old)
+    return mirror, trees
+
+
+def _files(tree: Path) -> set[str]:
+    return {str(path.relative_to(tree)) for path in tree.rglob("*") if path.is_file()}
+
+
+DATA = {
+    ".docs-shipped.txt",
+    "docs/guide/written-while-live.md",
+    "experiments/tick-1/result.json",
+    "notes.txt",
+}
+
+
+def test_a_linked_tree_loses_its_code_and_keeps_its_data(tmp_path):
+    mirror, trees = _linked_tree_with_code(tmp_path)
+    old = trees[0]
+    before = old.stat().st_mtime_ns
+
+    line = _reclaim(mirror, tmp_path)
+
+    assert _files(old) == DATA
+    assert not (old / "tests").exists() and not (old / "scripts").exists()
+    assert (mirror / "experiments/tick-1/result.json").read_text() == (
+        "experiments/tick-1/result.json"
+    )
+    # A changed age would make the old tree one of the `newest` and push out a real one.
+    assert old.stat().st_mtime_ns == before
+    assert "reclaimed 2 " in line and "failed 0" in line
+    assert "of 1 linked trees 1 still held code" in line
+    assert line.endswith("reduced to their data 1")
+
+    again = _reclaim(mirror, tmp_path)
+    assert again.endswith(
+        "failed 0; of 1 linked trees 0 still held code (0.0 GB), reduced to their data 0"
+    )
+    assert _files(old) == DATA
+
+
+@pytest.mark.parametrize("reference", ["process", "process in the second pass", "evidence"])
+def test_a_linked_tree_with_another_reference_keeps_its_code(tmp_path, reference):
+    mirror, trees = _linked_tree_with_code(tmp_path)
+    old = trees[0]
+    before = _files(old)
+    passes = []
+
+    def processes(_pattern):
+        passes.append(reference)
+        first_seen = {"process": 1, "process in the second pass": 2}.get(reference)
+        return {old.name} if first_seen and len(passes) >= first_seen else set()
+
+    if reference == "evidence":
+        (tmp_path / "evidence").mkdir()
+        (tmp_path / "evidence" / "proof.md").write_text(f"proved with {old}/module.py")
+
+    line = _reclaim(mirror, tmp_path, process_names=processes)
+    assert _files(old) == before
+    assert "still held code" not in line or "of 1 linked trees 0 still held code" in line
+
+
+def test_a_dry_run_counts_the_code_of_linked_trees_and_removes_nothing(tmp_path):
+    mirror, trees = _linked_tree_with_code(tmp_path)
+    before = _files(trees[0])
+    line = _reclaim(mirror, tmp_path, dry_run=True)
+    assert _files(trees[0]) == before
+    assert "of 1 linked trees 1 still held code" in line and "reduced to their data 0" in line
+
+
+def test_a_tree_without_a_readable_document_list_keeps_its_documents(tmp_path):
+    mirror, trees = _linked_tree_with_code(tmp_path)
+    (trees[0] / ".docs-shipped.txt").write_text("../escape\n")
+    line = _reclaim(mirror, tmp_path)
+    assert _files(trees[0]) == DATA | {"docs/guide/shipped.md"}
+    assert "failed 0" in line
+
+
+def test_a_copied_agent_log_is_no_evidence_but_a_proof_beside_it_is(tmp_path):
+    mirror, trees = _mirror(tmp_path, 6)
+    program = tmp_path / "evidence" / "research-program"
+    (program / "unitdirs" / "unit" / "snapshot").mkdir(parents=True)
+    listing = "\n".join(str(tree) for tree in trees)
+    (program / "unitdirs" / "unit" / "snapshot" / "agent.log").write_text(listing)
+    (program / "report.md").write_text(f"proved with {trees[1]}")
+    line = _reclaim(mirror, tmp_path)
+    assert _names(mirror) == {trees[1].name, *(tree.name for tree in trees[-3:])}
+    assert "evidence 1," in line

@@ -550,11 +550,20 @@ def _publish_generation(
 #             generation paths; deleting the tree would orphan them);
 #   linked    reachable through symlinks from any kept generation, transitively (runtime-only
 #             directories in newer generations point into the generation that first held them).
+#
+# A tree kept ONLY as `linked` is reduced to its data. Newer trees link to the runtime output it holds
+# (experiment results that exist nowhere else), never to its code: `_merge_runtime_content` links no
+# deployment-owned path. On 2026-12-30, 118 trees held 17.4 GB of code and shipped documents, which
+# git has too, and 0.26 GB of data.
 RECLAIM_KEEP_NEWEST = 3
 RECLAIM_GRACE_SECONDS = 6 * 3600
 EVIDENCE_DIRS_ENV = "ORCH_GENERATION_EVIDENCE_DIRS"
 EVIDENCE_SUFFIXES = (".json", ".jsonl", ".md", ".txt", ".log")
 EVIDENCE_MAX_BYTES = 2 * 1024 * 1024
+# Folders of automatic audit units, below an evidence directory. They hold copies of agent logs, and a
+# log that only printed a listing of the trees is no proof about any of them: one such folder named 91
+# of 118 trees on 2026-12-30, and would have kept them for as long as it exists.
+EVIDENCE_SKIPPED = ("research-program/unitdirs",)
 KEEP_REASONS = ("live", "newest", "grace", "process", "evidence", "linked")
 
 
@@ -715,9 +724,13 @@ def _evidence_names(directories: list[Path], pattern: re.Pattern[str]) -> set[st
             raise ReclaimUnmeasurable(f"cannot inspect evidence directory {root}: {exc}") from exc
         if not stat.S_ISDIR(root_stat.st_mode):
             continue
-        for directory, _subdirectories, files in os.walk(
+        skipped = {os.path.join(root, relative) for relative in EVIDENCE_SKIPPED}
+        for directory, subdirectories, files in os.walk(
             root, followlinks=False, onerror=_unmeasurable_walk_error("evidence directory")
         ):
+            subdirectories[:] = [
+                name for name in subdirectories if os.path.join(directory, name) not in skipped
+            ]
             for name in files:
                 if not name.endswith(EVIDENCE_SUFFIXES):
                     continue
@@ -740,6 +753,58 @@ def _tree_bytes(tree: Path) -> int:
             with suppress(OSError):
                 total += os.lstat(os.path.join(directory, name)).st_blocks * 512
     return total
+
+
+def _code_files(tree: Path) -> list[Path]:
+    """The deployed code and documents of a tree: what git holds too, and no newer tree links to.
+
+    Symlinks stay, and so does every file the deployment does not own. Without a readable list of
+    shipped documents all documents stay: one damaged tree must not hold up the others.
+    """
+    docs: set[Path] = set()
+    with suppress(OSError, ValueError):
+        docs = set(_shipped_docs(tree / ".docs-shipped.txt"))
+    found: list[Path] = []
+    for directory, subdirectories, files in os.walk(
+        tree, followlinks=False, onerror=_unmeasurable_walk_error("generation directory")
+    ):
+        if Path(directory) == tree:
+            subdirectories[:] = [
+                name
+                for name in subdirectories
+                if name in (*REPLACED_TREES, *MERGED_TREES, "__pycache__")
+            ]
+        for name in files:
+            path = Path(directory, name)
+            relative = path.relative_to(tree)
+            if relative.parts[0] in MERGED_TREES:
+                owned = relative in docs
+            elif len(relative.parts) == 1:
+                owned = relative.suffix in (".py", ".sh", ".pyc", ".pyo")
+            else:
+                owned = True
+            if owned and not path.is_symlink():
+                found.append(path)
+    return found
+
+
+def _reduce_to_data(tree: Path) -> int:
+    """Remove a tree's code files; return the bytes. Its age must not change: age decides `newest`."""
+    before = tree.stat()
+    emptied: set[Path] = set()
+    freed = 0
+    try:
+        for path in _code_files(tree):
+            size = path.lstat().st_blocks * 512
+            path.unlink()
+            freed += size
+            emptied.update(parent for parent in path.parents if tree in parent.parents)
+        for directory in sorted(emptied, key=lambda path: len(path.parts), reverse=True):
+            with suppress(OSError):  # not empty: it still holds data
+                directory.rmdir()
+    finally:
+        os.utime(tree, ns=(before.st_atime_ns, before.st_mtime_ns))
+    return freed
 
 
 class ReclaimPlan(NamedTuple):
@@ -849,8 +914,11 @@ def reclaim_generations(
         superseded=superseded,
     )
     doomed: list[Path] = []
-    failed = 0
-    if first.reclaimable and not dry_run:
+    failed = unmoved = 0
+    parent = mirror.parent
+    linked = [name for name, reason in first.kept.items() if reason == "linked"]
+    with_code = {name for name in linked if _code_files(parent / name)}
+    if (first.reclaimable or with_code) and not dry_run:
         candidates = {tree.name for tree in first.reclaimable}
         with _publication_lock(mirror):
             confirmed = plan_reclamation(
@@ -869,10 +937,13 @@ def reclaim_generations(
                     tree.rename(destination)
                 except OSError as exc:
                     failed += 1
+                    unmoved += 1
                     print(f"generations: could not remove {tree.name}: {exc}", file=sys.stderr)
                 else:
                     doomed.append(destination)
         kept = confirmed.kept
+        # A tree that got another reference since the first pass keeps its code.
+        with_code = {name for name in with_code if kept.get(name) == "linked"}
     else:
         kept = first.kept
     counts = ", ".join(
@@ -895,13 +966,30 @@ def reclaim_generations(
                 print(f"generations: removal of {tree.name} is incomplete", file=sys.stderr)
             else:
                 freed += size
+    reduced = code_bytes = 0
+    for name in sorted(with_code):
+        if dry_run:
+            code_bytes += sum(path.lstat().st_blocks * 512 for path in _code_files(parent / name))
+            continue
+        try:
+            code_bytes += _reduce_to_data(parent / name)
+            reduced += 1
+        except (OSError, ReclaimUnmeasurable) as exc:
+            failed += 1
+            print(f"generations: could not reduce {name} to its data: {exc}", file=sys.stderr)
+    linked_note = (
+        f"; of {len(linked)} linked trees {len(with_code)} still held code "
+        f"({code_bytes / 1e9:.1f} GB), reduced to their data {reduced}"
+        if linked
+        else ""
+    )
     reclaimed = len(doomed) - sum(1 for tree in doomed if tree.exists())
-    reclaimable = len(first.reclaimable) if dry_run else len(doomed) + failed
+    reclaimable = len(first.reclaimable) if dry_run else len(doomed) + unmoved
     leftover_note = f", {len(leftovers)} interrupted removals retried" if leftovers else ""
     return (
         f"generations: kept {len(kept)} ({counts}), reclaimable {reclaimable} "
         f"({reclaimable_bytes / 1e9:.1f} GB), reclaimed {reclaimed} ({freed / 1e9:.1f} GB), "
-        f"failed {failed}{' [dry run]' if dry_run else ''}{leftover_note}"
+        f"failed {failed}{linked_note}{' [dry run]' if dry_run else ''}{leftover_note}"
     )
 
 

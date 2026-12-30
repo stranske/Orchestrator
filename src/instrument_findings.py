@@ -114,6 +114,10 @@ def _state_dir() -> Path:
 
 CHECKOUT_OVERRIDE = "ORCH_INSTRUMENT_FINDINGS_FROM_CHECKOUT"
 LIVE_STATE_DIR = Path.home() / ".codex" / "orchestrator"
+# Written only by `stamp-artifact` from the deployed exec mirror (orchestrate.sh, right after the
+# observer step). A reconcile on the live state dir refuses an artifact without this stamp, so a
+# checkout that overwrites the JSON cannot clear issues on the next tick.
+OBSERVER_EXEC_MIRROR = "observer_exec_mirror"
 
 
 def live_state_refusal(
@@ -150,6 +154,82 @@ def live_state_refusal(
         "refused: a checkout may not reconcile the live state dir (only the deployed tick does, "
         f"right after its own observer run); set {CHECKOUT_OVERRIDE}=1 to override"
     )
+
+
+def live_artifact_refusal(
+    instrument: str,
+    state_dir: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    mirror_shape: Callable[[], str | None] | None = None,
+) -> str | None:
+    """Why this reconcile may not trust the observer artifact on the live state dir, or None."""
+    environ = os.environ if env is None else env
+    if environ.get(CHECKOUT_OVERRIDE, "").strip() == "1":
+        return None
+    target = Path(state_dir) if state_dir is not None else _state_dir()
+    try:
+        if target.resolve() != LIVE_STATE_DIR.resolve():
+            return None
+    except OSError as exc:
+        # Unknown is not "not live": a path that cannot be resolved must not license a write.
+        return f"refused: could not resolve the state dir ({exc}); set {CHECKOUT_OVERRIDE}=1 to override"
+    if mirror_shape is None:
+        import env_prereq  # noqa: PLC0415
+
+        mirror_shape = env_prereq.exec_mirror_shape
+    shape = mirror_shape()
+    if shape is None:
+        return (
+            "refused: a checkout may not reconcile the live state dir (only the deployed tick does, "
+            f"right after its own observer run); set {CHECKOUT_OVERRIDE}=1 to override"
+        )
+    path = target / ARTIFACTS[instrument]
+    try:
+        artifact = json.loads(path.read_text())
+    except (OSError, ValueError) as exc:
+        return f"refused: {path.name} unread ({type(exc).__name__})"
+    if not isinstance(artifact, dict):
+        return f"refused: {path.name} unread (not a JSON object)"
+    if artifact.get(OBSERVER_EXEC_MIRROR) != shape:
+        return (
+            f"refused: {path.name} was not stamped by the deployed observer "
+            f"({OBSERVER_EXEC_MIRROR} missing or stale)"
+        )
+    return None
+
+
+def stamp_observer_artifact(
+    instrument: str,
+    *,
+    state_dir: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    mirror_shape: Callable[[], str | None] | None = None,
+) -> dict:
+    """Mark the observer artifact as produced by this deployed tick step. Checkout trees refuse."""
+    environ = os.environ if env is None else env
+    result: dict[str, Any] = {"instrument": instrument}
+    refusal = live_state_refusal(state_dir, environ, mirror_shape)
+    if refusal:
+        return {**result, "skipped": refusal}
+    if mirror_shape is None:
+        import env_prereq  # noqa: PLC0415
+
+        mirror_shape = env_prereq.exec_mirror_shape
+    shape = mirror_shape()
+    if shape is None:
+        return {**result, "skipped": "not the deployed observer tree"}
+    path = (state_dir or _state_dir()) / ARTIFACTS[instrument]
+    try:
+        artifact = json.loads(path.read_text())
+    except (OSError, ValueError) as exc:
+        return {**result, "skipped": f"{path.name} unread ({type(exc).__name__})"}
+    if not isinstance(artifact, dict):
+        return {**result, "skipped": f"{path.name} unread (not a JSON object)"}
+    artifact[OBSERVER_EXEC_MIRROR] = shape
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(artifact, indent=1, sort_keys=True) + "\n")
+    tmp.replace(path)
+    return {**result, "stamped": shape, "path": str(path)}
 
 
 def enabled(env: Mapping[str, str] | None = None) -> bool:
@@ -639,17 +719,22 @@ def reconcile(
     state_dir: Path | None = None,
     dry_run: bool = False,
     env: Mapping[str, str] | None = None,
+    mirror_shape: Callable[[], str | None] | None = None,
 ) -> dict:
     now = int(time.time()) if now is None else now
     result: dict[str, Any] = {"instrument": instrument, "ts": now, "dry_run": dry_run}
     if not enabled(env):
         return {**result, "skipped": f"{KILL_SWITCH}=0"}
-    refusal = None if dry_run else live_state_refusal(state_dir, env)
+    refusal = None if dry_run else live_state_refusal(state_dir, env, mirror_shape)
     if refusal:
         return {**result, "skipped": refusal}
     read = read_findings(instrument, state_dir=state_dir, now=now)
     if "skipped" in read:
         return {**result, "skipped": read["skipped"]}
+    if not dry_run:
+        artifact_refusal = live_artifact_refusal(instrument, state_dir, env, mirror_shape)
+        if artifact_refusal:
+            return {**result, "skipped": artifact_refusal}
     record = load_record(state_dir)
     if record is None:
         return {**result, "skipped": f"{RECORD_NAME} unreadable; not overwritten"}
@@ -917,10 +1002,18 @@ def main(argv: list[str] | None = None) -> int:
     rec = sub.add_parser("reconcile")
     rec.add_argument("--instrument", required=True, choices=sorted(ARTIFACTS))
     rec.add_argument("--dry-run", action="store_true")
+    stamp = sub.add_parser(
+        "stamp-artifact",
+        help="mark the observer JSON as produced by the deployed tick (orchestrate.sh only)",
+    )
+    stamp.add_argument("--instrument", required=True, choices=sorted(ARTIFACTS))
     sub.add_parser("status")
     args = parser.parse_args(argv)
     if args.cmd == "status":
         print("\n".join(status_lines(load_record(), int(time.time()))))
+        return 0
+    if args.cmd == "stamp-artifact":
+        print(json.dumps(stamp_observer_artifact(args.instrument), sort_keys=True))
         return 0
     result = reconcile(args.instrument, dry_run=args.dry_run)
     print(json.dumps(result, sort_keys=True))
