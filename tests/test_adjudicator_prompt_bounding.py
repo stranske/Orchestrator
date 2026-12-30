@@ -1391,3 +1391,321 @@ def test_an_old_verdict_still_blocks_a_repeat(bounded, tmp_path, prior_kind):
         case=fresh_full,
     )
     assert reservation["reserved"] is False
+
+
+def _make_unchanged_acceptance_case(tmp_path):
+    """Build a repo with modified big.py, added notes.md, and unchanged 6,734-byte AGENTS.md."""
+    repo = tmp_path / "repo_unchanged"
+    repo.mkdir()
+    env = {key: value for key, value in os.environ.items() if key not in retro._GIT_LOCATION_VARS}
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(repo), *args], env=env, text=True)
+
+    git("init", "-q")
+    git("config", "user.email", "test@example.com")
+    git("config", "user.name", "Test")
+    big = "".join(f"line_{n:05d} = {n}\n" for n in range(400))
+    agents_header = "# AGENTS.md\n"
+    agents_body = agents_header + ("policy rule line.\n" * 400)
+    agents_text = agents_body[:6733] + "\n"
+    assert len(agents_text.encode("utf-8")) == 6734
+    (repo / "big.py").write_text(big, encoding="utf-8")
+    (repo / "AGENTS.md").write_text(agents_text, encoding="utf-8")
+    git("add", ".")
+    git("commit", "-qm", "base")
+    base = git("rev-parse", "HEAD").strip()
+    (repo / "big.py").write_text(
+        big.replace("line_00007 = 7\n", "line_00007 = 70\n"), encoding="utf-8"
+    )
+    (repo / "notes.md").write_text("Evidence note.\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-qm", "evaluated")
+    sha = git("rev-parse", "HEAD").strip()
+    patch = git("diff", base, sha)
+    changed_paths = ["big.py", "notes.md"]
+    acceptance_paths = ["big.py", "notes.md", "AGENTS.md"]
+    assert "AGENTS.md" not in patch
+
+    row = {
+        "case_id": "unchanged-acceptance",
+        "run_id": "orig-unchanged-1",
+        "decision": "needs_more_evidence",
+        "target": "owner/repo#2323",
+        "packet": {
+            "target": "owner/repo#2323",
+            "disputed_finding": {"body": "Blocker text.", "decision": {"evaluated_sha": sha}},
+            "ground_truth_evidence": {
+                "head_sha": sha,
+                "merge_sha": sha,
+                "diff_summary": [{"path": path} for path in changed_paths],
+                "diff_patch": {"revision": sha, "text": patch},
+                "gate_runs": ["gate-run"],
+            },
+        },
+        "collection_requirements": {
+            "source_paths": list(changed_paths),
+            "acceptance": [
+                {"criterion": text, "location": f"git-path:{path}"}
+                for text in CRITERIA
+                for path in acceptance_paths
+            ],
+        },
+        "inventory_provenance": {
+            "source_criterion_tasks": BODY,
+            "pr_body_sha256": hashlib.sha256(BODY.encode()).hexdigest(),
+        },
+    }
+    qualification = {
+        "comparison_base": base,
+        "snapshot": {"number": 2323, "headRefOid": sha, "body": BODY},
+        "criterion_mapping": [
+            {
+                "criterion": text,
+                "evidence_locations": [f"git-path:{path}" for path in acceptance_paths],
+                "unknowns": [],
+            }
+            for text in CRITERIA
+        ],
+    }
+    return repo, row, qualification
+
+
+def test_unrecoverable_acceptance_artifact_omission_changes_revision_and_allows_retry_when_restored(
+    tmp_path, monkeypatch
+):
+    repo, row, qualification = _make_unchanged_acceptance_case(tmp_path)
+    original = tmp_path / "original.json"
+    original.write_text(json.dumps({"rows": [row]}), encoding="utf-8")
+    report_hash = hashlib.sha256(original.read_bytes()).hexdigest()
+
+    # Low byte_limit omits unchanged AGENTS.md (6,734 bytes) which is absent from diff_patch & sources.
+    omitted_case = retro.qualify_collected_case(row, repo, qualification, byte_limit=1024)
+    restored_case = retro.qualify_collected_case(row, repo, qualification)
+
+    omitted_snap = _snapshot(omitted_case)
+    restored_snap = _snapshot(restored_case)
+    omitted_coll = omitted_snap["ground_truth_evidence"]["collected_evidence"]
+    restored_coll = restored_snap["ground_truth_evidence"]["collected_evidence"]
+    assert "AGENTS.md" not in {s["path"] for s in omitted_coll["sources"]}
+    assert "AGENTS.md" not in omitted_snap["ground_truth_evidence"]["diff_patch"]["text"]
+    omitted_agents = [
+        a for a in omitted_coll["acceptance_artifacts"] if a["location"] == "git-path:AGENTS.md"
+    ]
+    restored_agents = [
+        a for a in restored_coll["acceptance_artifacts"] if a["location"] == "git-path:AGENTS.md"
+    ]
+    assert omitted_agents and all(
+        a.get("bytes_omitted") == retro.OMITTED_OVER_LIMIT and "bytes_utf8" not in a
+        for a in omitted_agents
+    )
+    assert restored_agents and all(
+        len(a["bytes_utf8"].encode("utf-8")) == 6734 for a in restored_agents
+    )
+
+    # (1) Omitting an unchanged criterion-mapped acceptance artifact absent from diff_patch must
+    # produce a distinct normalized revision from supplying its 6,734 bytes, and (2) after a
+    # normalized-revision needs_more_evidence abstention on the omitted case, restoring AGENTS.md
+    # must permit NativeAttemptJournal.reserve and admit_collected_retry to dispatch a retry.
+    omitted_rev = retro._native_substantive_revision(omitted_case)
+    restored_rev = retro._native_substantive_revision(restored_case)
+
+    journal = retro.NativeAttemptJournal(tmp_path / "unchanged-abstain.sqlite")
+    dispatched: list[str] = []
+
+    def offload_abstain(*_args, **kwargs):
+        dispatched.append("abstain")
+        response = {
+            "exit": 0,
+            "run_id": "norm-omitted-abstain-1",
+            "output": json.dumps(_bounded_proposal("needs_more_evidence")),
+        }
+        kwargs["attempt_started_callback"]({"run_id": response["run_id"]})
+        kwargs["attempt_receipt_callback"](response)
+        return {**response, "attempt_receipt_callback_called": True}
+
+    monkeypatch.setattr(roles.dispatcher, "offload", offload_abstain)
+    monkeypatch.setattr(roles.feedback, "record_role_run", lambda **_kw: None)
+    retro.admit_collected_retry(
+        original_report=original,
+        output=tmp_path / "first-abstain.json",
+        case_id="unchanged-acceptance",
+        case=omitted_case,
+        journal=journal,
+        backend="gemini",
+        dispatch=True,
+        cwd=str(repo),
+    )
+    assert dispatched == ["abstain"]
+
+    # Still-omitted case remains blocked.
+    still_omitted = journal.reserve(
+        "unchanged-acceptance",
+        omitted_rev,
+        omitted_case._digest,
+        report_hash,
+        await_start=True,
+        case=omitted_case,
+    )
+    assert still_omitted["reserved"] is False
+
+    # Restoring AGENTS.md must yield a distinct revision AND permit re-reserving.
+    restored_res = journal.reserve(
+        "unchanged-acceptance",
+        restored_rev,
+        restored_case._digest,
+        report_hash,
+        await_start=True,
+        case=restored_case,
+    )
+    assert omitted_rev != restored_rev and restored_res["reserved"] is True, (
+        f"omitted_rev={omitted_rev} restored_rev={restored_rev} "
+        f"reserved={restored_res['reserved']}"
+    )
+    assert journal.release_unstarted(restored_res["attempt_id"]) is True
+
+    # admit_collected_retry dispatches the restored retry end-to-end.
+    def offload_verdict(*_args, **kwargs):
+        dispatched.append("verdict")
+        response = {
+            "exit": 0,
+            "run_id": "norm-restored-verdict-1",
+            "output": json.dumps(_bounded_proposal("reject_blocker")),
+        }
+        kwargs["attempt_started_callback"]({"run_id": response["run_id"]})
+        kwargs["attempt_receipt_callback"](response)
+        return {**response, "attempt_receipt_callback_called": True}
+
+    monkeypatch.setattr(roles.dispatcher, "offload", offload_verdict)
+    projection = retro.admit_collected_retry(
+        original_report=original,
+        output=tmp_path / "restored-retry.json",
+        case_id="unchanged-acceptance",
+        case=restored_case,
+        journal=journal,
+        backend="gemini",
+        dispatch=True,
+        cwd=str(repo),
+    )
+    assert dispatched == ["abstain", "verdict"]
+    assert projection["result"]["proposal"]["decision"] == "reject_blocker"
+
+    # After a binary verdict on the omitted case, restoring bytes must still be blocked.
+    binary_journal = retro.NativeAttemptJournal(tmp_path / "unchanged-binary.sqlite")
+    retro.admit_collected_retry(
+        original_report=original,
+        output=tmp_path / "omitted-binary.json",
+        case_id="unchanged-acceptance",
+        case=omitted_case,
+        journal=binary_journal,
+        backend="gemini",
+        dispatch=True,
+        cwd=str(repo),
+    )
+    blocked_after_binary = binary_journal.reserve(
+        "unchanged-acceptance",
+        restored_rev,
+        restored_case._digest,
+        report_hash,
+        await_start=True,
+        case=restored_case,
+    )
+    assert blocked_after_binary["reserved"] is False
+    assert blocked_after_binary["state"] == "validated_binary"
+
+    # (3) Recoverable omissions under a complete, unclipped diff_patch still normalize to the
+    # same revision as supplying their bytes and block duplicate retries.
+    fits = _prompt_bytes(restored_snap)
+    big_bytes = len(
+        next(s for s in restored_coll["sources"] if s["path"] == "big.py")["bytes_utf8"].encode(
+            "utf-8"
+        )
+    )
+    bounded_recoverable = retro.qualify_collected_case(
+        row, repo, qualification, prompt_byte_limit=fits - 2 * big_bytes + 2048
+    )
+    bounded_coll = _snapshot(bounded_recoverable)["ground_truth_evidence"]["collected_evidence"]
+    assert any(
+        s["path"] == "big.py" and s.get("bytes_omitted") == retro.OMITTED_PROMPT_BOUND
+        for s in bounded_coll["sources"]
+    )
+    # AGENTS.md remained supplied, while changed big.py was omitted under the complete diff_patch.
+    assert retro._native_substantive_revision(bounded_recoverable) == restored_rev
+    recoverable_journal = retro.NativeAttemptJournal(tmp_path / "recoverable-abstain.sqlite")
+    monkeypatch.setattr(roles.dispatcher, "offload", offload_abstain)
+    retro.admit_collected_retry(
+        original_report=original,
+        output=tmp_path / "recoverable-abstain.json",
+        case_id="unchanged-acceptance",
+        case=bounded_recoverable,
+        journal=recoverable_journal,
+        backend="gemini",
+        dispatch=True,
+        cwd=str(repo),
+    )
+    with pytest.raises(ValueError, match="already reserved"):
+        retro.admit_collected_retry(
+            original_report=original,
+            output=tmp_path / "recoverable-dup.json",
+            case_id="unchanged-acceptance",
+            case=restored_case,
+            journal=recoverable_journal,
+            backend="gemini",
+            dispatch=True,
+            cwd=str(repo),
+        )
+
+
+def test_omission_normalization_respects_clipped_shortened_and_source_supplied_recoverability(
+    tmp_path,
+):
+    repo, row, qualification = _make_unchanged_acceptance_case(tmp_path)
+    full_packet = _snapshot(retro.qualify_collected_case(row, repo, qualification))
+    full_rev = retro._native_substantive_revision(full_packet)
+
+    # An omitted acceptance_artifact whose bytes are supplied by a matching sources record is
+    # recoverable even without diff_patch.
+    from_source = json.loads(json.dumps(full_packet))
+    from_source["ground_truth_evidence"].pop("diff_patch")
+    for artifact in from_source["ground_truth_evidence"]["collected_evidence"][
+        "acceptance_artifacts"
+    ]:
+        if artifact["location"] == "git-path:big.py":
+            artifact.pop("bytes_ref", None)
+            artifact.pop("bytes_utf8", None)
+            artifact["bytes_omitted"] = retro.OMITTED_OVER_LIMIT
+    assert retro._native_substantive_revision(from_source) == full_rev
+
+    # A clipped/omitted diff_patch cannot make a changed source omission recoverable.
+    for mutate_patch in (
+        lambda p: p.update({"truncated": True}),
+        lambda p: (p.pop("text", None), p.update({"text_omitted": retro.OMITTED_CLIPPED_PATCH})),
+        lambda p: p.update({"text": retro.OMITTED_CLIPPED_PATCH}),
+        lambda p: p.update(
+            {"shortened_lines": [{"path": "big.py", "diff_line": 5, "bytes": 9999}]}
+        ),
+    ):
+        clipped = json.loads(json.dumps(full_packet))
+        mutate_patch(clipped["ground_truth_evidence"]["diff_patch"])
+        clipped_rev_supplied = retro._native_substantive_revision(clipped)
+        clipped_omitted = json.loads(json.dumps(clipped))
+        for src in clipped_omitted["ground_truth_evidence"]["collected_evidence"]["sources"]:
+            if src["path"] == "big.py":
+                src.pop("bytes_utf8")
+                src["bytes_omitted"] = retro.OMITTED_PROMPT_BOUND
+        assert retro._native_substantive_revision(clipped_omitted) != clipped_rev_supplied
+
+    # A binary diff hunk ("Binary files ... differ") cannot make an omitted blob recoverable.
+    binary_diff = json.loads(json.dumps(full_packet))
+    binary_diff["ground_truth_evidence"]["diff_patch"]["text"] = (
+        "diff --git a/big.py b/big.py\n"
+        "index 1111111..2222222 100644\n"
+        "Binary files a/big.py and b/big.py differ\n"
+    )
+    binary_supplied_rev = retro._native_substantive_revision(binary_diff)
+    binary_omitted = json.loads(json.dumps(binary_diff))
+    for src in binary_omitted["ground_truth_evidence"]["collected_evidence"]["sources"]:
+        if src["path"] == "big.py":
+            src.pop("bytes_utf8")
+            src["bytes_omitted"] = retro.OMITTED_NOT_UTF8
+    assert retro._native_substantive_revision(binary_omitted) != binary_supplied_rev

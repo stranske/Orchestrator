@@ -350,18 +350,133 @@ class NativeAttemptJournal:
         return False
 
 
-def _normalize_substantive_blobs(collection: dict) -> None:
+def _record_git_path(section: str, item: dict) -> str | None:
+    """Return the repository-relative path for a collected blob record, if well-formed."""
+    if section == "acceptance_artifacts":
+        location = item.get("location")
+        if not isinstance(location, str) or not location.startswith("git-path:"):
+            return None
+        loc_path = location.removeprefix("git-path:")
+        if not loc_path:
+            return None
+        item_path = item.get("path")
+        if item_path is not None and item_path != loc_path:
+            return None
+        return loc_path
+    raw_path = item.get("path")
+    return raw_path if isinstance(raw_path, str) and raw_path else None
+
+
+def _unquote_git_diff_path(token: str, prefix: str) -> str | None:
+    if token.startswith('"') and token.endswith('"') and len(token) >= 2:
+        inner = token[1:-1]
+        try:
+            token = bytes(inner, "utf-8").decode("unicode_escape").encode("latin-1").decode("utf-8")
+        except UnicodeError:
+            return None
+    if token.startswith(prefix):
+        path = token[len(prefix) :]
+        return path or None
+    return None
+
+
+def _diff_patch_covered_paths(diff_patch: object, diff_summary: object) -> set[str]:
+    """Return changed paths supplied by a complete, unclipped ``diff_patch``."""
+    if not isinstance(diff_patch, dict):
+        return set()
+    if diff_patch.get("truncated", False) or diff_patch.get("text_omitted"):
+        return set()
+    text = diff_patch.get("text")
+    if not isinstance(text, str) or not text.strip() or text == OMITTED_CLIPPED_PATCH:
+        return set()
+    summary_paths = {
+        item["path"]
+        for item in (diff_summary if isinstance(diff_summary, list) else [])
+        if isinstance(item, dict) and isinstance(item.get("path"), str) and item["path"]
+    }
+    if not summary_paths:
+        return set()
+    covered: set[str] = set()
+    in_header = False
+    section_paths: set[str] = set()
+    section_binary = False
+    for line in text.splitlines():
+        if line.startswith("diff --git "):
+            in_header = True
+            section_paths = set()
+            section_binary = False
+            continue
+        if not in_header:
+            continue
+        if line.startswith("@@ "):
+            if not section_binary:
+                covered.update(section_paths)
+            in_header = False
+            continue
+        if line.startswith("Binary files ") and line.endswith(" differ"):
+            section_binary = True
+            continue
+        if line.startswith("--- "):
+            path = _unquote_git_diff_path(line[4:].split("\t", 1)[0], "a/")
+            if path is not None:
+                section_paths.add(path)
+        elif line.startswith("+++ "):
+            path = _unquote_git_diff_path(line[4:].split("\t", 1)[0], "b/")
+            if path is not None:
+                section_paths.add(path)
+    raw_shortened = diff_patch.get("shortened_lines")
+    shortened_paths = {
+        item["path"]
+        for item in (raw_shortened if isinstance(raw_shortened, list) else [])
+        if isinstance(item, dict) and isinstance(item.get("path"), str)
+    }
+    return (covered & summary_paths) - shortened_paths
+
+
+def _normalize_substantive_blobs(
+    collection: dict,
+    *,
+    diff_patch: object = None,
+    diff_summary: object = None,
+) -> None:
     """Strip prompt-bounding transport encodings from cryptographically bound Git blobs.
 
-    ``bytes_utf8``, ``bytes_ref`` and known ``bytes_omitted`` markers only control how the
-    immutable Git blob is rendered into the prompt; ``blob_sha``, ``sha256`` and
-    ``byte_length`` already bind the exact bytes.
+    ``bytes_utf8`` and valid ``bytes_ref`` references normalize away because ``blob_sha``,
+    ``sha256`` and ``byte_length`` already bind the exact bytes. A ``bytes_omitted`` marker is
+    normalized away only when the judge can recover that blob's evidence from another supplied
+    record in the collection or from a complete, unclipped ``diff_patch`` covering that path.
     """
     sources_by_path = {
         item["path"]: item
         for item in collection.get("sources", [])
         if isinstance(item, dict) and isinstance(item.get("path"), str)
     }
+    supplied_blobs: set[tuple[str, str, str, int]] = set()
+    for section in ("sources", "before_sources", "acceptance_artifacts"):
+        records = collection.get(section)
+        if not isinstance(records, list):
+            continue
+        for item in records:
+            if not isinstance(item, dict) or not _has_verified_blob_bytes(item):
+                continue
+            path = _record_git_path(section, item)
+            if path is not None:
+                supplied_blobs.add((path, item["blob_sha"], item["sha256"], item["byte_length"]))
+    patch_paths = _diff_patch_covered_paths(diff_patch, diff_summary)
+    recoverable_sources: set[tuple[str, str, str, int]] = set()
+    for path, src in sources_by_path.items():
+        if (
+            not isinstance(src.get("blob_sha"), str)
+            or not isinstance(src.get("sha256"), str)
+            or type(src.get("byte_length")) is not int
+        ):
+            continue
+        blob_key = (path, src["blob_sha"], src["sha256"], src["byte_length"])
+        if blob_key in supplied_blobs or (
+            src.get("bytes_omitted") in _OMITTED_BLOB_REASONS and path in patch_paths
+        ):
+            recoverable_sources.add(blob_key)
+
     for key in ("sources", "before_sources", "acceptance_artifacts"):
         records = collection.get(key)
         if not isinstance(records, list):
@@ -375,14 +490,8 @@ def _normalize_substantive_blobs(collection: dict) -> None:
             ):
                 continue
             if "bytes_utf8" in item:
-                raw = item["bytes_utf8"]
-                if isinstance(raw, str):
-                    encoded = raw.encode("utf-8")
-                    if (
-                        len(encoded) == item["byte_length"]
-                        and hashlib.sha256(encoded).hexdigest() == item["sha256"]
-                    ):
-                        item.pop("bytes_utf8")
+                if _has_verified_blob_bytes(item):
+                    item.pop("bytes_utf8")
             elif (
                 key == "acceptance_artifacts"
                 and isinstance(item.get("bytes_ref"), str)
@@ -390,16 +499,23 @@ def _normalize_substantive_blobs(collection: dict) -> None:
             ):
                 ref_path = item["bytes_ref"].removeprefix("source:")
                 ref_source = sources_by_path.get(ref_path)
+                ref_key = (ref_path, item["blob_sha"], item["sha256"], item["byte_length"])
                 if (
                     item.get("location") == f"git-path:{ref_path}"
                     and ref_source is not None
                     and ref_source.get("blob_sha") == item["blob_sha"]
                     and ref_source.get("sha256") == item["sha256"]
                     and ref_source.get("byte_length") == item["byte_length"]
+                    and ref_key in recoverable_sources
                 ):
                     item.pop("bytes_ref")
             elif item.get("bytes_omitted") in _OMITTED_BLOB_REASONS:
-                item.pop("bytes_omitted")
+                path = _record_git_path(key, item)
+                if path is not None and (
+                    (path, item["blob_sha"], item["sha256"], item["byte_length"]) in supplied_blobs
+                    or path in patch_paths
+                ):
+                    item.pop("bytes_omitted")
 
 
 def _compute_native_substantive_revision(
@@ -462,7 +578,11 @@ def _compute_native_substantive_revision(
                 "historical_execution": "UNKNOWN; fresh replay does not establish native-attempt history",
             }
     if normalize_blobs:
-        _normalize_substantive_blobs(material["collection"])
+        _normalize_substantive_blobs(
+            material["collection"],
+            diff_patch=ground.get("diff_patch"),
+            diff_summary=ground.get("diff_summary"),
+        )
     requirements = material["collection"].get("requirements")
     if isinstance(requirements, dict) and isinstance(requirements.get("source_paths"), list):
         requirements["source_paths"].sort()
@@ -3499,6 +3619,77 @@ def _selftest() -> None:
         )
         assert restored_res["reserved"]
         assert restarted.release_unstarted(restored_res["attempt_id"])
+        # Unchanged acceptance artifact absent from diff_patch & sources: omission must produce a
+        # distinct normalized revision and permit retry after a normalized-revision abstention.
+        agents_bytes = b"# AGENTS.md\npolicy\n"
+        agents_sha = hashlib.sha256(agents_bytes).hexdigest()
+        agents_oid = "c" * 40
+        unchanged_supplied = json.loads(json.dumps(legacy_case))
+        unchanged_supplied["ground_truth_evidence"]["diff_patch"] = {
+            "revision": "d" * 40,
+            "text": "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x = 0\n+x = 1\n",
+        }
+        unchanged_supplied["ground_truth_evidence"]["criterion_mapping"][0][
+            "evidence_locations"
+        ].append("git-path:AGENTS.md")
+        unchanged_supplied["ground_truth_evidence"]["collected_evidence"][
+            "acceptance_artifacts"
+        ].append(
+            {
+                "criterion": "c1",
+                "location": "git-path:AGENTS.md",
+                "path": "AGENTS.md",
+                "blob_sha": agents_oid,
+                "sha256": agents_sha,
+                "byte_length": len(agents_bytes),
+                "bytes_utf8": agents_bytes.decode("utf-8"),
+            }
+        )
+        unchanged_omitted = json.loads(json.dumps(unchanged_supplied))
+        omitted_art = unchanged_omitted["ground_truth_evidence"]["collected_evidence"][
+            "acceptance_artifacts"
+        ][-1]
+        omitted_art.pop("bytes_utf8")
+        omitted_art["bytes_omitted"] = OMITTED_OVER_LIMIT
+        rev_omitted = _native_substantive_revision(unchanged_omitted)
+        rev_supplied = _native_substantive_revision(unchanged_supplied)
+        assert rev_omitted != rev_supplied
+        norm_digest = hashlib.sha256(
+            json.dumps(unchanged_omitted, sort_keys=True, ensure_ascii=True).encode()
+        ).hexdigest()
+        norm_res = restarted.reserve("norm-unchanged-abstain", rev_omitted, norm_digest, "report")
+        assert norm_res["reserved"]
+        restarted.persist_raw(
+            norm_res["attempt_id"],
+            {"run_id": "norm-unchanged-paid", "output": json.dumps(cut_proposal)},
+        )
+        restarted.validate(
+            norm_res["attempt_id"],
+            {
+                "backend_run_id": "norm-unchanged-paid",
+                "raw_output": json.dumps(cut_proposal),
+                "proposal": cut_proposal,
+                "errors": [],
+                "case": unchanged_omitted,
+            },
+        )
+        assert not restarted.reserve(
+            "norm-unchanged-abstain",
+            rev_omitted,
+            norm_digest,
+            "report",
+            case=unchanged_omitted,
+        )["reserved"]
+        retry_res = restarted.reserve(
+            "norm-unchanged-abstain",
+            rev_supplied,
+            "restored-digest",
+            "report",
+            await_start=True,
+            case=unchanged_supplied,
+        )
+        assert retry_res["reserved"]
+        assert restarted.release_unstarted(retry_res["attempt_id"])
     with tempfile.TemporaryDirectory() as supporting_root:
         repository = Path(supporting_root)
         _local_git(repository, "init", "-q")
@@ -3640,7 +3831,7 @@ def _selftest() -> None:
     assert [r["run_id"] for r in attempt_order([fresh, aged], queue, retry=False)] == ["new", "old"]
     assert summarize([{"decision": None}])["retry_pending"] == 1
     assert summarize([{"decision": "reject_blocker"}])["retry_pending"] == 0
-    print("adjudicator_retro selftest: 25 checks passed")
+    print("adjudicator_retro selftest: 26 checks passed")
 
 
 def main() -> int:

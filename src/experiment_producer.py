@@ -1061,9 +1061,14 @@ def _red_sandbox(argv, wt, canon, root):
     profile += f"(deny file-read* (subpath {quote(str(Path.home()))}))"
     for path in {str(Path(wt).resolve()), str(Path(canon).resolve()), sys.prefix}:
         profile += f"(allow file-read* (subpath {quote(path)}))"
+    # pytest asks of each folder above the test whether it is a file. A denied answer ends the collection, so
+    # the folders above the worktree may be asked for (never listed or read).
+    for parent in Path(wt).resolve().parents:
+        profile += f"(allow file-read-metadata (literal {quote(str(parent))}))"
     # A consumer's .venv often links to a uv interpreter under HOME (denied above). Allow each link on the
-    # way, the interpreter and its library folder, read-only, or sandbox-exec cannot start the runner. Never the
-    # whole folder around them: for a program in ~/.local/bin that would open all of ~/.local.
+    # way, the interpreter and Python's own files in the lib folder beside it (python3*, libpython3*), read-only,
+    # or sandbox-exec cannot start the runner. Never a whole folder around them: for a program in ~/.local/bin
+    # that would open all of ~/.local or ~/.local/lib.
     program = Path(argv[0])
     if program.is_absolute():
         hop = program
@@ -1079,7 +1084,9 @@ def _red_sandbox(argv, wt, canon, root):
             prefix = real.parent.parent
             for path in (real, real.parent, prefix):
                 profile += f"(allow file-read* (literal {quote(str(path))}))"
-            profile += f"(allow file-read* (subpath {quote(str(prefix / 'lib'))}))"
+            for path in sorted((prefix / "lib").glob("*python3*")):
+                if path.name.startswith(("python3", "libpython3")) and not path.is_symlink():
+                    profile += f"(allow file-read* (subpath {quote(str(path))}))"
     for path in {str(Path(wt).resolve()), str(Path(root).resolve()), "/private/tmp"}:
         profile += f"(allow file-read* file-write* (subpath {quote(path)}))"
     profile += f"(allow file-read* file-write* (literal {quote('/dev/null')}))"

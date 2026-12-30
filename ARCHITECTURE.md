@@ -2054,14 +2054,15 @@ Owner decisions the same day, all data in `lane_hooks.py`:
 
 Owner decisions on 2026-12-21, for the six pairs that still could not reach a bar (all data in
 `lane_hooks.py`; no binding and no hook surface changed):
-- `PER_CASE_BAR`: frontend-verifier (pooled over its three hooks) and epic-decomposition at
-  opener:start have hold share 0 (`PER_CASE_PAIRS`), so every eligible target is invoked. Each case is
-  read on its own, from 2026-12-21 to 2027-06-30. A frontend case is **caught** when a
+- `PER_CASE_BAR`: frontend-verifier (pooled over its three hooks) still has hold share 0
+  (`PER_CASE_PAIRS`), so every eligible target is invoked; epic-decomposition at opener:start was
+  configured the same way before its 2026-12-23 retirement (`capabilities.DECLARED_RETIREMENTS`; see
+  below). Each frontend case is read on its own, from 2026-12-21 to 2027-06-30. A frontend case is **caught** when a
   `frontend_verify.py` run on the target's own branch failed and a later run at a different head passed,
-  within 7 days (`frontend_catch`). The bar is PASS at 2 or more caught of the first 6. An epic case is
-  read on clean delivery, with PASS at 2 or more clean of the first 3. Both bars are judgment calls:
-  each asks whether the capability does its job, not whether it gives an uplift. Their situations
-  arrive at 0.25-1 a week, so a randomised bar projected to 2030-2033. epic-decomposition was not
+  within 7 days (`frontend_catch`). The bar is PASS at 2 or more caught of the first 6. An epic case was
+  read on clean delivery, with PASS at 2 or more clean of the first 3. Both bars were judgment calls:
+  each asked whether the capability does its job, not whether it gives an uplift. Their situations
+  arrived at 0.25-1 a week, so a randomised bar projected to 2030-2033. epic-decomposition was not
   bound at closer:pr-final, because 0 of that point's 14 non-bot not-met targets failed on size or scope.
 - `EVEN_SPLIT` adds live-keepalive-supervisor at closer:stall, and `PAIR_STOP` moves its stop and
   role-triage's to 2027-06-30. Both then reach their 56 per arm at 5 or more arrivals a week. The
@@ -3130,7 +3131,8 @@ logged. The source event and accepted influence edge retain the decision time, s
 delayed import does not move evidence into another monitor window. One-to-one binding prevents
 late exits from reassigning a decision. The existing hook accepts Codex, Claude, Cursor and
 Muse. A joined round records completed / failed / rate-limited and the chosen agent; the
-existing value-chain row counts the observed terminal round as `outcome`. Operational
+existing value-chain row previously counted the observed terminal relay round as `outcome`
+(before the 2026-12-22 switch in `src/value_chain_monitor.py`, noted below). Operational
 `outcome_success` counts joined rounds with `status=completed` and `exit_status=0`,
 and durable-delivery successes on non-relay edges remain in the same total
 (`success_scope`); a lane exit never creates a PR verdict, merge, or durable-delivery
