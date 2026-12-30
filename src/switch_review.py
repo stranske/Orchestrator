@@ -3326,7 +3326,9 @@ def review(
     runners = stale_runners()
     import runtime_ac_gate
 
-    runtime_ac_shadow = runtime_ac_gate.shadow_summary(now=now)
+    # A retired check has no weekly numbers to report; both sections are left out while it stands.
+    runtime_ac_live = not runtime_ac_gate.retired()
+    runtime_ac_shadow = runtime_ac_gate.shadow_summary(now=now) if runtime_ac_live else None
     value_chain = {"total": 0, "rows": [], "errors": [], "disabled": True}
     if (env if env is not None else os.environ).get("ORCH_VALUE_CHAIN_MONITOR", "1") != "0":
         import value_chain_monitor
@@ -3457,7 +3459,9 @@ def review(
         "adversarial_shape": adversarial_shape_population(now=now),
         "value_chain": value_chain,
         "runtime_ac_shadow": runtime_ac_shadow,
-        "runtime_ac_post_merge": runtime_ac_gate.post_merge_summary(),
+        "runtime_ac_post_merge": (
+            runtime_ac_gate.post_merge_summary() if runtime_ac_live else None
+        ),
         "review_days": REVIEW_DAYS,
         # The switches this report may name, and the evidence its idle rule counts. Declared so that
         # EDITING either is not graded as a finding: `capability_propensity.tick_evidence`

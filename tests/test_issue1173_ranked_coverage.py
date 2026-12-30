@@ -585,6 +585,7 @@ def test_capability_bridge_selftest_runs_tagged_ledger_section(
     assert started == []
 
 
+@pytest.mark.usefixtures("runtime_ac_restored")
 def test_keepalive_outcomes_reads_and_ingest_edges(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1139,3 +1140,9 @@ def test_keepalive_shadow_backfill_defaults_and_cli(
     assert "shadow_action" in capsys.readouterr().out
     assert started == []
     assert os.environ.get("ORCH_STATE_DIR")
+
+
+@pytest.fixture
+def runtime_ac_restored(monkeypatch):
+    """The check as it runs when restored; see test_runtime_ac_checks_retired.py."""
+    monkeypatch.delitem(capabilities.DECLARED_RETIREMENTS, "runtime-ac-checks", raising=False)

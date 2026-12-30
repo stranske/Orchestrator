@@ -202,8 +202,19 @@ def test_premerge_run_failure_is_no_verdict_never_a_hold(tmp_path):
 
 # ---- lane_hooks closer:pre-merge (the arm) ---------------------------------------------------------
 
+import pytest  # noqa: E402
+
+import capabilities  # noqa: E402
 import capability_advisor  # noqa: E402
 import lane_hooks as lh  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _runtime_ac_restored(monkeypatch):
+    """These tests cover the check as it runs when restored; its retirement (2026-12-30) has its own
+    file, test_runtime_ac_checks_retired.py."""
+    monkeypatch.delitem(capabilities.DECLARED_RETIREMENTS, "runtime-ac-checks", raising=False)
+
 
 CONFIRMED = {
     "state": "confirmed",

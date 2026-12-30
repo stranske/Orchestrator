@@ -266,6 +266,9 @@ routed finding, success a later head or the merge passing the routed break check
 merge still hollow a terminal failure, and a merge whose recheck could not grade the break excluded,
 never a failure. Until then those steps came from two October delivery edges, another consumer.
 
+**`runtime-ac-checks` was retired on 2026-12-30 (`capabilities.DECLARED_RETIREMENTS`): the shadow runs above
+and the recheck below are off while that entry stands.**
+
 Durability sweep also rechecks existing issue specs on the exact merge commit, at most
 three disposable executions per sweep. It reuses the runtime runner, compares deliberate
 breaks against the merge parent, and records one `post_merge_recheck` completion event per
@@ -1938,6 +1941,13 @@ commands into the brief ahead of the delivery rules. Demand (2026-11-01..29): 29
 2026-11-15..29, the preparer had something to add for 71; 10 more name shell commands it does not read
 (it reads literal pytest nodes only), e.g. stranske/Workflows#5557, the first live call, `not_applicable`.
 Switched on 2026-11-29 (`lane_hooks: true` in closer-core's `config.json`; `false` turns it off).
+
+**2026-12-30: `runtime-ac-checks` is retired (owner decision) and unbound from `closer:repair` and
+`closer:salvage`.** Its repair hint did not help: 145 of 165 repairs succeeded with it, 51 of 54 without.
+`runtime_ac_gate.retired` reads the one record, `capabilities.DECLARED_RETIREMENTS`, and while the entry stands
+no labelled PR is required to prove anything at merge, and the keepalive shadow runs, the pre-merge check and
+the post-merge recheck do not run. `recheck_merged` stays: `deliberate-break-verifier` and the supervisor's
+closure check call it. The restore steps are beside the entry.
 
 **Second hook: `opener:start` (2026-12-03).** opener-core `Round.start` calls it after the router picks
 the agent and before the start; a LOCAL start's invoke-arm text is appended to the brief. A remote

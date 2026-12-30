@@ -184,7 +184,9 @@ export ORCH_ROLE_MAX_PER_CYCLE="${ORCH_ROLE_MAX_PER_CYCLE:-1}"
 # is template-built, and its agent-authored `test_cmd` reaches local_verify via shlex.split with
 # shell=False after every shell control character has been rejected. Aligns with the owner
 # constraint: prefer machine gates over human review. Export ORCH_RUN_RUNTIME_AC=0 to pause.
-export ORCH_RUN_RUNTIME_AC="${ORCH_RUN_RUNTIME_AC:-1}"
+# RETIRED 2026-12-30 by owner decision (capabilities.DECLARED_RETIREMENTS["runtime-ac-checks"], which
+# carries the restore steps); this switch alone does not bring it back.
+export ORCH_RUN_RUNTIME_AC="${ORCH_RUN_RUNTIME_AC:-0}"
 # Disposable exact-head executions per keepalive ingest and per post-merge sweep (one flag, read by
 # runtime_ac_gate.execution_budget). Three a day measured 9 of 166 shadow specs in a week
 # (2026-10-17); twelve covers about half a day's new specs at a few minutes each.
