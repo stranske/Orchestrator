@@ -3229,14 +3229,21 @@ def test_synthesis_promotion_consistent_report_clears_inconsistent_chain_finding
         assert issue["state"] == "open"
         unread_path.unlink()
 
-    # A malformed phase must hold this finding without invalidating the whole weekly review.
-    promotion_path.write_text(json.dumps({"delivery_phase": ["candidate_ready"]}))
-    malformed_report = publish_weekly_review(NOW + 45, exp_dir)
-    assert not malformed_report["value_chain"]["inputs_unread"]
-    assert "usable" in findings_mod.unread_columns(malformed_report)[monitor.SYNTHESIS_CAPABILITY]
-    held = reconcile_weekly_review()
-    assert held["held_unread"] == 1 and held["closed"] == 0
-    assert issue["state"] == "open"
+    # A malformed or unrecognized phase cannot establish that the original comparison is fixed.
+    unread_states = (
+        {"delivery_phase": ["candidate_ready"]},
+        {"delivery_phase": "unrecognized"},
+        {"delivery_phase": "discarded", "phase_history": [{"to": "unrecognized"}]},
+    )
+    for offset, state in enumerate(unread_states, start=45):
+        promotion_path.write_text(json.dumps(state))
+        unread_report = publish_weekly_review(NOW + offset, exp_dir)
+        assert not unread_report["value_chain"]["inputs_unread"]
+        unread = findings_mod.unread_columns(unread_report)
+        assert "usable" in unread.get(monitor.SYNTHESIS_CAPABILITY, [])
+        held = reconcile_weekly_review()
+        assert held["held_unread"] == 1 and held["closed"] == 0
+        assert issue["state"] == "open"
     saved_promotion.rename(promotion_path)
 
     report = publish_weekly_review(NOW + 60, exp_dir)

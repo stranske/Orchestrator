@@ -1907,8 +1907,10 @@ def _abcd_launches(now: int, exp_dir: Path | None = None) -> tuple[int, int] | N
 
 
 def _synthesis_phases(state: Mapping[str, Any]) -> set[str]:
+    from synthesis_promotion import DELIVERY_PHASES  # noqa: PLC0415 - use the writer's phase names
+
     current = state.get("delivery_phase")
-    if not isinstance(current, str):
+    if not isinstance(current, str) or current not in DELIVERY_PHASES:
         raise ValueError("invalid synthesis delivery phase")
     phases = {current}
     history = state.get("phase_history")
@@ -1918,7 +1920,7 @@ def _synthesis_phases(state: Mapping[str, Any]) -> set[str]:
         raise ValueError("invalid synthesis phase history")
     for entry in history:
         phase = entry.get("to") if isinstance(entry, Mapping) else None
-        if not isinstance(phase, str):
+        if not isinstance(phase, str) or phase not in DELIVERY_PHASES:
             raise ValueError("invalid synthesis phase history entry")
         phases.add(phase)
     return phases
