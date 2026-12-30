@@ -1806,20 +1806,25 @@ PASSED_FOLLOWUP_ACCEPTANCE = (
 
 
 def _finding_where(findings: list[dict], target: str) -> str:
-    """Name up to three places the findings cite, or the reviewed pull request when they cite none."""
+    """Name up to three places the findings cite, or the reviewed pull request when they cite none.
+
+    A name in the prose counts only with a folder or a line: "Node.js" is no file.
+    """
     places: dict[str, str] = {}
     for finding in findings:
-        cited = [finding.get("file") or finding.get("path") or ""]
-        cited += _FINDING_FILE_RE.findall(str(finding.get("finding") or ""))
-        for place in cited:
-            place = str(place).strip().removeprefix("./")
-            path = re.sub(r":\d+(?::\d+)?$", "", place)
-            # A bare name in the prose is no path of its own when a cited path ends in it.
-            if path and not any(k == path or k.endswith("/" + path) for k in places):
-                places[path] = place
-    if not places:
+        prose = _FINDING_FILE_RE.findall(str(finding.get("finding") or ""))
+        cited = [str(finding.get("file") or finding.get("path") or "")]
+        for place in cited + [p for p in prose if "/" in p or ":" in p]:
+            place = place.strip().removeprefix("./")
+            places.setdefault(re.sub(r":\d+(?::\d+)?$", "", place), place)
+    names = [
+        place
+        for path, place in places.items()
+        if path and not any(other.endswith("/" + path) for other in places)
+    ]
+    if not names:
         return f" in the changes of `{target}`"
-    return " in " + ", ".join(f"`{p}`" for p in list(places.values())[:3])
+    return " in " + ", ".join(f"`{name}`" for name in names[:3])
 
 
 def followup_body(

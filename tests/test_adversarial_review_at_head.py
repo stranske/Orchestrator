@@ -312,6 +312,8 @@ def test_followup_boxes_can_all_be_met_before_the_merge():
         ),
         ({"finding": "the gate is skipped", "file": ".github/workflows/gate.yml"}, "gate.yml`"),
         ({"finding": "the gate is skipped"}, f"`{TARGET}`"),
+        ({"finding": "Node.js ignores the timeout"}, f"`{TARGET}`"),
+        ({"finding": "io.py:9 mixes currencies, see src/pkg/io.py:86"}, "in `src/pkg/io.py:86`"),
     ],
 )
 @pytest.mark.parametrize("passed", [False, True])
@@ -332,7 +334,7 @@ def test_the_format_check_accepts_the_text_as_filed(finding, place, passed, monk
     task_boxes, criterion_boxes = _followup_boxes(body)
     assert all(place in box for box in task_boxes), task_boxes
     assert len(task_boxes) == 2 and len(criterion_boxes) == 1
-    assert "{where}" not in body and "`io.py`" not in " ".join(task_boxes)
+    assert "{where}" not in body and "`io.py" not in " ".join(task_boxes)
 
 
 class FollowupGitHub:
