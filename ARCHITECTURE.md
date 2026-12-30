@@ -143,8 +143,15 @@ offload to GitHub when local load would hurt performance. Two rails, no role:
   line prints `local agents 0/0, drainable 0 here` and names the setting, because nothing on that host drains
   it. Unset or unparseable keeps the fuse of 10. Without it a runner's absent claims file read as
   unknown and failed toward LOCAL mode.
-- **`local_loop.py tick`** (controller pass, ~15 min) — one GraphQL search per tick for open PRs labelled
-  `agents:local-loop`; a PR whose head and check rollup were already acted on costs nothing more. When CI
+- **`local_loop.py tick`** (controller pass, ~15 min) — a paginated GraphQL search for open PRs labelled
+  `agents:local-loop`. The loop reads all check pages for a red head before deciding and defers the PR
+  if a page is unreadable. It judges each check by its newest completed non-cancelled run. A GitHub
+  `FAILURE` with cancelled checks and no failed or running checks triggers one rerun request per
+  affected workflow run, recorded before sending and attempted once per PR head. While GitHub still shows
+  the same cancelled jobs, the loop waits, for at most 60 minutes. It hands off
+  with `only cancelled checks: <names>` if a run ID is missing, GitHub refuses a rerun (the error is
+  named), the rerun does not appear within that hour, or the finished
+  rollup stays red with no failed check. When CI
   reports on the head the last round pushed: red -> re-run the agent on the PR's head branch (lane
   `closer` worktree via `dispatcher.delegate`) with the failing checks and their error lines (job logs,
   REST, max 3, never while the shared REST reset is in the future); green -> the issue's acceptance
@@ -265,6 +272,9 @@ from the same route (2026-12-19, owner decision "Count once the test is fixed";
 routed finding, success a later head or the merge passing the routed break check, a later head or
 merge still hollow a terminal failure, and a merge whose recheck could not grade the break excluded,
 never a failure. Until then those steps came from two October delivery edges, another consumer.
+
+**`runtime-ac-checks` was retired on 2026-12-30 (`capabilities.DECLARED_RETIREMENTS`): the shadow runs above
+and the recheck below are off while that entry stands.**
 
 Durability sweep also rechecks existing issue specs on the exact merge commit, at most
 three disposable executions per sweep. It reuses the runtime runner, compares deliberate
@@ -1939,6 +1949,13 @@ commands into the brief ahead of the delivery rules. Demand (2026-11-01..29): 29
 (it reads literal pytest nodes only), e.g. stranske/Workflows#5557, the first live call, `not_applicable`.
 Switched on 2026-11-29 (`lane_hooks: true` in closer-core's `config.json`; `false` turns it off).
 
+**2026-12-30: `runtime-ac-checks` is retired (owner decision) and unbound from `closer:repair` and
+`closer:salvage`.** Its repair hint did not help: 145 of 165 repairs succeeded with it, 51 of 54 without.
+`runtime_ac_gate.retired` reads the one record, `capabilities.DECLARED_RETIREMENTS`, and while the entry stands
+no labelled PR is required to prove anything at merge, and the keepalive shadow runs, the pre-merge check and
+the post-merge recheck do not run. `recheck_merged` stays: `deliberate-break-verifier` and the supervisor's
+closure check call it. The restore steps are beside the entry.
+
 **Second hook: `opener:start` (2026-12-03).** opener-core `Round.start` calls it after the router picks
 the agent and before the start; a LOCAL start's invoke-arm text is appended to the brief. A remote
 (keepalive) start has no brief, and until 2026-12-13 it was never offered (472 of 835 recorded starts were
@@ -2790,7 +2807,8 @@ Fine-Art-Archive audit documented *why*: its useful content is gated behind
 of which is factually wrong — it tells auditors a repository's default branch is something it is not.
 Demotion silences that. A repair proposal names it, with the words attached.
 
-`capability_propensity.propose_repair` reads two inputs:
+`capability_propensity.propose_repair` reads two inputs, for capabilities that can earn a usefulness
+verdict; the report counts the exempt ones it leaves out (#2282):
 
 1. **`not_useful` verdicts, with their evidence carried forward.** That is the whole difference
    between a flag and a repair: *"0.5, one bad verdict"* is a number, *"308 characters, one clause
@@ -3013,7 +3031,9 @@ success 81), was days from retirement with nothing to hold it. Now the weekly sw
 `capabilities.auto_renew_on_outcomes` before its gate-expiry notice: every row inside the notice window,
 or already retired by its expiry, whose value-chain row shows `outcome_success > 0` in the trailing
 window renews through the same `renew` (reason generated, the monitor row quoted as the evidence ref);
-a row with no outcomes is left alone and expires on schedule. The monitor reads expiry-retired rows on
+a row with no outcomes is left alone and expires on schedule. A row whose success is not measured (None,
+never 0) is held on its use in the same window, its acts or, where those cannot be measured, its usable
+runs, and the line names it (#2282). The monitor reads expiry-retired rows on
 request (`report(include_expired=True)`), so a timed-out row's own outcomes can still bring it back.
 The section prints `renewed N; refused N; no outcome N (expire on schedule); delivering inside the
 notice window and not renewed N` together. It renews only on the live weekly run or an explicit ledger

@@ -333,6 +333,7 @@ def test_cli_renew_refusal_is_structured_and_nonzero(monkeypatch, capsys):
         raise ValueError("evidence is missing")
 
     monkeypatch.setattr(caps, "renew", refuse)
+    monkeypatch.setattr(caps, "acting_in_trailing_window", lambda name, **_kw: None)
     assert (
         caps.main(
             [
@@ -349,11 +350,13 @@ def test_cli_renew_refusal_is_structured_and_nonzero(monkeypatch, capsys):
         )
         == 1
     )
-    assert json.loads(capsys.readouterr().out) == {
+    said = capsys.readouterr()
+    assert json.loads(said.out) == {
         "capability_id": "one",
         "renewed": False,
         "refused": "evidence is missing",
     }
+    assert "one: its acts in the trailing window could not be read" in said.err  # #2282
 
 
 def test_cli_without_command_shows_help_and_fails(capsys):

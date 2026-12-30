@@ -10,6 +10,7 @@ import pytest
 import adversarial
 import adversarial_sweep as sweep
 import cadence_registry
+import durability_sweep
 import paths
 import value_chain_monitor as vcm
 
@@ -689,7 +690,7 @@ def test_a_medium_finding_on_a_pass_is_filed(tmp_path, filing):
     hub = Hub()
     report = filing(hub)
     assert [made["title"] for made in hub.made] == [
-        f"Adversarial review follow-up (review passed): o/r#1 @ {MERGE[:7]}"
+        f"Adversarial passed-review follow-up: o/r#1 @ {MERGE[:7]}"
     ]
     body = hub.made[0]["body"]
     assert FAULT in body and "unused import" not in body
@@ -925,3 +926,26 @@ def test_a_passed_follow_up_is_not_counted_as_a_blocked_one(tmp_path, filing):
     store_review(tmp_path, 1, verdict())
     filing(Hub())
     assert not list((tmp_path / adversarial.PANEL_ARTIFACT_DIR).glob("*.followup.json"))
+
+
+def test_passed_followup_title_does_not_collide_with_durability_or_sweep_searches(tmp_path, filing):
+    """Regression (#2269): passed-review titles must not match durability or sweep prefix searches."""
+    store_review(tmp_path, 1, verdict())
+    hub = Hub()
+    filing(hub)
+    assert len(hub.made) == 1
+    title = hub.made[0]["title"]
+    assert title == adversarial.PASSED_FOLLOWUP_TITLE.format(target="o/r#1", short=MERGE[:7])
+
+    durability_phrase = durability_sweep._FOLLOWUP_TITLE_PREFIX.strip().rstrip(":")
+    assert durability_phrase == "Adversarial review follow-up"
+    assert durability_phrase.lower() not in title.lower()
+    assert not title.startswith(durability_sweep._FOLLOWUP_TITLE_PREFIX)
+    assert durability_sweep.parse_review_followup_target(title) is None
+
+    assert not title.startswith(sweep.FOLLOWUP_PREFIX)
+    assert sweep.FOLLOWUP_PREFIX.lower() not in title.lower()
+    open_count = sweep.open_followups(
+        lambda _args: {"data": {"search": {"issueCount": 1, "nodes": [{"title": title}]}}}
+    )
+    assert open_count == 0

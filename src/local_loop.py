@@ -24,10 +24,9 @@ ONE owner per PR: the label `agents:local-loop` marks a PR this loop iterates; s
 motion, not silence: done (closer-core merges the green PR), or HAND-OFF to hosted keepalive (label swap)
 when the round cap is reached, no untried agent is left, or no local slot frees within CAPACITY_WAIT.
 
-GitHub cost: one GraphQL search per tick for every looped PR (head, check rollup, source issue). A PR
-whose head and rollup were already acted on costs nothing more. REST is used only for failing-job logs
-on a new failing head (max MAX_FAIL_JOBS) and for label/issue writes, and never while the shared REST
-reset (~/.codex/orchestrator/github-rest-reset.json) is in the future.
+GitHub cost: a GraphQL search for looped PRs, with extra check pages read only for red heads.
+REST reads failing-job logs (max MAX_FAIL_JOBS), requests cancelled workflow reruns and writes
+labels or issues. It respects the shared REST reset (~/.codex/orchestrator/github-rest-reset.json).
 
 Usage: local_loop.py tick [--apply] | status [--json]
 """
@@ -48,6 +47,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+from backlog import LIST_ITEM
 from rate_incidents import SHORT_EXIT_S, run_never_ran, short_exit_evidence_pending
 
 LABEL = "agents:local-loop"
@@ -88,7 +88,7 @@ START_ERRORS = 3  # consecutive failed round starts before hand-off
 UNRUNNABLE_HANDOFF_RECHECK_S = 14 * 24 * 3600  # re-probe handed-off PRs after a gate repair
 PR_OUTCOME_CHUNK = 25  # batched direct PR reads in local_loop status (stranske/Orchestrator#1976)
 PENDING = {None, "PENDING", "EXPECTED"}
-FAILED_CONCLUSIONS = {"FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED", "CANCELLED"}
+FAILED_CONCLUSIONS = {"FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED"}
 PIN_RULE = (
     "Never edit dependency pins: `.github/workflows/autofix-versions.env`, `requirements.lock`, "
     "`*.lock`, or version pins in `pyproject.toml`. They have ONE writer "
@@ -108,6 +108,11 @@ REPORT_INSTRUCTION = (
 )
 UNCHECKED_BOXES_CAUSE = "task/criterion box(es) are unchecked"
 
+CHECK_CONTEXT_FIELDS = """pageInfo{hasNextPage endCursor} nodes{__typename
+... on CheckRun{name status conclusion detailsUrl startedAt completedAt
+    checkSuite{workflowRun{databaseId workflow{databaseId}}}}
+... on StatusContext{context state targetUrl}}"""
+
 SEARCH = """query($q:String!,$after:String){search(query:$q,type:ISSUE,first:40,after:$after){
 pageInfo{hasNextPage endCursor} nodes{... on PullRequest{number state isDraft headRefName headRefOid
 body author{login} repository{nameWithOwner} labels(first:40){nodes{name}}
@@ -115,9 +120,15 @@ closingIssuesReferences(first:3){nodes{number title state body}}
 reviewThreads(first:50){nodes{id isResolved isOutdated path line
 firstComment:comments(first:1){nodes{databaseId author{login __typename} authorAssociation body createdAt}}
 recentComments:comments(last:10){nodes{databaseId author{login} body createdAt}}}}
-commits(last:1){nodes{commit{oid committedDate statusCheckRollup{state contexts(first:80){nodes{__typename
-... on CheckRun{name status conclusion detailsUrl}
-... on StatusContext{context state targetUrl}}}}}}}}}}}"""
+commits(last:1){nodes{commit{id oid committedDate statusCheckRollup{state
+contexts(first:80){CHECK_CONTEXT_FIELDS}}}}}}}}}""".replace(
+    "CHECK_CONTEXT_FIELDS", CHECK_CONTEXT_FIELDS
+)
+
+CHECK_CONTEXT_PAGE = """query($id:ID!,$after:String!){node(id:$id){... on Commit{oid
+statusCheckRollup{contexts(first:80,after:$after){CHECK_CONTEXT_FIELDS}}}}}""".replace(
+    "CHECK_CONTEXT_FIELDS", CHECK_CONTEXT_FIELDS
+)
 
 
 # --------------------------------------------------------------------------- GitHub I/O
@@ -161,6 +172,30 @@ class GitHub:
             if not data["pageInfo"]["hasNextPage"]:
                 return out
             after = data["pageInfo"]["endCursor"]
+
+    def check_contexts_page(self, commit: dict, cursor: str) -> dict:
+        args = [
+            "api",
+            "graphql",
+            "-f",
+            f"query={CHECK_CONTEXT_PAGE}",
+            "-f",
+            f"id={commit['id']}",
+            "-f",
+            f"after={cursor}",
+        ]
+        data = json.loads(_gh(args, rest=False))
+        if not isinstance(data, dict):
+            raise ValueError("invalid GraphQL response")
+        if data.get("errors"):
+            raise RuntimeError(str(data["errors"]))
+        node = data["data"]["node"]
+        if not node or node["oid"] != commit["oid"]:
+            raise RuntimeError("continuation did not return the same commit")
+        return node["statusCheckRollup"]["contexts"]
+
+    def rerun_workflow(self, repo: str, run_id: str) -> None:
+        _gh(["api", "-X", "POST", f"repos/{repo}/actions/runs/{run_id}/rerun"], rest=True)
 
     def merged_prs(self) -> list[dict]:
         return self._ended_prs("is:merged")
@@ -339,7 +374,7 @@ def section(body: str, name: str) -> str:
     return m[1] if m else ""
 
 
-BOX = re.compile(r"^(\s*[-*]\s+\[)([ xX])(\]\s+)(.+)$", re.M)
+BOX = re.compile(rf"^(\s*{LIST_ITEM}\s+\[)([ xX])(\]\s+)(.+)$", re.M)
 
 
 def checklist(body: str) -> list[dict]:
@@ -383,18 +418,69 @@ def claimed_ids(log_text: str) -> set[str]:
     return {x.upper() for x in re.findall(r"\b([TtAa]\d{1,3})\b", found[-1])}
 
 
-def rollup(pr: dict) -> dict:
-    """{state, head, failing: [{name, url}]} for the PR's last commit."""
+def head_commit(pr: dict) -> dict:
     nodes = (pr.get("commits") or {}).get("nodes") or []
-    commit = (nodes[-1] or {}).get("commit") if nodes else {}
-    roll = (commit or {}).get("statusCheckRollup") or {}
+    return ((nodes[-1] or {}).get("commit") or {}) if nodes else {}
+
+
+def _check_context_nodes(page: dict) -> list[dict]:
+    nodes = page.get("nodes")
+    if not isinstance(nodes, list) or not all(isinstance(node, dict) for node in nodes):
+        raise ValueError("invalid check contexts")
+    return nodes
+
+
+def rollup(pr: dict, contexts: list[dict] | None = None) -> dict:
+    """Classify checks on the PR's last commit using its complete contexts when supplied.
+
+    The newest run of a check counts. A check is a job name within ONE workflow: two workflows may each have
+    a `build`. Checks that share a name within one run (the legs of a matrix) all count.
+    """
+    roll = head_commit(pr).get("statusCheckRollup") or {}
+    if contexts is None:
+        contexts = (roll.get("contexts") or {}).get("nodes") or []
     failing = []
-    for c in ((roll.get("contexts") or {}).get("nodes")) or []:
-        if c.get("__typename") == "CheckRun" and (c.get("conclusion") or "") in FAILED_CONCLUSIONS:
-            failing.append({"name": c.get("name"), "url": c.get("detailsUrl") or ""})
-        elif c.get("__typename") == "StatusContext" and c.get("state") in {"FAILURE", "ERROR"}:
-            failing.append({"name": c.get("context"), "url": c.get("targetUrl") or ""})
-    return {"state": roll.get("state"), "head": pr.get("headRefOid"), "failing": failing}
+    cancelled = []
+    running = False
+    runs: dict[tuple, dict[object, list[dict]]] = {}
+    latest: dict[tuple, tuple[tuple[str, str], object]] = {}
+    for check in contexts:
+        if check.get("__typename") == "CheckRun":
+            name = check.get("name")
+            if check.get("status") != "COMPLETED":
+                running = True
+                continue
+            conclusion = check.get("conclusion")
+            if conclusion == "CANCELLED" and conclusion not in FAILED_CONCLUSIONS:
+                cancelled.append({"name": name, "url": check.get("detailsUrl") or ""})
+                continue
+            timestamps = check.get("startedAt") or "", check.get("completedAt") or ""
+            run = (check.get("checkSuite") or {}).get("workflowRun") or {}
+            key = ((run.get("workflow") or {}).get("databaseId"), name)
+            run_id = run.get("databaseId") or id(
+                check
+            )  # unknown run: each check stands for its own
+            # Keep every leg until the winning run is known. Legs of different runs can
+            # finish in between one another and arrive on different pages.
+            runs.setdefault(key, {}).setdefault(run_id, []).append(check)
+            if key not in latest or timestamps >= latest[key][0]:
+                latest[key] = timestamps, run_id
+        elif check.get("__typename") == "StatusContext":
+            if check.get("state") in {"FAILURE", "ERROR"}:
+                failing.append({"name": check.get("context"), "url": check.get("targetUrl") or ""})
+            elif check.get("state") in PENDING:
+                running = True
+    for key, (_, run_id) in latest.items():
+        for check in runs[key][run_id]:
+            if check.get("conclusion") in FAILED_CONCLUSIONS:
+                failing.append({"name": check["name"], "url": check.get("detailsUrl") or ""})
+    return {
+        "state": roll.get("state"),
+        "head": pr.get("headRefOid"),
+        "failing": failing,
+        "cancelled": cancelled,
+        "running": running,
+    }
 
 
 FIXED_REPLY_SHA = re.compile(r"^Fixed in ([0-9a-f]{7,40})\b", re.M)
@@ -1031,7 +1117,22 @@ class Tick:
                     pending["run_id"], target, pending
                 ):
                     pending.pop("unproductive_annotation_failed")
-        ci = rollup(pr)
+        commit = head_commit(pr)
+        check_rollup = commit.get("statusCheckRollup") or {}
+        contexts = None
+        if (
+            check_rollup.get("state") in {"FAILURE", "ERROR"}
+            and "contexts" in check_rollup
+            and check_rollup["contexts"] is not None
+        ):
+            contexts = self.read_check_contexts(commit, check_rollup["contexts"])
+        ci = rollup(pr, contexts)
+        if ci["state"] == "FAILURE" and not ci["failing"]:
+            if ci["running"]:
+                st["waiting_since"] = None
+                return {"action": "wait-ci", "reason": "checks still running on the red head"}
+            if ci["cancelled"] or ci["head"] in (st.get("cancelled_reruns") or {}):
+                return self.repeat_cancelled_checks(st, pr, repo, labels, ci)
         last = st["rounds"][-1]
         if not last.get("closed"):
             if ci["state"] in PENDING:
@@ -1106,6 +1207,91 @@ class Tick:
                 ", ".join(f["name"] for f in ci["failing"][:8]) or "no failing check named"
             )
         return self.next_round(st, pr, issue, repo, labels, cause, failures, acceptance, threads)
+
+    def read_check_contexts(self, commit: dict, page: dict) -> list[dict]:
+        """Read every check page for a red head before allowing any CI disposition."""
+        try:
+            contexts = list(_check_context_nodes(page))
+        except ValueError as exc:
+            raise RuntimeError(f"could not read checks page 1 on {commit['oid']}: {exc}") from exc
+        seen: set[str] = set()
+        while (page.get("pageInfo") or {}).get("hasNextPage"):
+            number = len(seen) + 2
+            try:
+                cursor = page["pageInfo"]["endCursor"]
+                if not cursor or cursor in seen:
+                    raise ValueError("missing or repeated cursor")
+                seen.add(cursor)
+                page = self.gh.check_contexts_page(commit, cursor)
+                nodes = _check_context_nodes(page)
+                if not isinstance(page["pageInfo"]["hasNextPage"], bool):
+                    raise ValueError("invalid pagination information")
+            except (
+                RuntimeError,
+                KeyError,
+                TypeError,
+                ValueError,
+                OSError,
+                subprocess.TimeoutExpired,
+            ) as exc:
+                raise RuntimeError(
+                    f"could not read checks page {number} on {commit['oid']}: {exc}"
+                ) from exc
+            contexts.extend(nodes)
+        return contexts
+
+    def repeat_cancelled_checks(
+        self, st: dict, pr: dict, repo: str, labels: set[str], ci: dict
+    ) -> dict:
+        head = ci["head"]
+        reruns = st.setdefault("cancelled_reruns", {})
+        names = sorted({check["name"] for check in ci["cancelled"]})
+        if not names:
+            names = reruns[head]["checks"]
+        reason = f"only cancelled checks: {', '.join(names)}"
+        cached = st.get("failures") or {}
+        if cached.get("head") == head:
+            st.pop("failures", None)
+        st["waiting_since"] = None
+        if head in reruns:
+            asked = reruns[head]
+            urls = {check["url"] for check in ci["cancelled"]}
+            # red without a cancelled job, or cancelled again: the repeat has ended
+            if not urls or not urls <= set(asked["urls"]):
+                return self.handoff(st, pr, repo, labels, reason)
+            # The same cancelled jobs as before the request: GitHub does not show the repeat yet.
+            if self.now() - asked["at"] <= NO_CI_WAIT:
+                return {"action": "wait-ci", "reason": f"{reason}; repeat requested"}
+            reason += f"; the requested repeat did not appear for {NO_CI_WAIT // 60} min"
+            return self.handoff(st, pr, repo, labels, reason)
+
+        runs: dict[str, None] = {}
+        for check in ci["cancelled"]:
+            path = check["url"].split("?", 1)[0].split("#", 1)[0]
+            match = re.search(r"/actions/runs/([0-9]+)(?=/|$)", path)
+            if not match:
+                return self.handoff(st, pr, repo, labels, reason)
+            runs[match[1]] = None
+
+        if self.apply:
+            # Record the attempt before POST so an interrupted or ambiguous request cannot be repeated.
+            reruns[head] = {
+                "run_ids": list(runs),
+                "checks": names,
+                "urls": sorted({check["url"] for check in ci["cancelled"]}),
+                "at": self.now(),
+            }
+            self.save(st)
+            refused = []
+            for run_id in runs:
+                try:
+                    self.gh.rerun_workflow(repo, run_id)
+                except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
+                    refused.append(f"run {run_id} could not be repeated: {str(exc)[:200]}")
+            if refused:
+                reason = "; ".join([reason, *refused])
+                return self.handoff(st, pr, repo, labels, reason)
+        return {"action": "wait-ci", "reason": reason}
 
     def resolve_proven_fix_threads(
         self,
@@ -1238,18 +1424,25 @@ class Tick:
 
     def failures(self, st: dict, repo: str, ci: dict) -> list[dict]:
         cached = st.get("failures") or {}
-        if cached.get("head") == ci["head"]:
+        failing = ci["failing"][:8]
+        if (
+            cached.get("head") == ci["head"]
+            and [
+                {"name": item.get("name"), "url": item.get("url")}
+                for item in cached.get("items") or []
+                if isinstance(item, dict)
+            ]
+            == failing
+        ):
             return cached["items"]
         items: list[dict] = []
-        for f in ci["failing"][:8]:
+        for f in failing:
             entry = {"name": f["name"], "url": f["url"]}
             jid = job_id(f["url"])
             if jid and len([i for i in items if i.get("lines")]) < MAX_FAIL_JOBS:
                 try:
                     entry["lines"] = error_lines(self.gh.job_log(repo, jid))
-                except (
-                    Exception
-                ) as exc:  # noqa: BLE001 — the check name and URL still go to the agent
+                except Exception as exc:  # noqa: BLE001 — check name and URL still go to the agent
                     entry["lines"] = [f"(log unavailable: {str(exc)[:150]}; open the URL above)"]
             items.append(entry)
         st["failures"] = {"head": ci["head"], "items": items}

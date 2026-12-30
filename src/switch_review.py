@@ -576,7 +576,12 @@ def mirror_drift(*, mirror: Path | None = None, checkout: Path | None = None) ->
         behind_reason = " (git unavailable, so 'behind' is UNMEASURED, not zero)"
 
     drifted = bool(out["absent_from_mirror"] or out["differing"]) or bool(out["checkout_behind"])
-    out["status"] = "drifted" if drifted else "ok"
+    if drifted:
+        out["status"] = "drifted"
+    elif behind_reason:
+        out["status"] = "unmeasured"
+    else:
+        out["status"] = "ok"
     if drifted:
         bits = []
         if out["absent_from_mirror"]:
@@ -591,8 +596,9 @@ def mirror_drift(*, mirror: Path | None = None, checkout: Path | None = None) ->
         out["reason"] = "; ".join(bits) + behind_reason
     else:
         out["reason"] = (
-            "mirror matches the checkout and the checkout is level with its upstream"
-            + behind_reason
+            f"mirror matches the checkout{behind_reason}"
+            if behind_reason
+            else "mirror matches the checkout and the checkout is level with its upstream"
         )
     return out
 
@@ -1103,10 +1109,14 @@ def ci_walltime(*, now: int | None = None, gh_fn=None, repos: list[str] | None =
     since = datetime.fromtimestamp(now - 24 * 3600, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     import github_api_observer
 
-    def read_repo(repo: str) -> tuple[int, list[tuple[int, str, dict]], str | None]:
-        """One repo's completed-run count, its runs past the limit, and its read error."""
+    def read_repo(
+        repo: str,
+    ) -> tuple[int, list[tuple[int, str, dict]], str | None, int, int]:
+        """One repo's timed runs, over-limit runs, read error, GitHub total, and fetched runs."""
         count = 0
+        fetched = 0
         over: list[tuple[int, str, dict]] = []
+        reported = 0
         try:
             listing = _fleet_json(gh, ["api", f"repos/{repo}/actions/workflows?per_page=100"])
             ids = [
@@ -1115,34 +1125,49 @@ def ci_walltime(*, now: int | None = None, gh_fn=None, repos: list[str] | None =
                 if w.get("name") in CI_WALLTIME_WORKFLOWS
             ]
             for workflow_id in ids:
-                runs = _fleet_json(
-                    gh,
-                    [
-                        "api",
-                        f"repos/{repo}/actions/workflows/{workflow_id}/runs"
-                        f"?per_page=100&status=completed&created=>={since}",
-                    ],
-                )
-                for run in (runs or {}).get("workflow_runs", []):
-                    start = _ci_stamp(run.get("run_started_at")) or _ci_stamp(run.get("created_at"))
-                    end = _ci_stamp(run.get("updated_at"))
-                    if start is None or end is None:
-                        continue
-                    count += 1
-                    if end - start > CI_WALLTIME_LIMIT_S:
-                        over.append((end - start, repo, run))
+                page = 1
+                while True:
+                    runs = _fleet_json(
+                        gh,
+                        [
+                            "api",
+                            f"repos/{repo}/actions/workflows/{workflow_id}/runs"
+                            f"?per_page=100&status=completed&created=>={since}&page={page}",
+                        ],
+                    )
+                    batch = (runs or {}).get("workflow_runs", [])
+                    fetched += len(batch)
+                    if page == 1:
+                        reported += int((runs or {}).get("total_count", len(batch)))
+                    for run in batch:
+                        start = _ci_stamp(run.get("run_started_at")) or _ci_stamp(
+                            run.get("created_at")
+                        )
+                        end = _ci_stamp(run.get("updated_at"))
+                        if start is None or end is None:
+                            continue
+                        count += 1
+                        if end - start > CI_WALLTIME_LIMIT_S:
+                            over.append((end - start, repo, run))
+                    if len(batch) < 100:
+                        break
+                    page += 1
         except _FleetReadError as exc:
-            return count, over, str(exc)
-        return count, over, None
+            return count, over, str(exc), reported, fetched
+        return count, over, None, reported, fetched
 
     total = 0
+    fetched_total = 0
+    runs_total = 0
     slow: list[tuple[int, str, dict]] = []
     unreadable: dict[str, str] = {}
     # Merged in repo order, so the stable sort below breaks ties exactly as the serial loop did.
-    for repo, (count, over, error) in zip(
+    for repo, (count, over, error, repo_total, repo_fetched) in zip(
         repos, github_api_observer.map_in_order(read_repo, repos), strict=True
     ):
         total += count
+        fetched_total += repo_fetched
+        runs_total += repo_total
         slow.extend(over)
         if error is not None:
             unreadable[repo] = error
@@ -1177,6 +1202,8 @@ def ci_walltime(*, now: int | None = None, gh_fn=None, repos: list[str] | None =
         "window_hours": 24,
         "limit_minutes": CI_WALLTIME_LIMIT_S // 60,
         "runs": total,
+        "runs_fetched": fetched_total,
+        "runs_total": runs_total,
         "over_limit": len(slow),
         "slowest": details,
         "unreadable": unreadable,
@@ -1187,8 +1214,13 @@ def render_ci_walltime(data: dict) -> list[str]:
     if not data:
         return []
     lines = ["## CI wall time (24 h, Gate and CI, FYI only)", ""]
+    total_note = ""
+    if data.get("runs_total") is not None:
+        read_count = data.get("runs_fetched", data["runs"])
+        total_note = f"; read {read_count} of {data['runs_total']} reported by GitHub"
     lines.append(
         f"  {data['over_limit']} of {data['runs']} completed runs over {data['limit_minutes']} min"
+        + total_note
         + (
             f"; unmeasured repos: {', '.join(sorted(data['unreadable']))}"
             if data["unreadable"]
@@ -1674,7 +1706,7 @@ def _maint_82_continuation_hours(*, now: int, gh_fn) -> dict:
             return {
                 "hours_since_dispatch": None,
                 "measurement": (
-                    "unmeasured: maint-82 log fetch deferred " f"(per-run download; {log_reason})"
+                    f"unmeasured: maint-82 log fetch deferred (per-run download; {log_reason})"
                 ),
             }
         if CONTINUATION_LOG_MARKER not in log_out:
@@ -1896,13 +1928,14 @@ def _expiry_row(cap_id: str, cap: dict, *, now: int, acting: int | None = None) 
     }
 
 
-def _acting_index(now: int, ids: list[str]) -> dict[str, int | None] | None:
+def _acting_index(now: int, ids: list[str], live: bool = True) -> dict[str, int | None] | None:
     """The monitor's rolling `acted_on` per row, read once; None when the Brain is unreadable."""
     try:
         import feedback
         import value_chain_monitor as monitor
 
-        index, _reason = monitor.acted_on_index(feedback.DB_PATH, now, ids)
+        other = {} if live else {"page": False}
+        index, _reason = monitor.acted_on_index(feedback.DB_PATH, now, ids, **other)
     except Exception:  # noqa: BLE001 — unmeasured is a word, never a zero
         return None
     if index is None:
@@ -1953,7 +1986,7 @@ def gate_expiry(*, now: int | None = None, path=None) -> dict:
     try:
         later = []
         rows_all = capabilities.load_declared(ledger_path)
-        acting_index = _acting_index(now, list(rows_all))
+        acting_index = _acting_index(now, list(rows_all), ledger_path == Path(capabilities.REG))
         for cap_id, cap in sorted(rows_all.items()):
             if not isinstance(cap, dict):
                 continue
@@ -3326,7 +3359,9 @@ def review(
     runners = stale_runners()
     import runtime_ac_gate
 
-    runtime_ac_shadow = runtime_ac_gate.shadow_summary(now=now)
+    # A retired check has no weekly numbers to report; both sections are left out while it stands.
+    runtime_ac_live = not runtime_ac_gate.retired()
+    runtime_ac_shadow = runtime_ac_gate.shadow_summary(now=now) if runtime_ac_live else None
     value_chain = {"total": 0, "rows": [], "errors": [], "disabled": True}
     if (env if env is not None else os.environ).get("ORCH_VALUE_CHAIN_MONITOR", "1") != "0":
         import value_chain_monitor
@@ -3457,7 +3492,9 @@ def review(
         "adversarial_shape": adversarial_shape_population(now=now),
         "value_chain": value_chain,
         "runtime_ac_shadow": runtime_ac_shadow,
-        "runtime_ac_post_merge": runtime_ac_gate.post_merge_summary(),
+        "runtime_ac_post_merge": (
+            runtime_ac_gate.post_merge_summary() if runtime_ac_live else None
+        ),
         "review_days": REVIEW_DAYS,
         # The switches this report may name, and the evidence its idle rule counts. Declared so that
         # EDITING either is not graded as a finding: `capability_propensity.tick_evidence`
@@ -3662,6 +3699,16 @@ def question_position(question: str, flag: str) -> str | None:
     return None
 
 
+def decision_due_headline(rep: dict) -> str:
+    """Decision-ready count first, beside held rows — must match switch_questions_line."""
+    section = rep.get("switch_questions")
+    if section and not section.get("error"):
+        ready = len(list(section.get("raised") or []) + list(section.get("already_open") or []))
+        held = len(section.get("not_decision_ready") or [])
+        return f"  due for a decision: {ready} decision-ready, {held} not decision-ready"
+    return f"  due for a decision: {rep.get('raise_count', 0)}"
+
+
 def switch_questions_line(section: dict | None) -> str:
     """How many switch rows are decision-ready, and whether they reach the owner."""
     if not section:
@@ -3846,10 +3893,17 @@ def strategy_pair_text(state) -> str:
     return f"strategy pair over {sum(int(v) for v in counts.values())} launches: {shown}"
 
 
-def experiment_producer_line():
+def experiment_producer_line(gh_fn=None):
     import experiment_producer
 
-    m = experiment_producer.producer_summary()
+    # No reader injected: keep the pre-#2177 zero-argument call, so existing
+    # stand-ins for producer_summary (tests replace it with a zero-arg lambda)
+    # keep working; only an explicit reader is passed through.
+    m = (
+        experiment_producer.producer_summary()
+        if gh_fn is None
+        else experiment_producer.producer_summary(gh_fn=gh_fn)
+    )
     verdict = experiment_producer.trial_verdict(summary_fn=lambda: m)
     state = experiment_producer.read_state()
     end = state.get("trial_end", "not_started")
@@ -4102,12 +4156,12 @@ def format_assess_sandbox_fallback(section: dict) -> str:
     return line
 
 
-def format_report(rep: dict) -> str:
+def format_report(rep: dict, gh_fn=None) -> str:
     lines = [
         "# Switch review — held switches must be revisited, not forgotten",
         "",
         f"  review window: {rep['review_days']}d",
-        f"  due for a decision: {rep['raise_count']}",
+        decision_due_headline(rep),
         switch_questions_line(rep.get("switch_questions")),
         "",
     ]
@@ -4147,7 +4201,12 @@ def format_report(rep: dict) -> str:
             ]
     except (OSError, ValueError, TypeError):
         lines += ["  strategy experiment: UNKNOWN — no completed scored evaluation", ""]
-    lines += [experiment_producer_line(), ""]
+    # Same zero-argument compatibility as experiment_producer_line: stand-ins
+    # replaced with a zero-arg lambda must not receive an unexpected keyword.
+    lines += [
+        experiment_producer_line() if gh_fn is None else experiment_producer_line(gh_fn=gh_fn),
+        "",
+    ]
     adjudicator = [rep[key] for key in ("adjudicator_shadow", "adjudicator_live") if rep.get(key)]
     if adjudicator:
         lines += ["; ".join(adjudicator), ""]
@@ -4217,8 +4276,7 @@ def format_report(rep: dict) -> str:
         lines += [f"  {line}" for line in rep["lane_hooks"].get("lines") or []] + [""]
     if rep["unconditioned"]:
         lines += [
-            "## Held with NO recorded criterion (a documentation gap, fix in "
-            "SWITCH_ON_CRITERIA)",
+            "## Held with NO recorded criterion (a documentation gap, fix in SWITCH_ON_CRITERIA)",
             "",
         ]
         lines += [f"  {f}" for f in rep["unconditioned"]] + [""]
@@ -4229,7 +4287,7 @@ def format_report(rep: dict) -> str:
         ]
         for row in rep["stale_runners"]:
             lines.append(
-                f"  pid {row['pid']}  up {row['age_hours']}h  " f"stale by {row['stale_by_hours']}h"
+                f"  pid {row['pid']}  up {row['age_hours']}h  stale by {row['stale_by_hours']}h"
             )
             lines.append(f"      {row['command']}")
             lines.append("")
@@ -4240,8 +4298,16 @@ def format_report(rep: dict) -> str:
         ]
     drift = rep.get("mirror_drift") or {}
     if drift.get("status") != "ok":
-        lines += ["## The deployed mirror does not carry what the checkout has", ""]
-        if drift.get("status") == "unknown":
+        unread = drift.get("status") in ("unknown", "unmeasured")
+        lines += [
+            (
+                "## The deployed mirror against the checkout"
+                if unread
+                else "## The deployed mirror does not carry what the checkout has"
+            ),
+            "",
+        ]
+        if unread:
             lines += [f"  NOT MEASURED — {drift.get('reason', 'no reason recorded')}", ""]
         else:
             absent = drift.get("absent_from_mirror") or []
@@ -5234,7 +5300,7 @@ def _selftest_review(gh_calls: list) -> None:
 
         # ALL OFF -> each with a recorded criterion is raised as a pending decision, except a switch
         # whose capability is retired: that one is decided (the bootstrap since 2026-11-28, the
-        # exploration mode since 2026-12-22).
+        # exploration mode since 2026-12-22, runtime-ac-checks since 2026-12-30).
         rep = review(now=now, env={}, path=reg, feature_goals_fn=fake_goals)
         flags = {r["flag"] for r in rep["held_off"]}
         decided = {f for f, c in SWITCH_CAPABILITY.items() if c in _not_live_capabilities(reg)[0]}
@@ -5242,6 +5308,7 @@ def _selftest_review(gh_calls: list) -> None:
             "ORCH_REDIRECT_APPLY_BOOTSTRAP",
             "ORCH_EXPLORATION_MODE",
             "ORCH_RANGE_LANE_ROLLOUT",
+            "ORCH_RUNTIME_AC_ALLOW_COMMANDS",
         }, decided
         assert flags == set(SWITCH_CAPABILITY) - decided, flags
         assert not rep["on_but_idle"], rep["on_but_idle"]
@@ -5251,21 +5318,23 @@ def _selftest_review(gh_calls: list) -> None:
         assert not rep["unconditioned"], f"a real switch lost its criterion: {rep['unconditioned']}"
         saved_map = dict(SWITCH_CAPABILITY)
         try:
-            SWITCH_CAPABILITY["ORCH_SYNTHETIC_NO_CRITERION"] = "runtime-ac-checks"
+            SWITCH_CAPABILITY["ORCH_SYNTHETIC_NO_CRITERION"] = "frontend-verifier"
             gap = review(now=now, env={}, path=reg, feature_goals_fn=fake_goals)
             assert gap["unconditioned"] == ["ORCH_SYNTHETIC_NO_CRITERION"], gap["unconditioned"]
             assert "NO recorded criterion" in format_report(gap)
         finally:
             SWITCH_CAPABILITY.clear()
             SWITCH_CAPABILITY.update(saved_map)
-        assert "ORCH_RUNTIME_AC_ALLOW_COMMANDS" not in rep["unconditioned"], rep["unconditioned"]
+        assert "ORCH_FRONTEND_VERIFY_START_BROWSER" not in rep["unconditioned"], rep[
+            "unconditioned"
+        ]
 
         # THE RANGE-LANE CASE: ON, but the capability recorded nothing -> re-raised.
-        env = {"ORCH_RUNTIME_AC_ALLOW_COMMANDS": "1"}
+        env = {"ORCH_FRONTEND_VERIFY_START_BROWSER": "1"}
         rep2 = review(now=now, env=env, path=reg, feature_goals_fn=fake_goals)
         idle = {r["flag"] for r in rep2["on_but_idle"]}
-        assert idle == {"ORCH_RUNTIME_AC_ALLOW_COMMANDS"}, idle
-        assert "ORCH_RUNTIME_AC_ALLOW_COMMANDS" not in {r["flag"] for r in rep2["held_off"]}
+        assert idle == {"ORCH_FRONTEND_VERIFY_START_BROWSER"}, idle
+        assert "ORCH_FRONTEND_VERIFY_START_BROWSER" not in {r["flag"] for r in rep2["held_off"]}
         text = format_report(
             {
                 **rep2,
@@ -5290,7 +5359,7 @@ def _selftest_review(gh_calls: list) -> None:
 
         def invoked(*events: tuple[int, str]) -> None:
             # As heartbeats record them: each invocation event, and the field the newest moves.
-            row = caps["runtime-ac-checks"]
+            row = caps["frontend-verifier"]
             row["event_history"] = [
                 {"timestamp": stamp, "type": "invocation", "ref": ref} for stamp, ref in events
             ]
@@ -5306,7 +5375,9 @@ def _selftest_review(gh_calls: list) -> None:
         # makes "turned it on and forgot" impossible.
         invoked((now - (REVIEW_DAYS + 1) * 86400, "routing-decision.json"))
         rep4 = review(now=now, env=env, path=reg, feature_goals_fn=fake_goals)
-        assert {r["flag"] for r in rep4["on_but_idle"]} == {"ORCH_RUNTIME_AC_ALLOW_COMMANDS"}, rep4
+        assert {r["flag"] for r in rep4["on_but_idle"]} == {
+            "ORCH_FRONTEND_VERIFY_START_BROWSER"
+        }, rep4
         assert rep4["on_but_idle"][0]["idle_days"] == REVIEW_DAYS + 1
         assert rep4["on_but_idle"][0]["trials_excluded"] == 0, "plain idleness, measured"
         assert "not counted" not in format_report(rep4), format_report(rep4)
@@ -5318,7 +5389,7 @@ def _selftest_review(gh_calls: list) -> None:
             (now - 86400, capabilities.ADVICE_REF_PREFIX + "0123456789ab"),
         )
         trialled = review(now=now, env=env, path=reg, feature_goals_fn=fake_goals)["on_but_idle"]
-        assert [r["flag"] for r in trialled] == ["ORCH_RUNTIME_AC_ALLOW_COMMANDS"], trialled
+        assert [r["flag"] for r in trialled] == ["ORCH_FRONTEND_VERIFY_START_BROWSER"], trialled
         assert trialled[0]["idle_days"] == REVIEW_DAYS + 1, trialled[0]
         assert (trialled[0]["trials_excluded"], trialled[0]["newest_trial_days"]) == (1, 1.0)
         assert "1 consult trial, the newest 1.0d ago, inside the" in not_counted_phrase(trialled[0])
@@ -5326,14 +5397,17 @@ def _selftest_review(gh_calls: list) -> None:
         # "0" counts as off, not on.
         rep5 = review(
             now=now,
-            env={"ORCH_RUNTIME_AC_ALLOW_COMMANDS": "0"},
+            env={"ORCH_FRONTEND_VERIFY_START_BROWSER": "0"},
             path=reg,
             feature_goals_fn=fake_goals,
         )
-        assert "ORCH_RUNTIME_AC_ALLOW_COMMANDS" in {r["flag"] for r in rep5["held_off"]}
+        assert "ORCH_FRONTEND_VERIFY_START_BROWSER" in {r["flag"] for r in rep5["held_off"]}
         # ...and does not PRINT as unset: each row names its value and where that came from.
         by_flag = {r["flag"]: r for r in rep5["held_off"]}
-        zero, unset = by_flag["ORCH_RUNTIME_AC_ALLOW_COMMANDS"], by_flag["ORCH_STRATEGY_EXPERIMENT"]
+        zero, unset = (
+            by_flag["ORCH_FRONTEND_VERIFY_START_BROWSER"],
+            by_flag["ORCH_STRATEGY_EXPERIMENT"],
+        )
         assert (zero["value"], zero["value_source"]) == ("0", "explicit"), zero
         assert (unset["value"], unset["value_source"]) == (None, "explicit"), unset
         assert value_phrase(zero) != value_phrase(unset), (value_phrase(zero), value_phrase(unset))
@@ -5343,7 +5417,7 @@ def _selftest_review(gh_calls: list) -> None:
         # held-off ones; what matters is that the idle one is not dropped.
         out = raise_questions(rep4, dry_run=True)
         assert out["dry_run"], out
-        assert "ORCH_RUNTIME_AC_ALLOW_COMMANDS" in out["raised"], out
+        assert "ORCH_FRONTEND_VERIFY_START_BROWSER" in out["raised"], out
         # Every row is either asked or named as not decision-ready, never dropped; a held row is
         # not decision-ready only when its criterion reads UNMET (no reader: never "revisited").
         ready = len(out["raised"]) + len(out["not_decision_ready"])

@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
+import capabilities
 import capability_recurrence_check as recurrence  # noqa: E402
 
 
@@ -261,6 +262,7 @@ def test_replay_records_fixture_errors_instead_of_raising(monkeypatch):
     assert report["rows"][2]["detail"]["error"] == "broken"
 
 
+@pytest.mark.usefixtures("runtime_ac_restored")
 def test_replay_uses_live_labels_and_successful_routing_without_network(monkeypatch):
     """Live fixtures retain their provenance while every routing shape stays locally controlled."""
     fixture = {"live": True, "repo": "Orchestrator", "issue": 666, "labels": [], "title": "old"}
@@ -402,3 +404,9 @@ def test_no_switch_criterion_claims_no_demand_from_invocations():
         flag for flag, text in crc.SWITCH_ON_CRITERIA.items() if "no demand yet" in text.lower()
     )
     assert offenders == [], offenders
+
+
+@pytest.fixture
+def runtime_ac_restored(monkeypatch):
+    """The check as it runs when restored; see test_runtime_ac_checks_retired.py."""
+    monkeypatch.delitem(capabilities.DECLARED_RETIREMENTS, "runtime-ac-checks", raising=False)

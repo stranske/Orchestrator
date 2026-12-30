@@ -390,3 +390,16 @@ def test_reconcile_reprices_a_run_recorded_as_unpriced(tmp_path, brain):
     assert row[2] == pytest.approx(READY_704_COST, abs=1e-6)
     # Priced now, so protected: a second pass writes nothing.
     assert ledger_reconcile.reconcile(adapters.LEDGER)["written_cost_rows"] == 0
+
+
+@pytest.mark.parametrize("whole", ["ccusage", "vibe-session", *adapters.CURSOR_CLI_COST_SOURCES])
+@pytest.mark.parametrize("trace_first", [False, True])
+def test_a_trace_cost_never_replaces_a_whole_run_cost(brain, whole, trace_first):
+    records = [("langsmith", 0.1), (whole, 2.0)]
+    if not trace_first:
+        records.reverse()
+    for source, value in records:
+        feedback.record_cost("cost-test", cost_usd=value, source=source)
+    with closing(feedback._conn()) as conn:
+        row = conn.execute("SELECT cost_usd, source FROM costs WHERE run_id='cost-test'").fetchone()
+    assert row == (2.0, whole)

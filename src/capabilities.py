@@ -2540,8 +2540,9 @@ def auto_renew_on_outcomes(
     Every ledger row carries an expiry by design (GATED_TTL_DAYS from registration or renewal), and the
     expiry is the moment a row must show it still earns its place. The evidence the owner chose is the
     value-chain monitor's `outcome_success` over its trailing window: a row with success > 0 is held for
-    another GATED_TTL_DAYS with the monitor row quoted as its evidence ref. A row with no outcome is left
-    alone and expires on schedule, so this widens nothing for rows that do not deliver. Due means: live
+    another GATED_TTL_DAYS with the monitor row quoted as its evidence ref. A row whose success is NOT
+    MEASURED (None, never 0) is held on its use in the same window instead, and is named in the line
+    either way (#2282). A row with no outcome is left alone and expires on schedule, so this widens nothing for rows that do not deliver. Due means: live
     and within `horizon_days` of its expiry, or already retired BY its expiry (renew restores it).
 
     Gate contract (latched-gate check): what clears an expiring row is its own outcomes, which the monitor
@@ -2558,6 +2559,7 @@ def auto_renew_on_outcomes(
         "renewed": [],
         "refused": [],
         "no_outcome": [],
+        "not_measured": [],
     }
     rows = {str(r.get("capability")): r for r in value_chain_rows if r.get("capability")}
     ledger = load_declared(path)
@@ -2571,7 +2573,20 @@ def auto_renew_on_outcomes(
             continue
         row = rows.get(cid)
         success = row.get("outcome_success") if row else None
-        if type(success) is not int or success <= 0:
+        acted = (row or {}).get("acted_on")
+        if row is not None and success is None:
+            # Not measured is not a failure (#2282): its own record of being used decides, acts where
+            # they are measured and usable runs where they cannot be.
+            used, unit = (
+                (acted, "acts") if type(acted) is int else (row.get("usable"), "usable runs")
+            )
+            used = used if type(used) is int else 0
+            out["not_measured"].append({"capability_id": cid, "used": used, "unit": unit})
+            why = f"success is not measured for it; {used} {unit} in the monitor's trailing window"
+        else:
+            used = 0
+            why = f"value-chain success {success} > 0 in the monitor's trailing window"
+        if not used and (type(success) is not int or success <= 0):
             out["no_outcome"].append(
                 {
                     "capability_id": cid,
@@ -2587,19 +2602,12 @@ def auto_renew_on_outcomes(
         try:
             done = renew(
                 cid,
-                reason=(
-                    f"{AUTO_RENEW_REASON}: value-chain success {success} > 0 in the monitor's "
-                    "trailing window"
-                ),
+                reason=f"{AUTO_RENEW_REASON}: {why}",
                 evidence_refs=[outcome_evidence_ref(row or {})],
                 path=path,
                 timestamp=now,
                 from_outcomes=True,
-                acting=(
-                    (row or {}).get("acted_on")
-                    if type((row or {}).get("acted_on")) is int
-                    else None
-                ),
+                acting=acted if type(acted) is int else None,
             )
         except Exception as exc:  # noqa: BLE001 — one row's failure must not drop earlier renewals
             # `renew` writes the ledger before returning, so rows already renewed stay renewed; a later
@@ -2613,6 +2621,12 @@ def auto_renew_on_outcomes(
         f"auto-renew on outcomes: renewed {len(out['renewed'])}; refused {len(out['refused'])}; "
         f"no outcome {len(out['no_outcome'])} (expire on schedule); delivering inside the "
         f"{horizon_days}d notice window and not renewed {out['delivering_inside_window']}"
+        + (
+            "; success not measured for "
+            + ", ".join(f"{r['capability_id']} ({r['used']} {r['unit']})" for r in unmeasured)
+            if (unmeasured := out["not_measured"])
+            else ""
+        )
         + ("" if out["enabled"] else f" ({AUTO_RENEW_SWITCH}=0)")
     )
     return out
@@ -3472,6 +3486,20 @@ DECLARED_RETIREMENTS = {
             "670 of 874 other issues. Its one plan was followed and its PR closed unmerged."
         ),
         "evidence_ref": "owner-decision:2026-12-23:epic-decomposition",
+    },
+    # Owner decision 2026-12-30 (AskUserQuestion). `runtime_ac_gate.retired` reads this entry, and every
+    # automatic run of an issue's named tests asks it: the merge gate, the pre-merge check, the keepalive
+    # shadow runs and the post-merge recheck. NOT retired: `recheck_merged` itself, which
+    # deliberate-break-verifier (break_premerge) and the supervisor's closure check call directly.
+    # Restore: delete the entry, set ORCH_RUN_RUNTIME_AC back to 1 in orchestrate.sh, bind it again at
+    # `closer:repair` and `closer:salvage` (capability_advisor.SURFACE_BINDINGS), then an evidenced transition.
+    "runtime-ac-checks": {
+        "reason": (
+            "Owner decision 2026-12-30: demand 1290; usable 117; acted_on 2; success 1 (review of "
+            "2026-12-27). Its repair hint did not help: 145 of 165 repairs succeeded with it and 51 "
+            "of 54 without. The pre-merge check had already been switched off on 2026-12-16."
+        ),
+        "evidence_ref": "owner-decision:2026-12-30:runtime-ac-checks",
     },
     # Owner decision 2026-12-25 (AskUserQuestion). Only the planner is retired: experiment_producer keeps
     # using research_scheduler's capacity and starved-cell helpers. Restore: delete the entry
@@ -6895,11 +6923,18 @@ def main(argv: list[str]) -> int:
             # for outcome-based auto-renew (`auto_renew_on_outcomes`) and must be rejected at the
             # manual CLI.
             condition = validate_condition(decoded)
+            acting = acting_in_trailing_window(args.name)
+            if acting is None:
+                print(
+                    f"{args.name}: its acts in the trailing window could not be read, so this renewal "
+                    "was not checked for them",
+                    file=sys.stderr,
+                )
             result = renew(
                 args.name,
                 reason=args.reason,
                 evidence_refs=args.evidence_ref,
-                acting=acting_in_trailing_window(args.name),
+                acting=acting,
                 condition=condition,
             )
         except (AssertionError, ValueError) as exc:

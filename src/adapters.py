@@ -2527,11 +2527,17 @@ def build_command(
         if model:
             cmd += ["--model", model]
         if reasoning_effort is not None:
-            # Installed Claude 2.1.296 names Opus/Sonnet 5.5 and advertises these
+            # Claude 2.1.296 names Opus/Sonnet 5.5 and 2.1.358 also 5.6; both advertise these
             # effort values. This is command support, not role qualification.
             # v1 high-profile history is not retroactively evidence of this flag.
             if (
-                model not in {"claude-sonnet-5-5", "claude-opus-5-5"}
+                model
+                not in {
+                    "claude-sonnet-5-5",
+                    "claude-opus-5-5",
+                    "claude-sonnet-5-6",
+                    "claude-opus-5-6",
+                }
                 or not isinstance(reasoning_effort, str)
                 or reasoning_effort
                 not in {
@@ -3548,12 +3554,12 @@ def _selftest_inner(*, gaps: list[str] | None = None):
         assert codex_worktree_git_roots(common.parent) == [], "a .git DIRECTORY is never granted"
     _selftest_workspace_never_broad()
     # Claude tiers retain their named models without a routine Sonnet ceiling.
-    assert MODEL_TIERS["claude"]["full"] == "claude-opus-5-5", "frontier option must stay defined"
+    assert MODEL_TIERS["claude"]["full"] == "claude-opus-5-6", "frontier option must stay defined"
     assert tier_ceiling("claude") is None and effective_tier("claude", "full") == "full"
     for tier, expected in (
         ("cheap", "claude-haiku-5-5"),
-        ("mid", "claude-sonnet-5-5"),
-        ("full", "claude-opus-5-5"),
+        ("mid", "claude-sonnet-5-6"),
+        ("full", "claude-opus-5-6"),
     ):
         cl = build_command("claude", "x", mode=tier)
         assert cl[cl.index("--model") + 1] == expected, (tier, cl)
@@ -3562,7 +3568,7 @@ def _selftest_inner(*, gaps: list[str] | None = None):
     os.environ["ORCH_CLAUDE_MAX_TIER"] = "mid"
     try:
         capped = build_command("claude", "x", mode="full")
-        assert capped[capped.index("--model") + 1] == "claude-sonnet-5-5", capped
+        assert capped[capped.index("--model") + 1] == "claude-sonnet-5-6", capped
     finally:
         os.environ.pop("ORCH_CLAUDE_MAX_TIER", None)
     assert model_identity("cursor", "frontier:gpt-5.5") == "cursor:gpt-5.5"

@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
+import agy_fallback
 import gh_capacity
 import router
 import storage_lifecycle
@@ -329,6 +330,45 @@ def test_unset_or_unreadable_setting_keeps_the_measured_cap(monkeypatch, capsys)
     assert router.local_agent_cap() == (router.LOCAL_AGENT_CAP, "")
     assert "is not an integer" in capsys.readouterr().err
     assert router.local_capacity(running=1, load1=0.1, cores=10)["ok"] is True
+
+
+def test_the_second_gemini_seat_takes_the_stand_in_score_only_when_it_has_none(monkeypatch):
+    """agy borrows Claude's learned rank only when agy has no score (#2186 audit fault)."""
+    monkeypatch.setattr(
+        agy_fallback,
+        "select",
+        lambda **kwargs: (
+            "agy-claude-sonnet-5-5-high" if kwargs.get("purpose") == "partner" else None
+        ),
+    )
+    monkeypatch.setattr(agy_fallback, "weekly_drain", lambda: False)
+    monkeypatch.setattr(router, "_local_comparative_enabled", lambda: False)
+    cap = {
+        "agents": {
+            "gemini": {"state": "ok", "policy": "steady"},
+            "agy": {"state": "ok", "policy": "partner-backup"},
+            "codex": {"state": "ok"},
+        },
+        "profiles": {"agy-claude-sonnet-5-5-high": {"state": "ok"}},
+    }
+    borrowed = router.select_agent(
+        "implement",
+        cap,
+        only={"agy", "codex"},
+        learned={"claude": 0, "codex": 1},
+        exploration_rate=0,
+        simulate=True,
+    )
+    assert borrowed["agent"] == "agy"
+    own_score = router.select_agent(
+        "implement",
+        cap,
+        only={"agy", "codex"},
+        learned={"claude": 0, "agy": 3, "codex": 1},
+        exploration_rate=0,
+        simulate=True,
+    )
+    assert own_score["agent"] == "codex"
 
 
 @pytest.mark.parametrize("answer", ["", "not a number", None])

@@ -458,7 +458,7 @@ def test_the_notice_and_renew_share_one_predicate(tmp_path, monkeypatch):
     Acting is an input to the predicate (the notice reads it once from the Brain, the CLI reads it
     per row); here it is unmeasured, which never blocks, so the lifecycle rules decide alone.
     """
-    monkeypatch.setattr(switch_review, "_acting_index", lambda now, ids: None)
+    monkeypatch.setattr(switch_review, "_acting_index", lambda now, ids, *_: None)
     ledger = _mixed(tmp_path)
     got = switch_review.gate_expiry(now=NOW, path=ledger)
     listed = got["expiring"] + got["lapsed"]
@@ -669,7 +669,9 @@ def test_an_invoked_row_that_is_not_acting_needs_a_fix_ref_in_the_notice_and_in_
     row = _plain_row("idle", expiry=NOW + 3 * DAY)
     row["last_invocation"] = NOW - DAY
     ledger = _ledger(tmp_path, {"idle": row})
-    monkeypatch.setattr(switch_review, "_acting_index", lambda now, ids: {cid: 0 for cid in ids})
+    monkeypatch.setattr(
+        switch_review, "_acting_index", lambda now, ids, *_: {cid: 0 for cid in ids}
+    )
     got = switch_review.gate_expiry(now=NOW, path=ledger)
     listed = {r["capability_id"]: r for r in got["expiring"]}
     assert listed["idle"]["acting_trailing_window"] == 0
@@ -690,6 +692,6 @@ def test_an_invoked_row_that_is_not_acting_needs_a_fix_ref_in_the_notice_and_in_
     event = capabilities.load(ledger)["idle"]["event_history"][-1]
     assert event["observed"]["acting_trailing_window"] == 0
     # Unmeasured acting never blocks: the same row with no Brain reading renews on the old terms.
-    monkeypatch.setattr(switch_review, "_acting_index", lambda now, ids: None)
+    monkeypatch.setattr(switch_review, "_acting_index", lambda now, ids, *_: None)
     again = switch_review.gate_expiry(now=NOW, path=_ledger(tmp_path / "b", {"idle": row}))
     assert {r["capability_id"]: r["renewable"] for r in again["expiring"]} == {"idle": True}
