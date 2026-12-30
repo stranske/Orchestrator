@@ -3,11 +3,23 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 
 import pytest
+
+
+@pytest.fixture(autouse=True)
+def _gh_is_installed_outside_the_temporary_folders(monkeypatch):
+    """The rejections hold on a machine without gh too: unqualified `gh` resolves to a real place."""
+    real_which = shutil.which
+
+    def which(cmd, mode=os.F_OK | os.X_OK, path=None):
+        return "/usr/bin/gh" if cmd == "gh" and path is None else real_which(cmd, mode, path)
+
+    monkeypatch.setattr(shutil, "which", which)
 
 
 def test_unmarked_real_gh_is_rejected():
@@ -70,33 +82,65 @@ def test_marked_test_reaches_its_launch(monkeypatch):
     assert calls == [(["gh", "api", "repos/o/r"],)]
 
 
-def test_temporary_fake_gh_is_allowed():
-    fake_dir = Path(tempfile.mkdtemp(prefix="orch-fake-gh-"))
-    fake = fake_dir / "gh"
-    fake.write_text("#!/bin/sh\necho fake-gh\n")
-    fake.chmod(0o755)
-    proc = subprocess.run([str(fake), "api", "x"], capture_output=True, text=True)
-    assert proc.stdout.strip() == "fake-gh"
-
-
-def _fake_gh_dir() -> Path:
-    fake_dir = Path(tempfile.mkdtemp(prefix="orch-fake-gh-"))
+@pytest.fixture
+def fake_gh_dir(tmp_path) -> Path:
+    fake_dir = tmp_path / "bin"
+    fake_dir.mkdir()
     fake = fake_dir / "gh"
     fake.write_text("#!/bin/sh\necho fake-gh\n")
     fake.chmod(0o755)
     return fake_dir
 
 
-def test_fake_gh_first_on_the_child_path_is_allowed():
+def test_temporary_fake_gh_is_allowed(fake_gh_dir):
+    proc = subprocess.run([str(fake_gh_dir / "gh"), "api", "x"], capture_output=True, text=True)
+    assert proc.stdout.strip() == "fake-gh"
+
+
+def test_a_fake_gh_outside_the_system_temporary_folder_is_allowed_by_os_system(
+    fake_gh_dir, tmp_path, monkeypatch
+):
+    # Some runners keep pytest's folder outside $TMPDIR; both kinds of launch must still know it.
+    elsewhere = tmp_path / "system-tmp"
+    elsewhere.mkdir()
+    monkeypatch.setenv("TMPDIR", str(elsewhere))
+    monkeypatch.setattr(tempfile, "tempdir", str(elsewhere))
+    fake = fake_gh_dir / "gh"
+    assert subprocess.run([str(fake), "api", "x"], capture_output=True).returncode == 0
+    assert os.system(f"{fake} api x > /dev/null") == 0
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["env", "gh", "api", "user"],
+        ["/usr/bin/env", "-i", "-u", "HOME", "GH_TOKEN=x", "gh", "api", "user"],
+        ["env", "-S", "gh api user"],
+        ["env", "sh", "-c", "gh api user"],
+        ["sh", "-c", "true; exec env A=b gh api user"],
+    ],
+)
+def test_unmarked_real_gh_through_env_is_rejected(command):
+    with pytest.raises(AssertionError, match="called the real `gh` program"):
+        subprocess.run(command, capture_output=True)
+
+
+def test_a_fake_gh_on_the_path_that_env_sets_is_allowed(fake_gh_dir):
+    command = ["env", f"PATH={fake_gh_dir}{os.pathsep}/usr/bin{os.pathsep}/bin", "gh", "api", "x"]
+    proc = subprocess.run(command, capture_output=True, text=True)
+    assert proc.stdout.strip() == "fake-gh"
+
+
+def test_fake_gh_first_on_the_child_path_is_allowed(fake_gh_dir):
     # The child is handed its own PATH; resolving gh through the test
     # process's PATH would mistake this stub for the real program.
-    env = {**os.environ, "PATH": f"{_fake_gh_dir()}{os.pathsep}{os.environ.get('PATH', '')}"}
+    env = {**os.environ, "PATH": f"{fake_gh_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
     proc = subprocess.run(["gh", "api", "x"], env=env, capture_output=True, text=True)
     assert proc.stdout.strip() == "fake-gh"
 
 
-def test_fake_gh_reached_through_a_shell_segment_is_allowed():
-    env = {**os.environ, "PATH": f"{_fake_gh_dir()}{os.pathsep}{os.environ.get('PATH', '')}"}
+def test_fake_gh_reached_through_a_shell_segment_is_allowed(fake_gh_dir):
+    env = {**os.environ, "PATH": f"{fake_gh_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
     proc = subprocess.run(
         ["sh", "-c", "true; exec gh api x"], env=env, capture_output=True, text=True
     )

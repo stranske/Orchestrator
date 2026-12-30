@@ -252,6 +252,15 @@ def ledger_summary_line(writers: int, *, not_isolated: str | None = None) -> str
 _SHELL_NAMES = {"sh", "bash", "zsh", "dash"}
 # Shell words that only dispatch the next word, so `exec gh ...` launches gh.
 _LAUNCH_PREFIXES = {"exec", "command", "builtin"}
+# `env` options that take the next word as their value (GNU and BSD).
+_ENV_VALUE_OPTIONS = {"-u", "--unset", "-C", "--chdir", "-P"}
+
+
+def _guard_note(what: str, exc: Exception, fallback: str) -> None:
+    """Name a failed lookup in the test's captured stderr; the launch itself goes on."""
+    print(
+        f"real-gh guard: {what} failed ({type(exc).__name__}: {exc}); {fallback}", file=sys.stderr
+    )
 
 
 def _temp_roots(extra_roots=()) -> list[Path]:
@@ -260,8 +269,8 @@ def _temp_roots(extra_roots=()) -> list[Path]:
         if candidate:
             try:
                 roots.append(Path(candidate).resolve())
-            except Exception:  # noqa: BLE001 -- classification must never break a launch
-                pass
+            except Exception as exc:  # noqa: BLE001 -- classification must never break a launch
+                _guard_note(f"temporary root {candidate!r}", exc, "that root is left out")
     return roots
 
 
@@ -284,8 +293,8 @@ def _exe_is_real_gh(exe: str, *, path=None, cwd=None, extra_roots=()) -> bool:
         resolved = resolved.resolve()
         if any(resolved.is_relative_to(root) for root in _temp_roots(extra_roots)):
             return False
-    except Exception:  # noqa: BLE001 -- an unresolvable path is not proven a stub
-        pass
+    except Exception as exc:  # noqa: BLE001 -- an unresolvable path is not proven a stub
+        _guard_note(f"path of {found!r}", exc, "treated as the real gh")
     return True
 
 
@@ -295,17 +304,17 @@ def _effective_path(env) -> str | None:
     try:
         if "PATH" in env:
             return os.fsdecode(env["PATH"])
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        _guard_note("the child's PATH", exc, "the system default path is used")
     return os.defpath
 
 
-def _segment_launch(text: str) -> str | None:
-    """The executable a shell command segment launches, past dispatch words."""
+def _segment_words(text: str) -> list[str]:
+    """The words a shell command segment launches, past dispatch words."""
     tokens = text.split()
     while tokens and (tokens[0] in _LAUNCH_PREFIXES or _is_env_assignment(tokens[0])):
         tokens = tokens[1:]
-    return tokens[0] if tokens else None
+    return tokens
 
 
 def _is_env_assignment(token: str) -> bool:
@@ -313,44 +322,71 @@ def _is_env_assignment(token: str) -> bool:
     return bool(sep) and name.replace("_", "").isalnum() and not name[0].isdigit()
 
 
-def _is_real_gh_call(argv, executable=None, *, env=None, cwd=None, extra_roots=()) -> bool:
-    path = _effective_path(env)
-    if executable is not None:
-        try:
-            return _exe_is_real_gh(
-                os.fsdecode(executable), path=path, cwd=cwd, extra_roots=extra_roots
-            )
-        except Exception:
-            return False
-    if isinstance(argv, (str, bytes)):
-        try:
-            text = os.fsdecode(argv).strip()
-        except Exception:
-            return False
-        if not text:
-            return False
-        # First token of each command segment (`a && gh ...`, `x; gh ...`) is a launch.
-        segments = (
-            text.replace("&&", ";").replace("||", ";").replace("|", ";").replace("\n", ";")
-        ).split(";")
-        for segment in segments:
-            exe = _segment_launch(segment)
-            if exe and _exe_is_real_gh(exe, path=path, cwd=cwd, extra_roots=extra_roots):
-                return True
-        return False
+def _past_env(argv: list[str], path, cwd) -> tuple[list[str], str | None, object]:
+    """What `env [options] [NAME=value ...] command ...` launches, with the PATH and folder it gives it."""
+    words = argv[1:]
+    while words:
+        word = words[0]
+        name, sep, value = word.partition("=")
+        if word in _ENV_VALUE_OPTIONS or word in {"-S", "--split-string"}:
+            name, value, words = word, "".join(words[1:2]), words[2:]
+        elif word.startswith("--") and sep:
+            words = words[1:]
+        elif word.startswith("-S"):
+            name, value, words = "-S", word[2:], words[1:]
+        elif word.startswith("-"):
+            words = words[1:]
+            continue
+        elif _is_env_assignment(word):
+            words = words[1:]
+            if name == "PATH":
+                path = value
+            continue
+        else:
+            break
+        if name in {"-S", "--split-string"}:
+            words = [*shlex.split(value), *words]
+        elif name in {"-C", "--chdir"}:
+            cwd = os.path.join(cwd or os.getcwd(), value)
+        elif name == "-P":
+            path = value
+    return words, path, cwd
+
+
+def _is_real_gh_words(argv: list[str], *, path, cwd, extra_roots) -> bool:
+    if argv and os.path.basename(argv[0]) == "env":
+        argv, path, cwd = _past_env(argv, path, cwd)
     if not argv:
         return False
+    if os.path.basename(argv[0]) in _SHELL_NAMES and "-c" in argv[:-1]:
+        script = argv[argv.index("-c") + 1]
+        return _is_real_gh_text(script, path=path, cwd=cwd, extra_roots=extra_roots)
+    return _exe_is_real_gh(argv[0], path=path, cwd=cwd, extra_roots=extra_roots)
+
+
+def _is_real_gh_text(text: str, *, path, cwd, extra_roots) -> bool:
+    # First token of each command segment (`a && gh ...`, `x; gh ...`) is a launch.
+    segments = (
+        text.replace("&&", ";").replace("||", ";").replace("|", ";").replace("\n", ";")
+    ).split(";")
+    return any(
+        _is_real_gh_words(_segment_words(s), path=path, cwd=cwd, extra_roots=extra_roots)
+        for s in segments
+    )
+
+
+def _is_real_gh_call(argv, executable=None, *, env=None, cwd=None, extra_roots=()) -> bool:
+    path = _effective_path(env)
+    where = {"path": path, "cwd": cwd, "extra_roots": extra_roots}
     try:
-        exe = os.fsdecode(argv[0])
-    except Exception:
+        if executable is not None:
+            return _exe_is_real_gh(os.fsdecode(executable), **where)
+        if isinstance(argv, (str, bytes)):
+            return _is_real_gh_text(os.fsdecode(argv).strip(), **where)
+        return _is_real_gh_words([os.fsdecode(word) for word in argv or ()], **where)
+    except Exception as exc:  # noqa: BLE001 -- the launch itself reports a malformed command
+        _guard_note(f"command {argv!r}", exc, "not treated as the real gh")
         return False
-    if os.path.basename(exe) in _SHELL_NAMES and "-c" in argv:
-        try:
-            following = argv[list(argv).index("-c") + 1]
-        except (ValueError, IndexError):
-            return False
-        return _is_real_gh_call(following, env=env, cwd=cwd, extra_roots=extra_roots)
-    return _exe_is_real_gh(exe, path=path, cwd=cwd, extra_roots=extra_roots)
 
 
 _REAL_GH_MSG = (
@@ -375,8 +411,8 @@ def _block_real_gh(request, monkeypatch):
     extra_roots = ()
     try:
         extra_roots = (request.config._tmp_path_factory.getbasetemp(),)
-    except Exception:  # noqa: BLE001 -- classification falls back to $TMPDIR alone
-        pass
+    except Exception as exc:  # noqa: BLE001 -- classification falls back to $TMPDIR alone
+        _guard_note("pytest's temporary root", exc, "only $TMPDIR counts as temporary")
 
     def _blocked(a, k) -> bool:
         return _is_real_gh_call(
@@ -413,7 +449,7 @@ def _block_real_gh(request, monkeypatch):
         return real_check_output(*a, **k)
 
     def guarded_system(command, *a, **k):
-        if _is_real_gh_call(command):
+        if _is_real_gh_call(command, extra_roots=extra_roots):
             raise AssertionError(_REAL_GH_MSG)
         return real_system(command, *a, **k)
 

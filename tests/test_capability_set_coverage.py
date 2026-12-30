@@ -45,13 +45,14 @@ _EMPTY_LABEL_INDEX = {
 }
 
 
-@pytest.fixture
+def _empty_label_index(use_cache=True):
+    """The checks below never ask GitHub for the fleet's labels, under pytest or run by hand."""
+    return dict(_EMPTY_LABEL_INDEX)
+
+
+@pytest.fixture(autouse=True)
 def stub_fleet_label_index(monkeypatch):
-    monkeypatch.setattr(
-        audit,
-        "_fleet_label_index",
-        lambda use_cache=True: dict(_EMPTY_LABEL_INDEX),
-    )
+    monkeypatch.setattr(audit, "_fleet_label_index", _empty_label_index)
 
 
 def _fixture_capabilities() -> set[str]:
@@ -319,7 +320,7 @@ def test_no_fixture_names_an_unknown_capability():
     assert not unknown, f"fixtures name capabilities absent from the ledger: {unknown}"
 
 
-def test_every_capability_appears_in_the_activation_audit(stub_fleet_label_index):
+def test_every_capability_appears_in_the_activation_audit():
     """The audit must see the whole set, with a complete row for each."""
     ledger = capabilities.load_declared(capabilities.REG)
     rep = audit.audit(use_cache=True)
@@ -337,7 +338,7 @@ def test_every_capability_appears_in_the_activation_audit(stub_fleet_label_index
         ), (cap_id, row["entry_class"])
 
 
-def test_unreachable_capabilities_state_a_reason(stub_fleet_label_index):
+def test_unreachable_capabilities_state_a_reason():
     """ "Cannot fire" is allowed. "Cannot fire, unexplained" is not."""
     rep = audit.audit(use_cache=True)
     silent = [
@@ -356,7 +357,7 @@ def test_unreachable_capabilities_state_a_reason(stub_fleet_label_index):
     ), f"not-audited capabilities without a named reason: {not_audited_without_reason}"
 
 
-def test_every_defect_is_a_known_class(stub_fleet_label_index):
+def test_every_defect_is_a_known_class():
     """A defect string with no entry in DEFECT_CLASSES cannot be aimed at or counted."""
     rep = audit.audit(use_cache=True)
     unknown = sorted(
@@ -456,6 +457,7 @@ def main() -> int:
     if "--roster" in sys.argv:
         print(roster(), end="")
         return 0
+    audit._fleet_label_index = _empty_label_index  # what the fixture does under pytest
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     # Verdicts from verify.py's pytest run on these same checks: reported, not executed twice. See
     # env_prereq.recorded_verdicts; run by hand, every check executes here.
