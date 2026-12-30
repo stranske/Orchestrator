@@ -332,6 +332,48 @@ def test_acted_on_index_equals_the_printed_row(tmp_path, monkeypatch):
     assert (index["closer-core"], index["opener-core"]) == (4, 4)  # not the 9 generic edges
 
 
+def test_the_page_is_read_once_and_its_failure_stays_with_its_own_rows(
+    tmp_path, monkeypatch, capsys
+):
+    """Orchestrator#2282: the page takes 20 to 35 seconds. A row with a reader of its own keeps its
+    figure when the page fails; a row that needs the page is unmeasured, never its Brain edges or a 0.
+    """
+    import feedback
+
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    db, path = tmp_path / "brain.db", tmp_path / "capabilities.json"
+    monkeypatch.setattr(feedback, "DB_PATH", db)
+    monkeypatch.setattr(capabilities, "REG", path)
+    feedback._conn().close()
+    ids = ["closer-core", monitor.REVIEW_OUTCOMES_CAPABILITY]
+    capabilities.save(
+        {cid: {**capabilities._blank_capability(cid), "status": "wired"} for cid in ids}, path
+    )
+    edges = [{"capability_id": "closer-core", "accepted": 1, "created_ts": IN}] * 9
+    monkeypatch.setattr(
+        monitor,
+        "_brain",
+        lambda *_args: {"edges": edges, "errors": [], "review_outcomes": {"acted_on": 5}},
+    )
+    monkeypatch.setattr(monitor, "collect_inputs", lambda **_kwargs: {})
+    reads: list[int] = []
+
+    def report(**_kwargs):
+        reads.append(1)
+        if len(reads) == 1:
+            raise ValueError("a torn record")
+        return {"rows": [{"capability": "closer-core", "acted_on": 4}]}
+
+    monkeypatch.setattr(monitor, "report", report)
+    index, _ = monitor.acted_on_index(db, NOW, ids)
+    assert index == {"closer-core": None, monitor.REVIEW_OUTCOMES_CAPABILITY: 5}
+    assert "page not read, ValueError: a torn record" in capsys.readouterr().err
+    for _ in range(3):  # the failure was not kept, the reading is
+        index, _ = monitor.acted_on_index(db, NOW, ids)
+        assert index == {"closer-core": 4, monitor.REVIEW_OUTCOMES_CAPABILITY: 5}
+    assert len(reads) == 2
+
+
 def _brain_readers_with_situation_chain(db: Path) -> set[str]:
     """BRAIN_READERS whose population, read from a real Brain schema, carries a situation_chain."""
     with closing(sqlite3.connect(db)) as con:

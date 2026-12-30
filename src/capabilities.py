@@ -6923,11 +6923,18 @@ def main(argv: list[str]) -> int:
             # for outcome-based auto-renew (`auto_renew_on_outcomes`) and must be rejected at the
             # manual CLI.
             condition = validate_condition(decoded)
+            acting = acting_in_trailing_window(args.name)
+            if acting is None:
+                print(
+                    f"{args.name}: its acts in the trailing window could not be read, so this renewal "
+                    "was not checked for them",
+                    file=sys.stderr,
+                )
             result = renew(
                 args.name,
                 reason=args.reason,
                 evidence_refs=args.evidence_ref,
-                acting=acting_in_trailing_window(args.name),
+                acting=acting,
                 condition=condition,
             )
         except (AssertionError, ValueError) as exc:

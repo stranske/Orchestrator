@@ -5108,6 +5108,29 @@ def _situation_chain_acted_on(population: Mapping[str, Any] | None) -> int | Non
     return None if not isinstance(chain, Mapping) else chain.get("acted_on")
 
 
+_PRINTED_ACTS: dict[tuple, dict[str, int | None]] = {}
+
+
+def _printed_acts(db: Path, now: int, declared: frozenset[str]) -> dict[str, int | None] | None:
+    """`acted_on` as `report` prints it, read without GitHub; None when the report cannot be made.
+
+    It takes 20 to 35 seconds on the live records, so one process makes it once per Brain, hour and set
+    of capabilities. A failed reading is not kept: the next call tries again.
+    """
+    key = (str(db), now // 3600, declared)
+    if key not in _PRINTED_ACTS:
+        try:
+            read = collect_inputs(now=now, gh_fn=None, repos=[], db=db, agy_stores=False)
+            rows = report(now=now, inputs=read, include_expired=True)["rows"]
+        except Exception as exc:  # noqa: BLE001 -- only the rows that need the page go unmeasured
+            print(
+                f"value-chain monitor: page not read, {type(exc).__name__}: {exc}", file=sys.stderr
+            )
+            return None
+        _PRINTED_ACTS[key] = {row["capability"]: row["acted_on"] for row in rows}
+    return _PRINTED_ACTS[key]
+
+
 def acted_on_index(
     db: Path, now: int, capability_ids, *, page: bool = True
 ) -> tuple[dict[str, int | None] | None, str]:
@@ -5121,7 +5144,7 @@ def acted_on_index(
     A capability without a reader of its own here takes the row `report` prints, read without GitHub.
     Until #2282 it took the Brain's general edges, so the closer, opener and sync lanes stood at 0
     here and at 1,463, 1,144 and 831 on the page. The page is the live ledger's: a caller that reads
-    another ledger passes `page=False`.
+    another ledger passes `page=False`. If the page cannot be read, only those rows are None.
     """
     inputs = _brain(db, now - WINDOW_DAYS * 86400, now)
     edges = inputs.get("edges")
@@ -5206,11 +5229,14 @@ def acted_on_index(
             index[cid] = consumer_act_counts(cid, inputs, cap, now)["acted_on"]
         else:
             if printed is None:
+                declared = (
+                    frozenset(capabilities.load_declared(capabilities.REG)) if page else frozenset()
+                )
                 printed = {}
-                if page and set(capability_ids) & set(capabilities.load_declared(capabilities.REG)):
-                    read = collect_inputs(now=now, gh_fn=None, repos=[], db=db, agy_stores=False)
-                    rows = report(now=now, inputs=read, include_expired=True)["rows"]
-                    printed = {row["capability"]: row["acted_on"] for row in rows}
+                if not declared.isdisjoint(capability_ids):
+                    acts = _printed_acts(db, now, declared)
+                    # Unread is unmeasured for each of these rows, never the Brain's edges or a 0.
+                    printed = dict.fromkeys(declared) if acts is None else acts
             index[cid] = (
                 printed[cid]
                 if cid in printed  # an id without a printed row has only the Brain's edges
