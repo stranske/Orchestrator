@@ -1114,8 +1114,8 @@ class Tick:
         commit = head_commit(pr)
         check_rollup = commit.get("statusCheckRollup") or {}
         contexts = None
-        if check_rollup.get("state") in {"FAILURE", "ERROR"}:
-            contexts = self.read_check_contexts(commit, check_rollup.get("contexts") or {})
+        if check_rollup.get("state") in {"FAILURE", "ERROR"} and "contexts" in check_rollup and check_rollup["contexts"] is not None:
+            contexts = self.read_check_contexts(commit, check_rollup["contexts"])
         ci = rollup(pr, contexts)
         if ci["state"] == "FAILURE" and not ci["failing"]:
             if ci["running"]:

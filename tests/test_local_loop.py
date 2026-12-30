@@ -455,6 +455,16 @@ def test_invalid_first_check_page_starts_no_round(state):
     assert not launches
 
 
+@pytest.mark.parametrize("state", ["FAILURE", "ERROR"])
+def test_a_red_head_without_contexts_still_schedules_a_round(state):
+    pr = pr_node(state=state)
+    del pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]
+    tick, launches, _ = make_tick(FakeGH([pr]))
+    tick.run()
+    assert tick.items[0]["action"] != "error"
+    assert launches
+
+
 @pytest.mark.parametrize("state", ["SUCCESS", "PENDING"])
 def test_green_and_pending_heads_do_not_read_extra_pages(monkeypatch, state):
     gh, calls = paged_checks(monkeypatch, state=state)
