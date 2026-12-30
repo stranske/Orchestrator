@@ -425,6 +425,13 @@ def test_cancelled_exclusion_flag_is_wired_in_rollup_source():
     assert src.count(guard) == 1, guard
 
 
+def test_red_head_wires_paged_check_read_before_rollup():
+    """#2167 deliberate-break: dropping the continuation call hides failures past the first page."""
+    src = (paths.MODULE_DIR / "local_loop.py").read_text(encoding="utf-8")
+    needle = "self.read_check_contexts(commit"
+    assert src.count(needle) == 1, needle
+
+
 def test_cancelled_in_failed_conclusions_is_not_held_for_repeat(monkeypatch):
     """Behavioral deliberate-break: CANCELLED back in FAILED_CONCLUSIONS skips the repeat path."""
     pr = cancelled_pr()
