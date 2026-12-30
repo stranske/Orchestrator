@@ -477,5 +477,30 @@ def test_main_reports_valid_coverage_json_with_and_without_missing_statements(
     )
     assert edp.main(["--repo", str(repo), "--coverage-json", str(cov_all_clean), "--json"]) == 0
     clean_payload = json.loads(capsys.readouterr().out)
-    assert "UNAVAILABLE" in clean_payload["tier3_coverage"]
-    assert "names no in-repo file with missing statements" in clean_payload["tier3_coverage"]
+    assert clean_payload["tier3_coverage"] == "0 files with missing statements"
+
+
+def test_full_coverage_is_printed_as_zero_missing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    repo = _repo(repo_dir, [("fix: bug", {"m.py": "x = 1\n"})])
+
+    full = tmp_path / "cov_full.json"
+    full.write_text(
+        json.dumps({"files": {"m.py": {"summary": {"missing_lines": 0}}}}),
+        encoding="utf-8",
+    )
+    assert edp.main(["--repo", str(repo), "--coverage-json", str(full)]) == 0
+    out = capsys.readouterr().out
+    assert "tier 3 coverage: 0 files with missing statements" in out
+
+    foreign = tmp_path / "cov_foreign.json"
+    foreign.write_text(
+        json.dumps({"/tmp/ws/m.py": {"summary": {"missing_lines": 5}}}),
+        encoding="utf-8",
+    )
+    assert edp.main(["--repo", str(repo), "--coverage-json", str(foreign)]) == 0
+    out2 = capsys.readouterr().out
+    assert "tier 3 coverage: UNAVAILABLE" in out2
