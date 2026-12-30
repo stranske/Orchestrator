@@ -570,6 +570,8 @@ def test_legacy_telemetry_error_is_reconciled_into_decision(
             }
         )
         + "\n"
+        + json.dumps({"ts": 101, "event": "start", "run_id": "legacy-backfill"})
+        + "\n"
     )
     summary = ledger_reconcile.reconcile(ledger)
     assert summary["telemetry_runs_backfilled"] == 1
@@ -1457,3 +1459,14 @@ def test_a_supplied_connection_is_the_callers_transaction(
         conn.commit()
         with closing(sqlite3.connect(private)) as other:
             assert other.execute(query, args).fetchall() == [("durable",)]
+
+
+def test_a_telemetry_error_alone_is_not_scored(isolated_feedback: Path, tmp_path: Path) -> None:
+    ledger = tmp_path / "telemetry.ndjson"
+    ledger.write_text(json.dumps({"event": "telemetry_error", "run_id": "no-run"}) + "\n")
+    summary = ledger_reconcile.reconcile(ledger)
+    assert summary["telemetry_runs_backfilled"] == 0
+    with feedback._conn() as conn:
+        assert conn.execute("SELECT 1 FROM runs WHERE run_id='no-run'").fetchone() is None
+        assert conn.execute("SELECT 1 FROM outcomes WHERE run_id='no-run'").fetchone() is None
+    assert json.loads(ledger.read_text())["event"] == "telemetry_error"
