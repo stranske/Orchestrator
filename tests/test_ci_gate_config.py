@@ -661,6 +661,11 @@ def test_ci_workflows_measure_baseline_when_recorded_doc_is_stale():
     dispatch_main = "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'"
     for job in (detect, ci["jobs"]["lint-baseline"]):
         assert f"|| ({dispatch_main})" in job["if"]
+    # Regression #2304: record-lint-baseline must follow lint-baseline on dispatched main runs.
+    record = ci["jobs"]["record-lint-baseline"]
+    assert "baseline_stale" in record["if"]
+    assert f"({dispatch_main})" in record["if"]
+    assert "needs.lint-baseline.result == 'success'" in record["if"]
     steps = {step["id"]: step for step in detect["steps"] if "id" in step}
     assert steps["check_pr"]["if"] == "github.event_name == 'pull_request'"
     assert "github.event_name == 'push'" in steps["check_push"]["if"]
