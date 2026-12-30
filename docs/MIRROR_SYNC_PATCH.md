@@ -1295,7 +1295,7 @@ system to be perfect, and that reads files other agents change, breaks on any un
    forward docs that its manifest does not list.
 6. **Drift, FYI only.** Tests that read live machine state run detached from the new mirror,
    through `~/.codex/bin/orch-mirror-drift.py`. It selects every `tests/*.py` that calls a
-   live-state `env_prereq` gate (`ledger_*`, `skill_resource_absent`, `core_sibling_absent`), so
+   live-state `env_prereq` gate (`ledger_*`, `skill_resource_absent`), so
    there is no list to keep. It runs them in parallel against a private copy of the ledger and Brain
    (`verify.private_state`), logs to `~/.codex/orchestrator/mirror-drift/`, and never blocks. The
    log's last line is `drift: clean`, `DRIFT FOUND` or `DRIFT CHECK RAN NOTHING`; the last one is a

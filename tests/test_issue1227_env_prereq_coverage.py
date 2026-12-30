@@ -23,6 +23,7 @@ import capability_admission
 import capability_compiler
 import env_prereq
 import paths
+import verify
 
 
 def _deny_external_io(monkeypatch):
@@ -139,21 +140,6 @@ class PrerequisiteBoundaryTests(unittest.TestCase):
             (urllib.request, "urlopen"),
         ):
             self.stack.enter_context(patch.object(module, name, self.denied))
-
-    def test_core_sibling_override_presence_and_checkout_default(self):
-        sibling = self.root / "independent"
-        with patch.dict(os.environ, {"CLOSER_CORE_SOURCE": str(sibling)}):
-            self.assertEqual(env_prereq.closer_core_source_path(), sibling)
-            reason = env_prereq.core_sibling_absent()
-            self.assertIn(env_prereq.CORE_SIBLING_ABSENT_MARK, reason)
-            self.assertIn(str(sibling), reason)
-            runtime = sibling / "scripts/closer_runtime.py"
-            runtime.parent.mkdir(parents=True)
-            runtime.touch()
-            self.assertIsNone(env_prereq.core_sibling_absent())
-        with patch.dict(os.environ):
-            os.environ.pop("CLOSER_CORE_SOURCE", None)
-            self.assertEqual(env_prereq.closer_core_source_path(), self.root.parent / "portable")
 
     def test_real_layout_detector_requires_flat_modules_and_git_absence_for_mirror(self):
         for flat in (False, True):
@@ -468,3 +454,24 @@ class PrerequisiteBoundaryTests(unittest.TestCase):
         selftest.assert_called_once_with()
         inventory.assert_not_called()
         self.assertEqual(output.getvalue(), "")
+
+
+CHECKOUT = Path(__file__).resolve().parents[1]
+
+
+def test_no_workflow_fetches_the_old_closer_code():
+    """Seven jobs fetched the closer for tests that left this repository on 8 November (#2194)."""
+    workflows = sorted((CHECKOUT / ".github/workflows").glob("*.y*ml"))
+    assert workflows, "no workflow file read"
+    named = {
+        path.name
+        for path in workflows
+        for name in (".closer-core-source", "CLOSER_CORE_SOURCE")
+        if name in path.read_text(encoding="utf-8")
+    }
+    assert named == set()
+
+
+def test_the_old_ceiling_is_gone_on_both_sides():
+    for path in (CHECKOUT / ".verify-floor.json", Path(verify.__file__)):
+        assert "core_sibling" not in path.read_text(encoding="utf-8"), path
