@@ -145,11 +145,13 @@ def test_a_backlog_fills_every_free_place(tmp_path):
     report, panels = go(tmp_path, rows, facts)
     assert report["counts"]["drainable"] == 30
     assert report["counts"]["running"] == 0
-    assert len(panels.calls) == len(report["started"]) == 2
-    assert report["waiting"] == 28 and report["can_start_now"] == 2
-    assert report["last_24h"]["first_starts"] == 2
+    assert len(panels.calls) == len(report["started"]) == sweep.MAX_RUNNING == 4
+    assert report["waiting"] == 26 and report["can_start_now"] == 4
+    assert report["last_24h"]["first_starts"] == 4
     report, panels = go(tmp_path, rows, facts, now=NOW + 1, alive=lambda pid: pid == 1001)
-    assert report["counts"]["running"] == 1 and len(panels.calls) == 1
+    assert report["counts"]["running"] == 1 and len(panels.calls) == 3
+    # Two for each of the 14 passes a day (30 December) never reached the daily limit.
+    assert 14 * sweep.MAX_RUNNING >= sweep.MAX_STARTS_PER_DAY
 
     # A retry spends one of the 48 slots even though it does not count as a first start.
     state_path = tmp_path / sweep.STATE_FILE
@@ -163,7 +165,7 @@ def test_a_backlog_fills_every_free_place(tmp_path):
     report, panels = go(tmp_path, rows, facts, now=cap_now)
     assert report["can_start_now"] == 0 and panels.calls == []
     report, panels = go(tmp_path, rows, facts, now=cap_now + 1)
-    assert report["can_start_now"] == 2 and len(panels.calls) == 2
+    assert report["can_start_now"] == 4 and len(panels.calls) == 4
 
 
 @pytest.mark.parametrize("file_total", [4, 101, None], ids=["complete", "truncated", "legacy"])
@@ -220,9 +222,9 @@ def test_a_merge_leaves_the_list_after_three_days_and_is_counted(tmp_path):
 
 
 def test_many_open_followups_slow_the_reviews(tmp_path):
-    facts = {f"{R}#{n}": fact() for n in range(1, 6)}
+    facts = {f"{R}#{n}": fact() for n in range(1, 9)}
     rows = {ref: ("codex/x", "stranske") for ref in facts}
-    for hours, count, expected in ((0, 31, 1), (1, 30, 2), (2, None, 1)):
+    for hours, count, expected in ((0, 31, 1), (1, 30, 4), (2, None, 1)):
         github = GitHub(rows, followups=count)
         report, panels = go(tmp_path, rows, facts, now=NOW + hours * 3600, github=github)
         assert len(github.followup_queries) == 1
@@ -289,7 +291,7 @@ def test_newest_breaks_product_size_ties_and_verdicts_drain_to_zero(tmp_path):
 def test_running_and_waiting_merges_are_not_started_twice(tmp_path):
     facts = {f"{R}#{n}": fact(age_h=3 + n) for n in range(1, 5)}
     rows = {ref: ("codex/x", "stranske") for ref in facts}
-    for expected in (2, 0):  # MAX_RUNNING panels at once
+    for expected in (sweep.MAX_RUNNING, 0):
         report, panels = go(tmp_path, rows, facts, alive=lambda pid: True)
         assert len(panels.calls) == expected
     assert report["counts"]["running"] == sweep.MAX_RUNNING
@@ -329,7 +331,7 @@ def test_an_outage_stops_after_three_starts_is_named_and_does_not_hold_the_front
     assert [c[0] for c in panels.calls] == [f"{R}#1", f"{R}#2", f"{R}#3"]
     assert f"could not start {R}#1 (spawn_failed)" in sweep.summary_line(report)
     report, _ = go(tmp_path, rows, facts, now=NOW + 3600)
-    assert [s["target"] for s in report["started"]] == [f"{R}#4", f"{R}#5"]
+    assert [s["target"] for s in report["started"]] == [f"{R}#{n}" for n in (4, 5, 1, 2)]
 
 
 def test_an_unread_merge_list_holds_the_watermark_and_still_drains(tmp_path):
