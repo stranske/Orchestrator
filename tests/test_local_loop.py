@@ -493,6 +493,8 @@ _CANCELLED_SET = (
 _CANCELLED_SET_BROKEN = 'FAILED_CONCLUSIONS = {"FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED", "CANCELLED"}'
 _PAGE_EXTEND = "            contexts.extend(nodes)\n        return contexts"
 _PAGE_EXTEND_BROKEN = "            pass  # issue-2167 deliberate break\n        return contexts"
+_FLAG_GUARD = "                and _CANCELLED_EXCLUDED_FROM_FAILED"
+_FLAG_GUARD_BROKEN = "                and False  # issue-2167 deliberate break"
 
 
 def _pytest_child(*nodes: str) -> subprocess.CompletedProcess[str]:
@@ -508,13 +510,19 @@ def test_issue_2167_deliberate_break_then_restore():
     """Acceptance (#2167): restore CANCELLED to the set and drop page-2 reads break named tests."""
     path = paths.MODULE_DIR / "local_loop.py"
     original = path.read_text(encoding="utf-8")
-    assert _CANCELLED_SET in original and _PAGE_EXTEND in original
+    assert _CANCELLED_SET in original and _PAGE_EXTEND in original and _FLAG_GUARD in original
     try:
         path.write_text(original.replace(_CANCELLED_SET, _CANCELLED_SET_BROKEN), encoding="utf-8")
         cancelled = _pytest_child(
             "tests/test_local_loop.py::test_only_cancelled_checks_are_repeated_once"
         )
         assert cancelled.returncode != 0, cancelled.stdout + cancelled.stderr
+
+        path.write_text(original.replace(_FLAG_GUARD, _FLAG_GUARD_BROKEN), encoding="utf-8")
+        flag_off = _pytest_child(
+            "tests/test_local_loop.py::test_only_cancelled_checks_are_repeated_once"
+        )
+        assert flag_off.returncode != 0, flag_off.stdout + flag_off.stderr
 
         path.write_text(original.replace(_PAGE_EXTEND, _PAGE_EXTEND_BROKEN), encoding="utf-8")
         pagination = _pytest_child(
