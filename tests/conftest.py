@@ -53,7 +53,10 @@ import atexit
 import errno
 import importlib.util
 import io
+import json
 import os
+import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -807,8 +810,79 @@ def _charge(report: pytest.TestReport | pytest.CollectReport) -> None:
         report.longrepr = text
 
 
+_GATE_TEST_MODULE = re.compile(r"^tests/test_[^/]+\.py$")
+
+
+def _gate_listed_test_modules() -> frozenset[str] | None:
+    """Module paths named by PYTEST_ARGS, when the Gate's python-ci step sets it."""
+    raw = os.environ.get("PYTEST_ARGS", "")
+    if not raw.strip():
+        return None
+    listed: set[str] = set()
+    for token in shlex.split(raw):
+        path = token.split("::", 1)[0]
+        if _GATE_TEST_MODULE.match(path):
+            listed.add(path)
+    return frozenset(listed)
+
+
+def _modules_named_in_test_shards(root: Path) -> set[str] | None:
+    """Modules main still lists; None when the list cannot be read, so that nothing is left out."""
+    plan_path = root / "config" / "test-shards.json"
+    if not plan_path.is_file():
+        return set()
+    try:
+        plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(plan, dict):
+        return None
+    shards = plan.get("shards", [])
+    if not isinstance(shards, list):
+        return None
+    named: set[str] = set()
+    for group in (*shards, plan.get("untimed_modules", [])):
+        if not isinstance(group, list) or not all(isinstance(m, str) for m in group):
+            return None
+        named.update(group)
+    return named
+
+
+def _leave_out_deleted_gate_tests(config: pytest.Config) -> None:
+    """Drop missing test modules the Gate listed, not ones main still pins in test-shards.json."""
+    gate_list = _gate_listed_test_modules()
+    if gate_list is None:
+        return
+    root = Path(config.rootpath)
+    missing = [
+        arg
+        for arg in config.args
+        if (path := arg.split("::", 1)[0]) in gate_list and not (root / path).is_file()
+    ]
+    if not missing:
+        return
+    pinned = _modules_named_in_test_shards(root)
+    if pinned is None:
+        return
+    to_drop = [arg for arg in missing if arg.split("::", 1)[0] not in pinned]
+    if not to_drop:
+        return
+    remaining = [arg for arg in config.args if arg not in to_drop]
+    would_run = any(
+        not _GATE_TEST_MODULE.match(arg.split("::", 1)[0])
+        or (root / arg.split("::", 1)[0]).is_file()
+        for arg in remaining
+    )
+    if not would_run:
+        return
+    for arg in to_drop:
+        print(f"left out {arg.split('::', 1)[0]}")
+    config.args[:] = remaining
+
+
 def pytest_configure(config: pytest.Config) -> None:
     global _GUARD, _HOOK_INSTALLED
+    _leave_out_deleted_gate_tests(config)
     config.addinivalue_line(
         "markers",
         "needs_coverage_module: runs `python -m coverage`; skipped where the module is not installed "
