@@ -70,7 +70,9 @@ def test_read_only_cli_commands_render_their_injected_reports(monkeypatch, capsy
     monkeypatch.setattr(
         propensity,
         "propose_repair",
-        lambda *, window_days: calls.append(("repair", window_days)) or props,
+        lambda *, window_days, exempt=False: (
+            [] if exempt else calls.append(("repair", window_days)) or props
+        ),
     )
     monkeypatch.setattr(
         propensity,
@@ -178,3 +180,32 @@ def test_mutating_cli_commands_forward_their_explicit_mutation_inputs(
         ("detect", True),
         ("heartbeat", ("invocation", "detect:0")),
     ]
+
+
+def test_exempt_capabilities_get_no_repair_proposal(monkeypatch, tmp_path, capsys):
+    ledger = tmp_path / "capabilities.json"
+    rows = {}
+    for cid, exempt in (("broken", None), ("a-report", "a report earns no usefulness verdict")):
+        rows[cid] = {**propensity.capabilities._blank_capability(cid), "status": "generated"}
+        if exempt:
+            rows[cid]["verdict_exempt"] = exempt
+    propensity.capabilities.save(rows, ledger)
+    for cid in rows:
+        for n in range(propensity.REPAIR_MIN_DEFECT_EVIDENCE):
+            propensity.record_decline(
+                cid,
+                f"advice:{cid}{n:08d}",
+                reason=f"aimed at another system ({n})",
+                kind="precondition_unmet",
+                surface="repo-audit:dimension-8",
+                path=ledger,
+            )
+    assert [p["capability_id"] for p in propensity.propose_repair(path=ledger)] == ["broken"]
+    left_out = propensity.propose_repair(path=ledger, exempt=True)
+    assert [p["capability_id"] for p in left_out] == ["a-report"]
+    assert propensity.report(path=ledger)["repair_proposals_exempt"] == 1
+
+    monkeypatch.setattr(propensity.capabilities, "REG", ledger)
+    monkeypatch.setattr(propensity, "_capability_heartbeat", lambda *_a: None)
+    assert propensity.main(["repair"]) == 0
+    assert "1 left out" in capsys.readouterr().out

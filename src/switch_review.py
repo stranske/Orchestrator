@@ -1928,13 +1928,14 @@ def _expiry_row(cap_id: str, cap: dict, *, now: int, acting: int | None = None) 
     }
 
 
-def _acting_index(now: int, ids: list[str]) -> dict[str, int | None] | None:
+def _acting_index(now: int, ids: list[str], live: bool = True) -> dict[str, int | None] | None:
     """The monitor's rolling `acted_on` per row, read once; None when the Brain is unreadable."""
     try:
         import feedback
         import value_chain_monitor as monitor
 
-        index, _reason = monitor.acted_on_index(feedback.DB_PATH, now, ids)
+        other = {} if live else {"page": False}
+        index, _reason = monitor.acted_on_index(feedback.DB_PATH, now, ids, **other)
     except Exception:  # noqa: BLE001 — unmeasured is a word, never a zero
         return None
     if index is None:
@@ -1985,7 +1986,7 @@ def gate_expiry(*, now: int | None = None, path=None) -> dict:
     try:
         later = []
         rows_all = capabilities.load_declared(ledger_path)
-        acting_index = _acting_index(now, list(rows_all))
+        acting_index = _acting_index(now, list(rows_all), ledger_path == Path(capabilities.REG))
         for cap_id, cap in sorted(rows_all.items()):
             if not isinstance(cap, dict):
                 continue

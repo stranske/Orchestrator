@@ -1673,6 +1673,9 @@ def report(*, path=None, window_days: int = WINDOW_DAYS, now: int | None = None,
         # THE THIRD ACTION. Report-only, never applied, never queued for anyone.
         "repair_proposals": repairs,
         "repair_proposal_count": len(repairs),
+        "repair_proposals_exempt": len(
+            propose_repair(path=path, window_days=window_days, now=now, exempt=True)
+        ),
         "repair_proposals_worth_having": sum(1 for r in repairs if r["worth_having"]),
         # THE DRAINABLE QUANTITY, carried even when the proposal list is EMPTY -- an empty list
         # cannot say whether anything is accumulating, and "0 proposals, 0 repairs ever recorded"
@@ -4473,7 +4476,13 @@ def defect_evidence(*, path=None, window_days: int = WINDOW_DAYS, now: int | Non
     return {c: sorted(v, key=lambda r: r["timestamp"]) for c, v in out.items()}
 
 
-def propose_repair(*, path=None, window_days: int = WINDOW_DAYS, now: int | None = None) -> list:
+def propose_repair(
+    *,
+    path=None,
+    window_days: int = WINDOW_DAYS,
+    now: int | None = None,
+    exempt: bool = False,
+) -> list:
     """The third action: this capability is worth having and something about it is BROKEN.
 
     REPORT-ONLY. Nothing here is applied, nothing is queued for anyone, and a proposal changes
@@ -4482,8 +4491,16 @@ def propose_repair(*, path=None, window_days: int = WINDOW_DAYS, now: int | None
     `worth_having` is REPORTED, never a filter. Filtering on it would hide a capability whose only
     evidence is negative, and that population is the demotion path's business; both readings must
     stay visible, because "broken and wanted" and "broken and unwanted" imply different work.
+
+    A capability that cannot earn a usefulness verdict (`verdict_exempt_reason`) gets no proposal;
+    `exempt=True` returns those instead, so a report can say how many were left out (#2282).
     """
-    evidence = defect_evidence(path=path, window_days=window_days, now=now)
+    caps = capabilities.load_declared(path or capabilities.REG)
+    evidence = {
+        cap_id: records
+        for cap_id, records in defect_evidence(path=path, window_days=window_days, now=now).items()
+        if bool(verdict_exempt_reason(caps.get(cap_id))) == exempt
+    }
     markers = repair_markers(path=path, window_days=window_days, now=now)
     stats = usefulness(path=path, window_days=window_days, now=now)["rows"]
     out = []
@@ -7759,6 +7776,7 @@ def main(argv: list[str]) -> int:
         return 0
     if args.command == "repair":
         props = propose_repair(window_days=args.window_days)
+        left_out = len(propose_repair(window_days=args.window_days, exempt=True))
         _capability_heartbeat("invocation", f"repair-proposals:{len(props)}")
         if args.json:
             print(json.dumps(props, indent=2))
@@ -7766,6 +7784,7 @@ def main(argv: list[str]) -> int:
             worth = sum(1 for p in props if p["worth_having"])
             print(
                 f"repair proposals — {len(props)} ({worth} worth having and broken). "
+                f"{left_out} left out: no usefulness verdict applies to them. "
                 "REPORT ONLY: never applied, never queued for anyone."
             )
             for prop in props:
