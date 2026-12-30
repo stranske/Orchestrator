@@ -715,9 +715,8 @@ def test_ci_workflow_records_lint_baseline_pr_after_merge():
 def test_record_lint_baseline_executes_on_main_workflow_dispatch_when_baseline_stale():
     """#2304: dispatched main runs record-lint-baseline when baseline_stale and lint-baseline succeed."""
     require_checkout()
-    job_if = yaml.safe_load(CI_WORKFLOW.read_text(encoding="utf-8"))["jobs"][
-        "record-lint-baseline"
-    ]["if"]
+    record = yaml.safe_load(CI_WORKFLOW.read_text(encoding="utf-8"))["jobs"]["record-lint-baseline"]
+    job_if = record["if"]
     assert job_if.startswith("${{") and job_if.endswith("}}")
     inner = job_if[4:-2].strip()
     assert inner.startswith("!cancelled()")
@@ -730,6 +729,7 @@ def test_record_lint_baseline_executes_on_main_workflow_dispatch_when_baseline_s
         "needs.detect-pins.outputs.baseline_stale == 'true')"
     ) in inner
     assert inner.endswith("&& needs.lint-baseline.result == 'success'")
+    assert set(record["needs"]) == {"detect-pins", "lint-baseline"}
 
 
 def test_record_lint_baseline_pushes_twice_from_shallow_checkouts(tmp_path):
