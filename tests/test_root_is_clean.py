@@ -5,8 +5,7 @@ TRACKED at the checkout root until #1992. Rail-exercise output belongs under sta
 `docs/evidence/`; keeping it at root widens every PR diff and invites re-commit on the next
 local exercise run.
 
-The check asks Git which root-level paths are tracked. A flat mirror has no Git
-index, so it skips this check.
+This module asks GIT which root-level paths are tracked — never a hand-rolled gitignore parser.
 """
 
 from __future__ import annotations
@@ -25,6 +24,10 @@ ROOT_REPORT_PATTERNS = (
 )
 
 
+def require_git() -> None:
+    env_prereq.require(env_prereq.git_repo_absent())
+
+
 def git(*args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["git", *args], cwd=HERE, capture_output=True, text=True, timeout=60, check=False
@@ -39,10 +42,6 @@ def _tracked_root_files() -> list[str]:
 
 def _matches_root_report_pattern(name: str) -> bool:
     return any(fnmatch.fnmatchcase(name, pattern) for pattern in ROOT_REPORT_PATTERNS)
-
-
-def require_git() -> None:
-    env_prereq.require(env_prereq.git_repo_absent())
 
 
 def test_no_generated_reports_in_the_root():
