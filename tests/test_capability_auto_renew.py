@@ -184,3 +184,32 @@ def test_the_cadence_contract_names_the_renewal_write_and_its_switch():
 
     gate = next(r for r in cadence_registry.CADENCE_STEPS if r["key"] == "switch-review")["gate"]
     assert "ORCH_SWITCH_REVIEW=1" in gate and capabilities.AUTO_RENEW_SWITCH in gate
+
+
+def test_unmeasured_success_is_not_a_failed_renewal(tmp_path):
+    ids = ("acts-unmeasured", "acts-failed", "idle-unmeasured", "runs-unmeasured", "no-row")
+    ledger = _ledger(tmp_path, {c: _plain_row(c, expiry=NOW + 4 * DAY) for c in ids})
+    idle = {**_vc("idle-unmeasured", None, acted=0), "usable": 56}
+    runs = {
+        **_vc("runs-unmeasured", None, acted=None),
+        "usable": 64,
+    }  # no reader of its acts at all
+    out = capabilities.auto_renew_on_outcomes(
+        [_vc("acts-unmeasured", None), _vc("acts-failed", 0), idle, runs],
+        now=NOW,
+        horizon_days=14,
+        path=ledger,
+    )
+    assert [r["capability_id"] for r in out["renewed"]] == ["acts-unmeasured", "runs-unmeasured"]
+    assert {r["capability_id"] for r in out["no_outcome"]} == {
+        "acts-failed",
+        "idle-unmeasured",
+        "no-row",
+    }
+    assert out["line"].endswith(
+        "success not measured for acts-unmeasured (5 acts), idle-unmeasured (0 acts), "
+        "runs-unmeasured (64 usable runs)"
+    )
+    row = json.loads(ledger.read_text())["capabilities"]["acts-unmeasured"]
+    event = [e for e in row["event_history"] if e["type"] == capabilities.RENEWAL_EVENT][-1]
+    assert "success is not measured for it; 5 acts" in event["reason"]

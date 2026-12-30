@@ -190,10 +190,13 @@ def test_a_report_that_builds_its_own_context_still_reads_the_ledger_once(tmp_pa
     """No injected context: `_context` runs the activation audit and the findability inputs, and
     each of those used to read the ledger for itself, one of them from the default path."""
     import capability_activation_audit as activation_audit
+    import value_chain_monitor
 
     monkeypatch.delenv("ORCH_CAPABILITY_HEARTBEATS", raising=False)
     # The audit's fleet vocabulary asks GitHub; nothing here is about labels.
     monkeypatch.setattr(activation_audit, "_fleet_label_index", lambda **_: {"repos": {}})
+    # The acted-on index is the value-chain report's own reading (#2282), with its own ledger read.
+    monkeypatch.setattr(value_chain_monitor, "acted_on_index", lambda *_: ({}, "not read here"))
     rows = {}
     for cap_id in ("t-one", "t-two", "t-three"):
         row = capabilities._blank_capability(cap_id)

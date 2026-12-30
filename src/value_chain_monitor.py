@@ -261,11 +261,13 @@ def _classified_outcomes(rows: list[dict[str, Any]]) -> dict[str, int]:
     }
 
 
-def _local_loop_prs(gh_fn: Callable, since: int) -> list[str] | None:
+def _local_loop_prs(gh_fn: Callable | None, since: int) -> list[str] | None:
     """The local loop's situation population, read from GitHub and not from the loop: every PR labelled
     `agents:local-loop` (a local start, opener-core) created in the window, whatever became of it. A PR the
     loop never ticked still counts here, so a silent loop reads `not_invoked`, never `no_situation`. None on
-    any failed, errored or partial page."""
+    any failed, errored or partial page, and without a reader."""
+    if gh_fn is None:
+        return None
     import local_loop  # noqa: PLC0415
 
     day = datetime.fromtimestamp(since, timezone.utc).strftime("%Y-%m-%d")
@@ -5106,13 +5108,43 @@ def _situation_chain_acted_on(population: Mapping[str, Any] | None) -> int | Non
     return None if not isinstance(chain, Mapping) else chain.get("acted_on")
 
 
-def acted_on_index(db: Path, now: int, capability_ids) -> tuple[dict[str, int | None] | None, str]:
+_PRINTED_ACTS: dict[tuple, dict[str, int | None]] = {}
+
+
+def _printed_acts(db: Path, now: int, declared: frozenset[str]) -> dict[str, int | None] | None:
+    """`acted_on` as `report` prints it, read without GitHub; None when the report cannot be made.
+
+    It takes 20 to 35 seconds on the live records, so one process makes it once per Brain, hour and set
+    of capabilities. A failed reading is not kept: the next call tries again.
+    """
+    key = (str(db), now // 3600, declared)
+    if key not in _PRINTED_ACTS:
+        try:
+            read = collect_inputs(now=now, gh_fn=None, repos=[], db=db, agy_stores=False)
+            rows = report(now=now, inputs=read, include_expired=True)["rows"]
+        except Exception as exc:  # noqa: BLE001 -- only the rows that need the page go unmeasured
+            print(
+                f"value-chain monitor: page not read, {type(exc).__name__}: {exc}", file=sys.stderr
+            )
+            return None
+        _PRINTED_ACTS[key] = {row["capability"]: row["acted_on"] for row in rows}
+    return _PRINTED_ACTS[key]
+
+
+def acted_on_index(
+    db: Path, now: int, capability_ids, *, page: bool = True
+) -> tuple[dict[str, int | None] | None, str]:
     """`acted_on` per capability over the window and edges the weekly report prints.
 
     ONE computation, consumed by `capability_admission.req_consumer_acts` (the tenth part): the
     gate and the printed row read the same Brain, the same window and the same classifier, so
     they cannot disagree about whether a declared consumer ever acted. None with the reason when
     the Brain is unreadable — unmeasured, never zero.
+
+    A capability without a reader of its own here takes the row `report` prints, read without GitHub.
+    Until #2282 it took the Brain's general edges, so the closer, opener and sync lanes stood at 0
+    here and at 1,463, 1,144 and 831 on the page. The page is the live ledger's: a caller that reads
+    another ledger passes `page=False`. If the page cannot be read, only those rows are None.
     """
     inputs = _brain(db, now - WINDOW_DAYS * 86400, now)
     edges = inputs.get("edges")
@@ -5123,6 +5155,7 @@ def acted_on_index(db: Path, now: int, capability_ids) -> tuple[dict[str, int | 
     stall_hooks: dict[str, dict] | None = None
     lane_arms: dict[str, dict] | None = None
     stall_loaded = lane_loaded = False
+    printed: dict[str, int | None] | None = None
     for cid in capability_ids:
         if cid == ROUTE_WEIGHTS_EXPORT_CAPABILITY:
             index[cid] = _route_weights_export_outcomes(inputs.get("policy_switches"))["acted_on"]
@@ -5195,7 +5228,20 @@ def acted_on_index(db: Path, now: int, capability_ids) -> tuple[dict[str, int | 
             cap = production_ledger(capabilities.load_declared(capabilities.REG)).get(cid) or {}
             index[cid] = consumer_act_counts(cid, inputs, cap, now)["acted_on"]
         else:
-            index[cid] = int(outcome_counts(cid, own_edges_of(edges, cid))["acted_on"] or 0)
+            if printed is None:
+                declared = (
+                    frozenset(capabilities.load_declared(capabilities.REG)) if page else frozenset()
+                )
+                printed = {}
+                if not declared.isdisjoint(capability_ids):
+                    acts = _printed_acts(db, now, declared)
+                    # Unread is unmeasured for each of these rows, never the Brain's edges or a 0.
+                    printed = dict.fromkeys(declared) if acts is None else acts
+            index[cid] = (
+                printed[cid]
+                if cid in printed  # an id without a printed row has only the Brain's edges
+                else int(outcome_counts(cid, own_edges_of(edges, cid))["acted_on"] or 0)
+            )
     reason = f"value-chain monitor, {WINDOW_DAYS}d window, {db.name}"
     if COMPARATIVE_TILT_CAPABILITY in index and index[COMPARATIVE_TILT_CAPABILITY] is None:
         tilt_error = next(
@@ -5508,13 +5554,17 @@ def _brain(db: Path, since: int, now: int) -> dict[str, Any]:
     return result
 
 
-def fleet_issues(gh_fn: Callable, since: int, now: int, repos: list[str]) -> list[dict] | None:
+def fleet_issues(
+    gh_fn: Callable | None, since: int, now: int, repos: list[str]
+) -> list[dict] | None:
     """Read all open issue pages plus every creation in the declared window.
 
     Recent creations sort newest first and stop only after crossing the window;
     older open issues come from a separate fully paginated connection. A partial
     connection, malformed body or failed read invalidates the whole population.
     """
+    if gh_fn is None:
+        return None
 
     def read_repo(repo: str) -> dict[tuple[str, int], dict] | None:
         """One repo's issues, or None when any of its reads fails; repos are independent."""
@@ -5589,11 +5639,16 @@ def fleet_issues(gh_fn: Callable, since: int, now: int, repos: list[str]) -> lis
 def collect_inputs(
     *,
     now: int,
-    gh_fn: Callable,
+    gh_fn: Any,  # the GitHub reader, or None
     repos: list[str],
     db: Path,
+    agy_stores: bool = True,
 ) -> dict[str, Any]:
+    """Everything `report` reads. Without `gh_fn` every column that needs GitHub is None: unmeasured.
+    `agy_stores=False` leaves out the slow scan of the Antigravity stores, for a reader that does not
+    want that row."""
     inputs = _brain(db, now - WINDOW_DAYS * 86400, now)
+    inputs.setdefault("populations", {})
     inputs["delivery_db"] = db
     inputs["closer_core"] = _closer_core_rounds(now)
     if inputs["closer_core"] is None:
@@ -5643,9 +5698,10 @@ def collect_inputs(
         }
         inputs["errors"].append(f"deliberate-break population unread: {type(exc).__name__}")
     inputs["populations"][DELIBERATE_BREAK_CAPABILITY] = breaks
-    inputs["populations"][AGY_CAPABILITY] = _agy_population_from_db(
-        db, now - WINDOW_DAYS * 86400, now
-    )
+    if agy_stores:
+        inputs["populations"][AGY_CAPABILITY] = _agy_population_from_db(
+            db, now - WINDOW_DAYS * 86400, now
+        )
     hooks = _closer_hook_populations(now)
     if hooks is None:
         inputs["errors"].append("closer stall hook population unread (closer-core round journal)")
@@ -5784,7 +5840,10 @@ def collect_inputs(
     )
     if inputs["campaign_trial"] is None:
         inputs["errors"].append("codemod-campaign trial population unread (Brain)")
-    if gh_fn is not None:
+    if gh_fn is None:  # never the generic edges in their place: the row's own record is on GitHub
+        for cid in (campaign_trial.CAPABILITY_ID, "offload"):
+            inputs["populations"].setdefault(cid, {})["situation_chain"] = _campaign_chain(None)
+    else:
         # The trial's own record past usable (2026-12-25): the generic edges credited it with repairs
         # that predate the trial, so acted_on (2) exceeded usable (1).
         try:
