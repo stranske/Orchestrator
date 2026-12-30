@@ -183,6 +183,8 @@ def test_first_pin_merge_uses_full_walk_when_stop_prefix_walk_empty():
         if argv[0] == "api" and argv[1].startswith(f"repos/{wake.REPO}/contents/{wake.PIN_PATH}"):
             ref = argv[1].split("?ref=", 1)[1]
             return _pin_file_b64(ref, head)
+        if (pulls := _maybe_merged_pr_pulls(argv)) is not None:
+            return pulls
         raise AssertionError(argv)
 
     found = wake.first_pin_merge_after(gh_fn=gh)
@@ -275,6 +277,8 @@ def test_evaluate_reports_github_unavailable_mid_chain():
                 ref = argv[1].split("?ref=", 1)[1]
             text = PARENT_PINS_TEXT if ref == anchor else SAMPLE_PINS_TEXT
             return _b64(text)
+        if (pulls := _maybe_merged_pr_pulls(argv)) is not None:
+            return pulls
         if argv[:2] == ["run", "list"]:
             raise RuntimeError("gh: rate limited")
         raise AssertionError(argv)
@@ -302,6 +306,16 @@ def _b64(text: str) -> dict[str, str]:
     return {"content": base64.b64encode(text.encode("utf-8")).decode("ascii")}
 
 
+def _merged_main_pr_pulls() -> list[dict[str, object]]:
+    return [{"merged_at": "2026-12-30T12:00:00Z", "base": {"ref": "main"}}]
+
+
+def _maybe_merged_pr_pulls(argv: list[str]) -> list[dict[str, object]] | None:
+    if argv[0] == "api" and "/commits/" in argv[1] and argv[1].endswith("/pulls"):
+        return _merged_main_pr_pulls()
+    return None
+
+
 def _happy_gh(head: str):
     def gh(argv: list[str]):
         if argv[0] == "api" and f"path={wake.PIN_PATH}" in argv[1]:
@@ -325,10 +339,12 @@ def _happy_gh(head: str):
                     "parents": [],
                 },
             ]
-        if argv[0] == "api" and argv[1].startswith(f"repos/{wake.REPO}/commits/{head}"):
+        if argv[0] == "api" and argv[1] == f"repos/{wake.REPO}/commits/{head}":
             return {"files": [{"filename": wake.PIN_PATH}], "parents": [{"sha": ANCHOR}]}
         if argv[0] == "api" and "/compare/" in argv[1]:
             return {"status": "ahead"}
+        if argv[0] == "api" and "/commits/" in argv[1] and argv[1].endswith("/pulls"):
+            return _merged_main_pr_pulls()
         if argv[:2] == ["run", "list"]:
             return [{"databaseId": 42, "headSha": head, "conclusion": "success", "event": "push"}]
         if argv[:2] == ["run", "view"]:
@@ -533,8 +549,8 @@ def test_evaluate_ready_with_closed_non_draft_docs_pr():
         return _happy_gh(head)(argv)
 
     result = wake.evaluate(gh_fn=gh)
-    assert result["ready"] is True
-    assert result["docs_pr"]["state"] == "CLOSED"
+    assert result["ready"] is False
+    assert "no open or merged" in result["reason"]
 
 
 def test_evaluate_ready_when_recorder_no_op_pins_already_recorded():
@@ -554,7 +570,7 @@ def test_evaluate_ready_when_recorder_no_op_pins_already_recorded():
         return _happy_gh(head)(argv)
 
     result = wake.evaluate(gh_fn=gh)
-    assert result["ready"] is True
+    assert result["ready"] is False
     assert result.get("recorder_outcome") == "no_pr_needed"
     assert result.get("docs_pr") is None
 
@@ -725,18 +741,20 @@ def test_first_pin_merge_selects_merge_commit_over_side_branch():
                     "parents": [{"sha": ANCHOR}],
                 },
             ]
+        if argv[0] == "api" and argv[1] == f"repos/{wake.REPO}/commits/{branch_commit}":
+            return {"files": [{"filename": wake.PIN_PATH}], "parents": [{"sha": ANCHOR}]}
         if argv[0] == "api" and argv[1] == f"repos/{wake.REPO}/commits/{merge_commit}":
             return {
                 "files": [{"filename": wake.PIN_PATH}],
                 "parents": [{"sha": unrelated}, {"sha": branch_commit}],
             }
         if argv[0] == "api" and argv[1].startswith(f"repos/{wake.REPO}/contents/{wake.PIN_PATH}"):
-            ref = merge_commit
-            if "?ref=" in argv[1]:
-                ref = argv[1].split("?ref=", 1)[1]
-            if ref == merge_commit:
+            ref = argv[1].split("?ref=", 1)[1]
+            if ref in {merge_commit, branch_commit}:
                 return _b64(SAMPLE_PINS_TEXT)
             return _b64(PARENT_PINS_TEXT)
+        if (pulls := _maybe_merged_pr_pulls(argv)) is not None:
+            return pulls
         raise AssertionError(argv)
 
     found = wake.first_pin_merge_after(gh_fn=gh)
@@ -769,6 +787,8 @@ def test_first_pin_merge_when_pin_change_reverted_later():
                     "parents": [{"sha": ANCHOR}],
                 },
             ]
+        if argv[0] == "api" and argv[1] == f"repos/{wake.REPO}/commits/{revert_head}":
+            return {"parents": [{"sha": pin_merge}], "files": []}
         if argv[0] == "api" and argv[1] == f"repos/{wake.REPO}/commits/{pin_merge}":
             return {"parents": [{"sha": ANCHOR}], "files": [{"filename": wake.PIN_PATH}]}
         if argv[0] == "api" and argv[1].startswith(f"repos/{wake.REPO}/contents/{wake.PIN_PATH}"):
@@ -776,6 +796,8 @@ def test_first_pin_merge_when_pin_change_reverted_later():
             if "?ref=" in argv[1]:
                 ref = argv[1].split("?ref=", 1)[1]
             return _pin_file_b64(ref, pin_merge)
+        if (pulls := _maybe_merged_pr_pulls(argv)) is not None:
+            return pulls
         raise AssertionError(argv)
 
     found = wake.first_pin_merge_after(gh_fn=gh)
@@ -1024,7 +1046,6 @@ def test_doc_matches_pins_requires_nine_tools_and_matching_versions():
     marker = "<!-- measured-with: " + " ".join(f"{t}=1.2.3" for t in wake.REQUIRED_TOOLS) + " -->"
     assert wake._doc_matches_pins(f"# doc\n{marker}\n", pins) is True
     assert wake._doc_matches_pins("", pins) is False
-    # deliberate-break: use "black=1.2.3" only; pytest should fail until restored
     short_marker = "<!-- measured-with: black=1.2.3 ruff=1.2.3 -->"
     assert wake._doc_matches_pins(short_marker, pins) is False
     wrong = marker.replace("black=1.2.3", "black=9.9.9")
@@ -1041,6 +1062,12 @@ def test_docs_pr_matches_merge_rejects_bad_state_and_missing_evidence():
         "body": f"`{head}` `{wake.RECORDER_MARKER}`",
     }
     assert wake._docs_pr_matches_merge(base, after_merge_at=merge_at, merge_sha=head) is True
+    assert (
+        wake._docs_pr_matches_merge(
+            {**base, "state": "CLOSED"}, after_merge_at=merge_at, merge_sha=head
+        )
+        is False
+    )
     assert (
         wake._docs_pr_matches_merge(
             {**base, "state": "DRAFT"}, after_merge_at=merge_at, merge_sha=head
@@ -1235,6 +1262,8 @@ def test_first_pin_merge_after_accepts_diverged_compare_status():
             if "?ref=" in argv[1]:
                 ref = argv[1].split("?ref=", 1)[1]
             return _pin_file_b64(ref, head)
+        if (pulls := _maybe_merged_pr_pulls(argv)) is not None:
+            return pulls
         raise AssertionError(argv)
 
     found = wake.first_pin_merge_after(gh_fn=gh)
@@ -1298,6 +1327,8 @@ def test_first_pin_merge_retries_full_walk_when_anchor_bounded_walk_empty():
         if argv[0] == "api" and argv[1].startswith(f"repos/{wake.REPO}/contents/{wake.PIN_PATH}"):
             ref = argv[1].split("?ref=", 1)[1]
             return _pin_file_b64(ref, head)
+        if (pulls := _maybe_merged_pr_pulls(argv)) is not None:
+            return pulls
         raise AssertionError(argv)
 
     found = wake.first_pin_merge_after(gh_fn=gh)
@@ -1329,6 +1360,8 @@ def test_first_pin_merge_walks_chain_when_first_parent_list_empty():
         if argv[0] == "api" and argv[1].startswith(f"repos/{wake.REPO}/contents/{wake.PIN_PATH}"):
             ref = argv[1].split("?ref=", 1)[1]
             return _pin_file_b64(ref, head)
+        if (pulls := _maybe_merged_pr_pulls(argv)) is not None:
+            return pulls
         raise AssertionError(argv)
 
     found = wake.first_pin_merge_after(gh_fn=gh)
@@ -1401,7 +1434,7 @@ def test_manual_baseline_pr_between_skips_recorder_marked_bodies():
     )
 
 
-def test_manual_baseline_pr_between_skips_unreadable_file_lists():
+def test_manual_baseline_pr_between_raises_on_unreadable_file_lists():
     merge_at = "2026-12-30T12:00:00Z"
     docs_at = "2026-12-30T14:00:00Z"
 
@@ -1419,10 +1452,128 @@ def test_manual_baseline_pr_between_skips_unreadable_file_lists():
             return {"files": "not a list"}
         raise AssertionError(argv)
 
-    assert (
+    with pytest.raises(RuntimeError, match="pr files unreadable"):
         wake._manual_baseline_pr_between(gh_fn=gh, merge_at=merge_at, docs_created_at=docs_at)
-        is None
+
+
+def test_evaluate_fails_closed_when_manual_pr_files_unreadable():
+    head = "badfiles" + "0" * 32
+
+    def gh(argv: list[str]):
+        if argv[:2] == ["pr", "list"] and "merged" in argv and "--head" not in argv:
+            return [
+                {
+                    "number": 77,
+                    "title": "docs: manual",
+                    "body": "manual",
+                    "mergedAt": "2026-12-30T12:30:00Z",
+                }
+            ]
+        if argv[:2] == ["pr", "view"]:
+            return {"files": None}
+        return _happy_gh(head)(argv)
+
+    result = wake.evaluate(gh_fn=gh)
+    assert result["ready"] is False
+    assert "pr files unreadable" in result["reason"]
+
+
+def test_first_pin_merge_comment_only_fast_exit_without_main_walk():
+    comment_only = "3b4b22f2" + "0" * 32
+    calls: list[list[str]] = []
+
+    def gh(argv: list[str]):
+        calls.append(argv)
+        if argv[0] == "api" and f"path={wake.PIN_PATH}" in argv[1]:
+            return [
+                {
+                    "sha": comment_only,
+                    "commit": {"committer": {"date": "2026-12-30T12:00:00Z"}},
+                    "parents": [{"sha": ANCHOR}],
+                }
+            ]
+        if argv[0] == "api" and "/compare/" in argv[1]:
+            return {"status": "ahead"}
+        if argv[0] == "api" and argv[1] == f"repos/{wake.REPO}/commits/{comment_only}":
+            return {"files": [{"filename": wake.PIN_PATH}], "parents": [{"sha": ANCHOR}]}
+        if argv[0] == "api" and argv[1].startswith(f"repos/{wake.REPO}/contents/{wake.PIN_PATH}"):
+            return _b64(SAMPLE_PINS_TEXT)
+        raise AssertionError(argv)
+
+    assert wake.first_pin_merge_after(gh_fn=gh) is None
+    assert len(calls) <= 5
+    assert not any(
+        c[0] == "api"
+        and c[1].startswith(f"repos/{wake.REPO}/commits?")
+        and f"path={wake.PIN_PATH}" not in c[1]
+        for c in calls
     )
+
+
+def test_first_pin_merge_rejects_direct_push_without_merged_pr():
+    head = "direct00" + "0" * 32
+
+    def gh(argv: list[str]):
+        if argv[0] == "api" and f"path={wake.PIN_PATH}" in argv[1]:
+            return [
+                {
+                    "sha": head,
+                    "commit": {"committer": {"date": "2026-12-30T12:00:00Z"}},
+                    "parents": [{"sha": ANCHOR}],
+                }
+            ]
+        if argv[0] == "api" and "/compare/" in argv[1]:
+            return {"status": "ahead"}
+        if argv[0] == "api" and argv[1].startswith(f"repos/{wake.REPO}/commits?"):
+            return [
+                {
+                    "sha": head,
+                    "commit": {"committer": {"date": "2026-12-30T12:00:00Z"}},
+                    "parents": [{"sha": ANCHOR}],
+                },
+                {"sha": ANCHOR, "parents": []},
+            ]
+        if argv[0] == "api" and argv[1] == f"repos/{wake.REPO}/commits/{head}":
+            return {"files": [{"filename": wake.PIN_PATH}], "parents": [{"sha": ANCHOR}]}
+        if argv[0] == "api" and argv[1].endswith(f"/commits/{head}/pulls"):
+            return []
+        if argv[0] == "api" and argv[1].startswith(f"repos/{wake.REPO}/contents/{wake.PIN_PATH}"):
+            return _pin_file_b64(head, head)
+        raise AssertionError(argv)
+
+    assert wake.first_pin_merge_after(gh_fn=gh) is None
+
+
+def test_refresh_does_not_latch_when_manual_baseline_disqualifier(tmp_path):
+    head = "1atch001" + "0" * 32
+    wake.write_state(
+        {
+            "ready": True,
+            "evaluated_at": 1,
+            "sync_merge": {"merge_sha": head},
+            "docs_pr": {"number": 1},
+        },
+        state_dir=tmp_path,
+    )
+
+    def gh(argv: list[str]):
+        if argv[:2] == ["pr", "list"] and "merged" in argv and "--head" not in argv:
+            return [
+                {
+                    "number": 50,
+                    "title": "docs: refresh recorded measurements",
+                    "body": "manual baseline refresh",
+                    "mergedAt": "2026-12-30T12:30:00Z",
+                }
+            ]
+        if argv[:2] == ["pr", "view"]:
+            return {"files": [{"path": wake.BASELINE_DOC}]}
+        return _happy_gh(head)(argv)
+
+    result = wake.refresh(gh_fn=gh, state_dir=tmp_path)
+    assert result["ready"] is False
+    assert result.get("reason") != "evidence latched"
+    assert result.get("manual_baseline_pr") == 50
 
 
 def test_read_previous_state_ignores_non_object_json(tmp_path):
