@@ -96,10 +96,21 @@ LEDGER_ENV = "ORCH_CAPABILITIES_PATH"
 # switch_review's weekly admission section runs capability_admission.report over the whole ledger
 # (~20 s); the many tests that drive switch_review.main() skip it. Its own tests set it back to 1.
 os.environ.setdefault("ORCH_SWITCH_REVIEW_ADMISSION", "0")
-# #2177: no test sees this machine's stored experiments.
-_EXP_TEST_DIR = Path(tempfile.mkdtemp(prefix="orch-test-exp-"))
-os.environ["ORCH_EXP_DIR"] = str(_EXP_TEST_DIR)
-atexit.register(shutil.rmtree, _EXP_TEST_DIR, True)
+# #2177 / #2309: no test sees this machine's stored experiments, and one private folder per process.
+# Like `_COPY_OWNER_ENV` below, this file can execute twice in one process (e.g.
+# tests/test_tracked_test_inputs.py loads it under another name during collection). A second
+# execution in the same process must reuse this process's folder instead of creating another and
+# overwriting ORCH_EXP_DIR after `exp_abcd` already bound `exp_abcd.EXP_DIR` at import time. A
+# child process (an xdist worker, a child pytest) has another pid and still gets its own folder.
+EXP_DIR_ENV = "ORCH_EXP_DIR"
+_EXP_DIR_OWNER_ENV = "ORCH_TEST_EXP_DIR_PID"
+if os.environ.get(_EXP_DIR_OWNER_ENV) == str(os.getpid()) and os.environ.get(EXP_DIR_ENV):
+    _EXP_TEST_DIR = Path(os.environ[EXP_DIR_ENV])
+else:
+    _EXP_TEST_DIR = Path(tempfile.mkdtemp(prefix="orch-test-exp-"))
+    os.environ[EXP_DIR_ENV] = str(_EXP_TEST_DIR)
+    os.environ[_EXP_DIR_OWNER_ENV] = str(os.getpid())
+    atexit.register(shutil.rmtree, _EXP_TEST_DIR, True)
 # ledger_reconcile's owner-question settlement check runs two read-only models; unrelated tests
 # that call reconcile() skip live model calls. Its own tests set it back to 1.
 os.environ.setdefault("ORCH_OWNER_QUESTION_CHECK", "0")
