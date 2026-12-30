@@ -750,7 +750,7 @@ def parse_claude_reset_at(text: str, *, now: int | None = None) -> int | None:
 
     The zone is the provider's own, named in parentheses; without one the clock is ambiguous and
     the answer is None (the default cooldown). A clock with no date is its next occurrence after
-    `now`; a date with no year is this year's, or next year's if this year's has passed. Only a
+    `now`; a date with no year rolls over only when it is more than 180 days past. Only a
     reset still in the future counts."""
     from zoneinfo import ZoneInfo, ZoneInfoNotFoundError  # noqa: PLC0415
 
@@ -777,7 +777,7 @@ def parse_claude_reset_at(text: str, *, now: int | None = None) -> int | None:
                 second=0,
                 microsecond=0,
             )
-            if candidate.timestamp() <= base:
+            if candidate.timestamp() <= base and base - candidate.timestamp() > 180 * 86400:
                 candidate = candidate.replace(year=candidate.year + 1)
         else:
             candidate = local_now.replace(hour=hour, minute=minute, second=0, microsecond=0)
