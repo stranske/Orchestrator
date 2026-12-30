@@ -596,8 +596,9 @@ def mirror_drift(*, mirror: Path | None = None, checkout: Path | None = None) ->
         out["reason"] = "; ".join(bits) + behind_reason
     else:
         out["reason"] = (
-            "mirror matches the checkout and the checkout is level with its upstream"
-            + behind_reason
+            f"mirror matches the checkout{behind_reason}"
+            if behind_reason
+            else "mirror matches the checkout and the checkout is level with its upstream"
         )
     return out
 
@@ -4273,8 +4274,16 @@ def format_report(rep: dict) -> str:
         ]
     drift = rep.get("mirror_drift") or {}
     if drift.get("status") != "ok":
-        lines += ["## The deployed mirror does not carry what the checkout has", ""]
-        if drift.get("status") == "unknown":
+        unread = drift.get("status") in ("unknown", "unmeasured")
+        lines += [
+            (
+                "## The deployed mirror against the checkout"
+                if unread
+                else "## The deployed mirror does not carry what the checkout has"
+            ),
+            "",
+        ]
+        if unread:
             lines += [f"  NOT MEASURED — {drift.get('reason', 'no reason recorded')}", ""]
         else:
             absent = drift.get("absent_from_mirror") or []

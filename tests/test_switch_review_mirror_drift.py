@@ -165,3 +165,9 @@ def test_mirror_row_is_unmeasured_without_an_upstream(tmp_path, monkeypatch):
     assert drift["status"] == "unmeasured"
     assert drift["absent_from_mirror"] == []
     assert drift["differing"] == []
+    empty = dict.fromkeys(("held_off", "on_but_idle", "unconditioned", "stale_runners"), [])
+    page = switch_review.format_report(
+        {"generated_at": 0, "review_days": 7, "raise_count": 0, "mirror_drift": drift, **empty}
+    )
+    assert "does not carry" not in page
+    assert "NOT MEASURED — mirror matches the checkout" in page and "UNMEASURED, not zero" in page
