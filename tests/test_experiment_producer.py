@@ -1726,6 +1726,43 @@ def test_the_real_sandbox_runs_a_failing_test(tmp_path, monkeypatch):
     assert "1 failed" in combined or "AssertionError" in combined
 
 
+def test_the_red_proof_runs_in_a_worktree_under_home(tmp_path, monkeypatch):
+    """The real worktrees lie under HOME, which the sandbox hides. pytest still asks for the folders above."""
+    import adapters
+
+    home = tmp_path.resolve() / "home"
+    wt = home / "worktrees/exp/wt"
+    wt.mkdir(parents=True)
+    (home / "secret").write_text("secret")
+    _write_failing_red_test(wt)
+    monkeypatch.setenv("HOME", str(home))
+    real_sandbox = Path(adapters.SANDBOX_EXEC).is_file()
+    if not real_sandbox:  # Linux: only the profile can be checked
+        stub = tmp_path / "sandbox-exec"
+        stub.touch()
+        monkeypatch.setattr(exp_abcd.adapters, "SANDBOX_EXEC", str(stub))
+    root = tmp_path / "root"
+    root.mkdir()
+    argv = producer._red_sandbox(_red_proof_pytest_command(), wt, wt, root)
+    for parent in (wt.parent, wt.parents[1], home):
+        assert f'(allow file-read-metadata (literal "{parent}"))' in argv[2]
+        assert f'(allow file-read* (literal "{parent}"))' not in argv[2]
+    if not real_sandbox:
+        return
+    result = subprocess.run(
+        argv,
+        cwd=wt,
+        env=producer._red_environment("codex", root),
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 1 and "1 failed" in result.stdout, result.stdout + result.stderr
+    for command in (["/bin/cat", str(home / "secret")], ["/bin/ls", str(home)]):
+        refused = subprocess.run([*argv[:3], *command], capture_output=True, text=True, timeout=30)
+        assert refused.returncode and "secret" not in refused.stdout, command
+
+
 def test_the_sandbox_can_start_a_linked_interpreter_under_home(tmp_path, monkeypatch):
     """A consumer's .venv links to a uv interpreter under HOME, whose folder is a link as well."""
     home = tmp_path / "home"

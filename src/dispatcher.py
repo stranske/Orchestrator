@@ -1202,8 +1202,14 @@ def _vibe_sessions_for_worktrees(worktrees: set[str]) -> set[str]:
     return matched
 
 
-def _collect_active_agent_runtime_sessions(now: float) -> set[str]:
-    """Collect active session/conversation tokens and paths from live claims and Brain resume_tokens."""
+def _collect_active_agent_runtime_sessions(
+    now: float, resume_within_s: float | None = None
+) -> set[str]:
+    """Collect active session/conversation tokens and paths from live claims and Brain resume_tokens.
+
+    Nothing deletes a row of `resume_tokens`, so a mark protects its session only as long as the
+    retention period (`resume_within_s`); an older run is not resumed. None reads every mark. A mark
+    without a time counts as fresh."""
     tokens: set[str] = set()
     live_vibe_worktrees: set[str] = set()
 
@@ -1247,7 +1253,10 @@ def _collect_active_agent_runtime_sessions(now: float) -> set[str]:
 
     try:
         with contextlib.closing(feedback._conn()) as conn:
-            rows = conn.execute("SELECT run_id, token, cwd FROM resume_tokens").fetchall()
+            rows = conn.execute(
+                "SELECT run_id, token, cwd FROM resume_tokens WHERE captured_ts IS NULL OR captured_ts >= ?",
+                (0 if resume_within_s is None else now - resume_within_s,),
+            ).fetchall()
     except (sqlite3.Error, OSError) as exc:
         raise RuntimeError(f"resume_tokens read failed: {exc}") from exc
 
@@ -1412,7 +1421,7 @@ def prune_agent_runtime(
 
     if active_sessions is None:
         try:
-            active = _collect_active_agent_runtime_sessions(now)
+            active = _collect_active_agent_runtime_sessions(now, retention_days * 86400)
         except RuntimeError as exc:
             report["blind"] = f"active-session check unavailable, nothing removed: {exc}"
             return report
@@ -1557,7 +1566,8 @@ def format_agent_runtime_retention(report: dict) -> str:
         f"agent-runtime retention ({report['retention_days']}d): {agents_count} agents, "
         f"{_fmt_bytes(report['bytes_found'])} found, "
         f"{_fmt_bytes(report['bytes_removable'])} removable, "
-        f"{_fmt_bytes(report['bytes_removed'])} removed"
+        f"{_fmt_bytes(report['bytes_removed'])} removed, "
+        f"{report['entries_protected']} entries kept for a claim or a resume mark"
     )
 
     if report.get("dry_run"):
