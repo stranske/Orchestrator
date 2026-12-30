@@ -51,6 +51,8 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
+from backlog import LIST_ITEM
+
 ENV_SWITCH = "ORCH_RUNTIME_AC_HOLLOW_TASK"
 STORE_NAME = "hollow-tasks.jsonl"
 MARKER = "runtime-ac:hollow-task"
@@ -181,7 +183,7 @@ def route_target(pr: dict) -> str | None:
 _MARKER_LINE = re.compile(
     r"<!--\s*runtime-ac:hollow-task v1 check=([\w.-]+)(?:\s+head=([0-9a-f]+))?[^>]*-->"
 )
-_BOX = re.compile(r"^\s*[-*]\s+\[([ xX])\]")
+_BOX = re.compile(rf"^\s*{LIST_ITEM}\s+\[([ xX])\]")
 
 
 def task_marks(body: str) -> dict[str, list[dict]]:
