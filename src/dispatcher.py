@@ -3571,14 +3571,20 @@ def _spawn(d: dict) -> int:
                 f"refusing dispatch without required completion lineage for {run_id}"
             ) from exc
     for rejected_role_run_id in d.get("rejected_role_run_ids") or []:
-        feedback.record_influence_edge(
-            target_run_id=run_id,
-            influence_type="role",
-            influence_id=rejected_role_run_id,
-            source_run_id=rejected_role_run_id,
-            accepted=False,
-            metadata={"status": "rejected", "disagreement": True},
-        )
+        try:
+            start_writes.write(
+                feedback.record_influence_edge,
+                required=True,
+                target_run_id=run_id,
+                influence_type="role",
+                influence_id=rejected_role_run_id,
+                source_run_id=rejected_role_run_id,
+                accepted=False,
+                metadata={"status": "rejected", "disagreement": True},
+            )
+        except Exception:
+            claims.release(d["target"], d["agent"])
+            raise
     if d.get("profile_decision"):
         # Profile telemetry is causal routing evidence, not best-effort logging.
         # Refuse to start if the replayable envelope cannot be retained.
@@ -3586,9 +3592,8 @@ def _spawn(d: dict) -> int:
             start_writes.write(
                 feedback.record_profile_decision, d["profile_decision"], required=True
             )
-        except sqlite3.OperationalError as exc:
-            if feedback.is_database_locked(exc):
-                claims.release(d["target"], d["agent"])
+        except Exception:
+            claims.release(d["target"], d["agent"])
             raise
     # SAME INVARIANT AS THE OFFLOAD PATH, applied here before this path can grow the same defect.
     # It is latent today (no caller supplies `selected_profile_id`, so there are 0 worker attempts
@@ -3602,24 +3607,37 @@ def _spawn(d: dict) -> int:
             file=sys.stderr,
         )
     elif selected_profile:
-        feedback.record_execution_attempt(
-            run_id,
-            attempt_id=profile_attempt_id,
-            operation_role="worker",
-            profile_id=selected_profile["profile_id"],
-            requested_provider=selected_profile["provider"],
-            requested_model=selected_profile["requested_model"],
-            status="started",
-            source="orchestrator-profile-decision",
-            started_ts=started_ts,
-        )
-        profile_decision = d.get("profile_decision")
-        if profile_decision:
-            assert profile_attempt_id is not None, "selected profiles create an attempt id"
-            assert isinstance(profile_decision, dict), "profile_decision is a decision record"
-            decision_id = profile_decision["decision_id"]
-            assert isinstance(decision_id, str), "profile_decision decision_id is persisted as text"
-            feedback.attach_profile_attempt_to_decision(decision_id, profile_attempt_id)
+        try:
+            start_writes.write(
+                feedback.record_execution_attempt,
+                run_id,
+                required=True,
+                attempt_id=profile_attempt_id,
+                operation_role="worker",
+                profile_id=selected_profile["profile_id"],
+                requested_provider=selected_profile["provider"],
+                requested_model=selected_profile["requested_model"],
+                status="started",
+                source="orchestrator-profile-decision",
+                started_ts=started_ts,
+            )
+            profile_decision = d.get("profile_decision")
+            if profile_decision:
+                assert profile_attempt_id is not None, "selected profiles create an attempt id"
+                assert isinstance(profile_decision, dict), "profile_decision is a decision record"
+                decision_id = profile_decision["decision_id"]
+                assert isinstance(
+                    decision_id, str
+                ), "profile_decision decision_id is persisted as text"
+                start_writes.write(
+                    feedback.attach_profile_attempt_to_decision,
+                    decision_id,
+                    profile_attempt_id,
+                    required=True,
+                )
+        except Exception:
+            claims.release(d["target"], d["agent"])
+            raise
     adapters.record_ledger(
         d["agent"],
         count=1,
@@ -5405,8 +5423,10 @@ def offload(
             or None,
         )
         if profile and record_worker_attempt:
-            feedback.record_execution_attempt(
+            start_writes.write(
+                feedback.record_execution_attempt,
                 run_id,
+                required=True,
                 attempt_id=f"attempt:profile:{run_id}",
                 operation_role="worker",
                 profile_id=profile["profile_id"],

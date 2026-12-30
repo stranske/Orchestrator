@@ -3256,8 +3256,10 @@ def _record_influence_edge_in_conn(
 
 
 @_journaled
-def record_influence_edge(**kwargs) -> dict:
-    with _conn() as c:
+def record_influence_edge(*, lock_deadline: float | None = None, **kwargs) -> dict:
+    with _conn() if lock_deadline is None else _conn(deadline=lock_deadline) as c:
+        if lock_deadline is not None:
+            c.execute("BEGIN IMMEDIATE")
         edge = _record_influence_edge_in_conn(c, **kwargs)
         _propagate_outcome_lineage_in_conn(c, kwargs["target_run_id"])
         return edge
@@ -8298,6 +8300,7 @@ def record_execution_attempt(
     started_ts: int | None = None,
     completed_ts: int | None = None,
     conn: sqlite3.Connection | None = None,
+    lock_deadline: float | None = None,
 ) -> str:
     """Record a non-trace or trace-linked execution attempt additively."""
     role = validate_operation_role(operation_role)
@@ -8340,7 +8343,9 @@ def record_execution_attempt(
             completed_ts=completed_ts,
         )
         return key
-    with _conn() as c:
+    with _conn() if lock_deadline is None else _conn(deadline=lock_deadline) as c:
+        if lock_deadline is not None:
+            c.execute("BEGIN IMMEDIATE")
         _record_execution_attempt_in_conn(
             c,
             run_id=run_id,
@@ -9316,11 +9321,17 @@ def ingest_relay_pacing(log: Path, *, now: int | None = None) -> dict:
 
 
 @_journaled
-def attach_profile_attempt_to_decision(decision_id: str, attempt_id: str) -> list[str]:
+def attach_profile_attempt_to_decision(
+    decision_id: str, attempt_id: str, *, lock_deadline: float | None = None
+) -> list[str]:
     """Persist the real profile-attempt ID on its replayable route decision."""
     import execution_profiles
 
-    with _conn() as c:
+    with _conn() if lock_deadline is None else _conn(deadline=lock_deadline) as c:
+        if lock_deadline is not None:
+            # Read the latest attached attempts after the lock holder commits so a retry
+            # waits on the write lock and does not overwrite concurrent attachments.
+            c.execute("BEGIN IMMEDIATE")
         return execution_profiles.attach_profile_attempt(c, decision_id, attempt_id)
 
 
