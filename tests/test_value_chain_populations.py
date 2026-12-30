@@ -3088,7 +3088,9 @@ def test_synthesis_outcomes_reads_outcomes_row_without_runs_row(tmp_path):
 def test_synthesis_promotion_consistent_report_clears_inconsistent_chain_finding(
     tmp_path, monkeypatch, capsys, legacy_clear
 ):
-    """Orchestrator#2141: the weekly CLI output drives closure and retries a failed GitHub update."""
+    """Orchestrator#2141: successive weekly CLI reports open and clear the same finding."""
+    from test_instrument_findings import FakeGH
+
     import adversarial
     import exp_abcd
     import feedback
@@ -3123,7 +3125,6 @@ def test_synthesis_promotion_consistent_report_clears_inconsistent_chain_finding
     ledger = tmp_path / "caps.json"
     capabilities.register(monitor.SYNTHESIS_CAPABILITY, {"status": "wired"}, path=ledger)
 
-    # Seed an open inconsistent_chain finding (as opened by the 2026-12-27 03:44Z artifact).
     state_dir = tmp_path / "state"
     state_dir.mkdir()
     monkeypatch.setenv("ORCH_STATE_DIR", str(state_dir))
@@ -3169,39 +3170,14 @@ def test_synthesis_promotion_consistent_report_clears_inconsistent_chain_finding
         artifact.write_text(payload, encoding="utf-8")
         return json.loads(payload)
 
-    mark = findings_mod.marker(
-        findings_mod.VALUE_CHAIN, monitor.SYNTHESIS_CAPABILITY, "inconsistent_chain"
-    )
-    issues = {
-        2141: {
-            "number": 2141,
-            "state": "open",
-            "state_reason": None,
-            "body": f"{mark}\n",
-            "title": "inconsistent_chain",
-            "labels": [{"name": findings_mod.LABEL}],
-            "created_at": _iso(NOW - 3600),
-        }
-    }
-    fail_close = True
+    gh = FakeGH()
+    gh.next = 2141
+    fail_close = False
 
     def fake_gh(args):
-        endpoint = next(a for a in args[1:] if a.startswith("repos/"))
-        method = args[args.index("-X") + 1] if "-X" in args else "GET"
-        if endpoint.startswith(f"repos/{findings_mod.REPO}/issues?"):
-            return True, json.dumps([list(issues.values())]), ""
-        if "/timeline" in endpoint:
-            return True, json.dumps([[]]), ""
-        if method == "PATCH":
-            n = int(endpoint.rsplit("/", 1)[1])
-            fields = dict(
-                a.split("=", 1) for i, a in enumerate(args) if i > 0 and args[i - 1] == "-f"
-            )
-            if fields.get("state") == "closed" and fail_close:
-                return False, "", "GitHub temporarily unavailable"
-            issues[n]["state"] = fields["state"]
-            issues[n]["state_reason"] = fields.get("state_reason")
-        return True, "{}", ""
+        if fail_close and "state=closed" in args:
+            return False, "", "GitHub temporarily unavailable"
+        return gh(args)
 
     monkeypatch.setattr(findings_mod, "_default_gh", fake_gh)
 
@@ -3209,36 +3185,37 @@ def test_synthesis_promotion_consistent_report_clears_inconsistent_chain_finding
         assert findings_mod.main(["reconcile", "--instrument", findings_mod.VALUE_CHAIN]) == 0
         return json.loads(capsys.readouterr().out)
 
+    # Before the fix, only demand and usable came from experiment records. The ledger in this
+    # fixture has no invocation events, so the weekly report compares one usable experiment to zero.
+    synthesis_population = monitor._synthesis_population
+
+    def legacy_population(*args, **kwargs):
+        population = synthesis_population(*args, **kwargs)
+        population.pop("situation_chain")
+        return population
+
+    with monkeypatch.context() as legacy:
+        legacy.setattr(monitor, "_synthesis_population", legacy_population)
+        publish_weekly_review(IN, exp_dir)
+    opened = reconcile_weekly_review()
+    assert (opened["findings"], opened["created"], opened["open"]) == (1, 1, 1)
+    issue = gh.issues[2141]
+    assert issue["state"] == "open"
+    assert "usable 1 > invocation 0" in issue["body"]
+    assert (
+        findings_mod.marker(
+            findings_mod.VALUE_CHAIN, monitor.SYNTHESIS_CAPABILITY, "inconsistent_chain"
+        )
+        in issue["body"]
+    )
     fkey = findings_mod.key(
         findings_mod.VALUE_CHAIN, monitor.SYNTHESIS_CAPABILITY, "inconsistent_chain"
-    )
-    (state_dir / findings_mod.RECORD_NAME).write_text(
-        json.dumps(
-            {
-                "findings": {
-                    fkey: {
-                        "instrument": findings_mod.VALUE_CHAIN,
-                        "capability_id": monitor.SYNTHESIS_CAPABILITY,
-                        "kind": "inconsistent_chain",
-                        "columns": ["invocation_count", "usable"],
-                        "first_seen": NOW - 3600,
-                        "last_seen": NOW - 3600,
-                        "issue": 2141,
-                        "opened_ts": NOW - 3600,
-                        "cleared_ts": None,
-                        "recurrences": 0,
-                        "merged_prs": [],
-                    }
-                },
-                "runs": {},
-            }
-        )
     )
 
     # An unread experiment directory holds the finding open.
     publish_weekly_review(NOW, tmp_path / "absent")
     held = reconcile_weekly_review()
-    assert held["held_unread"] == 1 and held["closed"] == 0 and issues[2141]["state"] == "open"
+    assert held["held_unread"] == 1 and held["closed"] == 0 and issue["state"] == "open"
 
     # A symlink loop makes both stat and read fail without relying on filesystem permissions.
     saved_promotion = promotion_path.rename(d / "promotion-backup.json")
@@ -3249,7 +3226,7 @@ def test_synthesis_promotion_consistent_report_clears_inconsistent_chain_finding
         assert "invocation_count" in unread[monitor.SYNTHESIS_CAPABILITY]
         held = reconcile_weekly_review()
         assert held["held_unread"] == 1 and held["closed"] == 0
-        assert issues[2141]["state"] == "open"
+        assert issue["state"] == "open"
         unread_path.unlink()
 
     # A malformed phase must hold this finding without invalidating the whole weekly review.
@@ -3259,7 +3236,7 @@ def test_synthesis_promotion_consistent_report_clears_inconsistent_chain_finding
     assert "usable" in findings_mod.unread_columns(malformed_report)[monitor.SYNTHESIS_CAPABILITY]
     held = reconcile_weekly_review()
     assert held["held_unread"] == 1 and held["closed"] == 0
-    assert issues[2141]["state"] == "open"
+    assert issue["state"] == "open"
     saved_promotion.rename(promotion_path)
 
     report = publish_weekly_review(NOW + 60, exp_dir)
@@ -3283,9 +3260,10 @@ def test_synthesis_promotion_consistent_report_clears_inconsistent_chain_finding
         record = findings_mod.load_record(state_dir)
         record["findings"][fkey]["cleared_ts"] = NOW + 60
         findings_mod.record_path(state_dir).write_text(json.dumps(record))
+    fail_close = True
     failed = reconcile_weekly_review()
     assert (failed["findings"], failed["closed"], failed["open"], failed["errors"]) == (0, 0, 1, 1)
-    assert issues[2141]["state"] == "open"
+    assert issue["state"] == "open"
     assert findings_mod.load_record(state_dir)["findings"][fkey]["cleared_ts"] is None
 
     fail_close = False
@@ -3297,7 +3275,8 @@ def test_synthesis_promotion_consistent_report_clears_inconsistent_chain_finding
         0,
         0,
     )
-    assert (issues[2141]["state"], issues[2141]["state_reason"]) == ("closed", "completed")
+    assert (issue["state"], issue["state_reason"]) == ("closed", "completed")
+    assert list(gh.issues) == [2141]
     assert findings_mod.load_record(state_dir)["findings"][fkey]["cleared_ts"] == NOW + 120
 
 
