@@ -149,4 +149,25 @@ def test_behind_is_never_silently_zero(tmp_path, monkeypatch):
     monkeypatch.setattr(switch_review.subprocess, "run", no_upstream)
     drift = switch_review.mirror_drift(mirror=mirror, checkout=src)
     assert drift["checkout_behind"] is None
+    assert drift["status"] == "unmeasured"
     assert "UNMEASURED" in drift["reason"]
+
+
+def test_mirror_row_is_unmeasured_without_an_upstream(tmp_path, monkeypatch):
+    src = _tree(tmp_path / "src", {"a.py": "x = 1\n"})
+    mirror = _tree(tmp_path / "mirror", {"a.py": "x = 1\n"})
+
+    def no_upstream(*args, **kwargs):
+        return subprocess.CompletedProcess(args[0] if args else [], 128, "", "no upstream")
+
+    monkeypatch.setattr(switch_review.subprocess, "run", no_upstream)
+    drift = switch_review.mirror_drift(mirror=mirror, checkout=src)
+    assert drift["status"] == "unmeasured"
+    assert drift["absent_from_mirror"] == []
+    assert drift["differing"] == []
+    empty = dict.fromkeys(("held_off", "on_but_idle", "unconditioned", "stale_runners"), [])
+    page = switch_review.format_report(
+        {"generated_at": 0, "review_days": 7, "raise_count": 0, "mirror_drift": drift, **empty}
+    )
+    assert "does not carry" not in page
+    assert "NOT MEASURED — mirror matches the checkout" in page and "UNMEASURED, not zero" in page

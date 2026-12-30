@@ -30,6 +30,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+import capabilities
 import ci_tested_merge
 import exact_head_merge_gate
 import feedback
@@ -216,6 +217,14 @@ def evaluate_merge_gate(
         return {**base, "blocked": True, "reason": f"PR state is {meta.get('state')!r}, not OPEN"}
     if meta.get("is_draft"):
         return {**base, "blocked": True, "reason": "PR is draft"}
+
+    if require_runtime_ac and runtime_ac_gate.retired():
+        # An explicit request for the proof is refused, never silently dropped. No lane passes it.
+        return {
+            **base,
+            "blocked": True,
+            "reason": "runtime-AC gate is retired; merge without --require-runtime-ac",
+        }
 
     labels = list(meta.get("labels") or [])
     if require_runtime_ac and "runtime-ac" not in {label.lower() for label in labels}:
@@ -800,6 +809,17 @@ def guarded_merge(
 
 
 def _selftest() -> None:
+    """The gate as it runs when restored: its retirement (2026-12-30) is lifted for the self-test only."""
+    from unittest.mock import patch
+
+    declared = {
+        k: v for k, v in capabilities.DECLARED_RETIREMENTS.items() if k != "runtime-ac-checks"
+    }
+    with patch.dict(capabilities.DECLARED_RETIREMENTS, declared, clear=True):
+        _selftest_body()
+
+
+def _selftest_body() -> None:
     """Every case runs against a disposable Brain, state dir and spec dir.
 
     Until 2026-10-05 these cases ran the real runtime-AC gate against the LIVE Brain: 735 runs from

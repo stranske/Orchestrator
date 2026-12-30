@@ -35,7 +35,7 @@ PRODUCTION_REFUSALS = [
     ),
     (
         "You've hit your weekly limit · resets Nov 14 at 11pm (America/Chicago)",
-        _utc(2027, 11, 15, 5, 0),  # Nov 14 has passed by NOW: next year's, never a past reset
+        None,  # Nov 14 has passed by NOW: an old line read again, never a reset next year (#2281)
     ),
     ("You've hit your weekly limit · resets 12am (America/Chicago)", _utc(2026, 12, 12, 6, 0)),
     ("You've hit your session limit · resets 1am (America/Chicago)", _utc(2026, 12, 12, 7, 0)),
