@@ -247,32 +247,45 @@ def test_panel_artifacts_in_the_window_are_counted_and_an_absent_folder_is_zero(
 
 
 def test_every_situation_chain_capability_is_counted_from_its_own_record():
-    """Orchestrator#2099: rows with situation_chain must not fall through to Brain edge counts. The
-    rolling index takes the row itself (#2282), so only the fixed-window reader has its own rules.
-    """
-    before_fallback = inspect.getsource(monitor.acted_on_window_index).split(
-        "own = own_edges_of(edges, cid)", 1
-    )[0]
+    """Orchestrator#2099: rows with situation_chain must not fall through to Brain edge counts."""
+    module = Path(monitor.__file__).read_text()
+    acted_on = module[
+        module.index("def acted_on_index") : module.index("def acted_on_window_index")
+    ]
+    acted_on_window = module[
+        module.index("def acted_on_window_index") : module.index("\ndef report(")
+    ]
+    rolling_fallback = "outcome_counts(cid, own_edges_of(edges, cid))"
+    window_fallback = "own = own_edges_of(edges, cid)"
+    before_rolling_fallback = acted_on.split(rolling_fallback, 1)[0]
+    before_window_fallback = acted_on_window.split(window_fallback, 1)[0]
+    for fragment in (before_rolling_fallback, before_window_fallback):
+        assert "STALL_HOOK_CAPABILITIES" in fragment
+        assert "LANE_ARM_CAPABILITIES" in fragment
     assert monitor.ACTED_ON_SITUATION_CHAIN_CAPABILITIES >= frozenset(
         monitor.STALL_HOOK_CAPABILITIES
     ) | frozenset(monitor.LANE_ARM_CAPABILITIES)
     # cross-repo-coordination: PR-body fetch gates acted_on; must stay on the lane-arm path (#2099).
     assert monitor.PLAN_SECTION_CAPABILITY == "cross-repo-coordination"
     assert monitor.PLAN_SECTION_CAPABILITY in monitor.LANE_ARM_CAPABILITIES
-    for marker in (
-        "STALL_HOOK_CAPABILITIES",
-        "LANE_ARM_CAPABILITIES",
-        "_closer_hook_populations",
-        "_lane_arm_populations",
+    own_record_markers = (
         "ROUTE_WEIGHTS_EXPORT_CAPABILITY",
         "COMPARATIVE_TILT_CAPABILITY",
         "REVIEW_OUTCOMES_CAPABILITY",
+        "COVERAGE_AUTOPILOT_CAPABILITY",
         "CORPUS_REVIEW_CAPABILITY",
         "RESEARCH_USAGE_GUARD_CAPABILITY",
         "AGY_CAPABILITY",
         "DELIBERATE_BREAK_CAPABILITY",
-    ):
-        assert marker in before_fallback, marker
+        "ROW_ACTS",
+        "CONSUMER_ACT_SCOPES",
+    )
+    for marker in own_record_markers:
+        assert marker in before_rolling_fallback, marker
+    for body_fn in (monitor.acted_on_index, monitor.acted_on_window_index):
+        body = inspect.getsource(body_fn)
+        assert "_closer_hook_populations" in body
+        assert "_lane_arm_populations" in body
 
 
 def test_acted_on_index_equals_the_printed_row(tmp_path, monkeypatch):
@@ -308,16 +321,15 @@ def test_acted_on_index_equals_the_printed_row(tmp_path, monkeypatch):
     )
     printed = {r["capability"]: r["acted_on"] for r in page["rows"]}
     assert len(printed) > 30
-    unread = {cid for cid, acts in printed.items() if acts is None and cid in monitor.ROW_ACTS}
-    assert {c: index[c] for c in printed if c not in unread} == {
-        c: acts for c, acts in printed.items() if c not in unread
+    # Deliberate differences: GitHub completes these rows on the page, and the export's hosted
+    # switches count for its renewal only (#2140).
+    apart = {*monitor.ROW_ACTS, monitor.ROUTE_WEIGHTS_EXPORT_CAPABILITY}
+    apart.add(monitor.RESEARCH_USAGE_GUARD_CAPABILITY)  # without a stopped request: None, never 0
+    assert {c: index[c] for c in printed if c not in apart} == {
+        c: acts for c, acts in printed.items() if c not in apart
     }
     assert index[monitor.CAPABILITY_ID] is None  # its weekly record is absent here: unmeasured
     assert (index["closer-core"], index["opener-core"]) == (4, 4)  # not the 9 generic edges
-    monkeypatch.setitem(monitor.ROW_ACTS, "offload", lambda *_: 7)
-    assert monitor.acted_on_index(db, NOW, ["offload"])[0] == {
-        "offload": 7
-    }  # its page row needs GitHub
 
 
 def _brain_readers_with_situation_chain(db: Path) -> set[str]:

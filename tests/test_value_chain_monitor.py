@@ -834,10 +834,7 @@ def test_acted_on_index_is_the_report_s_own_count(monkeypatch, tmp_path):
         return {"edges": edges, "errors": []}
 
     monkeypatch.setattr(monitor, "_brain", fake_brain)
-    none = monitor.outcome_counts("c1", [])
-    monkeypatch.setattr(
-        monitor, "outcome_counts", lambda _, own: {**none, "acted_on": len(own or ())}
-    )
+    monkeypatch.setattr(monitor, "outcome_counts", lambda cid, own: {"acted_on": len(own)})
     index, reason = monitor.acted_on_index(tmp_path / "brain.db", NOW, ["c1", "c2", "c3"])
     assert index == {"c1": 2, "c2": 1, "c3": 0}
     assert seen["window"] == monitor.WINDOW_DAYS * 86400
