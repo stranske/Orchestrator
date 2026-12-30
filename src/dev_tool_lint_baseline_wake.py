@@ -390,11 +390,10 @@ def _docs_pr_matches_merge(
     *,
     after_merge_at: str | None,
     merge_sha: str,
+    states: tuple[str, ...] = ("OPEN", "MERGED"),
 ) -> bool:
-    if row.get("isDraft"):
-        return False
     state = str(row.get("state") or "").upper()
-    if state not in {"OPEN", "MERGED"}:
+    if state not in states or (state != "CLOSED" and row.get("isDraft")):
         return False
     body = str(row.get("body") or "")
     if RECORDER_MARKER not in body or merge_sha not in body:
@@ -417,12 +416,13 @@ def _automated_docs_pr(
     gh_fn: Callable[[list[str]], Any],
     after_merge_at: str | None,
     merge_sha: str,
+    states: tuple[str, ...] = ("OPEN", "MERGED"),
 ) -> dict[str, Any] | None:
     # gh pr list --head takes a bare branch name, not owner:branch (see gh pr list --help).
     # record-lint-baseline pushes the stable chore/lint-baseline branch (one PR, edited on each
     # main push); older recorder runs used chore/lint-baseline-<sha12>. Accept either.
     for head_branch in docs_pr_head_branches(merge_sha):
-        for state in ("open", "merged"):
+        for state in states:
             items = _gh_json(
                 [
                     "pr",
@@ -432,7 +432,7 @@ def _automated_docs_pr(
                     "--head",
                     head_branch,
                     "--state",
-                    state,
+                    state.lower(),
                     "--json",
                     "number,title,isDraft,body,createdAt,state,mergedAt",
                 ],
@@ -445,6 +445,7 @@ def _automated_docs_pr(
                     row,
                     after_merge_at=after_merge_at,
                     merge_sha=merge_sha,
+                    states=states,
                 ):
                     return row
     return None
@@ -609,6 +610,16 @@ def evaluate(*, gh_fn: Callable[[list[str]], Any] | None = None) -> dict[str, An
             out["ready"] = True
             out["reason"] = "evidence complete"
             return out
+        closed = _automated_docs_pr(
+            gh_fn=gh, after_merge_at=merge_at, merge_sha=head, states=("CLOSED",)
+        )
+        if closed is not None:
+            out["recorder_outcome"] = "pr_closed"
+            out["reason"] = (
+                "no open or merged non-draft automated record-lint-baseline docs PR; "
+                "matching recorder PR closed without merging"
+            )
+            return out
         if _recorder_noop_verified(head, gh_fn=gh):
             out["recorder_outcome"] = "no_pr_needed"
             out["reason"] = (
@@ -657,7 +668,9 @@ def _read_previous_state(state_dir: Path | None) -> dict[str, Any] | None:
 def _evaluation_disqualifies_latch(evaluation: dict[str, Any]) -> bool:
     if evaluation.get("manual_baseline_pr"):
         return True
-    if evaluation.get("recorder_outcome") == "no_pr_needed":
+    if evaluation.get("recorder_outcome") in ("no_pr_needed", "pr_closed"):
+        return True
+    if "pr files unreadable" in str(evaluation.get("reason") or ""):
         return True
     ci = evaluation.get("ci_run")
     if isinstance(ci, dict) and str(ci.get("conclusion") or "") not in {"", "success"}:

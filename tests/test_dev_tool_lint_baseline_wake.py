@@ -651,6 +651,34 @@ def test_refresh_latches_ready_and_preserves_docs_pr(tmp_path):
     assert second["docs_pr"]["number"] == 99
 
 
+def test_refresh_does_not_latch_when_recorder_pr_closes(tmp_path):
+    head = "c105ed00" + "0" * 32
+    first = wake.evaluate(gh_fn=_happy_gh(head))
+    assert first["ready"] is True
+    wake.write_state(first, state_dir=tmp_path)
+
+    def gh_closed(argv: list[str]):
+        if argv[:2] == ["pr", "list"] and "--head" in argv:
+            assert argv[argv.index("--head") + 1] in _expected_docs_head_branches(head)
+            if argv[argv.index("--state") + 1] == "closed":
+                return [
+                    {
+                        **first["docs_pr"],
+                        "state": "CLOSED",
+                        "createdAt": "2026-12-30T13:00:00Z",
+                        "body": f"`{head}` `{wake.RECORDER_MARKER}`",
+                        "mergedAt": None,
+                    }
+                ]
+            return []
+        return _happy_gh(head)(argv)
+
+    result = wake.refresh(gh_fn=gh_closed, state_dir=tmp_path)
+    assert result["ready"] is False
+    assert result["reason"] != "evidence latched"
+    assert result["recorder_outcome"] == "pr_closed"
+
+
 def test_evaluate_rejects_draft_docs_pr():
     head = "0badcafe" + "0" * 32
 
@@ -1515,6 +1543,32 @@ def test_evaluate_fails_closed_when_manual_pr_files_unreadable():
 
     result = wake.evaluate(gh_fn=gh)
     assert result["ready"] is False
+    assert "pr files unreadable" in result["reason"]
+
+
+def test_refresh_does_not_latch_when_manual_pr_files_unreadable(tmp_path):
+    head = "badfiles" + "0" * 32
+    first = wake.evaluate(gh_fn=_happy_gh(head))
+    assert first["ready"] is True
+    wake.write_state(first, state_dir=tmp_path)
+
+    def gh_unreadable(argv: list[str]):
+        if argv[:2] == ["pr", "list"] and "merged" in argv and "--head" not in argv:
+            return [
+                {
+                    "number": 77,
+                    "title": "docs: manual",
+                    "body": "manual",
+                    "mergedAt": "2026-12-30T12:30:00Z",
+                }
+            ]
+        if argv[:2] == ["pr", "view"]:
+            return {"files": None}
+        return _happy_gh(head)(argv)
+
+    result = wake.refresh(gh_fn=gh_unreadable, state_dir=tmp_path)
+    assert result["ready"] is False
+    assert result["reason"] != "evidence latched"
     assert "pr files unreadable" in result["reason"]
 
 
