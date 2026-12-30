@@ -411,6 +411,11 @@ def paged_checks(monkeypatch, *, state="FAILURE", page_error=False):
     return gh, calls
 
 
+def test_cancelled_is_not_a_failed_conclusion():
+    """#2167 deliberate-break pin: restoring CANCELLED to FAILED_CONCLUSIONS breaks repeat/holdoff."""
+    assert "CANCELLED" not in ll.FAILED_CONCLUSIONS
+
+
 def test_a_failure_after_the_first_page_is_named(monkeypatch):
     gh, calls = paged_checks(monkeypatch)
     tick, launches, _ = make_tick(gh)
