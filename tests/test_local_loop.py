@@ -16,6 +16,10 @@ import local_loop as ll
 import paths
 import rate_incidents
 
+# Gate shards run pytest -n 4 with --dist=loadgroup. Deliberate-break acceptance (#2167) and
+# subprocess suites rewrite src/local_loop.py; without a group, xdist workers flake.
+pytestmark = pytest.mark.xdist_group("local_loop_source")
+
 ISSUE_BODY = """## Scope
 Make the widget fast.
 
