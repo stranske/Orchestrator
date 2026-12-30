@@ -25,6 +25,8 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
+from backlog import LIST_ITEM
+
 COVERAGE_DAYS = 21
 DAILY_CAP = 4
 WINNER_MERGE_GRACE_DAYS = 7
@@ -147,7 +149,7 @@ def cadence_draw(
 # counted cannot drift apart.
 FORUM_MIN_TASKS = 9
 FORUM_LABEL = "experiment:forum"
-_TASK_BOX = re.compile(r"(?m)^\s*[-*] \[[ xX]\]")
+_TASK_BOX = re.compile(rf"(?m)^\s*{LIST_ITEM} \[[ xX]\]")
 
 
 def sizable(body, labels=()):
