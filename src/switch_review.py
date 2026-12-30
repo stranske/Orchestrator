@@ -1109,9 +1109,12 @@ def ci_walltime(*, now: int | None = None, gh_fn=None, repos: list[str] | None =
     since = datetime.fromtimestamp(now - 24 * 3600, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     import github_api_observer
 
-    def read_repo(repo: str) -> tuple[int, list[tuple[int, str, dict]], str | None, int]:
-        """One repo's completed runs read, those past the limit, its read error, and how many exist."""
+    def read_repo(
+        repo: str,
+    ) -> tuple[int, list[tuple[int, str, dict]], str | None, int, int]:
+        """One repo's timed runs, over-limit runs, read error, GitHub total, and fetched runs."""
         count = 0
+        fetched = 0
         over: list[tuple[int, str, dict]] = []
         reported = 0
         try:
@@ -1133,6 +1136,7 @@ def ci_walltime(*, now: int | None = None, gh_fn=None, repos: list[str] | None =
                         ],
                     )
                     batch = (runs or {}).get("workflow_runs", [])
+                    fetched += len(batch)
                     if page == 1:
                         reported += int((runs or {}).get("total_count", len(batch)))
                     for run in batch:
@@ -1149,18 +1153,20 @@ def ci_walltime(*, now: int | None = None, gh_fn=None, repos: list[str] | None =
                         break
                     page += 1
         except _FleetReadError as exc:
-            return count, over, str(exc), reported
-        return count, over, None, reported
+            return count, over, str(exc), reported, fetched
+        return count, over, None, reported, fetched
 
     total = 0
+    fetched_total = 0
     runs_total = 0
     slow: list[tuple[int, str, dict]] = []
     unreadable: dict[str, str] = {}
     # Merged in repo order, so the stable sort below breaks ties exactly as the serial loop did.
-    for repo, (count, over, error, repo_total) in zip(
+    for repo, (count, over, error, repo_total, repo_fetched) in zip(
         repos, github_api_observer.map_in_order(read_repo, repos), strict=True
     ):
         total += count
+        fetched_total += repo_fetched
         runs_total += repo_total
         slow.extend(over)
         if error is not None:
@@ -1196,6 +1202,7 @@ def ci_walltime(*, now: int | None = None, gh_fn=None, repos: list[str] | None =
         "window_hours": 24,
         "limit_minutes": CI_WALLTIME_LIMIT_S // 60,
         "runs": total,
+        "runs_fetched": fetched_total,
         "runs_total": runs_total,
         "over_limit": len(slow),
         "slowest": details,
@@ -1209,7 +1216,8 @@ def render_ci_walltime(data: dict) -> list[str]:
     lines = ["## CI wall time (24 h, Gate and CI, FYI only)", ""]
     total_note = ""
     if data.get("runs_total") is not None:
-        total_note = f"; read {data['runs']} of {data['runs_total']} reported by GitHub"
+        read_count = data.get("runs_fetched", data["runs"])
+        total_note = f"; read {read_count} of {data['runs_total']} reported by GitHub"
     lines.append(
         f"  {data['over_limit']} of {data['runs']} completed runs over {data['limit_minutes']} min"
         + total_note
@@ -1698,7 +1706,7 @@ def _maint_82_continuation_hours(*, now: int, gh_fn) -> dict:
             return {
                 "hours_since_dispatch": None,
                 "measurement": (
-                    "unmeasured: maint-82 log fetch deferred " f"(per-run download; {log_reason})"
+                    f"unmeasured: maint-82 log fetch deferred (per-run download; {log_reason})"
                 ),
             }
         if CONTINUATION_LOG_MARKER not in log_out:
@@ -3884,10 +3892,17 @@ def strategy_pair_text(state) -> str:
     return f"strategy pair over {sum(int(v) for v in counts.values())} launches: {shown}"
 
 
-def experiment_producer_line():
+def experiment_producer_line(gh_fn=None):
     import experiment_producer
 
-    m = experiment_producer.producer_summary()
+    # No reader injected: keep the pre-#2177 zero-argument call, so existing
+    # stand-ins for producer_summary (tests replace it with a zero-arg lambda)
+    # keep working; only an explicit reader is passed through.
+    m = (
+        experiment_producer.producer_summary()
+        if gh_fn is None
+        else experiment_producer.producer_summary(gh_fn=gh_fn)
+    )
     verdict = experiment_producer.trial_verdict(summary_fn=lambda: m)
     state = experiment_producer.read_state()
     end = state.get("trial_end", "not_started")
@@ -4140,7 +4155,7 @@ def format_assess_sandbox_fallback(section: dict) -> str:
     return line
 
 
-def format_report(rep: dict) -> str:
+def format_report(rep: dict, gh_fn=None) -> str:
     lines = [
         "# Switch review — held switches must be revisited, not forgotten",
         "",
@@ -4185,7 +4200,12 @@ def format_report(rep: dict) -> str:
             ]
     except (OSError, ValueError, TypeError):
         lines += ["  strategy experiment: UNKNOWN — no completed scored evaluation", ""]
-    lines += [experiment_producer_line(), ""]
+    # Same zero-argument compatibility as experiment_producer_line: stand-ins
+    # replaced with a zero-arg lambda must not receive an unexpected keyword.
+    lines += [
+        experiment_producer_line() if gh_fn is None else experiment_producer_line(gh_fn=gh_fn),
+        "",
+    ]
     adjudicator = [rep[key] for key in ("adjudicator_shadow", "adjudicator_live") if rep.get(key)]
     if adjudicator:
         lines += ["; ".join(adjudicator), ""]
@@ -4255,8 +4275,7 @@ def format_report(rep: dict) -> str:
         lines += [f"  {line}" for line in rep["lane_hooks"].get("lines") or []] + [""]
     if rep["unconditioned"]:
         lines += [
-            "## Held with NO recorded criterion (a documentation gap, fix in "
-            "SWITCH_ON_CRITERIA)",
+            "## Held with NO recorded criterion (a documentation gap, fix in SWITCH_ON_CRITERIA)",
             "",
         ]
         lines += [f"  {f}" for f in rep["unconditioned"]] + [""]
@@ -4267,7 +4286,7 @@ def format_report(rep: dict) -> str:
         ]
         for row in rep["stale_runners"]:
             lines.append(
-                f"  pid {row['pid']}  up {row['age_hours']}h  " f"stale by {row['stale_by_hours']}h"
+                f"  pid {row['pid']}  up {row['age_hours']}h  stale by {row['stale_by_hours']}h"
             )
             lines.append(f"      {row['command']}")
             lines.append("")
