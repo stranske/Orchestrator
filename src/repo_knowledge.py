@@ -1983,40 +1983,44 @@ def _run_memory_from_snapshot(snapshot: dict, repo: str) -> list[dict]:
 
 def _run_memory_from_feedback(repo: str, *, limit: int = 200) -> list[dict]:
     records: list[dict] = []
+    if limit <= 0:
+        return records
     try:
         with feedback._conn() as conn:
-            rows = conn.execute(
+            # Row by row: the limit counts this repo's rows, so the read stops at the last one it needs
+            # instead of holding every repository's notes first.
+            for row in conn.execute(
                 "SELECT r.run_id, r.target, r.task_type, r.agent, "
                 "o.verifier_verdict, o.adjudicated_verdict, o.durability, o.notes "
                 "FROM runs r JOIN outcomes o ON o.run_id=r.run_id "
                 "WHERE o.notes IS NOT NULL AND TRIM(o.notes) != '' "
-                "ORDER BY COALESCE(o.durability_checked_ts, r.ts) DESC LIMIT ?",
-                (limit,),
-            ).fetchall()
+                "ORDER BY COALESCE(o.durability_checked_ts, r.ts) DESC"
+            ):
+                run_id, target, task_type, agent, verifier, adjudicated, durability, notes = row
+                try:
+                    if _repo_for_suggestion_target(target or "") != repo:
+                        continue
+                except Exception:
+                    continue
+                records.append(
+                    {
+                        "repo": repo,
+                        "source": "feedback-outcome",
+                        "section": "outcome_notes",
+                        "text": _clean_note(notes, max_chars=600),
+                        "evidence": run_id,
+                        "run_id": run_id,
+                        "target": target,
+                        "task_type": task_type,
+                        "agent": agent,
+                        "verdict": adjudicated or verifier,
+                        "durability": durability,
+                    }
+                )
+                if len(records) >= limit:
+                    break
     except Exception:
-        return records
-    for row in rows:
-        run_id, target, task_type, agent, verifier, adjudicated, durability, notes = row
-        try:
-            if _repo_for_suggestion_target(target or "") != repo:
-                continue
-        except Exception:
-            continue
-        records.append(
-            {
-                "repo": repo,
-                "source": "feedback-outcome",
-                "section": "outcome_notes",
-                "text": _clean_note(notes, max_chars=600),
-                "evidence": run_id,
-                "run_id": run_id,
-                "target": target,
-                "task_type": task_type,
-                "agent": agent,
-                "verdict": adjudicated or verifier,
-                "durability": durability,
-            }
-        )
+        return []  # a read that broke off is no memory at all, as before
     return records
 
 

@@ -398,8 +398,15 @@ def _owner_decision_block(target: str) -> str:
     repo = target.split("#")[0].split(" ")[0] if "/" in target else None
     try:
         decisions = feedback.owner_decisions_for(repo=repo, target=target)
-    except Exception:
-        decisions = []
+    except Exception as exc:
+        print(
+            f"warn: owner decisions could not be read for {target} from {feedback.DB_PATH}: {exc}",
+            file=sys.stderr,
+        )
+        return (
+            "OWNER DECISIONS: could not be read from "
+            f"{feedback.DB_PATH} (`owner_questions`; or `feedback.py questions`)."
+        )
     if not decisions:
         return ""
     lines = "\n".join(f"- {d['question']} -> {d['decision']}" for d in decisions)
