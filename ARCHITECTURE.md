@@ -242,8 +242,10 @@ issue-derived shadow spec per new linked PR, and switch review consumes its exis
 completion events. Authoring extracts named tests, retains uncertain obligations as manual,
 and records per-check confidence. Execution still requires the existing runtime/command
 switches and an exact PR checkout. Ingest shares the panel's exact-commit provisioning rail,
-uses a private disposable checkout, and attempts at most three executions per ingest across
-all repos (failed checkout attempts also consume this bound). Remaining observations are
+uses a private disposable checkout, and attempts at most `ORCH_RUNTIME_AC_SHADOW_BUDGET`
+executions per ingest (default `12` in `orchestrate.sh`; three when the switch is unset on a
+call that does not read it) across all repos (failed checkout attempts also consume this bound).
+Remaining observations are
 `planned/shadow_execution_budget`; checkout/cleanup failures carry per-target reasons in
 `runtime_ac_checkout_errors` and increment `runtime_ac_checkout_failures`. Every disposable
 checkout is removed after observation, including failed verification. Shadow specs never
@@ -277,7 +279,8 @@ never a failure. Until then those steps came from two October delivery edges, an
 and the recheck below are off while that entry stands.**
 
 Durability sweep also rechecks existing issue specs on the exact merge commit, at most
-three disposable executions per sweep. It reuses the runtime runner, compares deliberate
+`ORCH_RUNTIME_AC_SHADOW_BUDGET` disposable executions per sweep (`12` under `orchestrate.sh`, three
+without the switch). It reuses the runtime runner, compares deliberate
 breaks against the merge parent, and records one `post_merge_recheck` completion event per
 source issue and merge SHA, including UNRUNNABLE observations. Its candidates are every merged PR
 the Brain recorded a delivery of (`durability_sweep.post_merge_candidates`: the verifier claims,
@@ -290,9 +293,10 @@ spec directory; failed GitHub delivery retries from the event without executing 
 Resource exhaustion before the recheck finishes, including a command launch failure wrapped
 by worktree cleanup, triggers the sweep alarm and leaves the candidate eligible for retry
 on the next sweep. A cleanup failure after a completed observation preserves that observation.
-`ORCH_RUNTIME_AC_REOPEN=1` additionally permits FAIL to reopen and label the source issue
-`runtime-ac:reopened`; it defaults OFF and expires after 2026-10-27. Unset it to roll back;
-comments remain. Existing runtime/command switches still govern execution. Switch review
+`ORCH_RUNTIME_AC_REOPEN=1` forces reopen on FAIL; unset or `auto` allows reopen once at least
+`REOPEN_EXECUTED_FLOOR` (ten) rechecks have executed, and `ORCH_RUNTIME_AC_REOPEN=0` is the kill
+switch — there is no calendar expiry. Comments remain. Existing runtime/command switches still
+govern execution. Switch review
 prints `runtime-AC post-merge: rechecked N, failed F, reopened R, unrunnable U`. This remains
 post-merge observation and adds no merge authority or delivery-outcome verdict.
 
@@ -321,9 +325,9 @@ both model-tier ceilings; an explicitly pinned offload is not redirected. The op
 closer pass the `agy` route to the dispatcher, which rechecks availability before claiming.
 Gemini tiers follow the other families' shape (2026-10-15): cheap/mid run 4 Hydrogen low/high (3.8 Flash
 until the owner's 2026-11-15 decision; the Flash profiles follow `PROFILE_RETIREMENTS` to Hydrogen) and only
-`full` runs the frontier model, Argon High, which replaced the Pro slot (agy no longer serves Pro 3.1;
-the retired 3.1 profile follows `PROFILE_RETIREMENTS` to Argon High). Argon low/medium stay registered
-and explicitly requestable. Argon bills ~1.3x Hydrogen per token (~2.7x after 2026-11-30), and since agy
+`full` runs Neon High (`model_table.py`'s `gemini` `full` slot; agy no longer serves Pro 3.1 — the
+retired 3.1 profile follows `PROFILE_RETIREMENTS` to Neon High). Argon low/medium were registered
+and explicitly requestable until agy dropped them after 2026-11-30. Argon bills ~1.3x Hydrogen per token (~2.7x after 2026-11-30), and since agy
 1.5.9 every Gemini model draws one shared quota group (Orchestrator#1387), so routine tiers stay off it.
 
 **A live full-tier Gemini split, Argon vs Carbon (owner, 2026-11-11).** `gemini_full_split.py` is
@@ -590,8 +594,9 @@ falls back to the earlier "ok, 429-shed authoritative"; a 429 shed file still wi
 
 Muse's capacity seat is `metered` (`capacity.AGENTS["muse"]`) because the subscription is a constrained
 allowance, while its immutable execution-profile pool remains `flat`; the latter is a pool classification,
-not a price claim. There is no usage API, so observed local accounting never claims Meta's reset epoch and
-429-shed is authoritative. **The credential is the CLI LOGIN, never an API key.** `META_API_KEY` always overrides that login, and a
+not a price claim. `capacity.py` has no live poll API for Muse, so it does not claim Meta's reset epoch from a poll;
+`dispatcher._record_muse_meter` (in `src/dispatcher.py`) stores `resets_at` from the `muse exec --json`
+`run.usage` allowance fields when present, and 429-shed remains authoritative. **The credential is the CLI LOGIN, never an API key.** `META_API_KEY` always overrides that login, and a
 Default-Project key metered pay-as-you-go: measured on the live console, two capped execs under it put 8
 requests and 81.5k input tokens in the pay-as-you-go ledger (the key the login itself mints, in the
 `Muse Code` project, is untested), while a 30-request keychain-login run moved only the
@@ -615,11 +620,11 @@ the sandbox ON (`--disable-approval`, never `--yolo`), without the owner's perso
 `--prompt-file`, native Muse JSONL durable-bound terminal parsing is the only accepted result format (not
 the MSP protocol schema), and `--max-model-steps` bounds one invocation. A write boundary is REFUSED for muse
 (`adapters.write_boundary_unenforceable`): it already runs in its own sandbox and a seatbelt profile around
-it is an unproven nested seatbelt. Muse emits no token or usage field (37 `--json` events inspected) and the
-console lags up to an hour. The seven-column `costs` table therefore stays unchanged: its Muse row uses
-non-null `0.0` only with `source=imputed:subscription`, while the keyed
-`muse_subscription_usage` extension records the actual invocation count, raw exits, wall seconds, and a
-locally observed rolling five-hour window whose provider reset remains unknown. This is neither measured
+it is an unproven nested seatbelt. When the JSONL carries `run.usage`, `adapters._muse_usage_from_jsonl`
+reads it; otherwise the seven-column `costs` table keeps non-null `0.0` with
+`source=imputed:subscription`. The keyed `muse_subscription_usage` extension records invocation
+count, raw exits, wall seconds, and the locally observed rolling five-hour window (`dispatcher`
+records Muse allowance resets when the API answers). This is neither measured
 dollars nor a free seat. A TSV per-exec audit row remains available through `dispatcher._record_muse_usage`
 (`~/.codex/bin/muse-usage.sh`). Remote (CI) Muse is NOT part of this: a runner can only authenticate with the key, which bills
 pay-as-you-go, so Workflows#3918 and #3919 stay parked. The sub-agent band lists one more backend; no
@@ -779,7 +784,7 @@ arm, with both arms at 15 judged or more, does no better than its hold arm. A ro
 not flagged: that is wiring or measurement, which the monitor's first break already names. Each
 flagged item becomes one `capability-improve:<capability>[@<hook>]` owner question through
 `feedback.record_owner_question`, default "keep collecting; no change", auto-ratified after 7 days.
-At most 2 are raised per 7-day window (largest evidence first; the rest are printed as held), a key
+At most 2 are raised per 7-day window (lowest acted-on share first, then highest `n`; the rest are printed as held), a key
 with an open question is never re-asked, and a closed one is re-asked only once its evidence count
 has doubled, read from the last ask's `run_id`. Questions alone reach no one (9 of 118 were ever
 answered), so the session-start owner-question surface (next paragraph) lists them first, and its
@@ -844,8 +849,9 @@ the gh token file. `dispatcher.offload` masks before it logs or returns. The com
 detached run's wrapper already runs (`ledger_reconcile complete`) masks that run's own log segment
 in place, for runs started from 2026-10-06 only. The experiment and UX-review panels mask their
 output file before parsing it into the Brain. A mask is as long as what it hides, so an in-place
-edit moves no byte another writer is still appending after. The agent CLIs' own transcripts
-(cursor, agy, vibe, codex rollouts) are written by the CLIs and stay out of reach. A weekly FYI
+edit moves no byte another writer is still appending after. agy's offload log is scrubbed on return
+(`credential_redaction.scrub_file` in `dispatcher.offload`). Other agent CLIs' own transcripts
+(cursor, vibe, codex rollouts) are written by the CLIs and stay out of reach. A weekly FYI
 section of `switch_review` counts the files under the dispatch-log and agent-runtime directories
 holding the token's exact value or a GitHub-minted token (its own checksum holds), and edits
 nothing. (No stage, component or surface moved; the diagram is unchanged.)
@@ -1310,7 +1316,8 @@ an immutable `pass` or `fail`. Passing requires six winner PRs from the trial's 
 cohort merged by the grace deadline; a pass is persisted at the first poll that counts six
 (merges only add), and a fail only after the grace (2026-12-06: the first poll used to wait for
 the grace, so trial 2 held launches from 12-01 with 7 winners already merged). Unknown merge states record their count and stay
-`pending` for a later daily retry. Explicit environment overrides remain available.
+`pending` until `experiment_producer` resolves them or ends the trial as `fail` with `unresolved_unknown`.
+Explicit environment overrides remain available.
 The launch switch only stops new experiments: existing producer experiments retain
 collect, judge, delivery, reconciliation and lock-release followup for 30 days, subject
 to the existing frozen-spec, budget, panel and 72-hour no-PR lock limits.
@@ -1326,17 +1333,18 @@ by the issue's close can contribute canonical Brain outcomes. PASS uses the fina
 verifier NON_PASS preserves the original verifier judgment. Fleet facts supply merge time for
 the existing seven-day durability window; the broke-later column uses fleet-shapes' bad-durability
 definition. Every rate carries its sample count; an answered zero is zero, and an absent sample
-is unmeasured. Per-repo search pagination and errors remain explicit. The existing weekly command
-writes `$ORCH_STATE_DIR/capability-program/size-quality.json`, with one observation per week.
+is unmeasured. Per-repo search pagination and errors remain explicit. `switch_review.py` no longer
+calls it; `issue_size_quality.py --json` still runs by hand and writes
+`$ORCH_STATE_DIR/capability-program/size-quality.json`, with one observation per week.
 After complete observations span two weeks, compare 16+ tasks to 1–4: at least ten percentage
 points of degradation names `file_opener_bucket_wiring_issue`; otherwise it names
 `retire_issue_level_claim`. These are evidence dispositions of the issue-level wiring claim,
 not lifecycle changes or a new owner approval queue. Partial or stale observations cannot decide.
 
 Until 2026-11-28 a redirect `decompose` verdict called the router-chosen shadow DecomposerAgent and
-attached its plan only after the existing epic validator accepted it; since the role's retirement it
-keeps the deterministic 2–3-slice prompt and names the retirement as its reason. `ORCH_ROLE_SHADOW` and the
-existing per-cycle cap still govern model transport. No valid plan leaves the deterministic
+attached its plan only after the existing epic validator accepted it; the role is retired
+(`redirect_plan.py` keeps the deterministic 2–3-slice prompt and names retirement as its reason; no
+`ORCH_ROLE_SHADOW` gate applies). No valid plan leaves the deterministic
 2–3-slice prompt with a concrete fallback reason. The plan retains the role-run id when present;
 this seam never dispatches subtasks or changes live-apply authorization.
 The same weekly artifact reports adversarial high-stakes demand from `fleet_shapes`' exact
@@ -1706,8 +1714,8 @@ This reader differs from it there, on purpose.
 
 No stage, component or surface moved, so the loop diagram is unchanged.
 
-The one place two LLMs touch the same task is an `agent:auto` switch, where the keepalive delegation
-policy replaces a stalled agent. `agent_switches.py` (rail, daily) records each such pair in the Brain
+Two LLMs can touch one task when keepalive's `agent:auto` switch replaces a stalled agent, or when
+`experiment_producer` draws a strategy pair arm (implementer plus reviewer on one run). `agent_switches.py` (rail, daily) records each delegation pair in the Brain
 table `agent_switches` — commits before and after the switch and the terminal outcome — from two
 sources, distinguished by the row's `source`. `label` rows come from the PR's own label timeline.
 `policy` rows (2026-09-23) come from the `delegation_log` in the latest keepalive state marker a
@@ -1785,7 +1793,7 @@ the two axes as one. They are orthogonal:
   capability routinely spans both (`adversarial-review` is role judgment, invoked by a rail gate,
   recorded over a deterministic acceptance edge).
 
-The nine admission parts (`ADDING_CAPABILITIES.md`) are **not** the definition of a capability. They
+The ten admission parts (`ADDING_CAPABILITIES.md`) are **not** the definition of a capability. They
 are what must be present for one to work with this system — invocable, observable, findable,
 improvable.
 
@@ -1899,10 +1907,8 @@ until 2026-08-23.** `SURFACE_BINDINGS` says which capabilities a surface should 
 said which surfaces are ever ASKED, and the two are independent — from a capability's point of view,
 a binding to a surface no caller consults is indistinguishable from no binding at all. Measured over
 the 43-row ledger: `ci` bound two capabilities and no caller anywhere consults a `ci` surface;
-`opener-lane` and `closer-lane` bind ten between them and both lane prompts consulted the advisor with
-**no `--surface`** (those Codex prompt lanes were retired on 2026-11-09; the rebuilt lanes consult it
-only at a lane decision point, see "Lane decision points" below), so `binding_for("")` returns `{}` and the declared set never reaches the caller it
-was written for. `repo-audit` is the control case — never consulted under its bare name, and
+`repo-review-uploader` binds ahead of its consult (recorded in `KNOWN_UNCONSULTED` until Workflows
+ships the uploader consult), so nothing reachable consults that surface yet. `repo-audit` is the control case — never consulted under its bare name, and
 correctly so, because every consult happens at a phase key whose resolution merges the parent's
 entries. So "not consulted" is a defect only for a key that is not a PREFIX of a consulted key.
 A consult site is a **falsifiable claim about a file**: the selftest opens it. Present-and-no-longer-
@@ -1913,8 +1919,7 @@ as refutation would strand every skill-bound capability on a fresh clone.
 **A surface therefore has exactly three declared states, and a fourth is a selftest failure.** It is
 consulted (`CONSULT_SITES`), it deliberately binds nothing (`NO_BINDING` with the reason), or it holds
 bindings nothing can reach and that is recorded with the reason and the fix (`KNOWN_UNCONSULTED` —
-currently `opener-lane` and `closer-lane`, whose fix is a `--surface` flag in a lane TOML outside this
-repository). Bindings nothing can reach that nobody wrote down is the fourth state, it is what `ci`
+currently `repo-review-uploader`, whose fix is the Workflows uploader consult named in that entry). Bindings nothing can reach that nobody wrote down is the fourth state, it is what `ci`
 was, and it is invisible until a capability is stranded on it — so it now fails naming the SURFACE,
 not just the capability. `KNOWN_UNCONSULTED` is a record and not a waiver: a capability bound only
 there still fails requirement 9. A fixed entry may not linger either; a stale one fails, because a
@@ -1980,8 +1985,8 @@ alone and arm B with the issue plus the `runtime_ac_commands` block, and scores 
 merged PR's test files and running the named commands. Result (2026-12-03, 159 pairs on cursor, vibe, muse,
 gemini): B passed 93, A 78; 21 discordant, 18 favour B; one-sided sign test p = 0.0007. Pairs where an arm
 made no change (27) were dropped; one of them favoured B, so dropping is conservative. The state file
-records `required` with that evidence for `closer:repair` and `opener:start`; the 10% hold arm stays the
-drain, demoting either one when it reaches 30 judged and the uplift is gone.
+records `required` with that evidence for `closer:repair` and `opener:start`; the `ACTIVE_HOLDBACK`
+(20%) hold arm stays the drain, demoting either one when it reaches 30 judged and the uplift is gone.
 
 **The replay harness (`replay_trial.py`, part of `abcd-experiment`, 2026-12-03).** The same method as a
 module for any brief-level capability: a capability qualifies when it has a preparer in
@@ -2010,7 +2015,7 @@ proposes retirement when both arms hold `MIN_PER_ARM` (30) judged targets and th
 proposal applies after `PROPOSAL_DAYS` (7) unless vetoed or the uplift recovers, else it is withdrawn. A
 retired capability reactivates when its uplift reaches max(`MIN_UPLIFT` 10 points, 2 standard errors).
 There is no cap on active capabilities: retirement on evidence is the bound, not admission.
-`lane_hooks.py coverage` prints the pass number for the program, `hooked: K of 18` lane-fit capabilities
+`lane_hooks.py coverage` prints the pass number for the program, `hooked: K of 17` lane-fit capabilities
 with an arm assigned, and names each one's first missing step (`unbound`, `no_invoker`, `no_arm_yet`).
 
 **Verdict bars and their reach (2026-12-20).** The arm comparison above reads the lane's binary "issue
@@ -2169,7 +2174,7 @@ to check). The hook's comparison is split 50/50 (`HOLDBACK`), counted from `ARM_
 re-run against the flagged delivery's base, is PASS with no hollow nodes. Pre-registered bar (`PREREGISTERED`):
 the read fires when 42 are judged per arm, sized for power 0.8 to find +30 points; the verdict is a one-sided
 exact Fisher p < .05 for invoke over hold, with no observed-effect threshold. The date is only a stop rule:
-past 2027-04-30 the line prints `condition never arrived: K of 42`.
+past the `PREREGISTERED` stop in `lane_hooks.py` (2027-06-30) the line prints `condition never arrived: K of 42`.
 
 **Third hook: `closer:salvage` (2026-12-06).** When the strong judge's final call on a stalled PR is
 `salvage`, `start_repair` sends an agent to reduce the PR to its finished part so that part merges and the
@@ -2227,7 +2232,8 @@ judge (option B: answer the judge's own criteria for the beyond-cut files) needs
 first. The capability restarts in the shape with positive live evidence (2026-08-26, 08-30, 09-02): an
 assertion corpus read by two readers of different providers per part (`--overlap 2 --witness-agents`) with
 an adjudicator, at `repo-audit:phase-3` (a session runs it and scores it with `partitioned_review.py
-score-trial`) and at a new surface, `research-program:review`: the research driver hands each accepted
+score-trial`); `research-program:review` held the D4 driver trial until it was `NO_BINDING` on
+2026-12-19 (below). While bound, the research driver handed each accepted
 D4-verify-merged table to `partitioned_review.py research-trial`, which consults the surface, builds the corpus
 from the table's PRs (never its verdicts), runs the review and scores it. The research command requires
 two witnesses from distinct router providers and an available adjudicator before dispatch. Each D4
@@ -2263,8 +2269,9 @@ and `citations_unresolved`; (2) readers and the adjudicator get the lead's evide
 (`D4_EVIDENCE_STANDARD`, the D4 brief's rule that a required deliberate-break demonstration absent from the
 evidence is a finding: 5 of PRC-2's 9 `c` items were that) and the PR's own body (`pr.json`, a claim) beside
 the contract; (3) `muse` is no seat of the review (`TRIAL_EXCLUDED_BACKENDS`: 0 of 5 PRC-2 roles completed).
-PRC-2's four scored corpora and their 80 items join the known results. The current trial (`TRIAL_ID`)
-compares the review with the lead's sealed disposition item by item. A DISCORDANT item is a direct disagreement: `b`, a defect the
+PRC-2's four scored corpora and their 80 items join the known results. Through PRC-4 the current
+trial was `TRIAL_ID` in `partitioned_review.py` (now PRC-5; D4 machinery answers to PRC-4). PRC-3
+compared the review with the lead's sealed disposition item by item. A DISCORDANT item is a direct disagreement: `b`, a defect the
 review confirms (both witnesses, or the adjudicator upholds it; at least one path citation, and all witness and
 adjudicator path citations valid in the readers' coordinates) that the lead did not mark; `c`, a defect the lead marked that both witnesses disposed satisfied. An
 item the review left unresolved is not discordant. Pre-registered before any result (revised the same day
@@ -2362,7 +2369,7 @@ states `Phase 3 candidates: N` with N of 20 or more. The D-audit brief asks for 
 an earlier round, or one that omits it, is printed as unknown (`at least; K audit rounds state no phase-3
 candidate count`), and a zero beside unknowns is unmeasured, never `no_situation`. A corpus the trial record
 holds (an interactive phase-3 run) is a situation too. The rest of the chain is the current trial's record
-(`TRIAL_ID`, PRC-3 from 2026-12-17; earlier trials' rows stay in the file) in corpus
+(`TRIAL_ID`, PRC-5 from 2026-12-19; earlier trials' rows stay in the file) in corpus
 units: offered (a row past the advisor), invoked (the review ran), usable (every partition and adjudication
 complete), acted on (the corpus put a discordant item into the trial's pool; no production consumer acts on the
 review yet, the trial is its consumer), success (a lead-missed defect, `b`). Since PRC-4 (2026-12-19) the
@@ -2374,14 +2381,15 @@ invoked and usable read every trial's rows (`trial_rows(..., trial=None)`), and 
 current trial's only: PRC-2 (#1869) had dropped the review PRC-1 ran and completed on 2026-12-13, and
 the row fell back to `not_offered`. `trial-status` still reads the current trial alone.
 
-**Fifth hook: `closer:judge` (2026-12-08, owner decision "Activate, capped"; unbound 2026-12-12, above).** The closer's judge reads a
-PR's diff cut at 30,000 characters (closer-core `GitHub.pr_diff`), so on a large PR it rules blind past the
-cut: 151 of 482 merged fleet PRs in the 30 days to 2026-12-08 were larger, about 25 a month reach the judge.
-`Round.ask_judge` now reads the whole diff once and, only when it is over the cut and the call is not a
+**Fifth hook: `closer:judge` (2026-12-08, owner decision "Activate, capped"; unbound 2026-12-12, above).**
+`SURFACE_BINDINGS["closer:judge"]` is `NO_BINDING`; closer-core still calls the hook and `at_decision`
+answers without consulting the advisor, so the judge reads exactly the cut diff it read before 2026-12-09.
+The text below is the retired wiring from 2026-12-08 through 2026-12-12. The closer's judge reads a
+PR's diff cut at 30,000 characters (closer-core `GitHub.pr_diff`), so on a large PR it ruled blind past the
+cut: 151 of 482 merged fleet PRs in the 30 days to 2026-12-08 were larger, about 25 a month reached the judge.
+`Round.ask_judge` reads the whole diff once and, only when it is over the cut and the call is not a
 CI-edit approval, calls `at_decision("closer:judge", ...)` with the repair context plus `judge_diff` (the
-whole diff), `judge_diff_cut` and `criteria`. The call is inert until the deployed `lane_hooks` has
-`CLOSER_JUDGE_HOOK` (closer-core returns `{}` with no advisor call), so the two sides can land in either
-order. Bound: `partitioned-review`. Its preparer (`judge_partition_applies`) only decides applicability
+whole diff), `judge_diff_cut` and `criteria`. While bound: `partitioned-review`. Its preparer (`judge_partition_applies`) only decides applicability
 (over the cut, `ORCH_PARTITIONED_REVIEW_DISABLED` unset), for both arms; the model calls run after the draw
 and on the invoke arm only, through `lane_hooks.ARM_RUNNERS`, a second table beside `PREPARERS` for a
 capability whose effect costs model calls, so the hold arm costs nothing. The runner is
@@ -2411,8 +2419,9 @@ The live adjudicator's truth label is acceptance-primary since 2026-12-10 (`adju
 the first executed runtime-AC post-merge recheck at the merged commit (`durability_sweep._post_merge_rechecks`)
 decides; without one, a stated later repair or the scaffold rule is FAIL, and a merge that is only durable is not
 graded, because durability cannot see unmet acceptance criteria. Durability stays beside it as
-`durability_truth`; `ORCH_ADJUDICATOR_TRUTH=durability` restores the old label. Since the owner's decision of
-2026-12-10 a FAIL counts only when it was visible at merge time (`truth_mode` `visible`, the default): a
+`durability_truth`; `ORCH_ADJUDICATOR_TRUTH=durability` restores the old label. `truth_mode()` defaults to
+`named` (`NAMED_TRUTH_MODE` in `adjudicator_live.py`; owner decision 2026-12-11). `ORCH_ADJUDICATOR_TRUTH=visible`
+restores the 2026-12-10 visible-at-merge rule: a
 runtime-AC FAIL right after the merge, the scaffold rule, or a broke_later merge whose stated repair changes
 lines the merge wrote (`resolve_fail_visibility`: `git blame` at the repair's parent over the lines it changes,
 attributed to the merge's own commits). Other durability FAILs are not graded and are counted as
@@ -2739,8 +2748,8 @@ Four disciplines make that honest rather than decorative:
    nothing else — it cannot compose, re-rank or re-argue, because "offer it again, harder" is a
    persuasion loop and this document forbids that shape for binding promotion for the same reason.
    With no undelivered fact it **refuses**, and that refusal is the productive one: it means the
-   offer is as good as the tables allow, so the fix is the tables. Only `offer_too_thin`,
-   `wrong_match` and `precondition_unmet` are re-offerable; the rest state a structural reason the
+   offer is as good as the tables allow, so the fix is the tables. Only the five
+   `REOFFERABLE_KINDS` in `capability_propensity.py` are re-offerable; the rest state a structural reason the
    caller was entitled to give, and their answer is a different **task**, which
    `capability_task_proposals` derives from the same table. **Conversion is DERIVED** from the
    ledger (an invocation at or after the re-offer converted it) rather than reported, so a caller
@@ -2807,7 +2816,8 @@ Fine-Art-Archive audit documented *why*: its useful content is gated behind
 of which is factually wrong — it tells auditors a repository's default branch is something it is not.
 Demotion silences that. A repair proposal names it, with the words attached.
 
-`capability_propensity.propose_repair` reads two inputs:
+`capability_propensity.propose_repair` reads two inputs, for capabilities that can earn a usefulness
+verdict; the report counts the exempt ones it leaves out (#2282):
 
 1. **`not_useful` verdicts, with their evidence carried forward.** That is the whole difference
    between a flag and a repair: *"0.5, one bad verdict"* is a number, *"308 characters, one clause
@@ -3030,7 +3040,9 @@ success 81), was days from retirement with nothing to hold it. Now the weekly sw
 `capabilities.auto_renew_on_outcomes` before its gate-expiry notice: every row inside the notice window,
 or already retired by its expiry, whose value-chain row shows `outcome_success > 0` in the trailing
 window renews through the same `renew` (reason generated, the monitor row quoted as the evidence ref);
-a row with no outcomes is left alone and expires on schedule. The monitor reads expiry-retired rows on
+a row with no outcomes is left alone and expires on schedule. A row whose success is not measured (None,
+never 0) is held on its use in the same window, its acts or, where those cannot be measured, its usable
+runs, and the line names it (#2282). The monitor reads expiry-retired rows on
 request (`report(include_expired=True)`), so a timed-out row's own outcomes can still bring it back.
 The section prints `renewed N; refused N; no outcome N (expire on schedule); delivering inside the
 notice window and not renewed N` together. It renews only on the live weekly run or an explicit ledger
@@ -3407,8 +3419,8 @@ consults it. Corrected 2026-09-23.)
 
 | Surface | Caller | What bounds it |
 |---|---|---|
-| `tick` (4 capabilities) | `capability_propensity.tick_evidence` (PR #37) | one verdict per capability per UTC day, gated on artifact regeneration → ~1.3/day |
-| `tick:<phase>` (14 capabilities) | `capability_advisor.py --consult-tick-phases`, at `ORCH-ANCHOR: tick-phase-consult` | consult text stable per (surface, UTC day); the match heartbeat is idempotent on its digest → 34 events on the first tick of a day, 0 on the other 23. **No verdicts at all**, so #37's ceiling is untouched |
+| `tick` (5 capabilities) | `capability_propensity.tick_evidence` (PR #37) | one verdict per capability per UTC day, gated on artifact regeneration → ~1.3/day |
+| `tick:<phase>` (14 capabilities) | `capability_advisor.py --consult-tick-phases`, at `ORCH-ANCHOR: tick-phase-consult` | off unless `ORCH_TICK_PHASE_CONSULT=1` in `orchestrate.sh`; when on, consult text stable per (surface, UTC day) and the match heartbeat is idempotent on its digest → 34 events on the first tick of a day, 0 on the other 23. **No verdicts at all**, so #37's ceiling is untouched |
 
 **The tick is sub-surfaced for exactly the reason `repo-audit` is.** 18 of the 43 capabilities live
 on the tick; binding all 18 to `tick` would rebuild the too-many-tools condition inside the tick.
