@@ -1217,8 +1217,11 @@ def _red_sandbox(argv, wt, canon, root):
     # directory under HOME. Allow metadata only (no file contents, no directory listings) for exact
     # literal ancestor paths of the worktree and clone under HOME.
     def _under_home(path: Path) -> bool:
-        resolved = path.resolve()
-        return resolved == home or home in resolved.parents
+        try:
+            path.resolve().relative_to(home)
+        except ValueError:
+            return False
+        return True
 
     metadata_paths: list[str] = []
     seen_metadata: set[str] = set()
