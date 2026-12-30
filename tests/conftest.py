@@ -261,6 +261,9 @@ def ledger_summary_line(writers: int, *, not_isolated: str | None = None) -> str
 
 
 _SHELL_NAMES = {"sh", "bash", "zsh", "dash"}
+# Shell invocation options that consume the next argv word as their value.
+_SHELL_SHORT_VALUE_OPTIONS = {"o", "O"}
+_SHELL_LONG_VALUE_OPTIONS = {"--rcfile", "--init-file"}
 # Shell words that only dispatch the next word, so `exec gh ...` launches gh.
 _LAUNCH_PREFIXES = {"exec", "command", "builtin"}
 # `env` options that take the next word as their value (GNU and BSD).
@@ -364,14 +367,38 @@ def _past_env(argv: list[str], path, cwd) -> tuple[list[str], str | None, object
     return words, path, cwd
 
 
+def _shell_c_script(argv: list[str]) -> str | None:
+    """Return the command string of a shell `-c` invocation, or None if `-c` is not set."""
+    words = argv[1:]
+    seen_c = False
+    i = 0
+    while i < len(words):
+        word = words[i]
+        if word in {"--", "-", "+"}:
+            i += 1
+            break
+        if word.startswith("--"):
+            i += 2 if word in _SHELL_LONG_VALUE_OPTIONS else 1
+            continue
+        if len(word) > 1 and word[0] in {"-", "+"}:
+            flags = word[1:]
+            if "c" in flags:
+                seen_c = True
+            i += 1 + sum(flag in _SHELL_SHORT_VALUE_OPTIONS for flag in flags)
+            continue
+        break
+    return words[i] if seen_c and i < len(words) else None
+
+
 def _is_real_gh_words(argv: list[str], *, path, cwd, extra_roots) -> bool:
     if argv and os.path.basename(argv[0]) == "env":
         argv, path, cwd = _past_env(argv, path, cwd)
     if not argv:
         return False
-    if os.path.basename(argv[0]) in _SHELL_NAMES and "-c" in argv[:-1]:
-        script = argv[argv.index("-c") + 1]
-        return _is_real_gh_text(script, path=path, cwd=cwd, extra_roots=extra_roots)
+    if os.path.basename(argv[0]) in _SHELL_NAMES:
+        script = _shell_c_script(argv)
+        if script is not None:
+            return _is_real_gh_text(script, path=path, cwd=cwd, extra_roots=extra_roots)
     return _exe_is_real_gh(argv[0], path=path, cwd=cwd, extra_roots=extra_roots)
 
 

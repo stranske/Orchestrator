@@ -4842,8 +4842,13 @@ def premerge_run(
     # The run's OWN spec, authored now from the issue the closer named: never the shared shadow spec,
     # which may predate an edit to the issue's checks, or name the issue the PR body links first.
     specs = premerge_spec_dir(target, head, resolved)
-    if str(resolved.get("ORCH_RUN_RUNTIME_AC", "")).strip() == "0":
-        result = {"state": "no_verdict", "reason": "paused by ORCH_RUN_RUNTIME_AC=0"}
+    skip_reason: str | None = None
+    if retired():
+        skip_reason = "runtime-ac-checks is retired"
+    elif str(resolved.get("ORCH_RUN_RUNTIME_AC", "")).strip() == "0":
+        skip_reason = "paused by ORCH_RUN_RUNTIME_AC=0"
+    if skip_reason is not None:
+        result = {"state": "no_verdict", "reason": skip_reason}
         finished = time.time()
         with _record_lock(path):
             current = _read_record(path)
