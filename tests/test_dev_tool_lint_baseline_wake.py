@@ -1046,6 +1046,7 @@ def test_doc_matches_pins_requires_nine_tools_and_matching_versions():
     marker = "<!-- measured-with: " + " ".join(f"{t}=1.2.3" for t in wake.REQUIRED_TOOLS) + " -->"
     assert wake._doc_matches_pins(f"# doc\n{marker}\n", pins) is True
     assert wake._doc_matches_pins("", pins) is False
+    # deliberate-break: use "black=1.2.3" only; pytest should fail until restored
     short_marker = "<!-- measured-with: black=1.2.3 ruff=1.2.3 -->"
     assert wake._doc_matches_pins(short_marker, pins) is False
     wrong = marker.replace("black=1.2.3", "black=9.9.9")
@@ -1512,6 +1513,7 @@ def test_first_pin_merge_comment_only_fast_exit_without_main_walk():
 
 def test_first_pin_merge_rejects_direct_push_without_merged_pr():
     head = "direct00" + "0" * 32
+    pulls_checked: list[str] = []
 
     def gh(argv: list[str]):
         if argv[0] == "api" and f"path={wake.PIN_PATH}" in argv[1]:
@@ -1536,12 +1538,80 @@ def test_first_pin_merge_rejects_direct_push_without_merged_pr():
         if argv[0] == "api" and argv[1] == f"repos/{wake.REPO}/commits/{head}":
             return {"files": [{"filename": wake.PIN_PATH}], "parents": [{"sha": ANCHOR}]}
         if argv[0] == "api" and argv[1].endswith(f"/commits/{head}/pulls"):
+            pulls_checked.append(head)
             return []
         if argv[0] == "api" and argv[1].startswith(f"repos/{wake.REPO}/contents/{wake.PIN_PATH}"):
-            return _pin_file_b64(head, head)
+            ref = argv[1].split("?ref=", 1)[1]
+            return _pin_file_b64(ref, head)
         raise AssertionError(argv)
 
     assert wake.first_pin_merge_after(gh_fn=gh) is None
+    assert pulls_checked == [head]
+
+
+def test_commit_is_merged_pr_on_main_validates_merged_at_and_base_ref():
+    head = "prcheck0" + "0" * 32
+    assert wake._commit_is_merged_pr_on_main(head, gh_fn=lambda _a: []) is False
+    assert (
+        wake._commit_is_merged_pr_on_main(
+            head, gh_fn=lambda _a: [{"merged_at": None, "base": {"ref": "main"}}]
+        )
+        is False
+    )
+    assert (
+        wake._commit_is_merged_pr_on_main(
+            head,
+            gh_fn=lambda _a: [{"merged_at": "2026-12-30T12:00:00Z", "base": {"ref": "release"}}],
+        )
+        is False
+    )
+    assert (
+        wake._commit_is_merged_pr_on_main(
+            head,
+            gh_fn=lambda _a: [{"merged_at": "2026-12-30T12:00:00Z", "base": {"ref": "main"}}],
+        )
+        is True
+    )
+
+
+def test_patch_changes_required_pin_values_handles_comments_and_bumps():
+    assert wake._patch_changes_required_pin_values("@@ -1 +1,2 @@\n+# comment only\n") is False
+    assert (
+        wake._patch_changes_required_pin_values(
+            "@@ -1 +1 @@\n-RUFF_VERSION=0.14.0\n+RUFF_VERSION=0.14.0\n"
+        )
+        is False
+    )
+    assert (
+        wake._patch_changes_required_pin_values("@@ -1 +1 @@\n-UNRELATED_KEY=1\n+UNRELATED_KEY=2\n")
+        is False
+    )
+    assert (
+        wake._patch_changes_required_pin_values(
+            "@@ -1 +1 @@\n-RUFF_VERSION=0.14.0\n+RUFF_VERSION=0.15.0\n"
+        )
+        is True
+    )
+
+
+def test_manual_baseline_pr_between_passes_base_main():
+    seen: list[list[str]] = []
+
+    def gh(argv: list[str]):
+        seen.append(argv)
+        return []
+
+    assert (
+        wake._manual_baseline_pr_between(
+            gh_fn=gh,
+            merge_at="2026-12-30T12:00:00Z",
+            docs_created_at="2026-12-30T14:00:00Z",
+        )
+        is None
+    )
+    assert len(seen) == 1
+    assert "--base" in seen[0]
+    assert seen[0][seen[0].index("--base") + 1] == "main"
 
 
 def test_refresh_does_not_latch_when_manual_baseline_disqualifier(tmp_path):
@@ -1574,6 +1644,84 @@ def test_refresh_does_not_latch_when_manual_baseline_disqualifier(tmp_path):
     assert result["ready"] is False
     assert result.get("reason") != "evidence latched"
     assert result.get("manual_baseline_pr") == 50
+
+
+def test_refresh_does_not_latch_on_failed_ci_gate_jobs_or_recorder_noop(tmp_path):
+    head = "1atch002" + "0" * 32
+    prev_ready = {
+        "ready": True,
+        "evaluated_at": 1,
+        "sync_merge": {"merge_sha": head},
+        "docs_pr": {"number": 99, "state": "OPEN"},
+    }
+
+    # Failed CI
+    wake.write_state(prev_ready, state_dir=tmp_path)
+
+    def gh_bad_ci(argv: list[str]):
+        if argv[:2] == ["run", "list"] and wake.CI_WORKFLOW in argv:
+            return [{"databaseId": 42, "headSha": head, "conclusion": "failure", "event": "push"}]
+        return _happy_gh(head)(argv)
+
+    res_ci = wake.refresh(gh_fn=gh_bad_ci, state_dir=tmp_path)
+    assert res_ci["ready"] is False
+    assert res_ci.get("reason") != "evidence latched"
+
+    # Failed Gate
+    wake.write_state(prev_ready, state_dir=tmp_path)
+
+    def gh_bad_gate(argv: list[str]):
+        if argv[:2] == ["run", "list"] and wake.GATE_WORKFLOW in argv:
+            return [{"databaseId": 43, "headSha": head, "conclusion": "failure", "event": "push"}]
+        return _happy_gh(head)(argv)
+
+    res_gate = wake.refresh(gh_fn=gh_bad_gate, state_dir=tmp_path)
+    assert res_gate["ready"] is False
+    assert res_gate.get("reason") != "evidence latched"
+
+    # Failed lint-baseline job
+    wake.write_state(prev_ready, state_dir=tmp_path)
+
+    def gh_bad_job(argv: list[str]):
+        if argv[:2] == ["run", "view"]:
+            return {
+                "jobs": [
+                    {"name": wake.MEASURE_JOB, "conclusion": "success"},
+                    {"name": wake.RECORD_JOB, "conclusion": "failure"},
+                ]
+            }
+        return _happy_gh(head)(argv)
+
+    res_job = wake.refresh(gh_fn=gh_bad_job, state_dir=tmp_path)
+    assert res_job["ready"] is False
+    assert res_job.get("reason") != "evidence latched"
+
+    # Recorder no-op (including stale prior ready state from #2237)
+    wake.write_state(
+        {
+            "ready": True,
+            "evaluated_at": 1,
+            "sync_merge": {"merge_sha": head},
+            "recorder_outcome": "no_pr_needed",
+        },
+        state_dir=tmp_path,
+    )
+
+    def gh_noop(argv: list[str]):
+        if argv[:2] == ["pr", "list"]:
+            return []
+        if (
+            argv[0] == "api"
+            and argv[1] == f"repos/{wake.REPO}/contents/{wake.BASELINE_DOC}?ref={head}"
+        ):
+            return _b64(f"## Prior measurement\n\n{SAMPLE_MARKER}\n")
+        return _happy_gh(head)(argv)
+
+    res_noop = wake.refresh(gh_fn=gh_noop, state_dir=tmp_path)
+    assert res_noop["ready"] is False
+    assert res_noop.get("recorder_outcome") == "no_pr_needed"
+    assert res_noop.get("reason") != "evidence latched"
+    assert "already records sync pins" in res_noop["reason"]
 
 
 def test_read_previous_state_ignores_non_object_json(tmp_path):

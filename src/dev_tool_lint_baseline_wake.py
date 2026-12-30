@@ -5,13 +5,13 @@ Nearest: ci_tested_merge.py - reads GitHub CI/Gate runs for a specific ``main`` 
 waits for one pin-changing sync merge and lint-baseline recorder evidence, then writes a
 ``state_json`` file for closer-core park triage.
 
-After merge commit ``0a106fae`` (#2069), detect the first first-parent ``main`` merge that changes
-``.github/workflows/autofix-versions.env``, require green CI and Gate on that head, successful
-``measure lint baseline`` and ``record lint baseline PR (main only)`` jobs on the push CI run, an
-automated non-draft ``chore(ci): record lint baseline`` PR from ``record-lint-baseline`` (open,
-merged, or closed after review) or a recorder no-op when ``docs/CI_LINT_BASELINE.md`` at the sync
-merge already records all nine measured pins, and no separately merged manual baseline-only PR in
-the evidence window.
+After merge commit ``0a106fae`` (#2069), detect the first first-parent ``main`` merged-PR commit
+that changes ``.github/workflows/autofix-versions.env`` pin values, require green CI and Gate on
+that head, successful ``measure lint baseline`` and ``record lint baseline PR (main only)`` jobs
+on the push CI run, an open or merged automated non-draft ``chore(ci): record lint baseline`` PR
+from ``record-lint-baseline``, and no separately merged manual baseline-only PR to ``main`` in
+the evidence window (failing closed if PR files are unreadable). Recorder no-op alone records
+``recorder_outcome="no_pr_needed"`` without setting ``ready=True``.
 """
 
 from __future__ import annotations
@@ -168,7 +168,7 @@ def _commit_is_merged_pr_on_main(commit_sha: str, *, gh_fn: Callable[[list[str]]
     if not isinstance(pulls, list) or not pulls:
         return False
     for row in pulls:
-        if not row.get("merged_at"):
+        if not isinstance(row, dict) or not row.get("merged_at"):
             continue
         base = row.get("base")
         if isinstance(base, dict) and str(base.get("ref") or "") == "main":
@@ -230,7 +230,6 @@ def _candidate_pin_merge_on_chain(
     after_sha: str,
     *,
     gh_fn: Callable[[list[str]], Any],
-    chain_bounded: bool = False,
 ) -> dict[str, Any] | None:
     for row in first_parents:
         sha = str(row.get("sha") or "")[:40]
@@ -240,13 +239,12 @@ def _candidate_pin_merge_on_chain(
         is_merge = isinstance(parents, list) and len(parents) >= 2
         if sha not in pin_shas and not (is_merge and _commit_touches_pin(sha, gh_fn=gh_fn)):
             continue
-        if not chain_bounded:
-            compared = _gh_json(
-                ["api", f"repos/{REPO}/compare/{after_sha}...{sha}"],
-                gh_fn=gh_fn,
-            )
-            if str(compared.get("status") or "") not in {"ahead", "identical", "diverged"}:
-                continue
+        compared = _gh_json(
+            ["api", f"repos/{REPO}/compare/{after_sha}...{sha}"],
+            gh_fn=gh_fn,
+        )
+        if str(compared.get("status") or "") not in {"ahead", "identical", "diverged"}:
+            continue
         if not _pin_values_changed(sha, gh_fn=gh_fn):
             continue
         if not _commit_is_merged_pr_on_main(sha, gh_fn=gh_fn):
@@ -287,27 +285,35 @@ def _any_post_anchor_pin_value_change(
     ]
     if not shas:
         return False
+    if len(shas) == 1 or gh_fn is not default_gh_json:
+        return any(
+            _pin_commit_after_anchor_has_value_change(sha, after_sha, gh_fn=gh_fn) for sha in shas
+        )
     workers = min(6, len(shas))
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [
-            pool.submit(_pin_commit_after_anchor_has_value_change, sha, after_sha, gh_fn=gh_fn)
-            for sha in shas
-        ]
+    pool = ThreadPoolExecutor(max_workers=workers)
+    futures = [
+        pool.submit(_pin_commit_after_anchor_has_value_change, sha, after_sha, gh_fn=gh_fn)
+        for sha in shas
+    ]
+    try:
         for fut in as_completed(futures):
             if fut.result():
+                for other in futures:
+                    other.cancel()
                 return True
-    return False
+        return False
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
 
 
 def first_pin_merge_after(
     after_sha: str = AFTER_MERGE_SHA, *, gh_fn: Callable[[list[str]], Any]
 ) -> dict[str, Any] | None:
-    """Oldest first-parent ``main`` commit after ``after_sha`` with pin value changes, or None.
+    """Oldest first-parent ``main`` merged-PR commit after ``after_sha`` with pin value changes.
 
-    Checks path-filtered commits on ``main`` first and compares the latest against ``after_sha``:
-    when no post-anchor pin change exists, returns in two API calls without walking ``main``.
-    Comment-only touches to ``PIN_PATH`` are ignored so Maint scheduling syncs do not satisfy
-    #2072 before a version-changing dev-tool sync lands.
+    Checks path-filtered commits on ``main`` first and compares against ``after_sha``: when no
+    post-anchor pin value change exists, returns without walking ``main``. Comment-only touches to
+    ``PIN_PATH`` and direct pushes without a merged PR targeting ``main`` are ignored.
     """
     pin_commits = _pin_commits_on_main(gh_fn=gh_fn)
     if not pin_commits:
@@ -315,17 +321,14 @@ def first_pin_merge_after(
     if not _any_post_anchor_pin_value_change(pin_commits, after_sha, gh_fn=gh_fn):
         return None
     first_parents = _first_parent_commits_after(after_sha, gh_fn=gh_fn)
-    chain_bounded = bool(first_parents)
     if not first_parents:
         first_parents = _walk_first_parent_chain(gh_fn=gh_fn, stop_prefix=None)
-        chain_bounded = False
     pin_shas = {str(row.get("sha") or "")[:40] for row in pin_commits if row.get("sha")}
     return _candidate_pin_merge_on_chain(
         first_parents,
         pin_shas,
         after_sha,
         gh_fn=gh_fn,
-        chain_bounded=chain_bounded,
     )
 
 
@@ -598,6 +601,11 @@ def evaluate(*, gh_fn: Callable[[list[str]], Any] | None = None) -> dict[str, An
             return out
         if _recorder_noop_verified(head, gh_fn=gh):
             out["recorder_outcome"] = "no_pr_needed"
+            out["reason"] = (
+                "recorder no-op (baseline doc at merge already records sync pins); "
+                "no open or merged non-draft automated record-lint-baseline docs PR"
+            )
+            return out
         out["reason"] = (
             "no open or merged non-draft automated record-lint-baseline docs PR "
             "and baseline doc at merge does not record sync pins"
@@ -639,6 +647,8 @@ def _read_previous_state(state_dir: Path | None) -> dict[str, Any] | None:
 def _evaluation_disqualifies_latch(evaluation: dict[str, Any]) -> bool:
     if evaluation.get("manual_baseline_pr"):
         return True
+    if evaluation.get("recorder_outcome") == "no_pr_needed":
+        return True
     ci = evaluation.get("ci_run")
     if isinstance(ci, dict) and str(ci.get("conclusion") or "") not in {"", "success"}:
         return True
@@ -651,6 +661,17 @@ def _evaluation_disqualifies_latch(evaluation: dict[str, Any]) -> bool:
     return False
 
 
+def _prev_state_is_latchable(prev: dict[str, Any] | None) -> bool:
+    if not prev or not prev.get("ready"):
+        return False
+    if prev.get("recorder_outcome") == "no_pr_needed":
+        return False
+    docs_pr = prev.get("docs_pr")
+    if isinstance(docs_pr, dict) and str(docs_pr.get("state") or "").upper() == "CLOSED":
+        return False
+    return True
+
+
 def refresh(
     *, gh_fn: Callable[[list[str]], Any] | None = None, state_dir: Path | None = None
 ) -> dict[str, Any]:
@@ -661,8 +682,8 @@ def refresh(
     if (
         not evaluation.get("ready")
         and not _evaluation_disqualifies_latch(evaluation)
-        and prev
-        and prev.get("ready")
+        and _prev_state_is_latchable(prev)
+        and prev is not None
         and prev_merge.get("merge_sha")
         and prev_merge.get("merge_sha") == eval_merge.get("merge_sha")
     ):
