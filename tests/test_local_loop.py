@@ -417,6 +417,22 @@ def test_cancelled_is_not_a_failed_conclusion():
     assert "CANCELLED" not in ll.FAILED_CONCLUSIONS
 
 
+def test_cancelled_in_failed_conclusions_is_not_held_for_repeat(monkeypatch):
+    """Behavioral deliberate-break: CANCELLED back in FAILED_CONCLUSIONS skips the repeat path."""
+    pr = cancelled_pr()
+    monkeypatch.setattr(
+        ll,
+        "FAILED_CONCLUSIONS",
+        ll.FAILED_CONCLUSIONS | {"CANCELLED"},
+    )
+    tick, launches, _ = make_tick(FakeGH([pr]))
+    tick.run()
+    assert not ll.rollup(pr)["cancelled"]
+    assert ll.rollup(pr)["failing"]
+    assert tick.items[0]["action"] == "round"
+    assert launches
+
+
 def test_a_failure_after_the_first_page_is_named(monkeypatch):
     gh, calls = paged_checks(monkeypatch)
     tick, launches, _ = make_tick(gh)

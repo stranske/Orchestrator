@@ -453,7 +453,11 @@ def rollup(pr: dict, contexts: list[dict] | None = None) -> dict:
                 running = True
                 continue
             conclusion = check.get("conclusion")
-            if conclusion == "CANCELLED" and conclusion not in FAILED_CONCLUSIONS:
+            if (
+                conclusion == "CANCELLED"
+                and _CANCELLED_EXCLUDED_FROM_FAILED
+                and "CANCELLED" not in FAILED_CONCLUSIONS
+            ):
                 cancelled.append({"name": name, "url": check.get("detailsUrl") or ""})
                 continue
             timestamps = check.get("startedAt") or "", check.get("completedAt") or ""
