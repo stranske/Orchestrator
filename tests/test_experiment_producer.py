@@ -2323,8 +2323,9 @@ def _write_fake_uv(bin_dir: Path, events_file: Path, *, fail_output: str | None 
 def test_the_sandbox_shows_only_the_names_of_the_parent_folders(tmp_path, monkeypatch):
     """#2316: each parent folder of wt and canon under HOME gets one literal file-read-metadata
     entry and no file-read* allow entry (no file contents, no directory listing)."""
-    import adapters
     from collections import Counter
+
+    import adapters
 
     quote = adapters._seatbelt_quote
 
