@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Verify issue #2273 regression in an isolated temp copy without mutating the checkout
 # or fetching moving origin/main:
-#   - Pre-fix: pinned commit a5c5c77a14bc0df8c5cbcda1cef887b795e8c6dc (fails with harvest AssertionError)
-#   - Post-fix: current working tree (passes)
+#   - Pre-fix: pinned commit a5c5c77a14bc0df8c5cbcda1cef887b795e8c6dc must exit 1 with pytest
+#     summary "1 failed" and the harvest AssertionError ("dispatch log must supply the chat id")
+#   - Post-fix: current working tree passes the same regression test
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
