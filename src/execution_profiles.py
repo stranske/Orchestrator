@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import random
+import re
 import sqlite3
 import time
 from collections.abc import Mapping
@@ -854,8 +855,25 @@ def profiles_for_agent(
     return sorted(rows, key=lambda row: row["profile_id"])
 
 
+def _exec_schema_statements(conn: sqlite3.Connection, sql_script: str) -> None:
+    """Run each DDL statement inside an open transaction without an implicit commit."""
+    start = 0
+    for separator in re.finditer(";", sql_script):
+        end = separator.end()
+        statement = sql_script[start:end]
+        if sqlite3.complete_statement(statement):
+            conn.execute(statement)
+            start = end
+    tail = sql_script[start:].strip()
+    if tail:
+        conn.execute(tail)
+
+
 def ensure_schema(conn: sqlite3.Connection, *, now: int | None = None) -> None:
-    conn.executescript(SCHEMA)
+    if getattr(conn, "in_transaction", False):
+        _exec_schema_statements(conn, SCHEMA)
+    else:
+        conn.executescript(SCHEMA)
     decision_info = conn.execute("PRAGMA table_info(routing_decisions_v2)").fetchall()
     decision_columns = {row[1] for row in decision_info}
     # The original table required profile-selection fields on every row. A relay

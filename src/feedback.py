@@ -1500,6 +1500,20 @@ def start_lock_counts() -> dict:
     return {**counts, "by_program": by_program}
 
 
+def _exec_statements(c: sqlite3.Connection, sql_script: str) -> None:
+    """Run each SQL statement in `sql_script` inside the caller's open transaction."""
+    start = 0
+    for separator in re.finditer(";", sql_script):
+        end = separator.end()
+        statement = sql_script[start:end]
+        if sqlite3.complete_statement(statement):
+            c.execute(statement)
+            start = end
+    tail = sql_script[start:].strip()
+    if tail:
+        c.execute(tail)
+
+
 def _conn(*, timeout: float = 5.0, deadline: float | None = None) -> sqlite3.Connection:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     if deadline is None:
@@ -1521,7 +1535,8 @@ def _conn(*, timeout: float = 5.0, deadline: float | None = None) -> sqlite3.Con
             # check for an ordinary caller, including its profile registry refresh.
             if (ensured or deadline is not None) and _read_user_version(c) == BRAIN_SCHEMA_VERSION:
                 return c
-            c.executescript(SCHEMA)
+            c.execute("BEGIN IMMEDIATE")
+            _exec_statements(c, SCHEMA)
             _migrate_schema(c)
             # Additive v2 profile tables live in the same durable Brain.  Import lazily
             # to keep execution_profiles independent from this connection factory.
