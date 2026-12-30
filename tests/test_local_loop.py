@@ -11,6 +11,7 @@ import json
 import pytest
 
 import local_loop as ll
+import paths
 import rate_incidents
 
 ISSUE_BODY = """## Scope
@@ -415,6 +416,13 @@ def test_cancelled_is_not_a_failed_conclusion():
     """#2167 deliberate-break pin: restoring CANCELLED to FAILED_CONCLUSIONS breaks repeat/holdoff."""
     assert ll._CANCELLED_EXCLUDED_FROM_FAILED
     assert "CANCELLED" not in ll.FAILED_CONCLUSIONS
+
+
+def test_cancelled_exclusion_flag_is_wired_in_rollup_source():
+    """#2167 deliberate-break: rollup must consult the flag (main already behaves; break drops wiring)."""
+    src = (paths.MODULE_DIR / "local_loop.py").read_text(encoding="utf-8")
+    guard = "and _CANCELLED_EXCLUDED_FROM_FAILED"
+    assert src.count(guard) == 1, guard
 
 
 def test_cancelled_in_failed_conclusions_is_not_held_for_repeat(monkeypatch):
