@@ -1155,6 +1155,8 @@ def _prepare_uv_test_env(repo: str, canon: Path) -> bool:
         return False
     if _venv_has_pytest(canon_path):
         return False
+    if not _pytest_extra_args(canon_path):
+        return False
     cmd = [
         _find_uv(),
         "sync",

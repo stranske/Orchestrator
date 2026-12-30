@@ -1753,6 +1753,8 @@ def test_the_sandbox_can_start_a_linked_interpreter_under_home(tmp_path, monkeyp
         assert f'(allow file-read* (literal "{path}"))' in profile
     for path in (library / "python3.14", library / "libpython3.14.dylib"):
         assert f'(allow file-read* (subpath "{path}"))' in profile
+    # #2313/#2316: globbed lib allows open the whole tree (~experiment_producer.py:1229-1230).
+    assert f'(allow file-read* (subpath "{prefix / "lib"}"))' not in profile
     assert f'(subpath "{library}")' not in profile
     assert f'(subpath "{prefix}")' not in profile
     assert f'(subpath "{home / "uv"}")' not in profile
@@ -1786,6 +1788,8 @@ def test_a_runner_in_a_broad_home_folder_does_not_open_that_folder(tmp_path):
         argv = producer._red_sandbox([str(program)], canon, canon, canon)
     for folder in (home / ".local", home / ".local/lib"):
         assert f'(subpath "{folder}")' not in argv[2]
+    # #2313/#2316: no broad read allow for all of ~/.local (~experiment_producer.py:1229-1230).
+    assert f'(allow file-read* (subpath "{home / ".local"}"))' not in argv[2]
 
     def read(path):
         return subprocess.run([*argv, str(path)], capture_output=True, text=True, timeout=30).stdout
@@ -2459,6 +2463,63 @@ def test_a_clone_without_pytest_is_prepared_before_the_sandbox(
         assert uv_events == []
         assert [e["event"] for e in events] == ["sandbox"]
         assert uv_timeouts == []
+
+
+def test_uv_locked_clone_without_pytest_extra_skips_preparation(tmp_path, monkeypatch):
+    """#2316: uv.lock without a pytest optional-dep/group skips prep; runner path classifies startup."""
+    pyproject = (
+        '[project]\nname = "demo"\nversion = "0.1.0"\n'
+        '[project.optional-dependencies]\napp = ["click"]\n'
+    )
+    canon, base_sha = _init_uv_clone(tmp_path, "clone-no-pytest-extra", pyproject)
+    _write_fake_python(canon / ".venv/bin/python", has_pytest=False)
+    events_file = tmp_path / "events-no-extra.jsonl"
+    fake_bin = tmp_path / "bin-no-extra"
+    _write_fake_uv(fake_bin, events_file, fail_output="uv must not run\n")
+    monkeypatch.setenv("PATH", str(fake_bin) + os.pathsep + os.environ.get("PATH", ""))
+
+    root = tmp_path / "exp-no-extra"
+    root.mkdir()
+    monkeypatch.setattr(exp_abcd.provision, "ensure_canonical", lambda repo: canon)
+    monkeypatch.setattr(
+        exp_abcd,
+        "exp_worktree",
+        lambda repo, exp_id, agent, member: tmp_path / f"{exp_id}-{member}",
+    )
+
+    def record_sandbox(argv, wt, c, r):
+        with events_file.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"event": "sandbox", "argv": argv}) + "\n")
+        return argv
+
+    monkeypatch.setattr(producer, "_red_sandbox", record_sandbox)
+
+    def derive(agent, prompt, wt):
+        (wt / "tests").mkdir(parents=True, exist_ok=True)
+        (wt / "tests/test_feature.py").write_text(
+            "def test_feature():\n    assert False\n", encoding="utf-8"
+        )
+        subprocess.run(["git", "-C", str(wt), "add", "tests/test_feature.py"], check=True)
+        subprocess.run(["git", "-C", str(wt), "commit", "-m", "failing test"], check=True)
+        (wt / "test-command.txt").write_text("pytest tests/test_feature.py", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="test runner crashed"):
+        producer.freeze_test(
+            "stranske/Demo",
+            "## Acceptance Criteria\n- [ ] feature works\n",
+            "prep-no-extra",
+            "codex",
+            base_sha,
+            root=root,
+            derive_fn=derive,
+        )
+    events = [
+        json.loads(line) for line in events_file.read_text(encoding="utf-8").splitlines() if line
+    ]
+    assert [
+        e for e in events if e.get("event") == "uv" and e.get("argv", [None])[0] == "sync"
+    ] == []
+    assert [e["event"] for e in events] == ["sandbox"]
 
 
 def test_a_failed_preparation_has_its_own_reason(tmp_path, monkeypatch):
