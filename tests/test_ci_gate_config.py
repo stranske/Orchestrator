@@ -49,6 +49,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 import sys
 import tomllib
 from pathlib import Path
@@ -683,6 +684,7 @@ def test_ci_workflow_records_lint_baseline_pr_after_merge():
     assert "github.event_name == 'push'" in job["if"]
     assert "github.ref == 'refs/heads/main'" in job["if"]
     assert "needs.detect-pins.outputs.pins_changed == 'true'" in job["if"]
+    assert "needs.detect-pins.outputs.baseline_stale == 'true'" in job["if"]
     assert "needs.lint-baseline.result == 'success'" in job["if"]
     assert job["permissions"] == {"contents": "write", "pull-requests": "write"}
     downloads = [
@@ -697,8 +699,87 @@ def test_ci_workflow_records_lint_baseline_pr_after_merge():
     assert "ci_lint_baseline.py --json" not in runs
     assert "--report" in runs
     assert "--update-doc docs/CI_LINT_BASELINE.md" in runs
+    assert 'git ls-remote "$remote_url" "refs/heads/${branch}"' in runs
+    assert '--force-with-lease="refs/heads/${branch}:${expected}"' in runs
     assert "gh pr create" in runs
     assert "--draft" not in runs
+
+
+def test_record_lint_baseline_pushes_twice_from_shallow_checkouts(tmp_path):
+    require_checkout()
+    workflow = yaml.safe_load(CI_WORKFLOW.read_text(encoding="utf-8"))
+    steps = workflow["jobs"]["record-lint-baseline"]["steps"]
+    step = next(step for step in steps if step.get("name") == "Open PR to record lint baseline")
+    push_script = step["run"].split("\nexisting=", 1)[0]
+
+    def git(*args: str, cwd: Path = tmp_path) -> str:
+        return subprocess.run(
+            ["git", *args], cwd=cwd, check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+    remote = tmp_path / "remote.git"
+    seed = tmp_path / "seed"
+    git("init", "--bare", str(remote))
+    git("init", "-b", "main", str(seed))
+    doc = Path("docs/CI_LINT_BASELINE.md")
+    (seed / doc).parent.mkdir()
+    (seed / doc).write_text("stale baseline\n", encoding="utf-8")
+    git("add", str(doc), cwd=seed)
+    git(
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-m",
+        "seed",
+        cwd=seed,
+    )
+    git("push", remote.as_uri(), "main", cwd=seed)
+    main = git("rev-parse", "HEAD", cwd=seed)
+    branch_ref = "refs/heads/chore/lint-baseline"
+
+    for measurement in ("first", "second"):
+        checkout = tmp_path / measurement
+        git(
+            "clone",
+            "--depth=1",
+            "--single-branch",
+            "--branch",
+            "main",
+            remote.as_uri(),
+            str(checkout),
+        )
+        assert git("rev-parse", "--is-shallow-repository", cwd=checkout) == "true"
+        assert git("for-each-ref", "--format=%(refname)", "refs/remotes", cwd=checkout) == (
+            "refs/remotes/origin/main"
+        )
+        git(
+            "config",
+            f"url.{remote.as_uri()}.insteadOf",
+            "https://x-access-token:test@github.com/example/repo.git",
+            cwd=checkout,
+        )
+        (checkout / doc).write_text(f"{measurement} baseline\n", encoding="utf-8")
+        result = subprocess.run(
+            ["bash", "-c", push_script],
+            cwd=checkout,
+            env={
+                **os.environ,
+                "GH_TOKEN": "test",
+                "GITHUB_REPOSITORY": "example/repo",
+                "GITHUB_SHA": main,
+            },
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stderr
+        assert git("--git-dir", str(remote), "rev-parse", branch_ref) == git(
+            "rev-parse", "HEAD", cwd=checkout
+        )
+        assert git("--git-dir", str(remote), "show", f"{branch_ref}:{doc}") == (
+            f"{measurement} baseline"
+        )
 
 
 def test_baseline_diagnostic_names_the_bumped_and_the_missing_pin():
