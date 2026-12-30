@@ -608,6 +608,13 @@ _mark_fail() {  # $1=step key, $2=optional hint
     echo "  ALERT: cadence step $1 has failed $n consecutive attempts -- needs owner attention"
   fi
 }
+# Only the deployed exec mirror may stamp live observer artifacts before instrument_findings
+# reconcile; a checkout may not (see instrument_findings.py live_state_refusal).
+_stamp_instrument_artifact() {
+  python3 "$ORCH/instrument_findings.py" stamp-artifact --instrument "$1" \
+    >> "$STAMP_DIR/instrument-findings.log" 2>&1 \
+    || echo "  [warn] instrument artifact stamp ($1) failed; see instrument-findings.log"
+}
 # Reconcile only after auth and the active-tick admission checks above. The
 # original local observation is reused; no second ledger/source poll occurs.
 if [[ "$mode" == "active" && "${followup_collected:-0}" == "1" ]] && ! _gh_deferred; then
@@ -919,6 +926,7 @@ if _cadence_due switch-review && _attempt_ok switch-review; then
   # Main-model changes on live work (owner decision 2026-12-23): refreshed first, so the review reads
   # this week's verdicts. A clear drop becomes one issue; nothing switches by itself.
   if python3 "$ORCH/model_change_review.py" --write >> "$STAMP_DIR/instrument-findings.log" 2>&1; then
+    _stamp_instrument_artifact model-change-review
     python3 "$ORCH/instrument_findings.py" reconcile --instrument model-change-review \
       >> "$STAMP_DIR/instrument-findings.log" 2>&1 || echo "  [warn] instrument findings (model change) failed; see instrument-findings.log"
   else
@@ -927,6 +935,7 @@ if _cadence_due switch-review && _attempt_ok switch-review; then
   if python3 "$ORCH/switch_review.py" "${switch_args[@]}" \
        > "$STAMP_DIR/switch-review.json" 2>> "$STAMP_DIR/switch-review.log"; then
     _mark_success switch-review
+    _stamp_instrument_artifact value-chain-monitor
     # EVERY value-chain row whose chain is inconsistent (a step above its upstream, or two readers
     # disagreeing) becomes one agent issue for its READER (owner decision 2026-12-22); an improvement
     # question about it waits meanwhile (F5, 2026-12-21). Closes when the row is consistent.
@@ -984,6 +993,7 @@ if _cadence_due capability-firing-monitor && _attempt_ok capability-firing-monit
   if python3 "$ORCH/capability_firing_monitor.py" --record --json \
        > "$STAMP_DIR/capability-firing-monitor.json" 2>> "$STAMP_DIR/capability-firing-monitor.log"; then
     _mark_success capability-firing-monitor
+    _stamp_instrument_artifact capability-firing-monitor
     # Each finding becomes one agent issue the opener starts; it closes when the monitor stops
     # reporting it (instrument_findings.py; ORCH_INSTRUMENT_FINDING_ISSUES=0 turns it off). Its own
     # failure never fails this step: the step's artifact is already written.
@@ -1060,6 +1070,7 @@ if _cadence_due capability-activation-audit && _attempt_ok capability-activation
     if python3 "$ORCH/capability_activation_audit.py" --snapshot --json \
          > "$STAMP_DIR/capability-activation.json" 2>> "$STAMP_DIR/capability-activation-audit.log"; then
       _mark_success capability-activation-audit
+      _stamp_instrument_artifact capability-activation-audit
       # Each unreachable row's defect becomes one agent issue (see the firing monitor step above).
       python3 "$ORCH/instrument_findings.py" reconcile --instrument capability-activation-audit \
         >> "$STAMP_DIR/instrument-findings.log" 2>&1 || echo "  [warn] instrument findings (activation) failed; see instrument-findings.log"
@@ -1078,6 +1089,7 @@ if _cadence_due route-weights-publication && _attempt_ok route-weights-publicati
          > "$STAMP_DIR/route-weights-publication.json" 2>> "$STAMP_DIR/instrument-findings.log"; then
     _mark_success route-weights-publication
     echo "  [cadence] route weights publication (daily): $(cat "$STAMP_DIR/route-weights-publication.json")"
+    _stamp_instrument_artifact route-weights-publication
     python3 "$ORCH/instrument_findings.py" reconcile --instrument route-weights-publication \
       >> "$STAMP_DIR/instrument-findings.log" 2>&1 || echo "  [warn] instrument findings (publication) failed; see instrument-findings.log"
   else
