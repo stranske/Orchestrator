@@ -487,6 +487,15 @@ def test_failure_on_second_page_is_not_named_without_continuation(monkeypatch):
     assert launches
 
 
+# Issue #2167: pytest nodes named in the issue acceptance criteria (not the deliberate-break row).
+ISSUE_2167_NAMED_ACCEPTANCE_NODES = (
+    "tests/test_local_loop.py::test_a_failure_after_the_first_page_is_named",
+    "tests/test_local_loop.py::test_an_unreadable_page_starts_no_round",
+    "tests/test_local_loop.py::test_a_real_failure_beside_a_cancelled_run_is_named",
+    "tests/test_local_loop.py::test_only_cancelled_checks_are_repeated_once",
+    "tests/test_local_loop.py::test_cancelled_twice_is_handed_over",
+)
+
 _CANCELLED_SET = (
     'FAILED_CONCLUSIONS = {"FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED"}'
 )
@@ -504,6 +513,12 @@ def _pytest_child(*nodes: str) -> subprocess.CompletedProcess[str]:
         text=True,
         cwd=str(paths.checkout_root(paths.MODULE_DIR)),
     )
+
+
+def test_issue_2167_named_acceptance_nodes_pass():
+    """Issue #2167: every acceptance-criterion test named in the issue body passes."""
+    result = _pytest_child(*ISSUE_2167_NAMED_ACCEPTANCE_NODES)
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_issue_2167_deliberate_break_then_restore():
@@ -532,10 +547,7 @@ def test_issue_2167_deliberate_break_then_restore():
     finally:
         path.write_text(original, encoding="utf-8")
 
-    restored = _pytest_child(
-        "tests/test_local_loop.py::test_only_cancelled_checks_are_repeated_once",
-        "tests/test_local_loop.py::test_a_failure_after_the_first_page_is_named",
-    )
+    restored = _pytest_child(*ISSUE_2167_NAMED_ACCEPTANCE_NODES)
     assert restored.returncode == 0, restored.stdout + restored.stderr
 
 
