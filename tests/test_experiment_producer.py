@@ -2326,6 +2326,8 @@ def test_the_sandbox_shows_only_the_names_of_the_parent_folders(tmp_path, monkey
     """#2316: each parent folder of wt and canon under HOME gets one literal file-read-metadata
     entry and no file-read* allow entry (no file contents, no directory listing)."""
     import re
+    import shutil
+    import uuid
     from collections import Counter
 
     import adapters
@@ -2339,50 +2341,54 @@ def test_the_sandbox_shows_only_the_names_of_the_parent_folders(tmp_path, monkey
     def metadata_rules(profile: str) -> list[str]:
         return metadata_rule_re.findall(profile)
 
-    home = (tmp_path / "home").resolve()
-    canon = home / "repos/group/clone"
-    wt = home / "work/trees/exp-wt"
+    home = Path.home().resolve()
+    layout = home / f".orch-2316-metadata-{uuid.uuid4().hex[:10]}"
+    canon = layout / "repos/group/clone"
+    wt = layout / "work/trees/exp-wt"
     root = tmp_path / "exp-root"
-    for directory in (canon, wt, root):
-        directory.mkdir(parents=True)
-    stub = tmp_path / "sandbox-exec"
-    stub.touch()
-    monkeypatch.setattr(exp_abcd.adapters, "SANDBOX_EXEC", str(stub))
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setattr(producer.Path, "home", classmethod(lambda cls: home))
+    layout.mkdir(parents=True)
+    try:
+        for directory in (canon, wt, root):
+            directory.mkdir(parents=True, exist_ok=True)
+        stub = tmp_path / "sandbox-exec"
+        stub.touch()
+        monkeypatch.setattr(exp_abcd.adapters, "SANDBOX_EXEC", str(stub))
 
-    profile = producer._red_sandbox(["pytest", "tests/test_x.py"], wt, canon, root)[2]
-    expected_parents = [
-        home,
-        home / "repos",
-        home / "repos/group",
-        home / "work",
-        home / "work/trees",
-    ]
-    assert Counter(metadata_rules(profile)) == Counter(
-        metadata_literal(parent) for parent in expected_parents
-    )
-    for parent in expected_parents:
-        assert f'(allow file-read* (literal "{parent}"))' not in profile
-        assert f'(allow file-read* (subpath "{parent}"))' not in profile
-        assert f'(allow file-read* file-write* (subpath "{parent}"))' not in profile
-        assert f'(allow file-read-metadata (subpath "{parent}"))' not in profile
-        if parent != home:
-            assert f'file-read* (literal "{parent}")' not in profile
-            assert f'file-read* (subpath "{parent}")' not in profile
+        profile = producer._red_sandbox(["pytest", "tests/test_x.py"], wt, canon, root)[2]
+        expected_parents = [
+            home,
+            layout,
+            layout / "repos",
+            layout / "repos/group",
+            layout / "work",
+            layout / "work/trees",
+        ]
+        assert Counter(metadata_rules(profile)) == Counter(
+            metadata_literal(parent) for parent in expected_parents
+        )
+        for parent in expected_parents:
+            assert f'(allow file-read* (literal "{parent}"))' not in profile
+            assert f'(allow file-read* (subpath "{parent}"))' not in profile
+            assert f'(allow file-read* file-write* (subpath "{parent}"))' not in profile
+            assert f'(allow file-read-metadata (subpath "{parent}"))' not in profile
+            if parent != home:
+                assert f'file-read* (literal "{parent}")' not in profile
+                assert f'file-read* (subpath "{parent}")' not in profile
 
-    assert f'(allow file-read-metadata (literal "{home.parent}"))' not in profile
-    assert f'(allow file-read-metadata (literal "{canon}"))' not in profile
-    assert f'(allow file-read-metadata (literal "{wt}"))' not in profile
+        assert f'(allow file-read-metadata (literal "{home.parent}"))' not in profile
+        assert f'(allow file-read-metadata (literal "{canon}"))' not in profile
+        assert f'(allow file-read-metadata (literal "{wt}"))' not in profile
 
-    outside_canon = (tmp_path / "outside/canon").resolve()
-    outside_wt = (tmp_path / "outside/wt").resolve()
-    outside_canon.mkdir(parents=True)
-    outside_wt.mkdir(parents=True)
-    outside_profile = producer._red_sandbox(
-        ["pytest", "tests/test_x.py"], outside_wt, outside_canon, root
-    )[2]
-    assert "file-read-metadata" not in outside_profile
+        outside_canon = (tmp_path / "outside/canon").resolve()
+        outside_wt = (tmp_path / "outside/wt").resolve()
+        outside_canon.mkdir(parents=True)
+        outside_wt.mkdir(parents=True)
+        outside_profile = producer._red_sandbox(
+            ["pytest", "tests/test_x.py"], outside_wt, outside_canon, root
+        )[2]
+        assert "file-read-metadata" not in outside_profile
+    finally:
+        shutil.rmtree(layout, ignore_errors=True)
 
 
 @pytest.mark.parametrize(
