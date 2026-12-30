@@ -388,7 +388,9 @@ def check_contexts(pr):
 def paged_checks(monkeypatch, *, state="FAILURE", page_error=False):
     pr = pr_node(state=state)
     pr["commits"]["nodes"][0]["commit"]["id"] = "commit-h1"
+    # Acceptance #2167: 120 checks, failure at place 95 (name check-95), page split 80+40.
     checks = [check_run(f"check-{n}", "SUCCESS") for n in range(1, 121)]
+    assert len(checks) == 120
     checks[94]["conclusion"] = "FAILURE"
     check_contexts(pr).update(
         nodes=checks[:80], pageInfo={"hasNextPage": True, "endCursor": "after-80"}
@@ -466,6 +468,7 @@ def test_cancelled_exclusion_flag_off_skips_repeat_path(monkeypatch):
 
 
 def test_a_failure_after_the_first_page_is_named(monkeypatch):
+    """Issue #2167 A1: 120 checks on two pages; sole failure at place 95 is named."""
     gh, calls = paged_checks(monkeypatch)
     tick, launches, _ = make_tick(gh)
     tick.run()
