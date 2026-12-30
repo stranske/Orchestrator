@@ -1906,13 +1906,22 @@ def _abcd_launches(now: int, exp_dir: Path | None = None) -> tuple[int, int] | N
     return launched, evaluated
 
 
-def _synthesis_reached(state: Mapping[str, Any], phases: frozenset[str]) -> bool:
-    if state.get("delivery_phase") in phases:
-        return True
+def _synthesis_phases(state: Mapping[str, Any]) -> set[str]:
+    current = state.get("delivery_phase")
+    if not isinstance(current, str):
+        raise ValueError("invalid synthesis delivery phase")
+    phases = {current}
     history = state.get("phase_history")
+    if history is None:
+        return phases
     if not isinstance(history, list):
-        return False
-    return any(isinstance(entry, Mapping) and entry.get("to") in phases for entry in history)
+        raise ValueError("invalid synthesis phase history")
+    for entry in history:
+        phase = entry.get("to") if isinstance(entry, Mapping) else None
+        if not isinstance(phase, str):
+            raise ValueError("invalid synthesis phase history entry")
+        phases.add(phase)
+    return phases
 
 
 def _synthesis_delivery_run_id(state: Mapping[str, Any]) -> str | None:
@@ -2043,22 +2052,21 @@ def _synthesis_population(
             state = json.loads((edir / "synthesis-promotion.json").read_text())
             if not isinstance(state, dict):
                 raise ValueError("non-object promotion state")
+            phases = _synthesis_phases(state)
         except FileNotFoundError:
-            state = None
+            pass  # a producer delivery receipt can record the invocation instead
         except (OSError, ValueError):
             # An unread promotion state can change each of these counts.
             invoked = None
             usable = None
             acted_runs = None
             continue
-        if state is not None:
+        else:
             if invoked is not None:
                 invoked += 1
-            acted = _synthesis_reached(state, SYNTHESIS_ACTED_PHASES)
-            if acted or _synthesis_reached(state, SYNTHESIS_USABLE_PHASES):
-                if usable is not None:
-                    usable += 1
-            if acted and acted_runs is not None:
+            if usable is not None and phases & SYNTHESIS_USABLE_PHASES:
+                usable += 1
+            if acted_runs is not None and phases & SYNTHESIS_ACTED_PHASES:
                 acted_runs.append(_synthesis_delivery_run_id(state))
             continue
         try:
