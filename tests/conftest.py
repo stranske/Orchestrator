@@ -718,11 +718,6 @@ def pytest_configure(config: pytest.Config) -> None:
         "external_guard_direct: the test installs the external-operation guard itself, so the "
         "suite fixture stays out of its way and restoration can see the unpatched callables",
     )
-    config.addinivalue_line(
-        "markers",
-        "checkout_only: builds from a git checkout; deselected in the flat exec mirror so it does "
-        "not charge mirror_skipped_max (#2256)",
-    )
     _GUARD = arm(TESTS_DIR)
     _WATCHED.clear()
     _WATCHED.update(_GUARD.watched)
@@ -730,28 +725,6 @@ def pytest_configure(config: pytest.Config) -> None:
     if _WATCHED and not _HOOK_INSTALLED:
         sys.addaudithook(_audit)  # cannot be removed; pytest_unconfigure empties what it watches
         _HOOK_INSTALLED = True
-
-
-def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
-    """Checkout-only regressions must not pytest-skip inside the exec mirror (#2256, PR #2062)."""
-    try:
-        import env_prereq
-    except ModuleNotFoundError:
-        # Miniature checkouts (tests/test_tracked_test_inputs.py) copy this conftest without src/.
-        return
-
-    if env_prereq.exec_mirror_shape() is None:
-        return
-    deselected: list[pytest.Item] = []
-    kept: list[pytest.Item] = []
-    for item in items:
-        if item.get_closest_marker("checkout_only") is not None:
-            deselected.append(item)
-        else:
-            kept.append(item)
-    if deselected:
-        config.hook.pytest_deselected(items=deselected)
-        items[:] = kept
 
 
 def pytest_unconfigure(config: pytest.Config) -> None:
