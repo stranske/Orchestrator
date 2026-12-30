@@ -3051,11 +3051,12 @@ def test_synthesis_outcomes_reads_outcomes_row_without_runs_row(tmp_path):
 
 @pytest.mark.parametrize("legacy_clear", [False, True])
 def test_synthesis_promotion_consistent_report_clears_inconsistent_chain_finding(
-    tmp_path, legacy_clear
+    tmp_path, monkeypatch, legacy_clear
 ):
-    """Orchestrator#2141: a consistent report retries closure after a failed GitHub update."""
-    import capabilities
+    """Orchestrator#2141: the weekly artifact drives closure and retries a failed GitHub update."""
+    import exp_abcd
     import instrument_findings as findings_mod
+    import switch_review
 
     exp_dir = tmp_path / "experiments"
     exp_dir.mkdir()
@@ -3087,6 +3088,29 @@ def test_synthesis_promotion_consistent_report_clears_inconsistent_chain_finding
     # Seed an open inconsistent_chain finding (as opened by the 2026-12-27 03:44Z artifact).
     state_dir = tmp_path / "state"
     state_dir.mkdir()
+    monkeypatch.setenv("ORCH_STATE_DIR", str(state_dir))
+    monkeypatch.setenv("ORCH_LOCAL_RUNTIME", str(state_dir))
+    for name, reader in (
+        ("switch_states", lambda **kw: {"held_off": [], "on_but_idle": []}),
+        ("stale_runners", lambda: []),
+        ("mirror_drift", lambda: {"status": "ok"}),
+        ("fleet_gates", lambda **kw: {}),
+        ("_exploration_gate", lambda: {}),
+        ("gate_expiry", lambda **kw: {}),
+    ):
+        monkeypatch.setattr(switch_review, name, reader)
+
+    artifact = state_dir / findings_mod.ARTIFACTS[findings_mod.VALUE_CHAIN]
+
+    def publish_weekly_review(at, experiments):
+        monkeypatch.setattr(exp_abcd, "EXP_DIR", experiments)
+        inputs = monitor.collect_inputs(
+            now=at, gh_fn=lambda args: (False, "", "offline fixture"), repos=[], db=db
+        )
+        report = switch_review.review(now=at, env={}, path=ledger, value_chain_inputs=inputs)
+        artifact.write_text(json.dumps(report))
+        return report
+
     mark = findings_mod.marker(
         findings_mod.VALUE_CHAIN, monitor.SYNTHESIS_CAPABILITY, "inconsistent_chain"
     )
@@ -3147,23 +3171,8 @@ def test_synthesis_promotion_consistent_report_clears_inconsistent_chain_finding
         )
     )
 
-    # Unread experiment dir holds the finding open rather than clearing it on missing data.
-    unread_section = monitor.report(
-        now=NOW,
-        path=ledger,
-        env={},
-        inputs={
-            "edges": [],
-            "populations": {
-                monitor.SYNTHESIS_CAPABILITY: monitor._synthesis_population(
-                    NOW, tmp_path / "absent", db=db
-                )
-            },
-        },
-    )
-    (state_dir / findings_mod.ARTIFACTS[findings_mod.VALUE_CHAIN]).write_text(
-        json.dumps({"generated_at": NOW, "value_chain": unread_section})
-    )
+    # An unread experiment directory holds the finding open.
+    publish_weekly_review(NOW, tmp_path / "absent")
     held = findings_mod.reconcile(
         findings_mod.VALUE_CHAIN,
         gh=fake_gh,
@@ -3173,21 +3182,20 @@ def test_synthesis_promotion_consistent_report_clears_inconsistent_chain_finding
     )
     assert held["held_unread"] == 1 and held["closed"] == 0 and issues[2141]["state"] == "open"
 
-    # Fixed reader with readable records emits no finding and closes the issue automatically.
-    consistent_section = monitor.report(
-        now=NOW,
-        path=ledger,
-        env={},
-        inputs={
-            "edges": [],
-            "populations": {
-                monitor.SYNTHESIS_CAPABILITY: monitor._synthesis_population(NOW, exp_dir, db=db)
-            },
-        },
+    report = publish_weekly_review(NOW + 60, exp_dir)
+    row = next(
+        row
+        for row in report["value_chain"]["rows"]
+        if row["capability"] == monitor.SYNTHESIS_CAPABILITY
     )
-    assert findings_mod.value_chain_findings({"value_chain": consistent_section}) == []
-    artifact = state_dir / findings_mod.ARTIFACTS[findings_mod.VALUE_CHAIN]
-    artifact.write_text(json.dumps({"generated_at": NOW + 60, "value_chain": consistent_section}))
+    assert row["integrity"] == "consistent"
+    assert (row["invocation_count"], row["usable"], row["acted_on"], row["outcome_success"]) == (
+        1,
+        1,
+        1,
+        1,
+    )
+    assert findings_mod.value_chain_findings(report) == []
     if legacy_clear:
         record = findings_mod.load_record(state_dir)
         record["findings"][fkey]["cleared_ts"] = NOW + 60
@@ -3204,7 +3212,7 @@ def test_synthesis_promotion_consistent_report_clears_inconsistent_chain_finding
     assert findings_mod.load_record(state_dir)["findings"][fkey]["cleared_ts"] is None
 
     fail_close = False
-    artifact.write_text(json.dumps({"generated_at": NOW + 120, "value_chain": consistent_section}))
+    publish_weekly_review(NOW + 120, exp_dir)
     cleared = findings_mod.reconcile(
         findings_mod.VALUE_CHAIN,
         gh=fake_gh,
