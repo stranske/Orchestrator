@@ -3049,8 +3049,11 @@ def test_synthesis_outcomes_reads_outcomes_row_without_runs_row(tmp_path):
     assert (chain["outcome"], chain["outcome_success"], chain["outcome_open"]) == (2, 2, 1)
 
 
-def test_synthesis_promotion_consistent_report_clears_inconsistent_chain_finding(tmp_path):
-    """Orchestrator#2141: consistent synthesis-promotion report clears the finding; unread holds it."""
+@pytest.mark.parametrize("legacy_clear", [False, True])
+def test_synthesis_promotion_consistent_report_clears_inconsistent_chain_finding(
+    tmp_path, legacy_clear
+):
+    """Orchestrator#2141: a consistent report retries closure after a failed GitHub update."""
     import capabilities
     import instrument_findings as findings_mod
 
@@ -3098,6 +3101,7 @@ def test_synthesis_promotion_consistent_report_clears_inconsistent_chain_finding
             "created_at": _iso(NOW - 3600),
         }
     }
+    fail_close = True
 
     def fake_gh(args):
         endpoint = next(a for a in args[1:] if a.startswith("repos/"))
@@ -3111,6 +3115,8 @@ def test_synthesis_promotion_consistent_report_clears_inconsistent_chain_finding
             fields = dict(
                 a.split("=", 1) for i, a in enumerate(args) if i > 0 and args[i - 1] == "-f"
             )
+            if fields.get("state") == "closed" and fail_close:
+                return False, "", "GitHub temporarily unavailable"
             issues[n]["state"] = fields["state"]
             issues[n]["state_reason"] = fields.get("state_reason")
         return True, "{}", ""
@@ -3180,18 +3186,40 @@ def test_synthesis_promotion_consistent_report_clears_inconsistent_chain_finding
         },
     )
     assert findings_mod.value_chain_findings({"value_chain": consistent_section}) == []
-    (state_dir / findings_mod.ARTIFACTS[findings_mod.VALUE_CHAIN]).write_text(
-        json.dumps({"generated_at": NOW + 60, "value_chain": consistent_section})
-    )
-    cleared = findings_mod.reconcile(
+    artifact = state_dir / findings_mod.ARTIFACTS[findings_mod.VALUE_CHAIN]
+    artifact.write_text(json.dumps({"generated_at": NOW + 60, "value_chain": consistent_section}))
+    if legacy_clear:
+        record = findings_mod.load_record(state_dir)
+        record["findings"][fkey]["cleared_ts"] = NOW + 60
+        findings_mod.record_path(state_dir).write_text(json.dumps(record))
+    failed = findings_mod.reconcile(
         findings_mod.VALUE_CHAIN,
         gh=fake_gh,
         now=NOW + 60,
         state_dir=state_dir,
         env={findings_mod.KILL_SWITCH: "1"},
     )
-    assert cleared["findings"] == 0 and cleared["closed"] == 1
+    assert (failed["findings"], failed["closed"], failed["open"], failed["errors"]) == (0, 0, 1, 1)
+    assert issues[2141]["state"] == "open"
+    assert findings_mod.load_record(state_dir)["findings"][fkey]["cleared_ts"] is None
+
+    fail_close = False
+    artifact.write_text(json.dumps({"generated_at": NOW + 120, "value_chain": consistent_section}))
+    cleared = findings_mod.reconcile(
+        findings_mod.VALUE_CHAIN,
+        gh=fake_gh,
+        now=NOW + 120,
+        state_dir=state_dir,
+        env={findings_mod.KILL_SWITCH: "1"},
+    )
+    assert (cleared["findings"], cleared["closed"], cleared["open"], cleared["errors"]) == (
+        0,
+        1,
+        0,
+        0,
+    )
     assert (issues[2141]["state"], issues[2141]["state_reason"]) == ("closed", "completed")
+    assert findings_mod.load_record(state_dir)["findings"][fkey]["cleared_ts"] == NOW + 120
 
 
 @pytest.fixture
