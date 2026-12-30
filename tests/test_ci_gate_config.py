@@ -680,6 +680,29 @@ def test_ci_workflows_measure_baseline_when_recorded_doc_is_stale():
     assert BASELINE_REPORT_ENV in suite_runs
 
 
+def test_ci_jobs_never_follow_a_sparse_checkout_with_a_full_one():
+    """actions/checkout v7 cannot undo an earlier sparse checkout of the same path in one job.
+
+    It runs `git sparse-checkout disable`, then unsets `extensions.worktreeConfig`, which revives the
+    first step's `core.sparseCheckout=true`. The second checkout then has only the sparse files, so
+    detect-pins could not import `ci_lint_baseline` and every push run on main failed from #2276 on.
+    """
+    require_checkout()
+    offenders = []
+    for job_name, job in yaml.safe_load(CI_WORKFLOW.read_text(encoding="utf-8"))["jobs"].items():
+        sparse_paths = set()
+        for step in job.get("steps") or []:
+            if not str(step.get("uses", "")).startswith("actions/checkout@"):
+                continue
+            inputs = step.get("with") or {}
+            target = str(inputs.get("path") or ".")
+            if inputs.get("sparse-checkout"):
+                sparse_paths.add(target)
+            elif target in sparse_paths:
+                offenders.append(f"{job_name}:{target}")
+    assert offenders == []
+
+
 def test_ci_workflow_records_lint_baseline_pr_after_merge():
     """After a pin-change PR merges to main, ci.yml reuses the measured artifact to open a PR."""
     require_checkout()
