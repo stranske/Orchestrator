@@ -5,9 +5,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
-import re
 import shutil
-import subprocess
 import sys
 import tempfile
 import time
@@ -840,33 +838,186 @@ def test_replay_trial_retention_env_override_and_disable(
             replay_trial.unseal(ten_day_venv)
 
 
-def test_issue_2273_regression_fails_on_main_dispatcher_passes_after_fix():
-    """Two-revision proof: harvest regression fails on origin/main's dispatcher, passes with the fix.
+def test_held_claim_unreadable_or_unstamped_meta_fails_closed(isolated_runtime_state):
+    """Unstamped or unreadable meta on a held claim must fail closed so prune deletes nothing."""
+    _parent, agent_runtime, _handoff, _db_path = isolated_runtime_state
 
-    Runs scripts/verify_issue_2273_retention_regression.sh, which temporarily swaps
-    src/dispatcher.py to origin/main for test_live_claim_run_id_harvests_chat_id_from_dispatch_log.
-    """
-    repo_root = Path(__file__).resolve().parents[1]
-    script = repo_root / "scripts" / "verify_issue_2273_retention_regression.sh"
-    assert script.is_file(), "scripts/verify_issue_2273_retention_regression.sh must exist"
-    proc = subprocess.run(
-        ["bash", str(script)],
-        cwd=repo_root,
-        capture_output=True,
-        text=True,
-        timeout=180,
-        check=False,
+    chats_dir = agent_runtime / "cursor" / ".cursor" / "chats"
+    chats_dir.mkdir(parents=True)
+    old_chat = chats_dir / "old_unprotected_chat"
+    old_chat.mkdir()
+    (old_chat / "data.json").write_text('{"old": true}')
+
+    now = time.time()
+    _set_tree_mtime(old_chat, now - (40 * 86400))
+
+    claim_dir = claims._claims_dir() / claims._slug("stranske/Orchestrator#2273-unstamped")
+    claim_dir.mkdir(parents=True)
+    os.utime(claim_dir, (now, now))
+
+    # 1. Unstamped held claim (no meta file yet, dir mtime within TTL)
+    with pytest.raises(RuntimeError, match="held claim meta unreadable"):
+        _collect_active_agent_runtime_sessions(now)
+    report = prune_agent_runtime(retention_days=30.0, now=now, dry_run=False)
+    assert report["blind"] is not None
+    assert "held claim meta unreadable" in report["blind"]
+    assert report["bytes_removed"] == 0
+    assert old_chat.exists()
+
+    # 2. Corrupt JSON meta on a held claim
+    (claim_dir / "meta").write_text("{corrupt json", encoding="utf-8")
+    os.utime(claim_dir, (now, now))
+    with pytest.raises(RuntimeError, match="held claim meta unreadable"):
+        _collect_active_agent_runtime_sessions(now)
+    report = prune_agent_runtime(retention_days=30.0, now=now, dry_run=False)
+    assert report["blind"] is not None
+    assert "held claim meta unreadable" in report["blind"]
+    assert report["bytes_removed"] == 0
+    assert old_chat.exists()
+
+    # 3. Non-dict JSON meta on a held claim
+    (claim_dir / "meta").write_text('["not-a-dict"]', encoding="utf-8")
+    os.utime(claim_dir, (now, now))
+    with pytest.raises(RuntimeError, match="held claim meta unreadable"):
+        _collect_active_agent_runtime_sessions(now)
+    report = prune_agent_runtime(retention_days=30.0, now=now, dry_run=False)
+    assert report["blind"] is not None
+    assert "held claim meta unreadable" in report["blind"]
+    assert report["bytes_removed"] == 0
+    assert old_chat.exists()
+
+
+def test_unreadable_dispatch_log_fails_closed(
+    isolated_runtime_state, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """If a live claim's dispatch log raises OSError on stat/read, prune must fail closed."""
+    _parent, agent_runtime, _handoff, _db_path = isolated_runtime_state
+
+    chats_dir = agent_runtime / "cursor" / ".cursor" / "chats"
+    chats_dir.mkdir(parents=True)
+    old_chat = chats_dir / "old_chat_when_log_unreadable"
+    old_chat.mkdir()
+    (old_chat / "data.json").write_text('{"old": true}')
+
+    now = time.time()
+    _set_tree_mtime(old_chat, now - (40 * 86400))
+
+    log_dir = tmp_path / "dispatch-logs"
+    log_dir.mkdir()
+    missing_log = log_dir / "stranske__Orchestrator_2273.cursor.log"
+
+    target = "stranske/Orchestrator#2273-unreadable-log"
+    assert claims.claim(target, "cursor", pid=os.getpid())
+    assert claims.update_metadata(
+        target,
+        "cursor",
+        run_id="stranske__Orchestrator_2273-cursor-1735512345678901234",
+        log=str(missing_log),
     )
-    combined = proc.stdout + proc.stderr
-    assert proc.returncode == 0, combined[-8000:]
-    sha_line = re.compile(
-        r"pre-fix dispatcher source: origin/main \(([0-9a-f]{40})\)\n"
-        r"post-fix dispatcher source: branch head \(([0-9a-f]{40})\)"
+
+    # 1. stat() OSError (missing dispatch log)
+    with pytest.raises(RuntimeError, match="dispatch log unreadable"):
+        _collect_active_agent_runtime_sessions(now)
+    report = prune_agent_runtime(retention_days=30.0, now=now, dry_run=False)
+    assert report["blind"] is not None
+    assert "dispatch log unreadable" in report["blind"]
+    assert report["bytes_removed"] == 0
+    assert old_chat.exists()
+
+    # 2. open()/read() OSError (unreadable existing dispatch log)
+    missing_log.write_text('{"chat_id": "prod-chat-abc12345"}\n', encoding="utf-8")
+    real_path_open = Path.open
+
+    def fail_open(self: Path, *args, **kwargs):
+        if self == missing_log:
+            raise PermissionError("simulated unreadable dispatch log")
+        return real_path_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", fail_open)
+
+    with pytest.raises(RuntimeError, match="dispatch log unreadable"):
+        _collect_active_agent_runtime_sessions(now)
+    report = prune_agent_runtime(retention_days=30.0, now=now, dry_run=False)
+    assert report["blind"] is not None
+    assert "dispatch log unreadable" in report["blind"]
+    assert report["bytes_removed"] == 0
+    assert old_chat.exists()
+
+
+def test_live_vibe_claim_protects_matching_worktree_session(isolated_runtime_state, tmp_path: Path):
+    """Live Vibe claims protect sessions whose meta.json working_directory matches claim worktree."""
+    _parent, agent_runtime, _handoff, _db_path = isolated_runtime_state
+
+    vibe_sessions = agent_runtime / "vibe" / ".vibe" / "logs" / "session"
+    vibe_sessions.mkdir(parents=True)
+
+    live_wt = tmp_path / "worktree-live"
+    live_wt.mkdir()
+    other_wt = tmp_path / "worktree-other"
+    other_wt.mkdir()
+
+    now = time.time()
+    old_time = now - (40 * 86400)
+
+    # 1. Old Vibe session matching live claim's worktree -> must be protected
+    live_session = vibe_sessions / "session_20261119_100000_live0001"
+    live_session.mkdir()
+    (live_session / "meta.json").write_text(
+        json.dumps({"environment": {"working_directory": str(live_wt.resolve())}}),
+        encoding="utf-8",
     )
-    sha_match = sha_line.search(proc.stdout)
-    assert sha_match, "verify script must log full SHAs for both dispatcher revisions"
-    main_sha, fix_sha = sha_match.group(1), sha_match.group(2)
-    assert main_sha != fix_sha, "pre-fix and post-fix dispatcher sources must differ"
-    assert "pre-fix dispatcher: regression failed as expected" in proc.stdout
-    assert "pre-fix harvest AssertionError confirmed" in proc.stdout
-    assert "post-fix dispatcher: regression passed" in proc.stdout
+    _set_tree_mtime(live_session, old_time)
+
+    # 2. Old Vibe session for an unrelated worktree -> must be pruned
+    other_session = vibe_sessions / "session_20261119_100000_other002"
+    other_session.mkdir()
+    (other_session / "meta.json").write_text(
+        json.dumps({"environment": {"working_directory": str(other_wt.resolve())}}),
+        encoding="utf-8",
+    )
+    _set_tree_mtime(other_session, old_time)
+
+    # 3. Old Vibe session with malformed meta.json -> skipped safely, not crashing or blinding
+    bad_meta_session = vibe_sessions / "session_20261119_100000_bad00003"
+    bad_meta_session.mkdir()
+    (bad_meta_session / "meta.json").write_text("{malformed", encoding="utf-8")
+    _set_tree_mtime(bad_meta_session, old_time)
+
+    # 4. Symlinked Vibe session pointing outside AGENT_RUNTIME_DIR -> skipped safely
+    outside_session = tmp_path / "outside-vibe-session"
+    outside_session.mkdir()
+    (outside_session / "meta.json").write_text(
+        json.dumps({"environment": {"working_directory": str(live_wt.resolve())}}),
+        encoding="utf-8",
+    )
+    _set_tree_mtime(outside_session, old_time)
+    symlink_session = vibe_sessions / "session_20261119_100000_link0004"
+    symlink_session.symlink_to(outside_session)
+
+    log_dir = tmp_path / "dispatch-logs"
+    log_dir.mkdir()
+    log_file = log_dir / "stranske__Orchestrator_2273.vibe.log"
+    log_file.write_text("vibe running without session id in log\n", encoding="utf-8")
+
+    target = "stranske/Orchestrator#2273-vibe"
+    assert claims.claim(target, "vibe", pid=os.getpid())
+    assert claims.update_metadata(
+        target,
+        "vibe",
+        run_id="stranske__Orchestrator_2273-vibe-1735512345678901234",
+        log=str(log_file),
+        worktree=str(live_wt),
+    )
+
+    harvested = _collect_active_agent_runtime_sessions(now)
+    assert live_session.name in harvested
+    assert other_session.name not in harvested
+    assert symlink_session.name not in harvested
+
+    report = prune_agent_runtime(retention_days=30.0, now=now, dry_run=False)
+    assert report["failed"] == 0
+    assert report["blind"] is None
+    assert live_session.exists(), "Live Vibe session matching claim worktree must survive pruning"
+    assert not other_session.exists(), "Unrelated expired Vibe session must be pruned"
+    assert not bad_meta_session.exists(), "Malformed expired Vibe session must be pruned"
+    assert outside_session.exists() and symlink_session.is_symlink()

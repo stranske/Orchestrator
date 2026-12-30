@@ -1120,22 +1120,79 @@ def _resume_tokens_from_dispatch_log(log_path: Path) -> set[str]:
     """Read a live claim's dispatch log for session tokens when meta only carries orchestrator run_id."""
     try:
         size = log_path.stat().st_size
-    except OSError:
-        return set()
+    except OSError as exc:
+        raise RuntimeError(f"dispatch log unreadable: {log_path}: {exc}") from exc
     try:
         with log_path.open("rb") as handle:
             if size > _DISPATCH_LOG_HARVEST_MAX_BYTES:
                 handle.seek(-_DISPATCH_LOG_HARVEST_MAX_BYTES, os.SEEK_END)
             payload = handle.read()
-    except OSError:
-        return set()
+    except OSError as exc:
+        raise RuntimeError(f"dispatch log unreadable: {log_path}: {exc}") from exc
     lines = payload.decode("utf-8", errors="replace").splitlines()
     return _resume_tokens_from_log_lines(lines)
+
+
+def _normalize_worktree_path(raw: str) -> str:
+    stripped = raw.strip()
+    if not stripped:
+        return ""
+    try:
+        return str(Path(stripped).expanduser().resolve())
+    except OSError:
+        return stripped
+
+
+def _vibe_sessions_for_worktrees(worktrees: set[str]) -> set[str]:
+    """Return Vibe session directory names whose meta.json working_directory matches a live worktree."""
+    normalized = {_normalize_worktree_path(wt) for wt in worktrees if wt.strip()}
+    normalized.discard("")
+    if not normalized or not AGENT_RUNTIME_DIR.is_dir():
+        return set()
+    try:
+        runtime_root = AGENT_RUNTIME_DIR.resolve()
+    except OSError as exc:
+        raise RuntimeError(f"runtime root unreadable during vibe session scan: {exc}") from exc
+    vibe_agent_dir = AGENT_RUNTIME_DIR / "vibe"
+    vibe_sessions_dir = vibe_agent_dir / ".vibe" / "logs" / "session"
+    if (
+        not _is_safe_runtime_path(vibe_agent_dir, runtime_root)
+        or not vibe_agent_dir.is_dir()
+        or not _is_safe_runtime_path(vibe_sessions_dir, runtime_root, stop_at=vibe_agent_dir)
+        or not vibe_sessions_dir.is_dir()
+    ):
+        return set()
+    try:
+        session_entries = list(vibe_sessions_dir.iterdir())
+    except OSError as exc:
+        raise RuntimeError(f"vibe session scan failed: {exc}") from exc
+
+    matched: set[str] = set()
+    for session_dir in session_entries:
+        if not _is_safe_runtime_path(session_dir, runtime_root) or not session_dir.is_dir():
+            continue
+        meta_path = session_dir / "meta.json"
+        if not _is_safe_runtime_path(meta_path, runtime_root) or not meta_path.is_file():
+            continue
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8", errors="ignore") or "{}")
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(meta, dict):
+            continue
+        env = meta.get("environment")
+        if not isinstance(env, dict):
+            continue
+        wd = env.get("working_directory")
+        if isinstance(wd, str) and wd.strip() and _normalize_worktree_path(wd) in normalized:
+            matched.add(session_dir.name)
+    return matched
 
 
 def _collect_active_agent_runtime_sessions(now: float) -> set[str]:
     """Collect active session/conversation tokens and paths from live claims and Brain resume_tokens."""
     tokens: set[str] = set()
+    live_vibe_worktrees: set[str] = set()
 
     cdir = claims._claims_dir()
     if cdir.is_dir():
@@ -1151,11 +1208,15 @@ def _collect_active_agent_runtime_sessions(now: float) -> set[str]:
                 or ".dead." in claim_dir.name
             ):
                 continue
-            if not claims._is_held(claim_dir, claims.CLAIM_TTL_DEFAULT, now):
+            try:
+                held = claims._is_held(claim_dir, claims.CLAIM_TTL_DEFAULT, now)
+            except (AttributeError, TypeError, ValueError, OSError) as exc:
+                raise RuntimeError(f"held claim meta unreadable: {claim_dir.name}: {exc}") from exc
+            if not held:
                 continue
             meta = claims._read_meta(claim_dir)
             if not isinstance(meta, dict):
-                continue
+                raise RuntimeError(f"held claim meta unreadable: {claim_dir.name}")
             for key in _CLAIM_SESSION_META_KEYS:
                 val = meta.get(key)
                 if isinstance(val, str) and val.strip():
@@ -1163,6 +1224,13 @@ def _collect_active_agent_runtime_sessions(now: float) -> set[str]:
             log_val = meta.get("log")
             if isinstance(log_val, str) and log_val.strip():
                 tokens.update(_resume_tokens_from_dispatch_log(Path(log_val.strip())))
+            if str(meta.get("agent") or "").strip() == "vibe":
+                wt_val = meta.get("worktree")
+                if isinstance(wt_val, str) and wt_val.strip():
+                    live_vibe_worktrees.add(wt_val.strip())
+
+    if live_vibe_worktrees:
+        tokens.update(_vibe_sessions_for_worktrees(live_vibe_worktrees))
 
     try:
         with contextlib.closing(feedback._conn()) as conn:
