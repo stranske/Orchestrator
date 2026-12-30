@@ -845,7 +845,7 @@ def _fleet_pr_measures(gh, now: int, repos: list[str], *, flow: bool) -> dict:
     from backlog import _has_agent_label, _pr_issue_refs
 
     intervals = []
-    opened = merged = pending = preclosed = 0
+    opened = merged = pending = preclosed = left_out = usable_refs = 0
     issues = {}
     for repo in repos:
         for pr in _fleet_recent_prs(gh, repo, now):
@@ -895,17 +895,21 @@ def _fleet_pr_measures(gh, now: int, repos: list[str], *, flow: bool) -> dict:
                 if key not in issues:
                     issues[key] = _fleet_json(gh, ["api", f"repos/{repo}/issues/{number}"])
                 issue = issues[key]
+                if not isinstance(issue, Mapping):
+                    raise _FleetReadError("would need a GitHub issue object")
                 if "pull_request" in issue:
-                    raise _FleetReadError("would need Closes references resolving to issues")
+                    left_out += 1
+                    continue
+                usable_refs += 1
                 if flow:
                     released |= "repo-review-approved" in _fleet_labels(issue, "issue")
                     continue
                 if merged_at is None:
                     continue
-                if issue["state"] == "open":
+                if issue.get("state") == "open":
                     pending += 1
-                elif issue["state"] == "closed":
-                    closed = _fleet_stamp(issue["closed_at"])
+                elif issue.get("state") == "closed":
+                    closed = _fleet_stamp(issue.get("closed_at"))
                     if closed < merged_at:
                         preclosed += 1
                     elif closed <= now:
@@ -925,19 +929,26 @@ def _fleet_pr_measures(gh, now: int, repos: list[str], *, flow: bool) -> dict:
         f"same-repo closingIssuesReferences and {join}"
     )
     if flow:
+        if left_out and not usable_refs:
+            raise _FleetReadError(
+                f"would need issue references resolving to issues "
+                f"(0 usable references; {left_out} left out)"
+            )
         return _fleet_measured(
             f"opened {opened / 2:g}/day, merged {merged / 2:g}/day "
-            f"({opened} opened, {merged} merged; current issue approval labels)",
+            f"({opened} opened, {merged} merged; current issue approval labels; "
+            f"{left_out} left out)",
             evidence,
         )
     if not intervals:
         raise _FleetReadError(
             f"would need closed issues after agent PR merges in 48 h "
-            f"(0 observed pairs; {pending} still open; {preclosed} closed before merge)"
+            f"(0 observed pairs; {pending} still open; {preclosed} closed before merge; "
+            f"{left_out} left out)"
         )
     return _fleet_measured(
         f"median {statistics.median(intervals):g} min ({len(intervals)} PR/issue pairs; "
-        f"{pending} still open; {preclosed} closed before merge)",
+        f"{pending} still open; {preclosed} closed before merge; {left_out} left out)",
         evidence,
     )
 
@@ -1341,16 +1352,72 @@ def _registered_consumer_repos(
     return list(MAINT_68_REGISTRY_FALLBACK), reason
 
 
-def _checks_all_green(status_check_rollup: object) -> bool:
-    if not isinstance(status_check_rollup, dict):
-        return False
-    state = str(status_check_rollup.get("state") or "").upper()
-    if state == "SUCCESS":
-        return True
-    contexts = status_check_rollup.get("contexts") or []
-    if not isinstance(contexts, list) or not contexts:
-        return False
-    return all(str((row or {}).get("state") or "").upper() == "SUCCESS" for row in contexts)
+PR_LIST_CHECKS_MAX = 100  # `gh pr list` returns at most this many checks of a pull request
+_CHECK_PASSED = {"SUCCESS", "SKIPPED", "NEUTRAL"}
+_CHECK_NOT_PASSED = {"FAILURE", "ERROR", "PENDING", "EXPECTED"}  # the other totals GitHub gives
+_CHECK_UNFINISHED = {"QUEUED", "IN_PROGRESS", "WAITING", "PENDING", "REQUESTED"}
+
+
+def _checks_all_green(status_check_rollup: object) -> bool | None:
+    """Are all checks of this `statusCheckRollup` green? None when the reply cannot say.
+
+    `gh pr list` and `gh pr view` return a LIST: check runs with `status` and `conclusion`, commit
+    statuses with `state`. As in `gh pr checks` the newest run of a check counts; checks that share a name
+    within one run (the legs of a matrix), or that started together, all count. A GraphQL reply is a
+    dictionary with the total `state`. Until #2179 only the dictionary was read, so each list read "no".
+    """
+    if isinstance(status_check_rollup, dict):
+        total = str(status_check_rollup.get("state") or "").upper()
+        if total == "SUCCESS":
+            return True
+        green = _checks_all_green(status_check_rollup.get("contexts") or None)
+        return False if green is None and total in _CHECK_NOT_PASSED else green
+    if not isinstance(status_check_rollup, list) or not status_check_rollup:
+        return None
+    checks: dict[tuple, dict[str, list[tuple[str, str]]]] = {}
+    for row in status_check_rollup:
+        if not isinstance(row, dict):
+            return None
+        result = row.get("state")
+        if result is None and "status" in row:
+            status = str(row["status"] or "").upper()
+            if status == "COMPLETED":
+                result = row.get("conclusion")
+            elif status in _CHECK_UNFINISHED:
+                result = "PENDING"
+        if not result:
+            return None
+        name = row.get("name") or row.get("context") or len(checks)
+        # A queued run has no start time yet and is the newest all the same.
+        started = "~" if result == "PENDING" else str(row.get("startedAt") or "")
+        run = re.search(r"/actions/runs/(\d+)", str(row.get("detailsUrl") or ""))
+        runs = checks.setdefault((row.get("workflowName"), name), {})
+        runs.setdefault(run[1] if run else started, []).append((started, str(result).upper()))
+    for runs in checks.values():
+        last = max(max(rows)[0] for rows in runs.values())
+        for rows in runs.values():
+            if max(rows)[0] == last and any(
+                result not in _CHECK_PASSED for _started, result in rows
+            ):
+                return False
+    return True
+
+
+def _pr_checks_green(repo: str, pr: dict, *, gh_fn) -> bool | None:
+    """`_checks_all_green` for a `gh pr list` row. A list at the limit may be cut, so unless it already
+    shows a failure the full one is read; None when that read fails."""
+    rollup = pr.get("statusCheckRollup")
+    green = _checks_all_green(rollup)
+    if green is False or not isinstance(rollup, list) or len(rollup) < PR_LIST_CHECKS_MAX:
+        return green
+    ok, out, _reason = gh_fn(
+        ["pr", "view", str(pr.get("number")), "--repo", repo, "--json", "statusCheckRollup"]
+    )
+    try:
+        reply = json.loads(out) if ok else None
+    except json.JSONDecodeError:
+        return None
+    return _checks_all_green(reply.get("statusCheckRollup")) if isinstance(reply, dict) else None
 
 
 _REVIEW_THREADS_QUERY = (
@@ -1505,12 +1572,15 @@ def _open_canaries(*, now: int, gh_fn, repos_fn) -> dict:
                 continue
             created = _parse_iso_ts(str(pr.get("createdAt") or ""))
             age_days = None if created is None else round((now - created) / 86400, 1)
-            checks_green = _checks_all_green(pr.get("statusCheckRollup"))
+            checks_green = _pr_checks_green(repo, pr, gh_fn=gh_fn)
             unresolved, thread_reason = _unresolved_review_threads(
                 repo, int(pr["number"]), gh_fn=gh_fn
             )
             drainable = (
-                checks_green and unresolved == 0 and age_days is not None and thread_reason == ""
+                checks_green is True
+                and unresolved == 0
+                and age_days is not None
+                and thread_reason == ""
             )
             rows.append(
                 {
@@ -1551,6 +1621,7 @@ def _open_canaries(*, now: int, gh_fn, repos_fn) -> dict:
         "open": open_rows,
         "open_count": len(open_rows),
         "drainable_count": drainable_count,
+        "checks_unknown_count": sum(1 for row in open_rows if row["checks_green"] is None),
         "repos_checked": len(repos),
         "registry_fallback": used_registry_fallback,
         "measurement": measurement,
@@ -3372,6 +3443,7 @@ def review(
         value_chain["total"] = len(shown)
     import adjudicator_live
     import adjudicator_retro
+    import playbook_miner
 
     rep = {
         "auto_renew": auto_renew,
@@ -3381,6 +3453,7 @@ def review(
         "adjudicator_shadow": adjudicator_retro.weekly_line(),
         # The live arm (M2 live, #643): new disputes certified and advised once, graded on truth.
         "adjudicator_live": adjudicator_live.weekly_line(),
+        "playbook_production_read": playbook_miner.stored_production_read_line(now=now),
         "adversarial_shape": adversarial_shape_population(now=now),
         "value_chain": value_chain,
         "runtime_ac_shadow": runtime_ac_shadow,
@@ -4080,9 +4153,15 @@ def format_report(rep: dict) -> str:
         lines += ["; ".join(adjudicator), ""]
     lines += [adversarial_shape_line(rep.get("adversarial_shape", {})), ""]
     lines += [*main_model_lines(now=rep.get("generated_at")), ""]
+    import playbook_miner
     import triage_shadow
 
     lines += [triage_shadow.summary_line(), ""]
+    pbm_line = rep.get("playbook_production_read")
+    if pbm_line is None:
+        pbm_line = playbook_miner.stored_production_read_line(now=rep.get("generated_at"))
+    if pbm_line:
+        lines += [pbm_line, ""]
     if rep.get("value_chain") and not rep["value_chain"].get("disabled"):
         import value_chain_monitor
 
@@ -4227,15 +4306,17 @@ def format_report(rep: dict) -> str:
             lines.append(
                 f"  sync canaries: open={canaries.get('open_count')} "
                 f"drainable={canaries.get('drainable_count')} "
+                f"checks unknown={canaries.get('checks_unknown_count')} "
                 f"(repos checked={canaries.get('repos_checked', 0)})"
             )
             for row in canaries.get("open") or []:
                 unresolved = row.get("unresolved_threads")
                 unresolved_text = "unmeasured" if unresolved is None else str(unresolved)
+                green = row.get("checks_green")
                 lines.append(
                     f"    {row.get('repo')}#{row.get('number')} "
                     f"{row.get('branch')} age={row.get('age_days')}d "
-                    f"checks_green={row.get('checks_green')} "
+                    f"checks_green={'unknown' if green is None else green} "
                     f"unresolved_threads={unresolved_text}"
                 )
         continuation = fleet.get("maint_82_continuation") or {}
@@ -4873,6 +4954,7 @@ def _selftest() -> None:
         _GH_CALL_RUNNER = saved_runner
     _selftest_gate_expiry()
     _selftest_capacity_shed()
+    _selftest_checks_all_green_list_form()
     _selftest_comparative_line()
     _selftest_worktree_git_refusals()
     proof: dict = {
@@ -4922,6 +5004,59 @@ def _selftest() -> None:
         "rows and states its drained and unmeasured states, the shed sweep names each marker's "
         "drain and removes none, the worktree-git section prints its zero and counts both writers)"
     )
+
+
+def _selftest_checks_all_green_list_form() -> None:
+    """#2179: `gh pr list` rolls checks up as a list; unknown when empty, not the old false negative."""
+    green = [
+        {"status": "COMPLETED", "conclusion": "SUCCESS", "name": "gate", "workflowName": "CI"},
+        {"status": "COMPLETED", "conclusion": "NEUTRAL", "name": "hdr", "workflowName": ""},
+        {"context": "Gate / gate", "state": "SUCCESS"},
+    ]
+    assert _checks_all_green(green) is True
+    # Same four kinds as tests/test_switch_review_bootstrap_drain.py REAL_CHECKS (2026-12-28 sample).
+    real = [
+        {
+            "__typename": "CheckRun",
+            "conclusion": "SUCCESS",
+            "name": "Evaluate keepalive loop",
+            "startedAt": "2026-12-28T20:16:48Z",
+            "status": "COMPLETED",
+            "workflowName": "Agents Gate Followups",
+        },
+        {
+            "__typename": "CheckRun",
+            "conclusion": "SKIPPED",
+            "name": "check",
+            "startedAt": "2026-12-28T20:02:22Z",
+            "status": "COMPLETED",
+            "workflowName": "Agents Verifier",
+        },
+        {
+            "__typename": "CheckRun",
+            "conclusion": "NEUTRAL",
+            "name": "Header rules - stranske-trip-planner",
+            "startedAt": "2026-12-28T20:02:23Z",
+            "status": "COMPLETED",
+            "workflowName": "",
+        },
+        {
+            "__typename": "StatusContext",
+            "context": "Gate / gate",
+            "startedAt": "2026-12-28T20:32:34Z",
+            "state": "SUCCESS",
+        },
+    ]
+    assert _checks_all_green(real) is True
+    assert _checks_all_green([{**real[0], "conclusion": "FAILURE"}, *real[1:]]) is False
+    assert (
+        _checks_all_green(
+            [{"status": "COMPLETED", "conclusion": "FAILURE", "name": "gate", "workflowName": "CI"}]
+        )
+        is False
+    )
+    assert _checks_all_green([]) is None
+    assert _checks_all_green(None) is None
 
 
 def _selftest_comparative_line() -> None:

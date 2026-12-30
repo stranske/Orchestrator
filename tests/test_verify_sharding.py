@@ -6,6 +6,7 @@ import json
 import os
 import pathlib
 import shlex
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -884,3 +885,122 @@ def test_the_resolved_plan_keeps_the_pinned_order_and_appends_unpinned_modules(t
     real = shard_plan.resolve(repo)
     pinned = json.loads((repo / "config/test-shards.json").read_text())["shards"]
     assert [shard[: len(pin)] for shard, pin in zip(real, pinned)] == pinned
+
+
+_GATE_PYTEST_CONFTEST = pathlib.Path(__file__).resolve().parent / "conftest.py"
+
+
+def _run_gate_list_pytest(
+    tmp_path: pathlib.Path,
+    *,
+    existing: tuple[str, ...],
+    missing: tuple[str, ...],
+    cli_modules: tuple[str, ...] | None = None,
+    pytest_args: str | None | object = ...,
+    shards: dict | list | str | None = None,
+) -> subprocess.CompletedProcess[str]:
+    root = tmp_path / "tree"
+    tests = root / "tests"
+    tests.mkdir(parents=True)
+    shutil.copy(_GATE_PYTEST_CONFTEST, tests / "conftest.py")
+    for name in existing:
+        (tests / name).write_text("def test_ok():\n    pass\n")
+    if shards is not None:
+        (root / "config").mkdir(parents=True, exist_ok=True)
+        text = shards if isinstance(shards, str) else json.dumps(shards)
+        (root / "config" / "test-shards.json").write_text(text)
+    modules = cli_modules if cli_modules is not None else (*existing, *missing)
+    paths = [f"tests/{name}" for name in modules]
+    repo = pathlib.Path(__file__).resolve().parent.parent
+    env = {
+        **os.environ,
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "GIT_CEILING_DIRECTORIES": os.path.realpath(tmp_path),
+        "ORCH_LOCAL_RUNTIME": str(tmp_path / "runtime"),
+        "ORCH_STATE_DIR": str(tmp_path / "state"),
+        "PYTHONPATH": os.pathsep.join([str(repo / "src"), str(repo)]),
+    }
+    if pytest_args is ...:
+        env["PYTEST_ARGS"] = " ".join(shlex.quote(path) for path in paths)
+    elif pytest_args is not None:
+        env["PYTEST_ARGS"] = pytest_args
+    else:
+        env.pop("PYTEST_ARGS", None)
+    cmd = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", *paths]
+    return subprocess.run(
+        cmd,
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+
+def test_a_deleted_test_file_on_the_list_is_left_out(tmp_path):
+    proc = _run_gate_list_pytest(
+        tmp_path,
+        existing=("test_present.py",),
+        missing=("test_gone.py",),
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "left out tests/test_gone.py" in proc.stdout + proc.stderr
+
+
+def test_a_missing_file_without_the_list_still_fails(tmp_path):
+    proc = _run_gate_list_pytest(
+        tmp_path,
+        existing=("test_present.py",),
+        missing=("test_gone.py",),
+        pytest_args=None,
+    )
+    assert proc.returncode == 4, proc.stdout + proc.stderr
+
+
+def test_a_misspelled_name_beside_the_list_still_fails(tmp_path):
+    proc = _run_gate_list_pytest(
+        tmp_path,
+        existing=("test_present.py",),
+        missing=("test_gone.py",),
+        cli_modules=("test_present.py", "test_typo.py"),
+        pytest_args=shlex.quote("tests/test_present.py"),
+    )
+    assert proc.returncode == 4, proc.stdout + proc.stderr
+
+
+def test_a_list_of_only_missing_files_still_fails(tmp_path):
+    proc = _run_gate_list_pytest(
+        tmp_path,
+        existing=(),
+        missing=("test_gone_a.py", "test_gone_b.py"),
+    )
+    assert proc.returncode == 4, proc.stdout + proc.stderr
+
+
+def test_a_missing_file_that_main_still_lists_fails(tmp_path):
+    missing = "test_gone.py"
+    proc = _run_gate_list_pytest(
+        tmp_path,
+        existing=(),
+        missing=(missing,),
+        shards={"shards": [["tests/test_gone.py"]]},
+    )
+    assert proc.returncode == 4, proc.stdout + proc.stderr
+
+
+@pytest.mark.parametrize(
+    "shards",
+    ["<<<<<<< HEAD\n{", [], {"shards": "x"}, {"shards": [1]}, {"untimed_modules": {"a": 1}}],
+)
+def test_an_unreadable_shard_list_changes_nothing(tmp_path, shards):
+    """No file missing: the run passes. One missing: it fails as without the filter, never with a crash."""
+    whole = _run_gate_list_pytest(
+        tmp_path / "whole", existing=("test_present.py",), missing=(), shards=shards
+    )
+    assert whole.returncode == 0, whole.stdout + whole.stderr
+    gone = _run_gate_list_pytest(
+        tmp_path / "gone", existing=("test_present.py",), missing=("test_gone.py",), shards=shards
+    )
+    assert gone.returncode == 4, gone.stdout + gone.stderr
+    assert "INTERNALERROR" not in gone.stdout + gone.stderr

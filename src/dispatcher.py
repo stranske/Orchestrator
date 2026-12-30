@@ -957,11 +957,17 @@ def format_offload_retention(report: dict) -> str:
 AGENT_RUNTIME_RETENTION_DAYS_DEFAULT = 7.0
 AGENT_RUNTIME_RETENTION_ENV = "ORCH_AGENT_RUNTIME_RETENTION_DAYS"
 
+# Cursor stores chats under CURSOR_CONFIG_DIR (`config/chats/<workspace>/<chat>/`).
+# One relative path is shared by the runtime prelude and retention prune list.
+CURSOR_CONFIG_DIR_REL = "config"
+CURSOR_CHAT_HISTORY_REL = f"{CURSOR_CONFIG_DIR_REL}/chats"
+
 # Per-agent history folders that can be pruned
 # Maps agent name to list of (folder_path_relative_to_agent_base, is_session_folder)
 # Session folders contain conversation/chat history that can be pruned by age
 AGENT_HISTORY_FOLDERS: dict[str, list[tuple[str, bool]]] = {
     "cursor": [
+        (CURSOR_CHAT_HISTORY_REL, True),
         (".cursor/chats", True),
         (".cursor/projects", True),
         (".cursor/ai-tracking", True),
@@ -1208,6 +1214,42 @@ def _entry_matches_active_session(
     return False
 
 
+def _history_folder_prune_entries(
+    folder: Path,
+    folder_rel: str,
+    *,
+    runtime_root: Path,
+    agent_dir: Path,
+) -> list[Path]:
+    """Return immediate or nested session entries to age-prune under a history folder."""
+    rel = folder_rel.replace("\\", "/")
+    nested = rel == CURSOR_CHAT_HISTORY_REL
+    try:
+        top_level = sorted(folder.iterdir())
+    except OSError:
+        return []
+    if not nested:
+        return [entry for entry in top_level if _is_safe_runtime_path(entry, runtime_root)]
+    entries: list[Path] = []
+    for middle in top_level:
+        if not _is_safe_runtime_path(middle, runtime_root, stop_at=agent_dir):
+            continue
+        try:
+            middle_st = middle.lstat()
+        except OSError:
+            continue
+        if not stat.S_ISDIR(middle_st.st_mode) or stat.S_ISLNK(middle_st.st_mode):
+            continue
+        try:
+            children = sorted(middle.iterdir())
+        except OSError:
+            continue
+        for entry in children:
+            if _is_safe_runtime_path(entry, runtime_root):
+                entries.append(entry)
+    return entries
+
+
 def prune_agent_runtime(
     *,
     retention_days: float | None = AGENT_RUNTIME_RETENTION_DAYS_DEFAULT,
@@ -1314,12 +1356,11 @@ def prune_agent_runtime(
                 "bytes_removed": 0,
             }
 
-            try:
-                entries = sorted(folder.iterdir())
-            except OSError:
-                continue
+            entries = _history_folder_prune_entries(
+                folder, folder_rel, runtime_root=runtime_root, agent_dir=agent_dir
+            )
 
-            # Check each immediate subdirectory or regular file (session/chat/log entries)
+            # Check each session subdirectory or regular file (session/chat/log entries)
             for entry in entries:
                 if not _is_safe_runtime_path(entry, runtime_root):
                     continue
@@ -1797,14 +1838,17 @@ def _ensure_agent_runtime(agent: str) -> Path:
         cursor_home = base / ".cursor"
         for sub in ("projects", "chats", "ai-tracking"):
             (cursor_home / sub).mkdir(parents=True, exist_ok=True)
-        (base / "config").mkdir(parents=True, exist_ok=True)
+        (base / CURSOR_CONFIG_DIR_REL).mkdir(parents=True, exist_ok=True)
+        (base / CURSOR_CHAT_HISTORY_REL).mkdir(parents=True, exist_ok=True)
         (base / "node-compile-cache").mkdir(parents=True, exist_ok=True)
         _runtime_link(REAL_HOME / ".cursor" / "cursor-agent.env", cursor_home / "cursor-agent.env")
         _runtime_link(
-            REAL_HOME / ".cursor" / "cli-config.json", base / "config" / "cli-config.json"
+            REAL_HOME / ".cursor" / "cli-config.json",
+            base / CURSOR_CONFIG_DIR_REL / "cli-config.json",
         )
         _runtime_link(
-            REAL_HOME / ".cursor" / "agent-cli-state.json", base / "config" / "agent-cli-state.json"
+            REAL_HOME / ".cursor" / "agent-cli-state.json",
+            base / CURSOR_CONFIG_DIR_REL / "agent-cli-state.json",
         )
     elif agent == "vibe":
         vibe_home = base / ".vibe"
@@ -2170,7 +2214,7 @@ def _agent_runtime_prelude(agent: str) -> str:
             [
                 "export AGENT_CLI_CREDENTIAL_STORE=memory",
                 f"export CURSOR_DATA_DIR={shlex.quote(str(base / '.cursor'))}",
-                f"export CURSOR_CONFIG_DIR={shlex.quote(str(base / 'config'))}",
+                f"export CURSOR_CONFIG_DIR={shlex.quote(str(base / CURSOR_CONFIG_DIR_REL))}",
                 f"export NODE_COMPILE_CACHE={shlex.quote(str(base / 'node-compile-cache'))}",
             ]
         )
@@ -2860,7 +2904,267 @@ def _local_group_cpu(pgid: int) -> dict[int, str] | None:
         return None
 
 
-def _stop_local_group(proc: subprocess.Popen) -> None:
+def _local_process_table() -> dict[int, tuple[int, int, str]] | None:
+    """Live non-zombie processes as {pid: (ppid, pgid, lstart)}, or None if unreadable."""
+    try:
+        sample = subprocess.run(
+            ["ps", "-axo", "pid=,ppid=,pgid=,stat=,lstart="],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=5,
+            stdin=subprocess.DEVNULL,
+            env={**os.environ, "LC_ALL": "C"},
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    table: dict[int, tuple[int, int, str]] = {}
+    for row in sample.stdout.splitlines():
+        parts = row.split(None, 4)
+        if len(parts) < 5:
+            continue
+        try:
+            pid = int(parts[0])
+            ppid = int(parts[1])
+            pgid = int(parts[2])
+        except ValueError:
+            continue
+        if parts[3].startswith("Z"):
+            continue
+        table[pid] = (ppid, pgid, " ".join(parts[4].split()))
+    return table
+
+
+def _read_linux_proc_stat(pid: int) -> tuple[str, int, int, str] | None:
+    """Single /proc read: (state, ppid, pgrp, starttime_ticks) or None."""
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        if len(fields) <= 19:
+            return None
+        state = fields[0].strip() or fields[0][-1:]
+        return (state, int(fields[1]), int(fields[2]), fields[19])
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    except (OSError, ValueError):
+        return None
+
+
+def _proc_start_token(pid: int, lstart: str) -> str | None:
+    """Start-clock (Linux /proc starttime) or start-time (ps lstart) to guard against pid reuse."""
+    if sys.platform == "linux":
+        row = _read_linux_proc_stat(pid)
+        if row is None:
+            return None
+        state, _ppid, _pgrp, ticks = row
+        if state == "Z":
+            return None
+        return f"ticks:{ticks}"
+    return f"lstart:{lstart}"
+
+
+def _descendant_start_from_row(
+    pid: int,
+    row: tuple[int, int, str],
+    *,
+    expected_ppid: int | None = None,
+) -> str | None:
+    """Enroll start token only when /proc identity still matches the ps table row (and parent if given)."""
+    row_ppid, row_pgid, lstart = row
+    if sys.platform == "linux":
+        proc_row = _read_linux_proc_stat(pid)
+        if proc_row is None:
+            return None
+        state, ppid, pgrp, ticks = proc_row
+        if state == "Z":
+            return None
+        if ppid != row_ppid or pgrp != row_pgid:
+            return None
+        if expected_ppid is not None and ppid != expected_ppid:
+            return None
+        return f"ticks:{ticks}"
+    if expected_ppid is not None and row_ppid != expected_ppid:
+        return None
+    return f"lstart:{lstart}"
+
+
+def _ps_lstart_token(pid: int) -> str | None:
+    """Independent per-pid start-time lookup (`ps -p`); None when unreadable or gone."""
+    try:
+        sample = subprocess.run(
+            ["ps", "-o", "lstart=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            stdin=subprocess.DEVNULL,
+            env={**os.environ, "LC_ALL": "C"},
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    lstart = " ".join(sample.stdout.split())
+    if sample.returncode or not lstart:
+        return None
+    return f"lstart:{lstart}"
+
+
+def _current_start_token(pid: int, expected_start: str) -> str | None:
+    """The pid's start token read from the live process, never from the recorded value."""
+    if expected_start.startswith("lstart:"):
+        return _ps_lstart_token(pid)
+    return _proc_start_token(pid, "")
+
+
+def _proc_still_matches(pid: int, expected_start: str) -> bool:
+    current = _current_start_token(pid, expected_start)
+    return current is not None and current == expected_start
+
+
+def _live_by_proc_identity(descendants: set[tuple[int, str]]) -> dict[int, str]:
+    """Live recorded descendants using per-pid identity only (no ps snapshot)."""
+    self_pid = os.getpid()
+    live: dict[int, str] = {}
+    for pid, start in descendants:
+        if pid == self_pid:
+            continue
+        if _proc_still_matches(pid, start):
+            live[pid] = start
+    return live
+
+
+def _proc_matches_start(
+    pid: int, expected_start: str, table: dict[int, tuple[int, int, str]]
+) -> bool:
+    row = table.get(pid)
+    if row is None:
+        return False
+    current = _proc_start_token(pid, row[2])
+    return current is not None and current == expected_start
+
+
+def _record_local_descendants(
+    root_pid: int | None,
+    descendants: set[tuple[int, str]],
+    *,
+    table: dict[int, tuple[int, int, str]] | None = None,
+) -> dict[int, tuple[int, int, str]] | None:
+    """Record live descendants of `root_pid` (and of live recorded descendants) as (pid, start)."""
+    if table is None:
+        table = _local_process_table()
+    if table is None:
+        return None
+    self_pid = os.getpid()
+    children_by_ppid: dict[int, list[int]] = {}
+    for pid, (ppid, _pgid, _lstart) in table.items():
+        if pid != ppid:
+            children_by_ppid.setdefault(ppid, []).append(pid)
+
+    queue: list[int] = []
+    seen: set[int] = set()
+    if root_pid is not None:
+        seen.add(root_pid)
+        queue.append(root_pid)
+        for pid, row in table.items():
+            _ppid, pgid, _lstart = row
+            if pgid == root_pid and pid not in seen and pid != self_pid:
+                start = _descendant_start_from_row(pid, row)
+                if start is None:
+                    continue
+                seen.add(pid)
+                descendants.add((pid, start))
+                queue.append(pid)
+
+    for pid, expected_start in list(descendants):
+        if pid not in seen and pid != self_pid and _proc_matches_start(pid, expected_start, table):
+            seen.add(pid)
+            queue.append(pid)
+
+    while queue:
+        parent = queue.pop()
+        for child in children_by_ppid.get(parent, ()):
+            if child in seen or child == self_pid or child == root_pid:
+                continue
+            start = _descendant_start_from_row(child, table[child], expected_ppid=parent)
+            if start is None:
+                continue
+            seen.add(child)
+            descendants.add((child, start))
+            queue.append(child)
+    return table
+
+
+def _live_recorded_descendants(
+    descendants: set[tuple[int, str]],
+    *,
+    table: dict[int, tuple[int, int, str]] | None = None,
+) -> dict[int, str] | None:
+    """Live recorded descendants (plus any live children they spawned) as {pid: start}."""
+    if not descendants:
+        return {}
+    snapshot = _record_local_descendants(None, descendants, table=table)
+    if snapshot is None:
+        return None
+    self_pid = os.getpid()
+    live: dict[int, str] = {}
+    for pid, start in descendants:
+        if pid == self_pid:
+            continue
+        if _proc_matches_start(pid, start, snapshot):
+            live[pid] = start
+    return live
+
+
+def _signal_verified_pid(pid: int, expected_start: str, sig: int) -> None:
+    """Signal `pid` only when a fresh read of its start-clock or start-time still matches."""
+    current = _current_start_token(pid, expected_start)
+    if current is None:
+        if expected_start.startswith("lstart:"):
+            print(
+                f"[orchestrator] cannot verify identity of pid {pid}; not signalling it",
+                flush=True,
+            )
+        return
+    if current != expected_start:
+        return
+    try:
+        os.kill(pid, sig)
+    except ProcessLookupError:
+        pass
+    except PermissionError as exc:
+        print(f"[orchestrator] cannot signal pid {pid}: {exc}", flush=True)
+
+
+def _live_recorded_or_proc(
+    recorded: set[tuple[int, str]],
+    *,
+    unreadable_msg: str | None = None,
+) -> dict[int, str]:
+    live = _live_recorded_descendants(recorded)
+    if live is not None:
+        return live
+    if unreadable_msg:
+        print(unreadable_msg, flush=True)
+    return _live_by_proc_identity(recorded)
+
+
+def _stop_local_group(
+    proc: subprocess.Popen,
+    descendants: set[tuple[int, str]] | None = None,
+) -> None:
+    recorded: set[tuple[int, str]] = set(descendants) if descendants is not None else set()
+    if proc.returncode is None:
+        _record_local_descendants(proc.pid, recorded)
+
+    tracked: dict[int, str] = {}
+    if recorded:
+        initial = _live_recorded_descendants(recorded)
+        if initial is None:
+            print(
+                "[orchestrator] warning: process table unreadable before main-group stop; "
+                "using /proc identity for recorded descendants",
+                flush=True,
+            )
+            initial = _live_by_proc_identity(recorded)
+        tracked = dict(initial)
+
     if proc.returncode is None or _local_group_cpu(proc.pid) != {}:
         with contextlib.suppress(ProcessLookupError):
             os.killpg(proc.pid, signal.SIGTERM)
@@ -2877,6 +3181,49 @@ def _stop_local_group(proc: subprocess.Popen) -> None:
                         break
                     time.sleep(0.05)
     proc.wait()
+
+    if not recorded:
+        return
+
+    ps_unreadable = (
+        "[orchestrator] warning: process table unreadable during descendant cleanup; "
+        "using /proc identity for recorded descendants"
+    )
+    # Every recorded identity gets SIGTERM, a grace period, then SIGKILL, timed from when it
+    # was first seen alive here; one discovered late gets its own grace, never a bare SIGKILL.
+    termed_at: dict[tuple[int, str], float] = {}
+    killed_at: dict[tuple[int, str], float] = {}
+    hard_deadline = time.monotonic() + 10
+    warned = False
+    while True:
+        alive = _live_recorded_descendants(recorded)
+        if alive is None:
+            if not warned:
+                print(ps_unreadable, flush=True)
+                warned = True
+            alive = _live_by_proc_identity(recorded)
+        now = time.monotonic()
+        for pid, start in alive.items():
+            tracked.setdefault(pid, start)
+            ident = (pid, start)
+            if ident not in termed_at:
+                termed_at[ident] = now
+                _signal_verified_pid(pid, start, signal.SIGTERM)
+            elif ident not in killed_at and now - termed_at[ident] >= 2:
+                killed_at[ident] = now
+                _signal_verified_pid(pid, start, signal.SIGKILL)
+        if not alive or now >= hard_deadline:
+            break
+        if all(
+            (pid, start) in killed_at and now - killed_at[(pid, start)] >= 1
+            for pid, start in alive.items()
+        ):
+            break
+        time.sleep(0.1 if not killed_at else 0.05)
+
+    remaining = _live_recorded_or_proc(recorded, unreadable_msg=ps_unreadable)
+    stopped = sum(1 for pid in tracked if pid not in remaining)
+    print(f"[orchestrator] stopped {stopped} recorded descendant(s)", flush=True)
 
 
 def _local_work_pushed(workspace: Path, started_ts: int, deadline: float) -> bool:
@@ -2924,8 +3271,10 @@ def _supervise_local(target: str, run_id: str, started_ts: int, command: str) ->
     last_activity = time.monotonic()
     next_push_check = 0.0
     previous = None
+    descendants: set[tuple[int, str]] = set()
 
     def activity() -> tuple[dict[int, str], int, int] | None:
+        _record_local_descendants(proc.pid, descendants)
         cpu = _local_group_cpu(proc.pid)
         if cpu is None:
             return None
@@ -2982,7 +3331,7 @@ def _supervise_local(target: str, run_id: str, started_ts: int, command: str) ->
             previous = current
         return 128 + stopped_by
     finally:
-        _stop_local_group(proc)
+        _stop_local_group(proc, descendants)
 
 
 def _spawn(d: dict) -> int:
@@ -5007,7 +5356,7 @@ def offload(
             started_ts=started_ts,
             exit=exit_code,
             error=error,
-            selected_profile_id=profile_id,
+            selected_profile_id=effective_profile_id,
             requested_model=profile.get("requested_model") if profile else None,
             policy_version=execution_profiles.PROFILE_POLICY_VERSION if profile else None,
             propensity=1.0 if profile else None,
@@ -5181,7 +5530,7 @@ def offload(
                     observation={
                         "run_id": run_id,
                         "agent": agent,
-                        "profile_id": profile_id,
+                        "profile_id": effective_profile_id,
                         "provider_argv": list(argv),
                         **(
                             {"finite_frontier_id": finite_frontier_id} if finite_frontier_id else {}

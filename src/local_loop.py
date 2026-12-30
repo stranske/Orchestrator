@@ -47,6 +47,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+from backlog import LIST_ITEM
 from rate_incidents import SHORT_EXIT_S, run_never_ran, short_exit_evidence_pending
 
 LABEL = "agents:local-loop"
@@ -373,7 +374,7 @@ def section(body: str, name: str) -> str:
     return m[1] if m else ""
 
 
-BOX = re.compile(r"^(\s*[-*]\s+\[)([ xX])(\]\s+)(.+)$", re.M)
+BOX = re.compile(rf"^(\s*{LIST_ITEM}\s+\[)([ xX])(\]\s+)(.+)$", re.M)
 
 
 def checklist(body: str) -> list[dict]:

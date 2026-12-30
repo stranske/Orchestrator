@@ -1370,6 +1370,17 @@ the lane that merged. `merge_guard` still starts its own panel at once for the c
 switch: `ORCH_DISABLE_STEPS=adversarial-sweep`. (A trigger of the existing panel; the diagram's panel
 box is unchanged apart from its description.)
 
+**What a passing review found is filed too (2026-12-28, #2168).** A medium or high finding beside a PASS
+was stored and read by nobody: 52 of 115 passing reviews carried one, and 36 of 48 checked by another
+model were real. The same hourly step now calls `pass_followups.step`. It files one issue for each merge
+when the named line is still on main, no open issue names it and the second reader does not file it.
+At most five a day over all repos, high before medium, then the newest; one a day while fewer than five
+of the last ten closed ones were repaired by a merged change. A merge not filed within seven days leaves
+the list as too old. The step's second line prints filed, waiting, fileable now, left out and too old,
+zeros included. State: `adversarial-pass-followups.json`; receipts: `adversarial-pass-followups/`, apart
+from the BLOCKED ones, which the value-chain monitor counts. Whether it helps: `repaired N of the first
+10 closed`; the finding rate of real defects says seven or more.
+
 
 ## The feedback loop closes over both surfaces
 

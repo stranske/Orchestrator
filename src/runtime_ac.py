@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 import feedback
+from backlog import LIST_ITEM
 
 ORCH_DIR = Path(__file__).resolve().parent
 TAIL_CHARS = 4000
@@ -1650,6 +1651,11 @@ _K_SELECTOR = re.compile(r"""[`'"]?\s+-k\s+[`'"]?(test_\w+)[`'"]?(?![\w(\[:]|\s+
 _BACKTICKED_TEST_NAME = re.compile(r"(?<!::)`(test_\w+)`")
 
 
+# Setup files a task may ask to change. pytest finds no test in them and exits 5, so a check that runs
+# one can never pass (Orchestrator#2205, 2026-12-29); the task stays a manual item.
+_NEVER_TEST_FILES = frozenset({"conftest.py", "__init__.py"})
+
+
 def _issue_named_test_nodes(line: str, *, include_unsafe: bool = False) -> list[str]:
     """Resolve shorthand within one obligation, never against another line's path."""
     nodes = []
@@ -1664,6 +1670,8 @@ def _issue_named_test_nodes(line: str, *, include_unsafe: bool = False) -> list[
             selector = None if match[2] else _K_SELECTOR.match(line, match.end())
             if selector:
                 node = previous_path + "::" + selector[1]
+            elif not match[2] and Path(previous_path).name in _NEVER_TEST_FILES:
+                continue
         elif previous_path:
             node = previous_path + match[3]
         else:
@@ -1721,9 +1729,11 @@ def author_issue_spec(
         if heading:
             section = heading[1].lower()
         elif section in sections and raw.strip():
-            if section == "tasks" and not re.match(r"^\s*[-*]\s+\[[ xX]\]\s+", raw):
+            if section == "tasks" and not re.match(rf"^\s*{LIST_ITEM}\s+\[[ xX]\]\s+", raw):
                 continue
-            line = re.sub(r"^\s*[-*]\s*(?:\[[ xX]\]\s*)?", "", raw).strip()
+            line = re.sub(
+                rf"^\s*(?:[-*]|{LIST_ITEM}(?=\s+\[[ xX]\]))\s*(?:\[[ xX]\]\s*)?", "", raw
+            ).strip()
             sections[section].append(line)
     criteria: list[dict[str, Any]] = []
     obligations = [(line, False) for line in sections["acceptance criteria"]] + [
@@ -1798,7 +1808,11 @@ def author_issue_spec(
             not any(start <= ref.start() < end for start, end in matched_spans)
             for ref in re.finditer(r"tests/[\w./-]+\.py|::(?:\w+::)*test_\w+", line)
         )
-        if (rejected_nodes or unmatched_references) and not any(
+        setup_files = any(
+            match[1] and not match[2] and Path(match[1]).name in _NEVER_TEST_FILES
+            for match in _ISSUE_TEST_NODE_PATTERN.finditer(line)
+        )
+        if (rejected_nodes or unmatched_references or setup_files) and not any(
             check["type"] == "manual" for check in checks
         ):
             checks.append(

@@ -44,8 +44,9 @@ async function persistCanonicalAcceptanceBodiesIfNeeded({ pr }) {
 const ACCEPTANCE_GATE_SCRIPT = path.resolve(__dirname, '../../scripts/runner_lib/acceptance_gate.py');
 
 async function resolveAcceptanceMarkdown(markdown, issueNumber) {
-  if (!issueNumber || !markdown) return markdown;
-  const commands = await extractAcceptanceCommands(markdown);
+  if (!issueNumber) return markdown;
+  const body = markdown || '';
+  const commands = await extractAcceptanceCommands(body);
   if (commands.length > 0) return markdown;
   const stdout = await new Promise((resolve, reject) => {
     const child = execFile(process.env.PYTHON || 'python3', [
@@ -60,9 +61,9 @@ async function resolveAcceptanceMarkdown(markdown, issueNumber) {
     child.stdin.on('error', (error) => {
       reject(new Error(`Acceptance markdown resolution failed: ${error.message}`));
     });
-    child.stdin.end(markdown);
+    child.stdin.end(body);
   });
-  if (!stdout || stdout.trimEnd() === markdown.trimEnd()) {
+  if (!stdout || stdout.trimEnd() === body.trimEnd()) {
     return markdown;
   }
   return stdout.trimEnd();
@@ -1556,10 +1557,12 @@ const ACCEPTANCE_HEADING_PATTERNS = [
   /acceptance\s*criteria/i,
   /definition\s*of\s*done/i,
   /done\s*criteria/i,
+  // A bare `Acceptance` heading (issue_scope_parser alias), anchored so `Acceptance notes` does not match.
+  /^acceptance$/i,
 ];
 
 function isAcceptanceHeading(line) {
-  const stripped = line.replace(/^#{1,6}\s+/, '').replace(/\*\*/g, '').replace(/:?\s*$/, '').trim();
+  const stripped = line.replace(/^\s*#{1,6}\s+/, '').replace(/\*\*|__/g, '').replace(/:?\s*$/, '').trim();
   return ACCEPTANCE_HEADING_PATTERNS.some(pattern => pattern.test(stripped));
 }
 
@@ -1955,6 +1958,15 @@ function isAdditionalPrTasksHeading(line) {
   return null;
 }
 
+function maskInlineCodeSpansForHtmlScan(text) {
+  // A Markdown code span closes with a backtick run of the same length.
+  // Preserve offsets for slicing the original line around HTML tags.
+  const codeSpan = /\\[\\`]|(?<!`)(`+)(?!`)(.*?)(?<!`)\1(?!`)/g;
+  return text.replace(codeSpan, (match, delimiter, content) => (
+    delimiter ? `${delimiter}${' '.repeat(content.length)}${delimiter}` : match
+  ));
+}
+
 function advanceSourceIssueDetailsState(line, state) {
   const text = String(line || '');
   const applySummaryLabel = (rawLabel) => {
@@ -1969,7 +1981,7 @@ function advanceSourceIssueDetailsState(line, state) {
 
   let remaining = text;
   if (state.pendingSummary !== null) {
-    const closeIdx = remaining.search(/<\/summary>/i);
+    const closeIdx = maskInlineCodeSpansForHtmlScan(remaining).search(/<\/summary>/i);
     if (closeIdx < 0) {
       state.pendingSummary += ` ${remaining}`;
       return;
@@ -1982,8 +1994,9 @@ function advanceSourceIssueDetailsState(line, state) {
 
   let cursor = 0;
   const tagRe = /<details\b[^>]*>|<\/details>|<summary\b[^>]*>([\s\S]*?)<\/summary>|<summary\b[^>]*>/gi;
+  const scanRemaining = maskInlineCodeSpansForHtmlScan(remaining);
   let match;
-  while ((match = tagRe.exec(remaining)) !== null) {
+  while ((match = tagRe.exec(scanRemaining)) !== null) {
     const before = remaining.slice(cursor, match.index).trim();
     if (before && state.stack.length > 0) {
       state.stack[state.stack.length - 1].awaitingSummary = false;
@@ -2021,9 +2034,13 @@ function isAutomationWrittenTaskEcho(
   return Boolean(inCollapsedSourceIssueCopy || inAdditionalPrTasks);
 }
 
-function stripAutomationTaskEchoesFromTasksSection(tasksMarkdown) {
+function stripAutomationTaskEchoesFromTasksSection(tasksMarkdown, acceptanceMarkdown) {
   const lines = String(tasksMarkdown || '').split('\n');
-  const checkedCanonicalTaskKeys = new Set();
+  const checkedCanonicalTaskKeys = new Set(
+    extractChecklistItems(acceptanceMarkdown)
+      .filter((item) => item.checked && isActionableChecklistItemText(item.text))
+      .map((item) => normaliseTaskKey(item.text)),
+  );
   let inAdditional = false;
   let hasAdditionalSection = false;
   for (const line of lines) {
@@ -2112,7 +2129,7 @@ function parseKeepaliveChecklistSections(body) {
   for (const key of ['tasks', 'acceptance']) {
     sections[key] = visibleChecklistContent(sections[key]);
   }
-  const canonicalTasks = stripAutomationTaskEchoesFromTasksSection(sections.tasks);
+  const canonicalTasks = stripAutomationTaskEchoesFromTasksSection(sections.tasks, sections.acceptance);
   sections.tasks = canonicalTasks.tasks;
   const { checkedCanonicalTaskKeys } = canonicalTasks;
   const outside = String(body || '').replace(
@@ -2126,22 +2143,35 @@ function parseKeepaliveChecklistSections(body) {
   let capturing = false;
   const detailsState = { stack: [], pendingSummary: null };
   let additionalPrTasksDepth = null;
+  let additionalPrTasksHasChecklistItem = false;
   for (const line of visibleChecklistContent(outside).split('\n')) {
     advanceSourceIssueDetailsState(line, detailsState);
-    if (additionalPrTasksDepth !== null && detailsState.stack.length < additionalPrTasksDepth) {
+    if (additionalPrTasksDepth !== null && detailsState.stack.length !== additionalPrTasksDepth) {
       additionalPrTasksDepth = null;
+      additionalPrTasksHasChecklistItem = false;
     }
     const headingState = isAdditionalPrTasksHeading(line);
     if (headingState === 'enter') {
       additionalPrTasksDepth = detailsState.stack.length;
+      additionalPrTasksHasChecklistItem = false;
     } else if (headingState === 'exit') {
       additionalPrTasksDepth = null;
+      additionalPrTasksHasChecklistItem = false;
+    }
+    const item = extractChecklistItems(line)[0];
+    if (additionalPrTasksDepth !== null && line.trim() && headingState !== 'enter'
+      && (/^#{1,6}\s/.test(line.trim())
+        || (additionalPrTasksHasChecklistItem && !item && !/^\s+\S/.test(line)))) {
+      additionalPrTasksDepth = null;
+      additionalPrTasksHasChecklistItem = false;
+    }
+    if (additionalPrTasksDepth !== null && item) {
+      additionalPrTasksHasChecklistItem = true;
     }
     const echoContext = {
       inCollapsedSourceIssueCopy: detailsState.stack.some((frame) => frame.isSourceIssueCopy),
       inAdditionalPrTasks: additionalPrTasksDepth !== null,
     };
-    const item = extractChecklistItems(line)[0];
     if (item) {
       const echo = isAutomationWrittenTaskEcho(item, checkedCanonicalTaskKeys, echoContext);
       capturing = !echo
@@ -4401,7 +4431,7 @@ async function evaluateKeepaliveLoop({ github: rawGithub, context, core, payload
       ['run', 'fix'].includes(action) &&
       !forceRetry &&
       tasksRemaining &&
-      workflowRefusalBlocksHead(completion, pr.head.sha, combinedChecklist)
+      workflowRefusalBlocksHead(completion, pr.head.sha, normalisedSections?.tasks)
     ) {
       core?.info?.(
         `Head ${pr.head.sha} already had its workflow-file changes refused and every open ` +
@@ -7141,10 +7171,18 @@ async function analyzeTaskCompletion({ github: rawGithub, context, prNumber, bas
 
     // Check for explicit file creation (high confidence if exact file was created)
     const exactFileMatch = cleanFileRefs.some(ref => {
-      const refBase = ref.split('/').pop(); // Get just filename
+      // Normalize relative path references (e.g., ./src/config.md -> src/config.md)
+      const normalizedRef = ref.replace(/^\.\//, '');
+      const refBase = normalizedRef.split('/').pop(); // Get just filename
+      const hasFolder = normalizedRef.includes('/');
       return filesChanged.some(f => {
         const fBase = f.split('/').pop().toLowerCase();
-        return fBase === refBase || f.toLowerCase().endsWith(ref);
+        // When task names a path with folder, require changed file ends with that path.
+        // Compare the bare name only when the task names no folder.
+        if (hasFolder) {
+          return f.toLowerCase().endsWith(normalizedRef);
+        }
+        return fBase === refBase || f.toLowerCase().endsWith(normalizedRef);
       });
     });
 
@@ -7265,6 +7303,30 @@ async function analyzeTaskCompletion({ github: rawGithub, context, prNumber, bas
  * @param {object} [params.core] - Optional core for logging
  * @returns {Promise<{updated: boolean, tasksChecked: number, details: string}>}
  */
+// Section labels issue_scope_parser.js accepts (its SECTION_DEFS aliases), as `Label:` or bold.
+const RECONCILE_COLON_HEADING_LABELS = new Set([
+  'scope', 'issue scope', 'why', 'background', 'context', 'overview',
+  'tasks', 'task', 'task list', 'implementation', 'implementation notes', 'to do', 'todo', 'to-do',
+  'acceptance criteria', 'acceptance', 'definition of done', 'done criteria',
+]);
+
+// ATX headings keep their level; bold/underline and `Label:` section headings count as level 2.
+// Any other bold line is a subheading (level 7): it can never end an acceptance section.
+function parseReconcileHeading(line) {
+  const atx = parseHeading(line);
+  if (atx !== null) return atx;
+  const bold = line.match(/^\s*(?:\*\*|__)(.+?)(?:\*\*|__)\s*:?\s*$/);
+  if (bold && bold[1].trim()) {
+    const title = bold[1].trim().replace(/\s*:\s*$/, '');
+    return { level: RECONCILE_COLON_HEADING_LABELS.has(title.toLowerCase()) ? 2 : 7, title };
+  }
+  const colon = line.match(/^\s*([A-Za-z][A-Za-z -]*?)\s*:\s*$/);
+  if (colon && RECONCILE_COLON_HEADING_LABELS.has(colon[1].toLowerCase())) {
+    return { level: 2, title: colon[1] };
+  }
+  return null;
+}
+
 async function autoReconcileTasks({ github: rawGithub, context, prNumber, baseSha, headSha, llmCompletedTasks, core }) {
   // Wrap github client with rate-limit-aware retry
   let github;
@@ -7300,11 +7362,13 @@ async function autoReconcileTasks({ github: rawGithub, context, prNumber, baseSh
     return { updated: false, tasksChecked: 0, details: `Failed to get PR: ${error.message}` };
   }
 
-  const sections = parseScopeTasksAcceptanceSections(pr.body || '');
+  const sections = parseKeepaliveChecklistSections(pr.body || '');
   // Only auto-reconcile TASK checkboxes, never acceptance criteria.
   // Acceptance criteria must be independently verified — auto-checking them
   // was a key failure mode in PR #228 where criteria were marked met without
-  // actual verification.
+  // actual verification. parseKeepaliveChecklistSections also surfaces duplicate
+  // unchecked copies of the same task text outside the canonical Tasks heading
+  // (issue-body echo); parseScopeTasksAcceptanceSections alone left those at 8/12.
   const taskText = sections.tasks || '';
 
   if (!taskText) {
@@ -7366,10 +7430,74 @@ async function autoReconcileTasks({ github: rawGithub, context, prNumber, baseSh
   for (const match of highConfidence) {
     // Escape special regex characters in task text
     const escaped = match.task.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const pattern = new RegExp(`(^|\\n)(\\s*(?:[-*+]|\\d+[.)])\\s*)\\[\\s*\\](\\s*${escaped})`, 'i');
+    // Every copy of the task (#2099 echoes), but only the WHOLE task text and never a line in an
+    // acceptance section or code fence: a prefix match checked `Add x without regressions` for
+    // `Add x` (#2117).
+    const pattern = new RegExp(`^(\\s*(?:[-*+]|\\d+[.)])\\s*)\\[\\s*\\](\\s*${escaped}\\s*)$`, 'i');
+    let codeFence = null;
+    let inHtmlComment = false;
+    let acceptanceLevel = null;
+    let replaced = false;
+    const lines = updatedBody.split('\n');
+    for (let index = 0; index < lines.length; index++) {
+      const line = lines[index].replace(/\r$/, '');
+      if (codeFence === null) {
+        // Fence markers inside an open HTML comment are not fences (issue_scope_parser.js).
+        const fenceMatch = !inHtmlComment && line.match(/^\s*(`{3,}|~{3,})(.*)$/);
+        if (fenceMatch) {
+          if (!(fenceMatch[1][0] === '`' && fenceMatch[2].includes('`'))) {
+            codeFence = { char: fenceMatch[1][0], length: fenceMatch[1].length };
+          }
+          continue;
+        }
+      } else {
+        const closeMatch = line.match(/^\s*(`{3,}|~{3,})\s*$/);
+        if (closeMatch && closeMatch[1][0] === codeFence.char && closeMatch[1].length >= codeFence.length) {
+          codeFence = null;
+        }
+        continue;
+      }
+      // Drop <!-- ... --> spans (which may span lines) so commented headings and checkboxes are inert.
+      let visibleLine = '';
+      let offset = 0;
+      while (offset < line.length) {
+        if (inHtmlComment) {
+          const end = line.indexOf('-->', offset);
+          if (end < 0) break;
+          inHtmlComment = false;
+          offset = end + 3;
+        } else {
+          const start = line.indexOf('<!--', offset);
+          if (start < 0) {
+            visibleLine += line.slice(offset);
+            break;
+          }
+          visibleLine += line.slice(offset, start);
+          inHtmlComment = true;
+          offset = start + 4;
+        }
+      }
+      const heading = parseReconcileHeading(visibleLine);
+      if (heading !== null) {
+        if (isAcceptanceHeading(visibleLine)) {
+          acceptanceLevel = acceptanceLevel === null ? heading.level : Math.min(acceptanceLevel, heading.level);
+        } else if (acceptanceLevel !== null && heading.level <= acceptanceLevel) {
+          acceptanceLevel = null;
+        }
+        continue;
+      }
+      if (acceptanceLevel !== null) continue;
+      const visibleMatch = visibleLine.match(pattern);
+      // Rewrite only when the visible checkbox sits at the same offset in the original line.
+      if (!visibleMatch || !line.startsWith(`${visibleMatch[1]}[`)) continue;
+      const cr = lines[index].endsWith('\r') ? '\r' : '';
+      const prefix = visibleMatch[1];
+      lines[index] = prefix + line.slice(prefix.length).replace(/^\[\s*\]/, '[x]') + cr;
+      replaced = true;
+    }
 
-    if (pattern.test(updatedBody)) {
-      updatedBody = updatedBody.replace(pattern, '$1$2[x]$3');
+    if (replaced) {
+      updatedBody = lines.join('\n');
       checkedCount++;
       if (match.source === 'llm') llmTasksChecked++;
       log(`Auto-checked task: ${match.task.slice(0, 50)}... (${match.reason})`);
@@ -7615,6 +7743,7 @@ module.exports = {
   summarizeDispatchRefusedStopsForPullRequests,
   agentRoundRanForZeroActivity,
   isDispatchRefusalRound,
+  advanceSourceIssueDetailsState,
   // Rate limit detection for testing
   logContainsRateLimit,
 };
