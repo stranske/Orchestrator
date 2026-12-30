@@ -861,13 +861,23 @@ kept when it is:
 | `evidence` | named in a `.json`/`.jsonl`/`.md`/`.txt`/`.log` file of at most 2 MB under `<mirror parent>/automations` (override: `ORCH_GENERATION_EVIDENCE_DIRS`) |
 | `linked` | reachable through symlinks from any kept tree, transitively: runtime-only directories point into the tree that first held them |
 
+A tree kept only as `linked` is reduced to its data. Its root modules and scripts, its `tests`,
+`scripts`, `.github` and `__pycache__` folders and its shipped documents (`.docs-shipped.txt`) are
+removed; git has them, and no newer tree links to them. Everything else stays, such as experiment
+results that exist nowhere else. The tree keeps its name and its age. On 2026-12-30 the retained
+trees held 17.4 GB of code and documents and 0.26 GB of data.
+
+The `evidence` scan leaves out `research-program/unitdirs`: automatic audit units keep copies of
+agent logs there, and a log that only printed a listing of the trees would keep every one of them.
+
 The slow scans (evidence and links) run without the lock. The lock is held only to confirm the
 plan against fresh live/newest/grace/process facts and to rename doomed trees to
 `MIRROR.reclaiming-<id>`, out of the generation namespace; removal happens after the lock is
 released, and an interrupted removal is finished by the next run. If processes cannot be listed or
 an evidence file cannot be read, nothing is reclaimed. Every run prints one line, also when fully
 drained, for example `generations: kept 93 (live 1, newest 2, grace 8, process 2, evidence 25,
-linked 55), reclaimable 47 (7.8 GB), reclaimed 47 (7.8 GB), failed 0`, or
+linked 55), reclaimable 47 (7.8 GB), reclaimed 47 (7.8 GB), failed 0; of 55 linked trees 12 still
+held code (1.9 GB), reduced to their data 12`, or
 `generations: NOT RECLAIMED, N retained, reclaimable unknown: <reason>` on stderr. Reclamation
 never changes the installer's exit status.
 
