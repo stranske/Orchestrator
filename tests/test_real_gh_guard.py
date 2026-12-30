@@ -82,7 +82,12 @@ def test_shell_combined_c_without_gh_or_with_fake_gh_is_allowed(fake_gh_dir, tmp
     assert proc.stdout.strip() == "ok"
 
     env = {**os.environ, "PATH": f"{fake_gh_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
-    proc = subprocess.run(["bash", "-lc", "gh api x"], env=env, capture_output=True, text=True)
+    proc = subprocess.run(["sh", "-ec", "gh api x"], env=env, capture_output=True, text=True)
+    assert proc.stdout.strip() == "fake-gh"
+
+    proc = subprocess.run(
+        ["bash", "--noprofile", "-lc", "gh api x"], env=env, capture_output=True, text=True
+    )
     assert proc.stdout.strip() == "fake-gh"
 
     # `-c` passed as an argument to a script file is not a shell `-c` flag.

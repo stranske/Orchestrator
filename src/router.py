@@ -999,6 +999,7 @@ def select_agent(
         st = _state(cap, entry["agent"])
         if neutral and st not in {"ok", "warn"}:
             continue
+        # Merged shed/unknown skips the seat regardless of pacing.state; pass 3 mirrors that as PASS3_HELD.
         if st == "unknown" or (st == "shed" and not _pacing_shed_fallback(cap, entry["agent"])):
             continue
         if st == "warn" and not allow_warn:
