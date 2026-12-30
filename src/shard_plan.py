@@ -133,8 +133,17 @@ def summary(root: pathlib.Path) -> str:
     )
 
 
+_USAGE = "usage: shard_plan.py [-h | --help] | [--root DIR] [--summary]"
+
+
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
+    for arg in args:
+        if arg == "--":
+            break
+        if arg in ("-h", "--help"):
+            print(_USAGE)
+            return 0
     root = pathlib.Path.cwd()
     if "--root" in args:
         root = pathlib.Path(args[args.index("--root") + 1]).resolve()

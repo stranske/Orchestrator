@@ -63,6 +63,7 @@ from pathlib import Path
 from typing import Any
 
 import capabilities
+from backlog import LIST_ITEM
 
 ACTIVE_HOLDBACK = 0.2
 # Per-(hook, capability) overrides, DATA so a restarted comparison does not need its own code path.
@@ -397,7 +398,7 @@ def _label_class(context: dict) -> str:
 
 def _tasks(body: str) -> list[str]:
     m = re.search(r"##\s*Tasks(.*?)(\n##\s|\Z)", body or "", re.S | re.I)
-    return re.findall(r"^\s*[-*]\s*\[[ xX]\]\s*(.+)$", m.group(1) if m else "", re.M)
+    return re.findall(rf"^\s*{LIST_ITEM}\s*\[[ xX]\]\s*(.+)$", m.group(1) if m else "", re.M)
 
 
 def _top_level_tasks(body: str) -> list[str]:
@@ -407,7 +408,7 @@ def _top_level_tasks(body: str) -> list[str]:
     11 sub-steps, already decomposed), and counting the sub-steps made 5 of the 29 epic-sized
     issues in the 2026-12-13 window."""
     m = re.search(r"##\s*Tasks(.*?)(\n##\s|\Z)", body or "", re.S | re.I)
-    rows = re.findall(r"^([ \t]*)[-*]\s*\[[ xX]\]\s*(.+)$", m.group(1) if m else "", re.M)
+    rows = re.findall(rf"^([ \t]*){LIST_ITEM}\s*\[[ xX]\]\s*(.+)$", m.group(1) if m else "", re.M)
     if not rows:
         return []
     shallowest = min(len(indent.expandtabs(4)) for indent, _ in rows)
@@ -1743,6 +1744,10 @@ def judge_outcome(
 #   False -> the closer's disposition is not met (follow-up or parked), or a reproduced post-merge FAIL,
 #            or a not-met disposition within 14 days of the met one;
 #   None  -> nothing recorded yet, `obsolete`, or the 14 days have not passed.
+# Every outcome, success or failure, stays None until the same 14-day window has closed (from the
+# assignment for a not-met disposition, from `met_at` for a met one): failures used to count at 48 h
+# while successes waited 14 days, so compare() judged recent failures into results[:56] while
+# contemporaneous successes were still pending and preregistered_readout() froze that skewed pool.
 PREMERGE_REOPEN_WINDOW_S = 14 * 86400
 
 
@@ -1769,28 +1774,32 @@ def premerge_outcome(
     def read(target: str, since: int) -> bool | None:
         got = base(target, since)
         if got is not True:
+            # A failure matures on the same clock as a success: it counts only once an assignment
+            # made with it could have shown a matured success, never at 48 h alone.
+            if got is False and clock < since + PREMERGE_REOPEN_WINDOW_S:
+                return None
             return got
         # Evidence recorded after `clock` is not visible to a review taken at `clock`.
-        if any(
+        failed = any(
             r.get("issue") == target
             and since <= int(r.get("created_ts") or 0) <= clock
             and r.get("result") == "FAIL"
             and (r.get("main_tip") or {}).get("verdict") == "reproduces"
             for r in post_merge
-        ):
-            return False
+        )
         later = [r for r in rows.get(target, []) if since <= float(r.get("ts") or 0) <= clock]
         met_at = next((float(r.get("ts") or 0) for r in later if _counted_met(r)), None)
         if met_at is None:
             return None
-        if any(
+        failed = failed or any(
             met_at < float(r.get("ts") or 0) <= met_at + PREMERGE_REOPEN_WINDOW_S
             and r.get("disposition") in CLOSER_NOT_MET
             and not _counted_met(r)
             for r in later
-        ):
-            return False
-        return True if clock >= met_at + PREMERGE_REOPEN_WINDOW_S else None
+        )
+        if clock < met_at + PREMERGE_REOPEN_WINDOW_S:
+            return None  # the window is still open: neither the success nor its failure counts yet
+        return False if failed else True
 
     return read
 

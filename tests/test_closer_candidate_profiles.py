@@ -21,16 +21,16 @@ def offline_policy(monkeypatch):
 
 def test_routine_full_claude_reaches_registered_opus_without_default_ceiling():
     command = adapters.build_command("claude", "offline", mode="full")
-    profile = profiles.get_profile("claude-opus-5-5-high")
+    profile = profiles.get_profile("claude-opus-5-6-high")
     assert adapters.tier_ceiling("claude") is None
     assert adapters.effective_tier("claude", "full") == "full"
     assert command[command.index("--model") + 1] == profile["requested_model"]
-    assert adapters.model_identity("claude", "full") == "claude-opus-5-5"
+    assert adapters.model_identity("claude", "full") == "claude-opus-5-6"
 
 
 @pytest.mark.parametrize(
     "cap,expected",
-    [("cheap", "claude-haiku-5-5"), ("mid", "claude-sonnet-5-5"), ("full", "claude-opus-5-5")],
+    [("cheap", "claude-haiku-5-5"), ("mid", "claude-sonnet-5-6"), ("full", "claude-opus-5-6")],
 )
 def test_explicit_claude_caps_still_limit_routine_tier(monkeypatch, cap, expected):
     monkeypatch.setenv("ORCH_CLAUDE_MAX_TIER", cap)
@@ -70,8 +70,8 @@ def test_explicit_opus_profile_cannot_be_silently_relabelled_by_cap(monkeypatch)
 @pytest.mark.parametrize(
     "cap,expected,profile_expected",
     [
-        (None, "claude-opus-5-5", True),
-        ("mid", "claude-sonnet-5-5", True),
+        (None, "claude-opus-5-6", True),
+        ("mid", "claude-sonnet-5-6", True),
         ("cheap", "claude-haiku-5-5", False),
     ],
 )
@@ -100,10 +100,10 @@ def test_automatic_profile_never_falls_back_above_an_unregistered_cheap_cap(monk
 def test_unprofiled_non_tier_command_respects_explicit_mid_cap(monkeypatch, mode):
     monkeypatch.setenv("ORCH_CLAUDE_MAX_TIER", "mid")
     selected = dispatcher._select_offload_profile("claude", mode)
-    assert selected["requested_model"] == "claude-sonnet-5-5"
+    assert selected["requested_model"] == "claude-sonnet-5-6"
     # Refusal or absence of an automatic profile must preserve the same cap.
     command = adapters.build_command("claude", "offline", mode=mode, profile=None)
-    assert command[command.index("--model") + 1] == "claude-sonnet-5-5"
+    assert command[command.index("--model") + 1] == "claude-sonnet-5-6"
 
 
 @pytest.mark.parametrize("mode", [None, "assess", "offload"])
@@ -113,8 +113,8 @@ def test_uncapped_non_tier_command_keeps_existing_cli_default(mode):
 
 
 def test_automatic_profile_cap_matches_registered_model_without_qualifying_role(monkeypatch):
-    opus = profiles.get_profile("claude-opus-5-5-high")
-    sonnet = profiles.get_profile("claude-sonnet-5-5-high")
+    opus = profiles.get_profile("claude-opus-5-6-high")
+    sonnet = profiles.get_profile("claude-sonnet-5-6-high")
     assert adapters.automatic_profile_within_cap(opus)
     monkeypatch.setenv("ORCH_CLAUDE_MAX_TIER", "mid")
     assert not adapters.automatic_profile_within_cap(opus)
@@ -153,6 +153,24 @@ def test_opus_effort_rejects_unsupported_values(effort):
         adapters.build_command(
             "claude", "offline", requested_model="claude-opus-5-5", reasoning_effort=effort
         )
+
+
+@pytest.mark.parametrize("model", ["sonnet", "opus"])
+@pytest.mark.parametrize("effort", ["high", "low"])
+def test_claude_5_5_profiles_hand_over_to_5_6_and_stay_addressable(model, effort):
+    old, new = f"claude-{model}-5-5-{effort}", f"claude-{model}-5-6-{effort}"
+    assert profiles.PROFILE_RETIREMENTS[old] == new
+    automatic = {row["profile_id"] for row in profiles.profiles_for_agent("claude")}
+    assert new in automatic and old not in automatic
+    assert profiles.get_profile(old)["requested_model"] == f"claude-{model}-5-5"
+    command = adapters.build_command("claude", "offline", profile=new)
+    assert command[command.index("--model") + 1] == f"claude-{model}-5-6"
+    assert command[command.index("--effort") + 1] == effort
+
+
+def test_claude_5_5_trial_profile_has_no_successor():
+    # Its role evidence belongs to 5.5: a new model is not qualified by it.
+    assert "claude-sonnet-5-5-high-v2" not in profiles.PROFILE_RETIREMENTS
 
 
 def test_historical_sonnet_profile_identity_is_preserved():

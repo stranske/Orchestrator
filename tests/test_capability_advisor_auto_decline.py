@@ -247,3 +247,9 @@ def test_a_pre_pr_surface_reads_no_pr_and_declines_nothing_by_pr_fact(tmp_path, 
     assert _by_id(closer)["cross-repo-coordination"]["auto_declined"]["kind"] == (
         "precondition_unmet"
     )
+
+
+@pytest.fixture(autouse=True)
+def _runtime_ac_restored(monkeypatch):
+    """The check as it runs when restored; see test_runtime_ac_checks_retired.py."""
+    monkeypatch.delitem(capabilities.DECLARED_RETIREMENTS, "runtime-ac-checks", raising=False)

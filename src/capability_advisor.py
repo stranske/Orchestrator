@@ -1496,10 +1496,7 @@ SURFACE_BINDINGS: dict[str, dict[str, str]] = {
     # agent. The arm (invoke / hold) is drawn by code, not by an agent, and is scored on the closer's
     # own disposition for the issue (met vs follow-up / parked).
     "closer:repair": {
-        "runtime-ac-checks": "the closer closes an issue only when its named acceptance commands pass on "
-        "the merge commit, and the repair brief names the judge's criteria but not those commands; "
-        "294 issues reached a repair in 2026-11-01..29 and 88 ended follow-up or parked, while 19 of "
-        "40 sampled repair issues name runnable commands",
+        # runtime-ac-checks UNBOUND here 2026-12-30 (owner decision, retired: DECLARED_RETIREMENTS).
         # Broad binding, owner direction 2026-12-04: bind what can act here and let the arms decide.
         # Each capability draws its own invoke/hold arm per target, so a second binding does not
         # split the first one's sample.
@@ -1529,9 +1526,7 @@ SURFACE_BINDINGS: dict[str, dict[str, str]] = {
     # salvaged issues in the closer's rounds log to 2026-12-06; 21 parked (salvage never reached green)
     # against 54 merged (28 met, 26 follow-up). Scored by lane_hooks.salvage_outcome: merged vs parked.
     "closer:salvage": {
-        "runtime-ac-checks": "the kept part merges only if it is green, and the closer closes the issue "
-        "met only if the named acceptance commands pass on the merge commit; the salvage brief names "
-        "neither, and 21 of 75 judged salvages (to 2026-12-06) parked without reaching green",
+        # runtime-ac-checks UNBOUND here 2026-12-30 (owner decision, retired: DECLARED_RETIREMENTS).
         "deliberate-break-verifier": "a salvage deletes the unfinished work, so the tests that remain "
         "may no longer guard anything the kept part does; the brief never asks for proof that they "
         "fail without it. 88 salvages to 2026-12-06",
@@ -3906,7 +3901,7 @@ HOW_TO_USE = {
     "feedback-store": (
         "RAIL — the learning store's spine: every dispatch, outcome and learning-cadence step "
         "writes it, and route weights learn from it. Never select it: substrate is not a task. To "
-        "QUERY it: feedback.py completion-events / route-weights, or sqlite over the feedback db "
+        "QUERY it: feedback.py completion-events --json, or sqlite over the feedback db "
         "(read-only) "
     ),
     # The cadence clause is READ from the step's registry row, so this text cannot go on describing

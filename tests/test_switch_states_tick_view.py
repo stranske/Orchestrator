@@ -381,3 +381,9 @@ def test_offer_improvements_resolves_from_the_cli_only(sandbox, monkeypatch):
     with contextlib.redirect_stdout(io.StringIO()):
         assert cp.main(["offer-improvements"]) == 0
     assert asked == [1], "the offer-improvements CLI did not read the switches as the tick does"
+
+
+@pytest.fixture(autouse=True)
+def _runtime_ac_restored(monkeypatch):
+    """The check as it runs when restored; see test_runtime_ac_checks_retired.py."""
+    monkeypatch.delitem(capabilities.DECLARED_RETIREMENTS, "runtime-ac-checks", raising=False)

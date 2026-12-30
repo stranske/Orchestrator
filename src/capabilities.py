@@ -3473,6 +3473,20 @@ DECLARED_RETIREMENTS = {
         ),
         "evidence_ref": "owner-decision:2026-12-23:epic-decomposition",
     },
+    # Owner decision 2026-12-30 (AskUserQuestion). `runtime_ac_gate.retired` reads this entry, and every
+    # automatic run of an issue's named tests asks it: the merge gate, the pre-merge check, the keepalive
+    # shadow runs and the post-merge recheck. NOT retired: `recheck_merged` itself, which
+    # deliberate-break-verifier (break_premerge) and the supervisor's closure check call directly.
+    # Restore: delete the entry, set ORCH_RUN_RUNTIME_AC back to 1 in orchestrate.sh, bind it again at
+    # `closer:repair` and `closer:salvage` (capability_advisor.SURFACE_BINDINGS), then an evidenced transition.
+    "runtime-ac-checks": {
+        "reason": (
+            "Owner decision 2026-12-30: demand 1290; usable 117; acted_on 2; success 1 (review of "
+            "2026-12-27). Its repair hint did not help: 145 of 165 repairs succeeded with it and 51 "
+            "of 54 without. The pre-merge check had already been switched off on 2026-12-16."
+        ),
+        "evidence_ref": "owner-decision:2026-12-30:runtime-ac-checks",
+    },
     # Owner decision 2026-12-25 (AskUserQuestion). Only the planner is retired: experiment_producer keeps
     # using research_scheduler's capacity and starved-cell helpers. Restore: delete the entry
     # (`tick.research_planner_retired` reads it), bind it again at `tick:experiments`, then an
