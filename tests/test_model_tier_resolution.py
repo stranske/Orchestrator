@@ -209,18 +209,18 @@ def test_frontier_model_stays_reachable_three_ways(monkeypatch):
     """THE requirement: a capacity-limited high-quality model must remain AVAILABLE.
     Capping routine spend must not delete the option."""
     # 1. the tier map still names it
-    assert adapters.MODEL_TIERS["claude"]["full"] == "claude-opus-5-5"
+    assert adapters.MODEL_TIERS["claude"]["full"] == "claude-opus-5-6"
     # 2. an explicit full ceiling permits it
     monkeypatch.setenv("ORCH_CLAUDE_MAX_TIER", "full")
     assert adapters.effective_tier("claude", "full") == "full"
     argv = adapters.build_command("claude", "x", mode="full")
-    assert argv[argv.index("--model") + 1] == "claude-opus-5-5", argv
+    assert argv[argv.index("--model") + 1] == "claude-opus-5-6", argv
     # 3. an explicitly requested model keeps its identity even with a routine cap
     monkeypatch.setenv("ORCH_CLAUDE_MAX_TIER", "mid")
     capped = adapters.build_command("claude", "x", mode="full")
-    assert capped[capped.index("--model") + 1] == "claude-sonnet-5-5", capped
-    argv = adapters.build_command("claude", "x", mode="full", requested_model="claude-opus-5-5")
-    assert argv[argv.index("--model") + 1] == "claude-opus-5-5", argv
+    assert capped[capped.index("--model") + 1] == "claude-sonnet-5-6", capped
+    argv = adapters.build_command("claude", "x", mode="full", requested_model="claude-opus-5-6")
+    assert argv[argv.index("--model") + 1] == "claude-opus-5-6", argv
 
 
 def test_uncapped_agents_are_unaffected():
@@ -311,7 +311,7 @@ def test_build_command_honours_every_tier(tmp_path, monkeypatch):
         monkeypatch.delenv("ORCH_" + agent + "_MAX_TIER", raising=False)
     expected = {
         "codex": ("gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol"),
-        "claude": ("claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"),
+        "claude": ("claude-haiku-5-5", "claude-sonnet-5-6", "claude-opus-5-6"),
         "gemini": ("gemini-4-hydrogen-low", "gemini-4-hydrogen-high", "gemini-4-neon-high"),
     }
     for agent, models in expected.items():
