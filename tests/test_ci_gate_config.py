@@ -683,6 +683,10 @@ def test_ci_workflow_records_lint_baseline_pr_after_merge():
     assert set(job["needs"]) == {"detect-pins", "lint-baseline"}
     assert "github.event_name == 'push'" in job["if"]
     assert "github.ref == 'refs/heads/main'" in job["if"]
+    dispatch_main = (
+        "(github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')"
+    )
+    assert dispatch_main in job["if"]
     assert "needs.detect-pins.outputs.pins_changed == 'true'" in job["if"]
     assert "needs.detect-pins.outputs.baseline_stale == 'true'" in job["if"]
     assert "needs.lint-baseline.result == 'success'" in job["if"]
