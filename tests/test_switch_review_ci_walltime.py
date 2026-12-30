@@ -141,6 +141,48 @@ def test_ci_walltime_says_how_many_runs_it_read():
     assert "read 202 of 202 reported by GitHub" in text
 
 
+def test_ci_walltime_counts_fetched_runs_without_usable_timestamps():
+    runs = {
+        "total_count": 2,
+        "workflow_runs": [
+            {
+                "id": 1,
+                "name": "CI",
+                "run_attempt": 1,
+                "run_started_at": _ts(-700),
+                "created_at": _ts(-700),
+                "updated_at": _ts(-200),
+            },
+            {
+                "id": 2,
+                "name": "CI",
+                "run_attempt": 1,
+                "run_started_at": _ts(-900),
+                "created_at": _ts(-900),
+                "updated_at": None,
+            },
+        ],
+    }
+
+    def gh(args, **_kw):
+        path = args[1]
+        if path.endswith("/actions/workflows?per_page=100"):
+            return (
+                True,
+                json.dumps({"workflows": [{"id": 9, "name": "CI"}]}),
+                "",
+            )
+        if "/workflows/9/runs" in path:
+            return True, json.dumps(runs), ""
+        raise AssertionError(path)
+
+    data = review.ci_walltime(now=NOW, gh_fn=gh, repos=["o/good"])
+    assert data["runs_fetched"] == 2 and data["runs"] == 1
+    text = "\n".join(review.render_ci_walltime(data))
+    assert "read 2 of 2 reported by GitHub" in text
+    assert "0 of 1 completed runs over 10 min" in text
+
+
 def test_a_drained_window_prints_zero_runs_over_the_limit():
     data = {"runs": 40, "over_limit": 0, "limit_minutes": 10, "slowest": [], "unreadable": {}}
     assert "0 of 40 completed runs over 10 min" in "\n".join(review.render_ci_walltime(data))

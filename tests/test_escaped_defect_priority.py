@@ -498,9 +498,30 @@ def test_full_coverage_is_printed_as_zero_missing(
 
     foreign = tmp_path / "cov_foreign.json"
     foreign.write_text(
-        json.dumps({"/tmp/ws/m.py": {"summary": {"missing_lines": 5}}}),
+        json.dumps(
+            {
+                "files": {
+                    "other_repo/only.py": {"summary": {"missing_lines": 0}},
+                }
+            }
+        ),
         encoding="utf-8",
     )
     assert edp.main(["--repo", str(repo), "--coverage-json", str(foreign)]) == 0
     out2 = capsys.readouterr().out
     assert "tier 3 coverage: UNAVAILABLE" in out2
+
+    foreign_missing = tmp_path / "cov_foreign_missing.json"
+    foreign_missing.write_text(
+        json.dumps(
+            {
+                "files": {
+                    "other_repo/only.py": {"summary": {"missing_lines": 5}},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert edp.main(["--repo", str(repo), "--coverage-json", str(foreign_missing)]) == 0
+    out3 = capsys.readouterr().out
+    assert "tier 3 coverage: UNAVAILABLE" in out3

@@ -1109,9 +1109,12 @@ def ci_walltime(*, now: int | None = None, gh_fn=None, repos: list[str] | None =
     since = datetime.fromtimestamp(now - 24 * 3600, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     import github_api_observer
 
-    def read_repo(repo: str) -> tuple[int, list[tuple[int, str, dict]], str | None, int]:
-        """One repo's completed runs read, those past the limit, its read error, and how many exist."""
+    def read_repo(
+        repo: str,
+    ) -> tuple[int, list[tuple[int, str, dict]], str | None, int, int]:
+        """One repo's timed runs, over-limit runs, read error, GitHub total, and fetched runs."""
         count = 0
+        fetched = 0
         over: list[tuple[int, str, dict]] = []
         reported = 0
         try:
@@ -1133,6 +1136,7 @@ def ci_walltime(*, now: int | None = None, gh_fn=None, repos: list[str] | None =
                         ],
                     )
                     batch = (runs or {}).get("workflow_runs", [])
+                    fetched += len(batch)
                     if page == 1:
                         reported += int((runs or {}).get("total_count", len(batch)))
                     for run in batch:
@@ -1149,18 +1153,20 @@ def ci_walltime(*, now: int | None = None, gh_fn=None, repos: list[str] | None =
                         break
                     page += 1
         except _FleetReadError as exc:
-            return count, over, str(exc), reported
-        return count, over, None, reported
+            return count, over, str(exc), reported, fetched
+        return count, over, None, reported, fetched
 
     total = 0
+    fetched_total = 0
     runs_total = 0
     slow: list[tuple[int, str, dict]] = []
     unreadable: dict[str, str] = {}
     # Merged in repo order, so the stable sort below breaks ties exactly as the serial loop did.
-    for repo, (count, over, error, repo_total) in zip(
+    for repo, (count, over, error, repo_total, repo_fetched) in zip(
         repos, github_api_observer.map_in_order(read_repo, repos), strict=True
     ):
         total += count
+        fetched_total += repo_fetched
         runs_total += repo_total
         slow.extend(over)
         if error is not None:
@@ -1196,6 +1202,7 @@ def ci_walltime(*, now: int | None = None, gh_fn=None, repos: list[str] | None =
         "window_hours": 24,
         "limit_minutes": CI_WALLTIME_LIMIT_S // 60,
         "runs": total,
+        "runs_fetched": fetched_total,
         "runs_total": runs_total,
         "over_limit": len(slow),
         "slowest": details,
@@ -1209,7 +1216,8 @@ def render_ci_walltime(data: dict) -> list[str]:
     lines = ["## CI wall time (24 h, Gate and CI, FYI only)", ""]
     total_note = ""
     if data.get("runs_total") is not None:
-        total_note = f"; read {data['runs']} of {data['runs_total']} reported by GitHub"
+        read_count = data.get("runs_fetched", data["runs"])
+        total_note = f"; read {read_count} of {data['runs_total']} reported by GitHub"
     lines.append(
         f"  {data['over_limit']} of {data['runs']} completed runs over {data['limit_minutes']} min"
         + total_note
