@@ -2340,9 +2340,11 @@ def test_the_sandbox_shows_only_the_names_of_the_parent_folders(tmp_path, monkey
             i = profile.find(token, start)
             if i < 0:
                 break
-            end = profile.find("))", i + len(token))
-            rules.append(profile[i : end + 2])
-            start = end + 2
+            end = profile.find('"))', i + len(token))
+            if end < 0:
+                break
+            rules.append(profile[i : end + 3])
+            start = end + 3
         return rules
 
     home = (tmp_path / "home").resolve()

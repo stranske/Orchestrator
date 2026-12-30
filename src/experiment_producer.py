@@ -1215,13 +1215,16 @@ def _red_sandbox(argv, wt, canon, root):
     # Homebrew interpreters call realpath() on their venv path at startup, which stats each parent
     # directory under HOME. Allow metadata only (no file contents, no directory listings) for exact
     # literal ancestor paths of the worktree and clone under HOME.
+    def _under_home(path: Path) -> bool:
+        resolved = path.resolve()
+        return resolved == home or home in resolved.parents
+
     for path in sorted(
         {
             str(Path(parent).resolve())
             for target in (wt_real, canon_real)
             for parent in target.parents
-            if parent.resolve().is_relative_to(home)
-            and parent.resolve() not in {wt_real, canon_real}
+            if parent.resolve() not in {wt_real, canon_real} and _under_home(parent)
         }
     ):
         profile += f"(allow file-read-metadata (literal {quote(path)}))"
