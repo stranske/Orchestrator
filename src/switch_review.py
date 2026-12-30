@@ -3350,7 +3350,9 @@ def review(
     runners = stale_runners()
     import runtime_ac_gate
 
-    runtime_ac_shadow = runtime_ac_gate.shadow_summary(now=now)
+    # A retired check has no weekly numbers to report; both sections are left out while it stands.
+    runtime_ac_live = not runtime_ac_gate.retired()
+    runtime_ac_shadow = runtime_ac_gate.shadow_summary(now=now) if runtime_ac_live else None
     value_chain = {"total": 0, "rows": [], "errors": [], "disabled": True}
     if (env if env is not None else os.environ).get("ORCH_VALUE_CHAIN_MONITOR", "1") != "0":
         import value_chain_monitor
@@ -3481,7 +3483,9 @@ def review(
         "adversarial_shape": adversarial_shape_population(now=now),
         "value_chain": value_chain,
         "runtime_ac_shadow": runtime_ac_shadow,
-        "runtime_ac_post_merge": runtime_ac_gate.post_merge_summary(),
+        "runtime_ac_post_merge": (
+            runtime_ac_gate.post_merge_summary() if runtime_ac_live else None
+        ),
         "review_days": REVIEW_DAYS,
         # The switches this report may name, and the evidence its idle rule counts. Declared so that
         # EDITING either is not graded as a finding: `capability_propensity.tick_evidence`
@@ -5276,7 +5280,7 @@ def _selftest_review(gh_calls: list) -> None:
 
         # ALL OFF -> each with a recorded criterion is raised as a pending decision, except a switch
         # whose capability is retired: that one is decided (the bootstrap since 2026-11-28, the
-        # exploration mode since 2026-12-22).
+        # exploration mode since 2026-12-22, runtime-ac-checks since 2026-12-30).
         rep = review(now=now, env={}, path=reg, feature_goals_fn=fake_goals)
         flags = {r["flag"] for r in rep["held_off"]}
         decided = {f for f, c in SWITCH_CAPABILITY.items() if c in _not_live_capabilities(reg)[0]}
@@ -5284,6 +5288,7 @@ def _selftest_review(gh_calls: list) -> None:
             "ORCH_REDIRECT_APPLY_BOOTSTRAP",
             "ORCH_EXPLORATION_MODE",
             "ORCH_RANGE_LANE_ROLLOUT",
+            "ORCH_RUNTIME_AC_ALLOW_COMMANDS",
         }, decided
         assert flags == set(SWITCH_CAPABILITY) - decided, flags
         assert not rep["on_but_idle"], rep["on_but_idle"]
@@ -5293,21 +5298,23 @@ def _selftest_review(gh_calls: list) -> None:
         assert not rep["unconditioned"], f"a real switch lost its criterion: {rep['unconditioned']}"
         saved_map = dict(SWITCH_CAPABILITY)
         try:
-            SWITCH_CAPABILITY["ORCH_SYNTHETIC_NO_CRITERION"] = "runtime-ac-checks"
+            SWITCH_CAPABILITY["ORCH_SYNTHETIC_NO_CRITERION"] = "frontend-verifier"
             gap = review(now=now, env={}, path=reg, feature_goals_fn=fake_goals)
             assert gap["unconditioned"] == ["ORCH_SYNTHETIC_NO_CRITERION"], gap["unconditioned"]
             assert "NO recorded criterion" in format_report(gap)
         finally:
             SWITCH_CAPABILITY.clear()
             SWITCH_CAPABILITY.update(saved_map)
-        assert "ORCH_RUNTIME_AC_ALLOW_COMMANDS" not in rep["unconditioned"], rep["unconditioned"]
+        assert "ORCH_FRONTEND_VERIFY_START_BROWSER" not in rep["unconditioned"], rep[
+            "unconditioned"
+        ]
 
         # THE RANGE-LANE CASE: ON, but the capability recorded nothing -> re-raised.
-        env = {"ORCH_RUNTIME_AC_ALLOW_COMMANDS": "1"}
+        env = {"ORCH_FRONTEND_VERIFY_START_BROWSER": "1"}
         rep2 = review(now=now, env=env, path=reg, feature_goals_fn=fake_goals)
         idle = {r["flag"] for r in rep2["on_but_idle"]}
-        assert idle == {"ORCH_RUNTIME_AC_ALLOW_COMMANDS"}, idle
-        assert "ORCH_RUNTIME_AC_ALLOW_COMMANDS" not in {r["flag"] for r in rep2["held_off"]}
+        assert idle == {"ORCH_FRONTEND_VERIFY_START_BROWSER"}, idle
+        assert "ORCH_FRONTEND_VERIFY_START_BROWSER" not in {r["flag"] for r in rep2["held_off"]}
         text = format_report(
             {
                 **rep2,
@@ -5332,7 +5339,7 @@ def _selftest_review(gh_calls: list) -> None:
 
         def invoked(*events: tuple[int, str]) -> None:
             # As heartbeats record them: each invocation event, and the field the newest moves.
-            row = caps["runtime-ac-checks"]
+            row = caps["frontend-verifier"]
             row["event_history"] = [
                 {"timestamp": stamp, "type": "invocation", "ref": ref} for stamp, ref in events
             ]
@@ -5348,7 +5355,9 @@ def _selftest_review(gh_calls: list) -> None:
         # makes "turned it on and forgot" impossible.
         invoked((now - (REVIEW_DAYS + 1) * 86400, "routing-decision.json"))
         rep4 = review(now=now, env=env, path=reg, feature_goals_fn=fake_goals)
-        assert {r["flag"] for r in rep4["on_but_idle"]} == {"ORCH_RUNTIME_AC_ALLOW_COMMANDS"}, rep4
+        assert {r["flag"] for r in rep4["on_but_idle"]} == {
+            "ORCH_FRONTEND_VERIFY_START_BROWSER"
+        }, rep4
         assert rep4["on_but_idle"][0]["idle_days"] == REVIEW_DAYS + 1
         assert rep4["on_but_idle"][0]["trials_excluded"] == 0, "plain idleness, measured"
         assert "not counted" not in format_report(rep4), format_report(rep4)
@@ -5360,7 +5369,7 @@ def _selftest_review(gh_calls: list) -> None:
             (now - 86400, capabilities.ADVICE_REF_PREFIX + "0123456789ab"),
         )
         trialled = review(now=now, env=env, path=reg, feature_goals_fn=fake_goals)["on_but_idle"]
-        assert [r["flag"] for r in trialled] == ["ORCH_RUNTIME_AC_ALLOW_COMMANDS"], trialled
+        assert [r["flag"] for r in trialled] == ["ORCH_FRONTEND_VERIFY_START_BROWSER"], trialled
         assert trialled[0]["idle_days"] == REVIEW_DAYS + 1, trialled[0]
         assert (trialled[0]["trials_excluded"], trialled[0]["newest_trial_days"]) == (1, 1.0)
         assert "1 consult trial, the newest 1.0d ago, inside the" in not_counted_phrase(trialled[0])
@@ -5368,14 +5377,17 @@ def _selftest_review(gh_calls: list) -> None:
         # "0" counts as off, not on.
         rep5 = review(
             now=now,
-            env={"ORCH_RUNTIME_AC_ALLOW_COMMANDS": "0"},
+            env={"ORCH_FRONTEND_VERIFY_START_BROWSER": "0"},
             path=reg,
             feature_goals_fn=fake_goals,
         )
-        assert "ORCH_RUNTIME_AC_ALLOW_COMMANDS" in {r["flag"] for r in rep5["held_off"]}
+        assert "ORCH_FRONTEND_VERIFY_START_BROWSER" in {r["flag"] for r in rep5["held_off"]}
         # ...and does not PRINT as unset: each row names its value and where that came from.
         by_flag = {r["flag"]: r for r in rep5["held_off"]}
-        zero, unset = by_flag["ORCH_RUNTIME_AC_ALLOW_COMMANDS"], by_flag["ORCH_STRATEGY_EXPERIMENT"]
+        zero, unset = (
+            by_flag["ORCH_FRONTEND_VERIFY_START_BROWSER"],
+            by_flag["ORCH_STRATEGY_EXPERIMENT"],
+        )
         assert (zero["value"], zero["value_source"]) == ("0", "explicit"), zero
         assert (unset["value"], unset["value_source"]) == (None, "explicit"), unset
         assert value_phrase(zero) != value_phrase(unset), (value_phrase(zero), value_phrase(unset))
@@ -5385,7 +5397,7 @@ def _selftest_review(gh_calls: list) -> None:
         # held-off ones; what matters is that the idle one is not dropped.
         out = raise_questions(rep4, dry_run=True)
         assert out["dry_run"], out
-        assert "ORCH_RUNTIME_AC_ALLOW_COMMANDS" in out["raised"], out
+        assert "ORCH_FRONTEND_VERIFY_START_BROWSER" in out["raised"], out
         # Every row is either asked or named as not decision-ready, never dropped; a held row is
         # not decision-ready only when its criterion reads UNMET (no reader: never "revisited").
         ready = len(out["raised"]) + len(out["not_decision_ready"])

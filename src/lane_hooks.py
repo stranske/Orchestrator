@@ -63,6 +63,7 @@ from pathlib import Path
 from typing import Any
 
 import capabilities
+from backlog import LIST_ITEM
 
 ACTIVE_HOLDBACK = 0.2
 # Per-(hook, capability) overrides, DATA so a restarted comparison does not need its own code path.
@@ -397,7 +398,7 @@ def _label_class(context: dict) -> str:
 
 def _tasks(body: str) -> list[str]:
     m = re.search(r"##\s*Tasks(.*?)(\n##\s|\Z)", body or "", re.S | re.I)
-    return re.findall(r"^\s*[-*]\s*\[[ xX]\]\s*(.+)$", m.group(1) if m else "", re.M)
+    return re.findall(rf"^\s*{LIST_ITEM}\s*\[[ xX]\]\s*(.+)$", m.group(1) if m else "", re.M)
 
 
 def _top_level_tasks(body: str) -> list[str]:
@@ -407,7 +408,7 @@ def _top_level_tasks(body: str) -> list[str]:
     11 sub-steps, already decomposed), and counting the sub-steps made 5 of the 29 epic-sized
     issues in the 2026-12-13 window."""
     m = re.search(r"##\s*Tasks(.*?)(\n##\s|\Z)", body or "", re.S | re.I)
-    rows = re.findall(r"^([ \t]*)[-*]\s*\[[ xX]\]\s*(.+)$", m.group(1) if m else "", re.M)
+    rows = re.findall(rf"^([ \t]*){LIST_ITEM}\s*\[[ xX]\]\s*(.+)$", m.group(1) if m else "", re.M)
     if not rows:
         return []
     shallowest = min(len(indent.expandtabs(4)) for indent, _ in rows)

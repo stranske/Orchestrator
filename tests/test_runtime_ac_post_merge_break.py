@@ -19,12 +19,22 @@ from importlib import metadata
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 import backlog
+import capabilities
 import durability_sweep
 import feedback
 import provision
 import runtime_ac
 import runtime_ac_gate as gate
+
+
+@pytest.fixture(autouse=True)
+def _runtime_ac_restored(monkeypatch):
+    """These tests cover the check as it runs when restored; its retirement (2026-12-30) has its own
+    file, test_runtime_ac_checks_retired.py."""
+    monkeypatch.delitem(capabilities.DECLARED_RETIREMENTS, "runtime-ac-checks", raising=False)
 
 
 def _counts(summary: dict) -> dict:

@@ -493,3 +493,30 @@ class TestTruthfulnessSubstanceRail(unittest.TestCase):
         self.assertIn("fabricated_output", ur.build_adversarial_prompt(ur._sample_bundle()))
         self.assertIn("truthfulness", ur.DIMENSIONS)
         self.assertIn("fabricated_output", ur.FAILURE_MODES)
+
+
+def test_reviewer_credit_does_not_depend_on_the_order_of_names():
+    findings = {
+        "alice": [
+            {"screen": "A", "element": "one", "failure_mode": "confusion", "click_path": ["a"]}
+        ],
+        "bob": [
+            {"screen": "B", "element": "two", "failure_mode": "confusion", "click_path": ["b"]}
+        ],
+    }
+    marks = []
+    for names in (("alice", "bob"), ("bob", "alice")):
+        accepted, _ = ur.aggregate_accepted_findings({n: findings[n] for n in names}, [], 2)
+        marks.append(
+            {
+                n: ur.panel_arm_outcome(
+                    {"scores": {"navigation": 5}},
+                    findings[n],
+                    set(),
+                    True,
+                    ur.in_an_accepted_group(n, accepted),
+                )[1]
+                for n in names
+            }
+        )
+    assert marks == [{"alice": "durable", "bob": "durable"}] * 2

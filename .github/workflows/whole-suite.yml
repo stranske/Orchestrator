@@ -36,7 +36,65 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  detect-pins:
+    name: detect stale lint baseline
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      baseline_stale: ${{ steps.check_stale.outputs.baseline_stale || 'false' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: check_stale
+        shell: bash
+        run: |
+          python3 - <<'PYEOF'
+          import os, sys
+          sys.path.insert(0, "scripts")
+          from ci_lint_baseline import doc_matches_pins, read_pins
+          from pathlib import Path
+          doc = Path("docs/CI_LINT_BASELINE.md").read_text(encoding="utf-8")
+          stale = not doc_matches_pins(doc, read_pins())
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"baseline_stale={'true' if stale else 'false'}\n")
+          PYEOF
+  lint-baseline:
+    name: measure lint baseline
+    needs: detect-pins
+    if: ${{ needs.detect-pins.outputs.baseline_stale == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.14'
+      - name: Install pinned baseline tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          set -a
+          source .github/workflows/autofix-versions.env
+          set +a
+          python -m pip install --quiet -r requirements.lock "black==${BLACK_VERSION}" "ruff==${RUFF_VERSION}" "isort==${ISORT_VERSION}" "docformatter==${DOCFORMATTER_VERSION}" "mypy==${MYPY_VERSION}" "pytest==${PYTEST_VERSION}" "pytest-cov==${PYTEST_COV_VERSION}" "pytest-xdist==${PYTEST_XDIST_VERSION}" "coverage==${COVERAGE_VERSION}"
+      - name: Measure lint baseline
+        shell: bash
+        run: python3 scripts/ci_lint_baseline.py --json > ci-lint-baseline.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ci-lint-baseline
+          path: ci-lint-baseline.json
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
   whole-suite:
+    needs: [detect-pins, lint-baseline]
+    if: ${{ !cancelled() && (needs.detect-pins.result == 'success' || needs.detect-pins.result == 'skipped') && (needs.lint-baseline.result == 'success' || needs.lint-baseline.result == 'skipped') }}
     name: whole suite in one pytest process per worker (python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -75,6 +133,16 @@ jobs:
           set +a
           python -m pip install --quiet pytest "pytest-xdist==${PYTEST_XDIST_VERSION}" pytest-cov==7.0.0 coverage -r requirements.lock
 
+      - name: Download lint baseline report
+        if: needs.lint-baseline.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ci-lint-baseline
+          path: ${{ runner.temp }}/ci-lint-baseline
+      - name: Export lint baseline report path
+        if: needs.lint-baseline.result == 'success'
+        shell: bash
+        run: echo "CI_LINT_BASELINE_REPORT=${RUNNER_TEMP}/ci-lint-baseline/ci-lint-baseline.json" >> "$GITHUB_ENV"
       - name: Run the whole suite and name any failing test
         env:
           ORCH_STATE_DIR: ${{ runner.temp }}/orch-state
