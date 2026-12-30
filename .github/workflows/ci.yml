@@ -739,7 +739,7 @@ jobs:
   record-lint-baseline:
     name: record lint baseline PR (main only)
     needs: [detect-pins, lint-baseline]
-    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && (needs.detect-pins.outputs.pins_changed == 'true' || needs.detect-pins.outputs.baseline_stale == 'true') && needs.lint-baseline.result == 'success' }}
+    if: ${{ !cancelled() && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && (needs.detect-pins.outputs.pins_changed == 'true' || needs.detect-pins.outputs.baseline_stale == 'true') && needs.lint-baseline.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
