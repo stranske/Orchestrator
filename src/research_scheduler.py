@@ -1488,7 +1488,16 @@ def _capability_heartbeat(event_type: str = "invocation") -> None:
         pass
 
 
+_USAGE = "usage: research_scheduler.py [-h | --help] | --selftest | --demo"
+
+
 def main(argv):
+    for arg in argv:
+        if arg == "--":
+            break
+        if arg in ("-h", "--help"):
+            print(_USAGE)
+            return 0
     _capability_heartbeat()
     if "--selftest" in argv:
         _selftest()

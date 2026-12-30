@@ -3901,7 +3901,7 @@ HOW_TO_USE = {
     "feedback-store": (
         "RAIL — the learning store's spine: every dispatch, outcome and learning-cadence step "
         "writes it, and route weights learn from it. Never select it: substrate is not a task. To "
-        "QUERY it: feedback.py completion-events / route-weights, or sqlite over the feedback db "
+        "QUERY it: feedback.py completion-events --json, or sqlite over the feedback db "
         "(read-only) "
     ),
     # The cadence clause is READ from the step's registry row, so this text cannot go on describing
