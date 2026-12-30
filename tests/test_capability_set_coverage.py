@@ -24,6 +24,9 @@ of the standard suite so a normal verification run cannot pass while the set is 
 from __future__ import annotations
 
 import sys
+from typing import Any
+
+import pytest
 
 import capabilities
 import capability_activation_audit as audit
@@ -33,6 +36,26 @@ import env_prereq
 # Capabilities exempt from needing a recurrence fixture, each with a REASON. This list exists so an
 # exemption is a deliberate, reviewable act rather than a silent omission. Keep it empty if possible.
 FIXTURE_EXEMPT: dict[str, str] = {}
+
+_EMPTY_LABEL_INDEX = {
+    "generated_at": 0,
+    "repos": {},
+    "read_at": {},
+    "unread": {},
+    "unknown": [],
+}
+
+
+def _empty_label_index(
+    *, use_cache: bool = True, runner: Any = None, now: float | None = None
+) -> dict:
+    """The checks below never ask GitHub for the fleet's labels, under pytest or run by hand."""
+    return dict(_EMPTY_LABEL_INDEX)
+
+
+@pytest.fixture(autouse=True)
+def stub_fleet_label_index(monkeypatch):
+    monkeypatch.setattr(audit, "_fleet_label_index", _empty_label_index)
 
 
 def _fixture_capabilities() -> set[str]:
@@ -346,6 +369,21 @@ def test_every_defect_is_a_known_class():
     assert not unknown, f"defects with no DEFECT_CLASSES description: {unknown}"
 
 
+def test_the_defects_read_from_fleet_labels_are_known_classes():
+    """The stubbed label index is empty, so the whole-ledger check above never yields these two."""
+    row = audit.audit_capability(
+        "x",
+        {"matcher": {"field": "task_type", "value": ["testgen"]}, "status": "generated"},
+        emittable={"testgen"},
+        templates={"testgen"},
+        label_index={"repos": {f"o/{i}": ["bug"] for i in range(12)}},
+        vocab_gaps={"x": ["agent:unlisted"]},
+    )
+    assert {"label_absent_from_fleet", "vocabulary_mismatch"} <= set(row["defects"]), row
+    unknown = sorted(d for d in row["defects"] if d not in audit.DEFECT_CLASSES)
+    assert not unknown, f"defects with no DEFECT_CLASSES description: {unknown}"
+
+
 def test_exemptions_carry_reasons_and_exist():
     """An exemption must name a real capability and say why — never a bare skip."""
     # EVERY row, for the same reason as `test_no_fixture_names_an_unknown_capability`: a retired
@@ -417,8 +455,7 @@ def roster() -> str:
         verdict = fired.get(cap_id)
         fire = "—" if verdict is None else ("fires" if verdict else "miss")
         out.append(
-            f"| {cap_id} | {fx} | {can} | {fire} | "
-            f"{', '.join(row.get('defects') or []) or '—'} |"
+            f"| {cap_id} | {fx} | {can} | {fire} | {', '.join(row.get('defects') or []) or '—'} |"
         )
     uncovered = sorted(set(ledger) - covered - set(FIXTURE_EXEMPT))
     blocked = sorted(
@@ -438,6 +475,7 @@ def main() -> int:
     if "--roster" in sys.argv:
         print(roster(), end="")
         return 0
+    audit._fleet_label_index = _empty_label_index  # what the fixture does under pytest
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     # Verdicts from verify.py's pytest run on these same checks: reported, not executed twice. See
     # env_prereq.recorded_verdicts; run by hand, every check executes here.

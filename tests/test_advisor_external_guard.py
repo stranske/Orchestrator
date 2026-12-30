@@ -63,6 +63,7 @@ def test_guard_scope_is_the_capability_advisor_suite():
     assert set(_CALLS) == set(labels)
 
 
+@pytest.mark.allows_real_gh
 def test_suite_guard_patches_the_import_time_entry_points(advisor_external_guard):
     """While a suite test runs, the guard is holding the real entry points."""
     assert advisor_external_guard.saved("subprocess.Popen") is _REAL_POPEN
@@ -131,6 +132,7 @@ def test_prebound_popen_records_via_the_audit_hook_before_starting(advisor_exter
     assert advisor_external_guard.unexpected() == []
 
 
+@pytest.mark.allows_real_gh
 def test_test_monkeypatch_undo_does_not_remove_the_guard(advisor_external_guard, monkeypatch):
     """The guard's MonkeyPatch is not the test's, so undo() cannot disarm it."""
     blocker = subprocess.Popen
@@ -144,6 +146,7 @@ def test_test_monkeypatch_undo_does_not_remove_the_guard(advisor_external_guard,
 
 
 @pytest.mark.external_guard_direct
+@pytest.mark.allows_real_gh
 def test_close_restores_patched_callables_and_disarms_the_audit_hook():
     """Closing restores the callables this guard replaced and stops the audit hook."""
     assert subprocess.Popen is _REAL_POPEN
