@@ -1422,9 +1422,7 @@ class Tick:
             if jid and len([i for i in items if i.get("lines")]) < MAX_FAIL_JOBS:
                 try:
                     entry["lines"] = error_lines(self.gh.job_log(repo, jid))
-                except (
-                    Exception
-                ) as exc:  # noqa: BLE001 — the check name and URL still go to the agent
+                except Exception as exc:  # noqa: BLE001 — check name and URL still go to the agent
                     entry["lines"] = [f"(log unavailable: {str(exc)[:150]}; open the URL above)"]
             items.append(entry)
         st["failures"] = {"head": ci["head"], "items": items}
