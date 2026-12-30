@@ -369,6 +369,21 @@ def test_every_defect_is_a_known_class():
     assert not unknown, f"defects with no DEFECT_CLASSES description: {unknown}"
 
 
+def test_the_defects_read_from_fleet_labels_are_known_classes():
+    """The stubbed label index is empty, so the whole-ledger check above never yields these two."""
+    row = audit.audit_capability(
+        "x",
+        {"matcher": {"field": "task_type", "value": ["testgen"]}, "status": "generated"},
+        emittable={"testgen"},
+        templates={"testgen"},
+        label_index={"repos": {f"o/{i}": ["bug"] for i in range(12)}},
+        vocab_gaps={"x": ["agent:unlisted"]},
+    )
+    assert {"label_absent_from_fleet", "vocabulary_mismatch"} <= set(row["defects"]), row
+    unknown = sorted(d for d in row["defects"] if d not in audit.DEFECT_CLASSES)
+    assert not unknown, f"defects with no DEFECT_CLASSES description: {unknown}"
+
+
 def test_exemptions_carry_reasons_and_exist():
     """An exemption must name a real capability and say why — never a bare skip."""
     # EVERY row, for the same reason as `test_no_fixture_names_an_unknown_capability`: a retired

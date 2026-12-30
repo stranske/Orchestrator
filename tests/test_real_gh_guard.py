@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -107,7 +108,7 @@ def test_a_fake_gh_outside_the_system_temporary_folder_is_allowed_by_os_system(
     monkeypatch.setattr(tempfile, "tempdir", str(elsewhere))
     fake = fake_gh_dir / "gh"
     assert subprocess.run([str(fake), "api", "x"], capture_output=True).returncode == 0
-    assert os.system(f"{fake} api x > /dev/null") == 0
+    assert os.system(f"{shlex.quote(str(fake))} api x > /dev/null") == 0
 
 
 @pytest.mark.parametrize(
