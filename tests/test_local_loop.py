@@ -7,6 +7,8 @@ keepalive. These tests drive `Tick` with a fake GitHub and fake rails; nothing t
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 
 import pytest
 
@@ -483,6 +485,50 @@ def test_failure_on_second_page_is_not_named_without_continuation(monkeypatch):
     assert "check-95" not in tick.items[0]["reason"]
     assert "no failing check named" in tick.items[0]["reason"]
     assert launches
+
+
+_CANCELLED_SET = (
+    'FAILED_CONCLUSIONS = {"FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED"}'
+)
+_CANCELLED_SET_BROKEN = 'FAILED_CONCLUSIONS = {"FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED", "CANCELLED"}'
+_PAGE_EXTEND = "            contexts.extend(nodes)\n        return contexts"
+_PAGE_EXTEND_BROKEN = "            pass  # issue-2167 deliberate break\n        return contexts"
+
+
+def _pytest_child(*nodes: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-m", "pytest", *nodes, "-q", "-m", "not slow"],
+        capture_output=True,
+        text=True,
+        cwd=str(paths.checkout_root(paths.MODULE_DIR)),
+    )
+
+
+def test_issue_2167_deliberate_break_then_restore():
+    """Acceptance (#2167): restore CANCELLED to the set and drop page-2 reads break named tests."""
+    path = paths.MODULE_DIR / "local_loop.py"
+    original = path.read_text(encoding="utf-8")
+    assert _CANCELLED_SET in original and _PAGE_EXTEND in original
+    try:
+        path.write_text(original.replace(_CANCELLED_SET, _CANCELLED_SET_BROKEN), encoding="utf-8")
+        cancelled = _pytest_child(
+            "tests/test_local_loop.py::test_only_cancelled_checks_are_repeated_once"
+        )
+        assert cancelled.returncode != 0, cancelled.stdout + cancelled.stderr
+
+        path.write_text(original.replace(_PAGE_EXTEND, _PAGE_EXTEND_BROKEN), encoding="utf-8")
+        pagination = _pytest_child(
+            "tests/test_local_loop.py::test_a_failure_after_the_first_page_is_named"
+        )
+        assert pagination.returncode != 0, pagination.stdout + pagination.stderr
+    finally:
+        path.write_text(original, encoding="utf-8")
+
+    restored = _pytest_child(
+        "tests/test_local_loop.py::test_only_cancelled_checks_are_repeated_once",
+        "tests/test_local_loop.py::test_a_failure_after_the_first_page_is_named",
+    )
+    assert restored.returncode == 0, restored.stdout + restored.stderr
 
 
 def test_newest_run_failure_leg_on_the_second_page_is_named(monkeypatch):
