@@ -261,11 +261,13 @@ def _classified_outcomes(rows: list[dict[str, Any]]) -> dict[str, int]:
     }
 
 
-def _local_loop_prs(gh_fn: Callable, since: int) -> list[str] | None:
+def _local_loop_prs(gh_fn: Callable | None, since: int) -> list[str] | None:
     """The local loop's situation population, read from GitHub and not from the loop: every PR labelled
     `agents:local-loop` (a local start, opener-core) created in the window, whatever became of it. A PR the
     loop never ticked still counts here, so a silent loop reads `not_invoked`, never `no_situation`. None on
-    any failed, errored or partial page."""
+    any failed, errored or partial page, and without a reader."""
+    if gh_fn is None:
+        return None
     import local_loop  # noqa: PLC0415
 
     day = datetime.fromtimestamp(since, timezone.utc).strftime("%Y-%m-%d")
@@ -5452,13 +5454,17 @@ def _brain(db: Path, since: int, now: int) -> dict[str, Any]:
     return result
 
 
-def fleet_issues(gh_fn: Callable, since: int, now: int, repos: list[str]) -> list[dict] | None:
+def fleet_issues(
+    gh_fn: Callable | None, since: int, now: int, repos: list[str]
+) -> list[dict] | None:
     """Read all open issue pages plus every creation in the declared window.
 
     Recent creations sort newest first and stop only after crossing the window;
     older open issues come from a separate fully paginated connection. A partial
     connection, malformed body or failed read invalidates the whole population.
     """
+    if gh_fn is None:
+        return None
 
     def read_repo(repo: str) -> dict[tuple[str, int], dict] | None:
         """One repo's issues, or None when any of its reads fails; repos are independent."""
@@ -5542,6 +5548,7 @@ def collect_inputs(
     `agy_stores=False` leaves out the slow scan of the Antigravity stores, for a reader that does not
     want that row."""
     inputs = _brain(db, now - WINDOW_DAYS * 86400, now)
+    inputs.setdefault("populations", {})
     inputs["delivery_db"] = db
     inputs["closer_core"] = _closer_core_rounds(now)
     if inputs["closer_core"] is None:
@@ -5549,9 +5556,7 @@ def collect_inputs(
     inputs["closer_core_outcomes"] = _closer_core_outcomes(db, now - WINDOW_DAYS * 86400, now)
     if inputs["closer_core_outcomes"] is None:
         inputs["errors"].append("closer-core Brain outcomes unavailable")
-    inputs["local_loop_prs"] = (
-        None if gh_fn is None else _local_loop_prs(gh_fn, now - WINDOW_DAYS * 86400)
-    )
+    inputs["local_loop_prs"] = _local_loop_prs(gh_fn, now - WINDOW_DAYS * 86400)
     if inputs["local_loop_prs"] is None:
         inputs["errors"].append("local-loop PR population unavailable (GitHub search failed)")
     inputs["local_loop"] = _local_loop_rounds(now - WINDOW_DAYS * 86400)
@@ -5766,9 +5771,7 @@ def collect_inputs(
     )
     if cite_scope and inputs["monitor_citations"] is None:
         inputs["errors"].append("value-chain-monitor citations unread (merged PRs on GitHub)")
-    inputs["fleet_issues"] = (
-        None if gh_fn is None else fleet_issues(gh_fn, now - WINDOW_DAYS * 86400, now, repos)
-    )
+    inputs["fleet_issues"] = fleet_issues(gh_fn, now - WINDOW_DAYS * 86400, now, repos)
     if inputs["fleet_issues"] is None:
         inputs["errors"].append("fleet issue population incomplete or inaccessible")
     try:
