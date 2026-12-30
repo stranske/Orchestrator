@@ -10,6 +10,7 @@ by `scripts/build_exec_mirror.sh`).
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -261,3 +262,29 @@ def test_no_generated_reports_passes_in_built_exec_mirror_not_skipped(tmp_path):
         timeout=180,
     )
     _assert_root_guard_passed_without_git_skip(_pytest_root_guard_in_mirror(mirror))
+
+
+def test_built_exec_mirror_verify_selftest_passes_mirror_skip_ceiling_pins(tmp_path):
+    """`verify_before_sync.sh` runs `verify.py` in the flat copy; selftest pins mirror skip ceilings."""
+    mirror = tmp_path / "mirror"
+    subprocess.run(
+        ["bash", str(BUILDER), str(paths.REPO_ROOT), str(mirror)],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    env = {**os.environ, "CI": "true"}
+    proc = subprocess.run(
+        [sys.executable, "verify.py", "--selftest"],
+        cwd=mirror,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+    joined = proc.stdout + proc.stderr
+    assert proc.returncode == 0, joined
+    low = joined.lower()
+    assert "skip ceiling" in low and "mirror" in low
