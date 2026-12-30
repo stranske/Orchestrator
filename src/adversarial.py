@@ -1779,27 +1779,52 @@ def _find_followup(
     return None
 
 
+# The format check (`.github/scripts/issue_format.py`) refuses a task without a concrete file and an
+# acceptance criterion without a command. A refused text is rewritten by a model, which split "fixed,
+# or shown not to be a defect" into two boxes; the one that cannot apply then cost repair rounds.
 FOLLOWUP_TASKS = (
-    "- [ ] Reproduce the finding against current main (a failing test, or a cited code path).\n"
-    "- [ ] Fix it, with a regression test that fails before the fix; or, if it does not "
+    "- [ ] Reproduce the finding{where} against current main (a failing test, or a cited code path).\n"
+    "- [ ] Fix it{where}, with a regression test that fails before the fix; or, if it does not "
     "reproduce or is intended, write the evidence as a comment on this issue.\n"
 )
 FOLLOWUP_ACCEPTANCE = (
-    "- [ ] Either a regression test in this change fails on the code before the fix and passes "
-    "with it, or a comment on this issue cites the code or the test that shows the finding is "
-    "not a defect.\n"
+    "- [ ] Either a regression test in this change, run with `python -m pytest` or `node --test`, fails "
+    "on the code before the fix and passes with it, or a comment on this issue cites the code or the "
+    "test that shows the finding is not a defect.\n"
 )
 # One finding often names several faults. On 2026-12-27 three of four agents given the text above
 # repaired only a part, with a green test (#2168).
 PASSED_FOLLOWUP_TASKS = (
-    "- [ ] List every separate fault the finding names, one box for each, in the pull request.\n"
-    "- [ ] For each box: repaired, with a test of its own that fails before the repair; or shown not "
-    "to be a defect, with the code or the test that proves it.\n"
+    "- [ ] List every separate fault the finding names{where}, one box for each, in the pull request.\n"
+    "- [ ] Each of them{where}: repaired, with a test of its own that fails before the repair; or shown "
+    "not to be a defect, with the code or the test that proves it.\n"
 )
 PASSED_FOLLOWUP_ACCEPTANCE = (
-    "- [ ] Every fault on the list has one or the other. A repair of only some of them does not "
-    "close this issue.\n"
+    "- [ ] Every fault on the list has one or the other, and its tests pass with `python -m pytest` or "
+    "`node --test`. A repair of only some of them does not close this issue.\n"
 )
+
+
+def _finding_where(findings: list[dict], target: str) -> str:
+    """Name up to three places the findings cite, or the reviewed pull request when they cite none.
+
+    A name in the prose counts only with a folder or a line: "Node.js" is no file.
+    """
+    places: dict[str, str] = {}
+    for finding in findings:
+        prose = _FINDING_FILE_RE.findall(str(finding.get("finding") or ""))
+        cited = [str(finding.get("file") or finding.get("path") or "")]
+        for place in cited + [p for p in prose if "/" in p or ":" in p]:
+            place = place.strip().removeprefix("./")
+            places.setdefault(re.sub(r":\d+(?::\d+)?$", "", place), place)
+    names = [
+        place
+        for path, place in places.items()
+        if path and not any(other.endswith("/" + path) for other in places)
+    ]
+    if not names:
+        return f" in the changes of `{target}`"
+    return " in " + ", ".join(f"`{name}`" for name in names[:3])
 
 
 def followup_body(
@@ -1856,7 +1881,7 @@ def followup_body(
         "## Non-Goals\n\n"
         "- Re-reviewing the rest of the PR.\n- Unrelated refactors.\n\n"
         "## Tasks\n\n"
-        f"{tasks}\n"
+        f"{tasks.format(where=_finding_where(blockers, target))}\n"
         "## Acceptance criteria\n\n"
         f"{acceptance}"
     )
