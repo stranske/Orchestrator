@@ -302,6 +302,36 @@ def test_pure_helpers():
     ]
 
 
+def test_numbered_task_boxes_are_read_and_ticked():
+    body = "## Tasks\n1. [ ] first\n2) [ ] second\n3. no box\n\n## Why\n1. [ ] not a task\n"
+    assert [(i["id"], i["text"], i["done"]) for i in ll.checklist(body)] == [
+        ("T1", "first", False),
+        ("T2", "second", False),
+    ]
+    new, ticked = ll.tick(body, {"T1"})
+    assert ticked == ["T1"]
+    assert new == body.replace("1. [ ] first", "1. [x] first")
+
+
+@pytest.mark.parametrize("item", ["1.", "2)", "10.", "-", "*"])
+def test_every_box_reader_accepts_numbered_items(item):
+    import experiment_producer
+    import lane_hooks
+    import runtime_ac
+    import runtime_ac_hollow
+
+    body = f"## Tasks\n{item} [ ] run it\n1. plain numbered line\n"
+    assert [i["text"] for i in ll.checklist(body)] == ["run it"]
+    assert lane_hooks._tasks(body) == ["run it"]
+    assert lane_hooks._top_level_tasks(body) == ["run it"]
+    criteria = runtime_ac.author_issue_spec("owner/repo#1", body)["acceptance_criteria"]
+    assert [c["statement"] for c in criteria] == ["run it"]
+    assert experiment_producer.sizable(f"{item} [ ] t\n" * experiment_producer.FORUM_MIN_TASKS)
+    assert not experiment_producer.sizable("1. t\n" * experiment_producer.FORUM_MIN_TASKS)
+    marked = f"<!-- runtime-ac:hollow-task v1 check=c1 -->\n{item} [x] done\n"
+    assert [m["checked"] for m in runtime_ac_hollow.task_marks(marked)["c1"]] == [True]
+
+
 def test_agent_running_waits_without_reads():
     gh = FakeGH([pr_node()])
     tick, launches, _ = make_tick(gh, running=True)
