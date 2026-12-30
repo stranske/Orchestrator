@@ -35,7 +35,9 @@ def test_the_override_lets_a_checkout_through():
 
 def test_reconcile_stops_before_any_github_call(monkeypatch):
     calls: list[list[str]] = []
-    monkeypatch.setattr(inf, "live_state_refusal", lambda state_dir, env: "refused: test")
+    monkeypatch.setattr(
+        inf, "live_state_refusal", lambda state_dir, env, mirror_shape=None: "refused: test"
+    )
 
     def gh(args):
         calls.append(args)
@@ -88,3 +90,50 @@ def test_an_unresolvable_state_dir_is_refused(monkeypatch):
     monkeypatch.setattr(Path, "resolve", boom)
     reason = inf.live_state_refusal(Path("/somewhere"), env={}, mirror_shape=CHECKOUT)
     assert reason and reason.startswith("refused: could not resolve")
+
+
+def test_a_checkout_cannot_stamp_a_live_observer_artifact(monkeypatch, tmp_path):
+    from test_instrument_findings import _firing
+
+    monkeypatch.setattr(inf, "LIVE_STATE_DIR", tmp_path)
+    _firing(tmp_path)
+    out = inf.stamp_observer_artifact(inf.FIRING, state_dir=tmp_path, env={}, mirror_shape=CHECKOUT)
+    assert out["skipped"].startswith("refused:")
+    assert inf.OBSERVER_EXEC_MIRROR not in (tmp_path / inf.ARTIFACTS[inf.FIRING]).read_text()
+
+
+def test_the_december_20_sequence_checkout_reconcile_and_poisoned_artifacts(monkeypatch, tmp_path):
+    """2026-12-20: checkout observer output + reconcile closed live issues; poison must not repeat."""
+    from test_instrument_findings import ENV, NOW, FakeGH, _firing
+
+    monkeypatch.setattr(inf, "LIVE_STATE_DIR", tmp_path)
+    gh = FakeGH()
+    _firing(tmp_path)
+    assert (
+        inf.stamp_observer_artifact(inf.FIRING, state_dir=tmp_path, env={}, mirror_shape=MIRROR)[
+            "stamped"
+        ]
+        == MIRROR()
+    )
+    inf.reconcile(inf.FIRING, gh=gh, now=NOW, state_dir=tmp_path, env=ENV, mirror_shape=MIRROR)
+    (issue,) = gh.issues.values()
+    assert issue["state"] == "open"
+
+    _firing(tmp_path, ts=NOW + 60, regressed=())
+    refused = inf.reconcile(
+        inf.FIRING, gh=gh, now=NOW + 60, state_dir=tmp_path, env=ENV, mirror_shape=CHECKOUT
+    )
+    assert refused["skipped"].startswith("refused:")
+    assert issue["state"] == "open"
+
+    blocked = inf.reconcile(
+        inf.FIRING, gh=gh, now=NOW + 60, state_dir=tmp_path, env=ENV, mirror_shape=MIRROR
+    )
+    assert inf.OBSERVER_EXEC_MIRROR in blocked["skipped"]
+    assert issue["state"] == "open"
+
+    inf.stamp_observer_artifact(inf.FIRING, state_dir=tmp_path, env={}, mirror_shape=MIRROR)
+    cleared = inf.reconcile(
+        inf.FIRING, gh=gh, now=NOW + 60, state_dir=tmp_path, env=ENV, mirror_shape=MIRROR
+    )
+    assert (cleared["findings"], cleared["closed"], issue["state"]) == (0, 1, "closed")
