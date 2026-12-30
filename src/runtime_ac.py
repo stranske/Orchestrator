@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 import feedback
+from backlog import LIST_ITEM
 
 ORCH_DIR = Path(__file__).resolve().parent
 TAIL_CHARS = 4000
@@ -1728,9 +1729,11 @@ def author_issue_spec(
         if heading:
             section = heading[1].lower()
         elif section in sections and raw.strip():
-            if section == "tasks" and not re.match(r"^\s*[-*]\s+\[[ xX]\]\s+", raw):
+            if section == "tasks" and not re.match(rf"^\s*{LIST_ITEM}\s+\[[ xX]\]\s+", raw):
                 continue
-            line = re.sub(r"^\s*[-*]\s*(?:\[[ xX]\]\s*)?", "", raw).strip()
+            line = re.sub(
+                rf"^\s*(?:[-*]|{LIST_ITEM}(?=\s+\[[ xX]\]))\s*(?:\[[ xX]\]\s*)?", "", raw
+            ).strip()
             sections[section].append(line)
     criteria: list[dict[str, Any]] = []
     obligations = [(line, False) for line in sections["acceptance criteria"]] + [

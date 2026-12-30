@@ -94,6 +94,7 @@ def test_reconcile_prices_a_vibe_run_from_its_session(brain, tmp_path, shared):
     )
     log.write_text(header + "\nworking...\n")
     feedback.record_run(run_id, "example/repo#1", "implement", "vibe")
+    feedback.record_cost(run_id, cost_usd=0.01, source="langsmith")
     adapters.record_ledger(
         "vibe", run_id=run_id, log_file=str(log), event="start", started_ts=start
     )

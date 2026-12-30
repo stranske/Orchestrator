@@ -447,7 +447,9 @@ def _latency_s(rows: list[dict[str, Any]]) -> float:
     ]
     if not starts or not completes:
         return 0.0
-    return float(max(0, max(completes) - min(starts)))
+    start = min(starts)
+    following = [complete for complete in completes if complete >= start]
+    return float(min(following) - start) if following else 0.0
 
 
 def _latest_log_file(rows: list[dict[str, Any]]) -> Path | None:
@@ -1282,6 +1284,10 @@ def reconcile(
     for run_id, run_rows in sorted(grouped.items()):
         if run_id not in known:
             telemetry_rows = [row for row in run_rows if row.get("event") == "telemetry_error"]
+            has_run_evidence = any(row.get("event") in {"start", "complete"} for row in run_rows)
+            if telemetry_rows and not has_run_evidence:
+                skipped["telemetry_error_without_run_evidence"] += 1
+                continue
             if telemetry_rows and not dry_run:
                 telemetry = telemetry_rows[-1]
                 try:
@@ -1324,8 +1330,9 @@ def reconcile(
             row.get("agent") == "cursor" and row.get("cursor_json_output") is True
             for row in run_rows
         )
+        vibe_run = any(row.get("agent") == "vibe" for row in run_rows)
         if existing_source in protected_sources or (
-            existing_source == "langsmith" and not cursor_json_output
+            existing_source == "langsmith" and not cursor_json_output and not vibe_run
         ):
             skipped[f"{existing_source}_cost_exists"] += 1
             continue
@@ -1432,6 +1439,9 @@ def reconcile(
             if vibe is not None:  # Vibe's own session record (P3 gap C, 2026-11-27)
                 tokens_in, tokens_out, cost_usd, source = vibe
                 log_costs_harvested += 1
+            elif existing_source == "langsmith":
+                skipped["langsmith_cost_exists"] += 1
+                continue
         latency_s = _latency_s(run_rows)
         marker = _done_marker(log_file, run_id)
         marker_rc = marker.get("rc") if marker is not None else None
