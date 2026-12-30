@@ -37,7 +37,7 @@ import tempfile
 import time
 from collections import Counter
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote
 
 import adversarial
@@ -120,6 +120,10 @@ SAME_ISSUE_MAX_CLOSING_PRS = 3
 REVIEW_FOLLOWUP_SEARCH_CAP = 100
 REVIEW_FOLLOWUP_NOTE = "adversarial review follow-up issue"
 REVIEW_FOLLOWUP_REREAD = "review-followup rule re-read"
+REVIEW_FOLLOWUP_REREAD_RE = re.compile(
+    re.escape(REVIEW_FOLLOWUP_REREAD) + r" \d{4}-\d{2}-\d{2} up to this verdict;?"
+)
+REVIEW_FOLLOWUP_REPO_COMPARE_REWIND = "durability-review-followup-repo-compare-rewind.done"
 REVIEW_FOLLOWUP_RULE_FROM_TS = int(
     _dt.datetime(2026, 12, 24, 0, 0, 0, tzinfo=_dt.timezone.utc).timestamp()
 )
@@ -1149,6 +1153,34 @@ def _fix_covers(entry: dict | None, merged_ts: int) -> bool:
     return covered_from is not None and covered_from <= merged_ts
 
 
+def _repository_name_with_owner(
+    where: dict | str | None,
+    *,
+    default_repo: str,
+    name_without_owner: Literal["unread", "assume_default"] = "unread",
+) -> str | None:
+    """`owner/repo` from GitHub's repository ref.
+
+    When only `name` is present with no `owner.login`, ``unread`` returns None (repair matching);
+    ``assume_default`` returns ``default_repo`` (closing-issue refs on the run's own repo).
+    """
+    if where is None:
+        return default_repo
+    if isinstance(where, str):
+        return where
+    if not isinstance(where, dict):
+        return default_repo
+    if where.get("nameWithOwner"):
+        return str(where["nameWithOwner"])
+    name = where.get("name")
+    login = (where.get("owner") or {}).get("login")
+    if name:
+        if login:
+            return f"{login}/{name}"
+        return default_repo if name_without_owner == "assume_default" else None
+    return default_repo
+
+
 def _closed_issues(pr: dict, repo: str) -> set[int]:
     """The issues this merged PR closes in its own repository (GitHub's closing references)."""
     refs = (pr.get("closingIssuesReferences") or {}) if isinstance(pr, dict) else {}
@@ -1159,13 +1191,14 @@ def _closed_issues(pr: dict, repo: str) -> set[int]:
             continue
         # `gh pr view/list --json closingIssuesReferences` names the repository as
         # {name, owner: {login}}; GraphQL proper may give nameWithOwner. No repository: this one.
-        where = node.get("repository") or {}
-        owner = where.get("nameWithOwner") or (
-            f"{(where.get('owner') or {}).get('login')}/{where.get('name')}"
-            if where.get("name") and (where.get("owner") or {}).get("login")
-            else repo
+        # A name without an owner counts as this one too, as before.
+        owner = (
+            _repository_name_with_owner(
+                node.get("repository"), default_repo=repo, name_without_owner="assume_default"
+            )
+            or repo
         )
-        if str(owner).lower() == repo.lower():
+        if owner.lower() == repo.lower():
             found.add(node["number"])
     return found
 
@@ -1835,11 +1868,17 @@ def _adversarial_review_followup_check(
             if not isinstance(repair_num, int):
                 continue
             ref_repo = ref.get("repository")
-            if isinstance(ref_repo, dict):
-                owner = ref_repo.get("nameWithOwner") or ref_repo.get("name")
-                if owner and str(owner).lower() != repo.lower():
-                    continue
-            elif isinstance(ref_repo, str) and ref_repo.lower() != repo.lower():
+            if isinstance(ref_repo, (dict, str)):
+                owner = _repository_name_with_owner(ref_repo, default_repo=repo)
+            else:
+                owner = repo
+            if owner is None:
+                unknown = (
+                    f"{REVIEW_FOLLOWUP_NOTE} #{issue_num}; "
+                    f"repair PR #{repair_num} repository could not be read"
+                )
+                continue
+            if str(owner).lower() != repo.lower():
                 continue
             repair_pr = pr_fn(repo, repair_num)
             if not isinstance(repair_pr, dict):
@@ -2868,6 +2907,8 @@ def sweep_durability(
     if _state_fn is None or _verifier_fetch_fn is not None:
         summary.update(refresh_verifier_verdicts(dry_run=dry_run, _fetch_fn=_verifier_fetch_fn))
     hermetic = _state_fn is not None or _fix_fn is not None or _gh is not None
+    if not hermetic and os.environ.get(REVIEW_FOLLOWUP_RECHECK_SWITCH, "1") != "0" and not dry_run:
+        _rewind_review_followup_false_confirms(dry_run=dry_run)
     review_fetch = _injected_review_fetch(_review_fn, hermetic=hermetic)
     now = int(_now or time.time())
     summary["runtime_ac_post_merge"] = _post_merge_rechecks(
@@ -3416,6 +3457,46 @@ def _same_issue_backfill_runs(
             (*args, int(limit)),
         ).fetchall()
     return [_row_dict(row) for row in rows], int(remaining)
+
+
+def _review_followup_rewind_stamp_path() -> Path:
+    state_dir = os.environ.get("ORCH_STATE_DIR") or Path.home() / ".codex" / "orchestrator"
+    return Path(state_dir) / REVIEW_FOLLOWUP_REPO_COMPARE_REWIND
+
+
+def _rewind_review_followup_false_confirms(*, dry_run: bool = False) -> int:
+    """Drop the backfill stamp from durable rows the short-name compare falsely confirmed."""
+    if _review_followup_rewind_stamp_path().exists():
+        return 0
+    with feedback._conn() as c:
+        rows = c.execute(
+            "SELECT run_id, notes FROM outcomes WHERE durability='durable' "
+            "AND instr(COALESCE(notes,''), ?) > 0",
+            (REVIEW_FOLLOWUP_REREAD,),
+        ).fetchall()
+    changed = 0
+    for run_id, notes in rows:
+        cleaned = REVIEW_FOLLOWUP_REREAD_RE.sub("", notes or "")
+        cleaned = re.sub(r";\s*;", ";", cleaned).strip(" ;")
+        if cleaned == (notes or "").strip():
+            continue
+        changed += 1
+        if not dry_run:
+            feedback.record_outcome(run_id, notes=cleaned)
+    if changed and not dry_run:
+        _review_followup_rewind_stamp_path().parent.mkdir(parents=True, exist_ok=True)
+        _review_followup_rewind_stamp_path().write_text(str(int(time.time())))
+    return changed
+
+
+def _review_followup_backfill_stats(review: dict) -> str:
+    return (
+        f"re-read {review.get('selected', 0)} "
+        f"(broke_later {review.get('broke_later', 0)}, confirmed {review.get('confirmed', 0)}, "
+        f"closed {review.get('closed', 0)}, waiting {review.get('waiting', 0)}, "
+        f"unread {review.get('unread', 0)}, role runs {review.get('role_runs', 0)}"
+        + (f", STUCK {review['stuck']})" if review.get("stuck") else ")")
+    )
 
 
 def _review_followup_backfill_runs(
@@ -4333,16 +4414,14 @@ def summary_line(summary: dict) -> str:
     if review.get("remaining") is None:
         head += f"; review-followup backfill off ({REVIEW_FOLLOWUP_RECHECK_SWITCH}=0)"
     elif not review.get("remaining"):
-        head += "; review-followup backfill fully drained"
+        head += (
+            f"; review-followup backfill fully drained, {_review_followup_backfill_stats(review)}"
+        )
     else:
         head += (
             f"; review-followup backfill {review['remaining']} remaining "
             f"{'after' if review.get('counted') == 'after' else 'before'} this run, "
-            f"re-read {review['selected']} "
-            f"(broke_later {review['broke_later']}, confirmed {review['confirmed']}, "
-            f"closed {review['closed']}, waiting {review['waiting']}, "
-            f"unread {review['unread']}, role runs {review['role_runs']}"
-            + (f", STUCK {review['stuck']})" if review["stuck"] else ")")
+            f"{_review_followup_backfill_stats(review)}"
         )
     pending = summary["skipped"]
     if pending == 0:
@@ -4717,6 +4796,94 @@ def _selftest():
     young = _iso_days_ago(now, 2)
 
     try:
+        assert (
+            _repository_name_with_owner(
+                {"name": "Orchestrator", "owner": {"login": "stranske"}}, default_repo="x/y"
+            )
+            == "stranske/Orchestrator"
+        )
+        assert _repository_name_with_owner({"name": "Orchestrator"}, default_repo="x/y") is None
+        assert (
+            _repository_name_with_owner(
+                {"name": "Orchestrator"},
+                default_repo="x/y",
+                name_without_owner="assume_default",
+            )
+            == "x/y"
+        )
+        assert _closed_issues(
+            {
+                "closingIssuesReferences": [
+                    {"number": 1, "repository": {"name": "r", "owner": {"login": "o"}}},
+                    {"number": 2, "repository": {"name": "r"}},
+                ]
+            },
+            "o/r",
+        ) == {1, 2}
+
+        repo_full = "stranske/Orchestrator"
+        merge_ts = _parse_gh_ts(old)
+        assert merge_ts is not None, old
+        repair_pr = {
+            "number": 2141,
+            "state": "MERGED",
+            "mergedAt": _iso_days_ago(now, 5),
+            "files": [{"path": "src/durability_sweep.py"}],
+        }
+        followup_cache = {
+            repo_full: {
+                "complete": True,
+                "items": {
+                    2130: {
+                        "number": 2130,
+                        "state": "CLOSED",
+                        "closedByPullRequestsReferences": [
+                            {
+                                "number": 2141,
+                                "repository": {
+                                    "name": "Orchestrator",
+                                    "owner": {"login": "stranske"},
+                                },
+                            }
+                        ],
+                    }
+                },
+                "by_merge": {(repo_full.lower(), 2020): [2130]},
+            }
+        }
+        broke, note = _adversarial_review_followup_check(
+            repo_full,
+            2020,
+            merge_ts,
+            followup_cache,
+            _pr_fn=lambda _repo, num: repair_pr if num == 2141 else None,
+        )
+        assert broke is True and "#2141" in note, (broke, note)
+        foreign_only = {
+            repo_full: {
+                **followup_cache[repo_full],
+                "items": {
+                    2130: {
+                        **followup_cache[repo_full]["items"][2130],
+                        "closedByPullRequestsReferences": [
+                            {
+                                "number": 2141,
+                                "repository": {"nameWithOwner": "stranske/Workflows"},
+                            }
+                        ],
+                    }
+                },
+            }
+        }
+        broke_foreign, note_foreign = _adversarial_review_followup_check(
+            repo_full,
+            2020,
+            merge_ts,
+            foreign_only,
+            _pr_fn=lambda _repo, num: repair_pr if num == 2141 else None,
+        )
+        assert broke_foreign is False and note_foreign == "", (broke_foreign, note_foreign)
+
         cases = [
             (
                 "clean",

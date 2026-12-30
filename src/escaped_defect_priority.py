@@ -169,16 +169,22 @@ def churn(repo: Path, lookback_days: int = DEFAULT_LOOKBACK_DAYS) -> dict[str, i
     return counts
 
 
-def uncovered_by_file(coverage_json: dict[str, Any]) -> dict[str, int]:
+def uncovered_by_file(
+    coverage_json: dict[str, Any], *, repo_path: Path | None = None
+) -> dict[str, int]:
     """Missing statements per file, from a coverage.py JSON report.
 
     Rows with an ABSOLUTE path are dropped: those are tmp-workspace copies a test fixture made,
     and they are not files anybody can open. That contamination put 95 phantom rows into
     stranske/Trend_Model_Project's payload and filled 13 of its 15 worst-file slots.
+
+    When `repo_path` is set, only relative paths that exist as files under that root count.
     """
     out: dict[str, int] = {}
     for path, data in (coverage_json.get("files") or {}).items():
         if Path(path).is_absolute():
+            continue
+        if repo_path is not None and not (repo_path / path).is_file():
             continue
         summary = data.get("summary") or {}
         missing = int(summary.get("missing_lines") or 0)
@@ -187,7 +193,7 @@ def uncovered_by_file(coverage_json: dict[str, Any]) -> dict[str, int]:
     return out
 
 
-def measured_files(coverage_json: dict[str, Any]) -> set[str]:
+def measured_files(coverage_json: dict[str, Any], *, repo_path: Path | None = None) -> set[str]:
     """Every file the coverage report actually MEASURED, whether or not anything is missing.
 
     `uncovered_by_file` records only files with missing statements, so "fully covered" and "absent
@@ -202,7 +208,14 @@ def measured_files(coverage_json: dict[str, Any]) -> set[str]:
 
     The report's own file list is the only honest answer to "could this be measured at all".
     """
-    return {path for path in (coverage_json.get("files") or {}) if not Path(path).is_absolute()}
+    out: set[str] = set()
+    for path in coverage_json.get("files") or {}:
+        if Path(path).is_absolute():
+            continue
+        if repo_path is not None and not (repo_path / path).is_file():
+            continue
+        out.add(path)
+    return out
 
 
 def rename_map(repo: Path, lookback_days: int = DEFAULT_LOOKBACK_DAYS) -> dict[str, str]:
@@ -292,7 +305,7 @@ def _rank_rows(
     for path, count in churn(repo_path, lookback_days).items():
         _row(path).churn = count
 
-    for path, missing in uncovered_by_file(coverage_json or {}).items():
+    for path, missing in uncovered_by_file(coverage_json or {}, repo_path=repo_path).items():
         _row(path).uncovered = missing
 
     for path, rate in (hollow_rates or {}).items():
@@ -302,7 +315,7 @@ def _rank_rows(
     # A candidate the supplied report cannot measure is dropped, because no test written for it
     # can be shown to have worked. Only when a report was actually supplied: with tier 3 dark for
     # everyone, "not in the report" carries no information and excluding on it would rank nothing.
-    measurable = measured_files(coverage_json or {}) if coverage_json else None
+    measurable = measured_files(coverage_json or {}, repo_path=repo_path) if coverage_json else None
 
     # Fold each historical path onto the name it goes by now, so a module that moved is ONE
     # candidate holding all of its evidence rather than two holding half each.
@@ -675,6 +688,7 @@ def main(argv: list[str] | None = None) -> int:
     # looked like "everything is covered" rather than "nothing was read" -- the same
     # could-not-measure-as-measured-zero defect this module's own tier 1 note describes. Caught
     # when a scratch path was cleaned up between runs and the ranking cheerfully carried on.
+    repo_path = Path(ns.repo).expanduser().resolve()
     cov: dict[str, Any] = {}
     tier3 = "off (no --coverage-json given)"
     if ns.coverage_json:
@@ -683,15 +697,15 @@ def main(argv: list[str] | None = None) -> int:
         else:
             try:
                 cov = json.loads(ns.coverage_json.read_text(encoding="utf-8"))
-                n = len(uncovered_by_file(cov))
+                n = len(uncovered_by_file(cov, repo_path=repo_path))
                 if n:
                     tier3 = f"{n} file(s) with missing statements"
-                elif measured_files(cov):
+                elif measured_files(cov, repo_path=repo_path):
                     tier3 = "0 files with missing statements"
                 else:
                     tier3 = (
-                        f"UNAVAILABLE — {ns.coverage_json} parsed but names no in-repo file "
-                        "with missing statements (wrong report, or wrong path root?)"
+                        f"UNAVAILABLE — {ns.coverage_json} parsed but names no measured file "
+                        f"under --repo {repo_path} (wrong report, wrong --repo, or wrong path root?)"
                     )
             except (OSError, json.JSONDecodeError) as exc:
                 tier3 = f"UNAVAILABLE — {ns.coverage_json} unreadable: {exc}"

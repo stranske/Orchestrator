@@ -179,6 +179,32 @@ def test_hermetic_sweep_without_review_fn_never_calls_live_followup_search(brain
     )
 
 
+def test_a_sweep_without_injected_readers_reads_follow_ups(brain, monkeypatch):
+    """The production call injects nothing, so it must read the follow-up issues itself (#2186)."""
+    followup_calls: list[str] = []
+
+    def _record_followups(repo):
+        followup_calls.append(repo)
+        return [_followup_issue()], True
+
+    monkeypatch.setattr(ds, "refresh_verifier_verdicts", lambda **_kw: {})
+    monkeypatch.setattr(ds, "_post_merge_rechecks", lambda **_kw: {})
+    monkeypatch.setattr(
+        ds,
+        "_gh_answer",
+        PrView({(REPO, MERGE_PR): _pr(MERGE_PR, MERGED_AT)}),
+    )
+    monkeypatch.setattr(
+        ds,
+        "_fetch_repo_fix_prs",
+        lambda _repo, _since, _until=None: ([], True),
+    )
+    monkeypatch.setattr(ds, "_fetch_repo_review_followups", _record_followups)
+    _merged("orig", REPO, MERGE_PR, MERGED_AT)
+    ds.sweep_durability(_now=NOW)
+    assert followup_calls == [REPO]
+
+
 def test_review_followup_backfill_preserves_same_issue_reread_stamp(brain, monkeypatch):
     """Same sweep: same-issue backfill stamps notes; review-followup backfill appends, not replaces."""
     monkeypatch.setenv("ORCH_STATE_DIR", str(brain))
@@ -263,6 +289,24 @@ def test_review_followup_backfill_kill_switch_selects_nothing(brain, monkeypatch
     assert ds._review_followup_backfill_runs() == ([], None)
 
 
+def test_review_followup_rewind_strips_false_backfill_stamp(brain, monkeypatch):
+    """One-time rewind drops REVIEW_FOLLOWUP_REREAD so short-name false confirms are re-read."""
+    monkeypatch.setenv("ORCH_STATE_DIR", str(brain))
+    stamped = (
+        "durability_sweep: held 20d; "
+        f"{ds.REVIEW_FOLLOWUP_REREAD} 2026-12-24 up to this verdict; no later fix PR"
+    )
+    _durable_backfill_row("rew", BEFORE_RULE, notes=stamped)
+    stamp_path = brain / ds.REVIEW_FOLLOWUP_REPO_COMPARE_REWIND
+    assert not stamp_path.exists()
+    assert ds._rewind_review_followup_false_confirms() == 1
+    assert stamp_path.exists()
+    with feedback._conn() as c:
+        notes = c.execute("SELECT notes FROM outcomes WHERE run_id='rew'").fetchone()[0]
+    assert ds.REVIEW_FOLLOWUP_REREAD not in notes
+    assert ds._rewind_review_followup_false_confirms() == 0
+
+
 def _summary_line(review: dict) -> str:
     base = {
         "checked": 0,
@@ -290,7 +334,8 @@ def _summary_line(review: dict) -> str:
 
 def test_review_followup_backfill_summary_prints_changed_and_unread_counts():
     """Backfill reports how many rows relabeled (broke_later) and how many it could not read (unread)."""
-    assert "review-followup backfill fully drained" in _summary_line({"remaining": 0})
+    drained = _summary_line({"remaining": 0, "selected": 1, "broke_later": 1, "unread": 0})
+    assert "review-followup backfill fully drained, re-read 1 (broke_later 1" in drained
     review = {
         "remaining": 4,
         "selected": 2,
@@ -309,3 +354,190 @@ def test_review_followup_backfill_summary_prints_changed_and_unread_counts():
     ) in line, line
     review["counted"] = "after"
     assert "review-followup backfill 4 remaining after this run, re-read 2" in _summary_line(review)
+
+
+GH_ISSUE_2130_CLOSING_REFS_CMD = (
+    "gh issue view 2130 -R stranske/Orchestrator --json closedByPullRequestsReferences"
+)
+
+# Canonical acceptance prose for issue #2173 / PR deliberate-break gate (check_deliberate_break.py).
+ISSUE_2173_ACCEPTANCE_CRITERIA = f"""
+### Acceptance Criteria
+- Named test: `tests/test_durability_review_followup.py::test_a_repair_named_in_the_real_reply_is_matched` uses a saved reply of the `gh` command above and asserts that the repair is found.
+- Named test: `tests/test_durability_review_followup.py::test_a_repair_in_another_repository_is_not_matched` asserts that a pull request of the same number in another repository is left out.
+- Deliberate break, then revert: compare the short name again and confirm that the first test fails, then restore it.
+
+Refresh the saved reply with: {GH_ISSUE_2130_CLOSING_REFS_CMD}
+
+`src/durability_sweep.py:1812-1818` compares owner/login with the run repository.
+"""
+# GitHub's saved answer for issue 2130, kept here so the test also runs against an older checkout.
+_ANSWER_2130 = {
+    "state": "CLOSED",
+    "closedByPullRequestsReferences": [
+        {
+            "number": 2141,
+            "repository": {"name": "Orchestrator", "owner": {"login": "stranske"}},
+            "url": "https://github.com/stranske/Orchestrator/pull/2141",
+        }
+    ],
+}
+MERGE_2020 = 2020
+FOLLOWUP_2130 = 2130
+REPAIR_2141 = 2141
+
+
+def _adversarial_check_from_issue_2130_fixture():
+    """Saved `gh issue view 2130 --json closedByPullRequestsReferences` (owner/login, not nameWithOwner)."""
+    body = _ANSWER_2130
+    repo = REPO
+    review_cache = {
+        repo: {
+            "complete": True,
+            "items": {
+                FOLLOWUP_2130: {
+                    "number": FOLLOWUP_2130,
+                    "state": "CLOSED",
+                    "closedByPullRequestsReferences": body["closedByPullRequestsReferences"],
+                }
+            },
+            "by_merge": {(repo.lower(), MERGE_2020): [FOLLOWUP_2130]},
+        }
+    }
+    repair_pr = {
+        "number": REPAIR_2141,
+        "state": "MERGED",
+        "mergedAt": _iso(MERGED_AT + 2 * 3600),
+        "files": [{"path": "src/durability_sweep.py"}],
+    }
+
+    def pr_fn(r, num):
+        return repair_pr if r == repo and num == REPAIR_2141 else None
+
+    return ds._adversarial_review_followup_check(
+        REPO, MERGE_2020, MERGED_AT, review_cache, _pr_fn=pr_fn
+    )
+
+
+def test_a_repair_named_in_the_real_reply_is_matched():
+    """Saved output of GH_ISSUE_2130_CLOSING_REFS_CMD; owner/login, not nameWithOwner."""
+    broke, note = _adversarial_check_from_issue_2130_fixture()
+    assert broke is True and f"#{REPAIR_2141}" in note, (broke, note)
+
+
+def test_deliberate_break_short_name_compare_misses_real_gh_reply(monkeypatch):
+    """Pre-#2173 logic compared bare repository.name; owner/login refs never matched this repo."""
+
+    def legacy_repository_ref(where, *, default_repo):
+        if where is None:
+            return default_repo
+        if isinstance(where, str):
+            return where
+        if not isinstance(where, dict):
+            return default_repo
+        if where.get("nameWithOwner"):
+            return str(where["nameWithOwner"])
+        name = where.get("name")
+        if name:
+            return str(name)
+        return default_repo
+
+    monkeypatch.setattr(ds, "_repository_name_with_owner", legacy_repository_ref)
+    broke, note = _adversarial_check_from_issue_2130_fixture()
+    assert broke is not True, (broke, note)
+
+
+def test_a_repair_in_another_repository_is_not_matched():
+    """A closing PR with the same number in another repo must not count as this repo's repair."""
+    refs = [
+        {
+            "number": REPAIR_PR,
+            "repository": {"name": "Orchestrator", "owner": {"login": "stranske"}},
+        },
+        {
+            "number": REPAIR_PR,
+            "repository": {"nameWithOwner": "stranske/Workflows"},
+        },
+    ]
+    repo = REPO
+    review_cache = {
+        repo: {
+            "complete": True,
+            "items": {
+                FOLLOWUP_ISSUE: {
+                    "number": FOLLOWUP_ISSUE,
+                    "state": "CLOSED",
+                    "closedByPullRequestsReferences": refs,
+                }
+            },
+            "by_merge": {(repo.lower(), MERGE_PR): [FOLLOWUP_ISSUE]},
+        }
+    }
+    this_repair = {
+        "number": REPAIR_PR,
+        "state": "MERGED",
+        "mergedAt": _iso(MERGED_AT + 2 * 3600),
+        "files": [{"path": "src/durability_sweep.py"}],
+    }
+    other_repair = {
+        **this_repair,
+        "files": [{"path": "src/other_product.py"}],
+    }
+
+    def pr_fn(r, num):
+        if num != REPAIR_PR:
+            return None
+        return this_repair if r == repo else other_repair
+
+    broke, note = ds._adversarial_review_followup_check(
+        repo, MERGE_PR, MERGED_AT, review_cache, _pr_fn=pr_fn
+    )
+    assert broke is True and f"#{REPAIR_PR}" in note, (broke, note)
+    only_other = {
+        repo: {
+            **review_cache[repo],
+            "items": {
+                FOLLOWUP_ISSUE: {
+                    **review_cache[repo]["items"][FOLLOWUP_ISSUE],
+                    "closedByPullRequestsReferences": [refs[1]],
+                }
+            },
+        }
+    }
+    broke_other, note_other = ds._adversarial_review_followup_check(
+        repo, MERGE_PR, MERGED_AT, only_other, _pr_fn=pr_fn
+    )
+    assert broke_other is False and note_other == "", (broke_other, note_other)
+
+
+def test_a_repair_reference_with_name_but_no_owner_is_unread():
+    """Bare repository.name without owner.login must not be treated as another repo or a match."""
+    refs = [{"number": REPAIR_PR, "repository": {"name": "Orchestrator"}}]
+    repo = REPO
+    review_cache = {
+        repo: {
+            "complete": True,
+            "items": {
+                FOLLOWUP_ISSUE: {
+                    "number": FOLLOWUP_ISSUE,
+                    "state": "CLOSED",
+                    "closedByPullRequestsReferences": refs,
+                }
+            },
+            "by_merge": {(repo.lower(), MERGE_PR): [FOLLOWUP_ISSUE]},
+        }
+    }
+    repair_pr = {
+        "number": REPAIR_PR,
+        "state": "MERGED",
+        "mergedAt": _iso(MERGED_AT + 2 * 3600),
+        "files": [{"path": "src/durability_sweep.py"}],
+    }
+
+    def pr_fn(r, num):
+        return repair_pr if r == repo and num == REPAIR_PR else None
+
+    broke, note = ds._adversarial_review_followup_check(
+        repo, MERGE_PR, MERGED_AT, review_cache, _pr_fn=pr_fn
+    )
+    assert broke is None and "repository could not be read" in note, (broke, note)
