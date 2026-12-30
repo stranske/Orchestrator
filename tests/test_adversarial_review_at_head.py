@@ -13,16 +13,19 @@ worktree and its head are stubbed.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import multiprocessing
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 import adversarial
 import feedback
+import paths
 
 TARGET = "o/r#7"
 REVIEWERS = ["vibe", "gemini"]
@@ -298,6 +301,38 @@ def _followup_issue_body(outcome=None) -> str:
 
 def test_followup_boxes_can_all_be_met_before_the_merge():
     _assert_followup_box_wording(adversarial.followup_body(TARGET, "a" * 40, _blocked_followup()))
+
+
+@pytest.mark.parametrize(
+    ("finding", "place"),
+    [
+        (
+            {"finding": "`src/pkg/io.py:86` mixes currencies; io.py has no check"},
+            "`src/pkg/io.py:86`",
+        ),
+        ({"finding": "the gate is skipped", "file": ".github/workflows/gate.yml"}, "gate.yml`"),
+        ({"finding": "the gate is skipped"}, f"`{TARGET}`"),
+    ],
+)
+@pytest.mark.parametrize("passed", [False, True])
+def test_the_format_check_accepts_the_text_as_filed(finding, place, passed, monkeypatch):
+    """A refused text is rewritten by a model, which split "fixed, or no defect" into two boxes (#2221)."""
+    findings = [{"severity": "high", "confidence": 0.9, **finding}]
+    outcome = {**_blocked_followup(), "result": {"blockers": findings}}
+    body = adversarial.followup_body(
+        TARGET, "a" * 40, outcome, passed_findings=findings if passed else None
+    )
+    guard = paths.REPO_ROOT / ".github/scripts/issue_format.py"
+    spec = importlib.util.spec_from_file_location("followup_issue_format", guard)
+    issue_format = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, issue_format)
+    spec.loader.exec_module(issue_format)
+    report = issue_format.validate(body)
+    assert report.ok, report.problems
+    task_boxes, criterion_boxes = _followup_boxes(body)
+    assert all(place in box for box in task_boxes), task_boxes
+    assert len(task_boxes) == 2 and len(criterion_boxes) == 1
+    assert "{where}" not in body and "`io.py`" not in " ".join(task_boxes)
 
 
 class FollowupGitHub:
