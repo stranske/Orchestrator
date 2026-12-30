@@ -495,6 +495,10 @@ ISSUE_2167_NAMED_ACCEPTANCE_NODES = (
     "tests/test_local_loop.py::test_only_cancelled_checks_are_repeated_once",
     "tests/test_local_loop.py::test_cancelled_twice_is_handed_over",
 )
+ISSUE_2167_ACCEPTANCE_SUITE = (
+    *ISSUE_2167_NAMED_ACCEPTANCE_NODES,
+    "tests/test_local_loop.py::test_issue_2167_deliberate_break_then_restore",
+)
 
 _CANCELLED_SET = (
     'FAILED_CONCLUSIONS = {"FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED"}'
@@ -518,6 +522,12 @@ def _pytest_child(*nodes: str) -> subprocess.CompletedProcess[str]:
 def test_issue_2167_named_acceptance_nodes_pass():
     """Issue #2167: every acceptance-criterion test named in the issue body passes."""
     result = _pytest_child(*ISSUE_2167_NAMED_ACCEPTANCE_NODES)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_issue_2167_acceptance_suite_green():
+    """Issue #2167 acceptance A1-A6: named tests plus deliberate-break restore."""
+    result = _pytest_child(*ISSUE_2167_ACCEPTANCE_SUITE)
     assert result.returncode == 0, result.stdout + result.stderr
 
 
