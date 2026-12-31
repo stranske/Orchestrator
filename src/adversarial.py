@@ -391,8 +391,21 @@ def review_command_range(worktree: str) -> tuple[str, str]:
 
 
 def claude_code_review_prompt(worktree: str) -> str:
+    """Tell Claude to call its own review command.
+
+    `dispatcher.offload()` puts its own text around every prompt, so a bare `/code-review` line would
+    reach the model as text and not run as a command.
+    """
     base, head = review_command_range(worktree)
-    return f"/code-review high {base}..{head}"
+    return (
+        "Run Claude Code's own review command on this checkout: use the Skill tool, skill "
+        f'"code-review", args "high {base}..{head}", and follow what it loads. Do not add or drop '
+        "findings of your own.\n"
+        "Your last message is only the command's findings, as one JSON list in a fenced block. Each "
+        'entry: {"file": "<path>", "line": <number or null>, "summary": "<problem>", '
+        '"failure_scenario": "<when it goes wrong>", "severity": "important|nit|pre_existing"}. '
+        "No findings: []."
+    )
 
 
 def _normalize_code_review_severity(value: object) -> str | None:
@@ -409,80 +422,63 @@ def _normalize_code_review_severity(value: object) -> str | None:
 
 
 def _first_json_list(text: str) -> list | None:
-    if not text:
-        return None
+    """The list of findings in an answer: the longest one that is not empty.
+
+    An empty list counts only when it is the whole answer or a whole fenced block. Prose that
+    mentions `[]` says nothing about the findings.
+    """
     decoder = json.JSONDecoder()
-    candidates: list[str] = []
-    if "```" in text:
-        parts = text.split("```")
-        for idx in range(1, len(parts), 2):
-            block = parts[idx].strip()
-            if block.lower().startswith("json"):
-                block = block[4:].lstrip("\n\r ")
-            if block:
-                candidates.append(block)
-    candidates.append(text)
-    fallback: list | None = None
-    for candidate in candidates:
-        for idx, char in enumerate(candidate):
-            if char != "[":
-                continue
-            try:
-                parsed, _end = decoder.raw_decode(candidate[idx:])
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(parsed, list):
-                continue
-            if not parsed or all(isinstance(item, Mapping) for item in parsed):
-                return parsed
-            if fallback is None:
-                fallback = parsed
-    return fallback
+    best: list = []
+    for match in re.finditer(r"\[", text or ""):
+        try:
+            parsed, _end = decoder.raw_decode(text, match.start())
+        except json.JSONDecodeError:
+            continue
+        if (
+            isinstance(parsed, list)
+            and len(parsed) > len(best)
+            and all(isinstance(item, Mapping) and "summary" in item for item in parsed)
+        ):
+            best = parsed
+    if best:
+        return best
+    blocks = [text or "", *re.findall(r"^```(?:json)?[ \t]*\n(.*?)^```", text or "", re.M | re.S)]
+    return [] if any(re.fullmatch(r"\s*\[\s*\]\s*", block) for block in blocks) else None
 
 
-def _code_review_line(entry: Mapping) -> str | None:
-    file_part = str(entry.get("file") or "").strip()
-    line_part = str(entry.get("line") or "").strip()
-    summary = str(entry.get("summary") or "").strip()
-    if not file_part or not line_part or not summary:
-        return None
-    return f"{file_part}:{line_part}: {summary}"
+def _code_review_line(entry: Mapping) -> str:
+    """`file:line: summary`; the command may leave out the line, which never drops the finding."""
+    place = ":".join(str(entry[key]).strip() for key in ("file", "line") if entry.get(key))
+    summary = str(entry.get("summary") or "").strip() or "(no description)"
+    return f"{place}: {summary}" if place else summary
 
 
 def code_review_answer_to_verdict(text: str, *, exit_code: int = 0) -> dict | None:
-    """Turn `/code-review` JSON into the refute-shaped verdict used by further-findings storage."""
+    """Turn `/code-review` JSON into the refute-shaped verdict used by further-findings storage.
+
+    None is "no verdict". A blocking finding counts however the run ended. A pass needs a run that
+    ended well and a grade this function knows for every finding.
+    """
     items = _first_json_list(text)
     if items is None:
         return None
-    if not items:
-        return (
-            {"blocker": False, "severity": "none", "finding": "", "others": []}
-            if exit_code == 0
-            else None
-        )
     ranked: list[tuple[int, str, str]] = []
     for entry in items:
-        if not isinstance(entry, Mapping):
-            continue
         severity = _normalize_code_review_severity(entry.get("severity"))
-        if severity is None:
-            continue
-        line = _code_review_line(entry)
-        if not line:
-            continue
-        ranked.append((_CODE_REVIEW_SEVERITY_RANK.get(severity, 0), severity, line))
-    if not ranked:
-        return None
+        if severity is not None:
+            rank = _CODE_REVIEW_SEVERITY_RANK.get(severity, 0)
+            ranked.append((rank, severity, _code_review_line(entry)))
     ranked.sort(key=lambda row: (-row[0], row[2]))
-    primary_severity = ranked[0][1]
-    finding = ranked[0][2]
-    others = [{"severity": row[1], "finding": row[2]} for row in ranked[1:5]]
-    blocker = any(row[1] in VETO_SEVERITIES for row in ranked)
+    blocker = any(severity in VETO_SEVERITIES for _rank, severity, _line in ranked)
+    if not blocker and (exit_code != 0 or any(row[1] == "unknown" for row in ranked)):
+        return None
+    if not ranked:
+        return {"blocker": False, "severity": "none", "finding": "", "others": []}
     return {
         "blocker": blocker,
-        "severity": primary_severity,
-        "finding": finding,
-        "others": others,
+        "severity": ranked[0][1],
+        "finding": ranked[0][2],
+        "others": [{"severity": row[1], "finding": row[2]} for row in ranked[1:5]],
         "confidence": 0.0,
     }
 
@@ -507,17 +503,33 @@ def _claude_code_review_session_proven(worktree: str, *, not_before: float | Non
         return False
     if not_before is not None:
         transcripts = [(path, mtime) for path, mtime in transcripts if mtime >= not_before - 5]
-    markers = ("completed (forked execution)", "The command below was run directly in Claude Code")
-    skill_re = re.compile(r'"name"\s*:\s*"Skill"[^}]*"code-review"', re.S)
-    for path, _mtime in transcripts[:6]:
+    return any(_transcript_ran_code_review(path) for path, _mtime in transcripts[:6])
+
+
+def _transcript_ran_code_review(path: Path) -> bool:
+    """A call of the Skill tool with `code-review`, answered by "completed".
+
+    Read from the calls themselves: the text of a reviewed file can hold the same words.
+    """
+    calls: set[str] = set()
+    try:
+        lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        return False
+    for line in lines:
         try:
-            blob = path.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
+            content = (json.loads(line).get("message") or {}).get("content")
+        except (json.JSONDecodeError, AttributeError):
             continue
-        if not skill_re.search(blob):
-            continue
-        if any(marker in blob for marker in markers):
-            return True
+        for part in content if isinstance(content, list) else []:
+            if not isinstance(part, Mapping):
+                continue
+            if part.get("type") == "tool_use" and part.get("name") == "Skill":
+                if (part.get("input") or {}).get("skill") == "code-review":
+                    calls.add(str(part.get("id")))
+            elif part.get("type") == "tool_result" and str(part.get("tool_use_id")) in calls:
+                if 'Skill "code-review" completed' in str(part.get("content")):
+                    return True
     return False
 
 
@@ -783,6 +795,9 @@ def review(
             raw[r] = {"status": "no_seat", "reason": "reviewer write boundary unavailable"}
             continue
         if further_findings and r == "claude":
+            if not all(review_command_range(worktree)):
+                raw[r] = {"status": "no_seat", "reason": "the range to review could not be read"}
+                continue
             prompt = claude_code_review_prompt(worktree)
             run_timeout = max(CLAUDE_CODE_REVIEW_MIN_TIMEOUT, timeout)
         elif further_findings and r == "codex":
@@ -992,6 +1007,10 @@ def _extract_findings(outcome: Mapping | None, agent: str) -> list[dict]:
             raw.get("blocker") or str(raw.get("severity") or "").strip().lower() in VETO_SEVERITIES
         ):
             _add(raw)
+        # Problems the reader named besides its first one. Without them the second reader would be
+        # credited with finding what the first had already said.
+        for other in _stored_others(raw.get("others")) if isinstance(raw, Mapping) else []:
+            _add(other)
     return extracted
 
 
@@ -1561,7 +1580,10 @@ def _git_write_boundary(agent: str, worktree: str) -> dict | None:
             return None
         path = Path(out.stdout.strip())
         dirs.append(str(path if path.is_absolute() else Path(worktree) / path))
-    return {"protect": list(dict.fromkeys(dirs)), "allow": []}
+    # Claude writes its session record under the protected home folder, and that record is the proof
+    # that its review command ran. Only the folder of this one checkout is opened.
+    allow = [str(adapters._claude_project_dir(worktree))] if agent == "claude" else []
+    return {"protect": list(dict.fromkeys(dirs)), "allow": allow}
 
 
 def _tree_changed(after: dict, head: str) -> bool:

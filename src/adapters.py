@@ -1423,9 +1423,9 @@ def can_report_cli_identity(agent: str) -> tuple[bool, str | None]:
 
 
 def _claude_project_dir(workspace: str | Path) -> Path:
-    """Claude mangles a cwd into a directory name by replacing `/` and `.` with `-`."""
+    """Claude turns a cwd into a folder name by replacing all but letters and digits with `-`."""
     resolved = str(Path(workspace).expanduser().resolve())
-    return CLAUDE_PROJECTS / re.sub(r"[/.]", "-", resolved)
+    return CLAUDE_PROJECTS / re.sub(r"[^A-Za-z0-9]", "-", resolved)
 
 
 def _first_real_model(values: Iterable[str]) -> str | None:

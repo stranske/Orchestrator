@@ -633,7 +633,19 @@ def test_claude_as_first_reader_gets_its_own_command(monkeypatch, tmp_path):
             worktree, ["claude"], "merge context", veto_threshold=1, further_findings=True
         )
         base, head = ranges[name]
-        assert prompts == [("claude", f"/code-review high {base}..{head}")]
+        assert [agent for agent, _prompt in prompts] == ["claude"]
+        # The dispatcher puts text in front, so a bare slash command would never run as one.
+        assert not prompts[0][1].startswith("/")
+        assert f'skill "code-review", args "high {base}..{head}"' in prompts[0][1]
+
+    # Half a range would let Claude review something else, so it is not asked at all.
+    ranges["unread"] = ("", "e" * 40)
+    scenario["name"] = "unread"
+    prompts.clear()
+    out = adversarial.review(
+        worktree, ["claude"], "merge context", veto_threshold=1, further_findings=True
+    )
+    assert prompts == [] and out["verdict"] == adversarial.INCONCLUSIVE
 
     prompts.clear()
     adversarial.review(
@@ -672,9 +684,7 @@ def test_the_command_answer_becomes_finding_and_others():
 def _review_claude_command(monkeypatch, tmp_path, output: str, exit_code: int, session_ok: bool):
     monkeypatch.setattr(adversarial, "_capability_heartbeat", lambda: None)
     monkeypatch.setattr(adversarial, "_git_write_boundary", lambda *a: {"protect": [], "allow": []})
-    monkeypatch.setattr(
-        adversarial, "claude_code_review_prompt", lambda _wt: "/code-review high x..y"
-    )
+    monkeypatch.setattr(adversarial, "review_command_range", lambda _wt: ("a" * 40, "b" * 40))
     monkeypatch.setattr(
         adversarial,
         "_claude_code_review_session_proven",
@@ -708,3 +718,83 @@ def test_an_unreadable_or_unproven_command_answer_is_no_verdict(monkeypatch, tmp
         _review_claude_command(monkeypatch, tmp_path, readable, 0, False)["verdict"]
         == adversarial.INCONCLUSIVE
     )
+
+
+IMPORTANT = '{"file": "x.py", "line": 3, "summary": "bug", "severity": "important"}'
+NIT = '{"file": "m.py", "line": 1, "summary": "style", "severity": "nit"}'
+
+
+@pytest.mark.parametrize(
+    "answer,exit_code,expected",
+    [
+        (f"load() returns [] when unreadable\n[{IMPORTANT}]", 0, "BLOCKED"),
+        (
+            f'[{NIT}, {{"file": "a.py", "line": null, "summary": "b", "severity": "important"}}]',
+            0,
+            "BLOCKED",
+        ),
+        (f"[{NIT}]\nOFFLOAD_INCOMPLETE: two files unread", 70, None),
+        (f"[{IMPORTANT}]", 70, "BLOCKED"),
+        ('[{"file": "x.py", "line": 3, "summary": "drops rows"}]', 0, None),
+        ("The function returns [] here, and I stopped.", 0, None),
+        ("Nothing found.\n```json\n[]\n```", 0, "PASS"),
+        ("[]", 0, "PASS"),
+        ('[{"file": "x.py", "line": 3, "summary": "old", "severity": "pre_existing"}]', 0, "PASS"),
+    ],
+)
+def test_a_command_answer_passes_only_when_it_is_whole_and_understood(answer, exit_code, expected):
+    verdict = adversarial.code_review_answer_to_verdict(answer, exit_code=exit_code)
+    panel = adversarial.aggregate_veto([verdict], veto_threshold=1) if verdict else {}
+    assert panel.get("verdict") == expected, verdict
+
+
+def _session_record(folder, *parts):
+    folder.mkdir(parents=True)
+    rows = [json.dumps({"message": {"content": [part]}}) for part in parts]
+    (folder / "s.jsonl").write_text("\n".join(["{not json", '{"message": "text"}', *rows]))
+
+
+def test_the_proof_is_the_call_itself_in_the_folder_claude_writes(monkeypatch, tmp_path):
+    import adapters
+
+    monkeypatch.setattr(adapters, "CLAUDE_PROJECTS", tmp_path / "projects")
+    call = {"type": "tool_use", "id": "1", "name": "Skill", "input": {"skill": "code-review"}}
+    done = 'Skill "code-review" completed (forked execution).'
+    answered = {"type": "tool_result", "tool_use_id": "1", "content": done}
+    quoted = {"type": "tool_result", "tool_use_id": "9", "content": json.dumps(call) + done}
+    for name, parts, proven in (
+        ("panel-o__r-1-abc", (call, answered), True),  # the name of a real review checkout
+        ("only-called", (call,), False),
+        ("only-quoted", (quoted,), False),
+    ):
+        worktree = tmp_path / name
+        worktree.mkdir()
+        encoded = "".join(c if c.isalnum() else "-" for c in str(worktree.resolve()))
+        _session_record(tmp_path / "projects" / encoded, *parts)
+        assert adversarial._claude_code_review_session_proven(str(worktree)) is proven, name
+
+
+def test_only_claude_may_write_its_session_record_and_only_for_this_checkout(tmp_path):
+    import adapters
+
+    worktree = tmp_path / "review__tree"
+    worktree.mkdir()
+    subprocess.run(["git", "init", "-q", str(worktree)], check=True)
+    record = str(adapters._claude_project_dir(worktree))
+    assert adversarial._git_write_boundary("claude", str(worktree))["allow"] == [record]
+    assert adversarial._git_write_boundary("gemini", str(worktree))["allow"] == []
+
+
+def test_the_first_readers_further_findings_count_as_named_by_it():
+    outcome = {
+        "by_reviewer": {
+            "codex": {
+                "blocker": True,
+                "severity": "high",
+                "finding": "src/a.py:10 one",
+                "others": [{"severity": "medium", "finding": "src/b.py:20 two"}],
+            }
+        }
+    }
+    named = [row["finding"] for row in adversarial._extract_findings(outcome, "codex")]
+    assert named == ["src/a.py:10 one", "src/b.py:20 two"]

@@ -452,6 +452,9 @@ INCONCLUSIVE panel is a shortfall, and reusing it would forbid its own re-run. A
 commit is refused, and nothing is recorded. The Brain keeps the verdict and hashes; the findings
 live in a hash-checked artifact beside it. The closer lane, which merges fleet PRs itself, reaches the
 same entry through the advisor's `HOW_TO_USE` (`adversarial.py review --target … --head …`).
+When the reader is Claude, it runs its own `/code-review` command instead of answering the panel's question. Its
+verdict counts only if Claude's session record shows that command, so the write boundary opens the one
+folder in which Claude keeps the record of that checkout. A pass also needs a run that ended well.
 The panel moved from the Delegate stage to the Monitor + verify gate, so the diagram draws it there.
 
 **The panel is on by default for eligible high-stakes merges, after the merge, with one reviewer
