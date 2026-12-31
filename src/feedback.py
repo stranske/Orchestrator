@@ -714,8 +714,8 @@ CREATE TABLE IF NOT EXISTS owner_questions (
 -- confirmed still open when shown, 0 when not open/settled when shown, NULL when unknown/unchecked.
 CREATE TABLE IF NOT EXISTS owner_question_events (
   question_id TEXT NOT NULL, event TEXT NOT NULL, session TEXT NOT NULL DEFAULT '',
-  ts INTEGER NOT NULL, still_open INTEGER,
-  PRIMARY KEY (question_id, event, session)
+  occurrence_ts INTEGER NOT NULL, ts INTEGER NOT NULL, still_open INTEGER,
+  PRIMARY KEY (question_id, event, session, occurrence_ts)
 );
 -- 2026-12-25 (issue #2110): read-only two-model settlement checks for open owner questions.
 -- Each verdict records the checking model, verdict (`settled` | `open` | `unclear` | `error`),
@@ -1820,6 +1820,9 @@ def _migrate_schema(c: sqlite3.Connection) -> None:
         }
         if "still_open" not in oqe_cols:
             c.execute("ALTER TABLE owner_question_events ADD COLUMN still_open INTEGER")
+        _apply_data_migration_once(
+            c, OWNER_QUESTION_EVENTS_OCCURRENCE_MIGRATION, _migrate_owner_question_events_occurrence
+        )
     if "agent_switches" in tables:
         switch_cols = {row[1] for row in c.execute("PRAGMA table_info(agent_switches)").fetchall()}
         if "source" not in switch_cols:
@@ -1882,6 +1885,62 @@ DATA_MIGRATIONS_TABLE = (
     "(name TEXT PRIMARY KEY, applied_ts INTEGER NOT NULL, detail TEXT)"
 )
 AGENT_SWITCHES_UTC_MIGRATION = "agent_switches.switched_ts-utc-2026-09-23"
+OWNER_QUESTION_EVENTS_OCCURRENCE_MIGRATION = "owner_question_events.occurrence_ts-2026-12-31"
+OWNER_QUESTION_EVENTS_DDL = (
+    "question_id TEXT NOT NULL, event TEXT NOT NULL, session TEXT NOT NULL DEFAULT '', "
+    "occurrence_ts INTEGER NOT NULL, ts INTEGER NOT NULL, still_open INTEGER, "
+    "PRIMARY KEY (question_id, event, session, occurrence_ts)"
+)
+
+
+def _infer_legacy_owner_question_event_occurrence_ts(
+    c: sqlite3.Connection,
+    question_id: str,
+    event_ts: int,
+    current_q_ts: int | None,
+) -> int:
+    """Best-effort occurrence key for rows written before `occurrence_ts` existed."""
+    ets = int(event_ts)
+    if current_q_ts is not None and ets >= int(current_q_ts):
+        return int(current_q_ts)
+    upper = int(current_q_ts) if current_q_ts is not None else ets + 1
+    row = c.execute(
+        "SELECT MIN(ts) FROM owner_question_events WHERE question_id=? AND ts < ?",
+        (question_id, upper),
+    ).fetchone()
+    floor_ts = int(row[0]) if row and row[0] is not None else ets
+    return min(ets, floor_ts)
+
+
+def _migrate_owner_question_events_occurrence(c: sqlite3.Connection) -> dict[str, Any]:
+    """Rebuild `owner_question_events` so uniqueness is per occurrence, not only per session."""
+    cols = {row[1] for row in c.execute("PRAGMA table_info(owner_question_events)").fetchall()}
+    if "occurrence_ts" in cols:
+        return {"skipped": True, "reason": "occurrence_ts already present"}
+    old_count = c.execute("SELECT COUNT(*) FROM owner_question_events").fetchone()[0]
+    c.execute("DROP TABLE IF EXISTS owner_question_events_rebuild")
+    c.execute(f"CREATE TABLE owner_question_events_rebuild ({OWNER_QUESTION_EVENTS_DDL})")
+    for qid, event, session, ts, still_open in c.execute(
+        "SELECT question_id, event, session, ts, still_open FROM owner_question_events"
+    ).fetchall():
+        q_row = c.execute("SELECT ts FROM owner_questions WHERE question_id=?", (qid,)).fetchone()
+        q_ts = int(q_row[0]) if q_row and q_row[0] is not None else None
+        occ_ts = _infer_legacy_owner_question_event_occurrence_ts(c, qid, int(ts or 0), q_ts)
+        c.execute(
+            "INSERT INTO owner_question_events_rebuild "
+            "(question_id, event, session, occurrence_ts, ts, still_open) "
+            "VALUES (?,?,?,?,?,?)",
+            (qid, event, session or "", occ_ts, int(ts or 0), still_open),
+        )
+    new_count = c.execute("SELECT COUNT(*) FROM owner_question_events_rebuild").fetchone()[0]
+    if new_count != old_count:
+        raise RuntimeError(
+            "owner_question_events migration refused row loss: "
+            f"before={old_count} after={new_count}"
+        )
+    c.execute("DROP TABLE owner_question_events")
+    c.execute("ALTER TABLE owner_question_events_rebuild RENAME TO owner_question_events")
+    return {"rows": new_count}
 
 
 def _apply_data_migration_once(
@@ -5045,7 +5104,7 @@ OWNER_QUESTION_REJUDGE_TARGETS = frozenset(
 )
 OWNER_QUESTION_EVENTS = ("surfaced", "deferred")
 _OWNER_QUESTION_EVENT_OCCURRENCE_JOIN = (
-    "JOIN owner_questions q ON q.question_id = e.question_id AND e.ts >= q.ts"
+    "JOIN owner_questions q ON q.question_id = e.question_id AND e.occurrence_ts = q.ts"
 )
 # The surface's pass number is read once this many post-deploy questions are resolved.
 OWNER_QUESTION_PASS_MIN = 10
@@ -5462,8 +5521,9 @@ def evaluate_owner_question_checks(
             c.execute(
                 "UPDATE owner_question_events SET still_open=0 "
                 "WHERE question_id=? AND event='surfaced' AND still_open IS NULL "
+                "AND occurrence_ts=(SELECT ts FROM owner_questions WHERE question_id=?) "
                 "AND ABS(ts - ?) <= ?",
-                (question_id, now, int(ttl_s)),
+                (question_id, question_id, now, int(ttl_s)),
             )
             current_status = "settled"
             settled_now = True
@@ -5476,8 +5536,9 @@ def evaluate_owner_question_checks(
                 c.execute(
                     "UPDATE owner_question_events SET still_open=1 "
                     "WHERE question_id=? AND event='surfaced' AND still_open IS NULL "
+                    "AND occurrence_ts=(SELECT ts FROM owner_questions WHERE question_id=?) "
                     "AND ABS(ts - ?) <= ?",
-                    (question_id, now, int(ttl_s)),
+                    (question_id, question_id, now, int(ttl_s)),
                 )
     if settled_now:
         _drop_owner_question_snapshot()
@@ -5639,14 +5700,16 @@ def record_owner_question_shown_open(
         if session is not None:
             cur = c.execute(
                 "UPDATE owner_question_events SET still_open=? "
-                "WHERE question_id=? AND event='surfaced' AND session=?",
-                (val, question_id, str(session)),
+                "WHERE question_id=? AND event='surfaced' AND session=? "
+                "AND occurrence_ts=(SELECT ts FROM owner_questions WHERE question_id=?)",
+                (val, question_id, str(session), question_id),
             )
         else:
             cur = c.execute(
                 "UPDATE owner_question_events SET still_open=? "
-                "WHERE question_id=? AND event='surfaced'",
-                (val, question_id),
+                "WHERE question_id=? AND event='surfaced' "
+                "AND occurrence_ts=(SELECT ts FROM owner_questions WHERE question_id=?)",
+                (val, question_id, question_id),
             )
         return cur.rowcount
 
@@ -5895,6 +5958,7 @@ def record_owner_question_events(
     *,
     timeout: float = 2.0,
     ts: int | None = None,
+    occurrence_ts: int | None = None,
 ) -> int:
     """Record `surfaced` or `deferred` for known questions; returns how many rows were new. An
     unknown id records nothing (a typo must not read as a deferral). Deferring keeps the question
@@ -5923,34 +5987,32 @@ def record_owner_question_events(
             occ_row = c.execute(
                 "SELECT ts FROM owner_questions WHERE question_id=?", (target_qid,)
             ).fetchone()
-            occ_ts = int(occ_row[0] or 0) if occ_row else 0
-            row_now = now
-            if event == "deferred" and event_ts_explicit and occ_ts and row_now < occ_ts:
+            live_occ_ts = int(occ_row[0] or 0) if occ_row else 0
+            bound_occ_ts = int(occurrence_ts) if occurrence_ts is not None else live_occ_ts
+            if occurrence_ts is not None and live_occ_ts and bound_occ_ts != live_occ_ts:
                 continue
-            if not event_ts_explicit and occ_ts:
-                row_now = max(row_now, occ_ts)
+            row_now = now
+            if (
+                occurrence_ts is None
+                and event == "deferred"
+                and event_ts_explicit
+                and live_occ_ts
+                and row_now < live_occ_ts
+            ):
+                continue
+            if not event_ts_explicit and live_occ_ts:
+                row_now = max(row_now, live_occ_ts)
             session_str = str(session or "")
             still_open = (
                 _owner_question_still_open_in_conn(c, target_qid, row_now)
                 if event == "surfaced"
                 else None
             )
-            existing = c.execute(
-                "SELECT ts FROM owner_question_events WHERE question_id=? AND event=? AND session=?",
-                (target_qid, event, session_str),
-            ).fetchone()
-            if existing and occ_ts and int(existing[0] or 0) < occ_ts:
-                cur = c.execute(
-                    "UPDATE owner_question_events SET ts=?, still_open=? "
-                    "WHERE question_id=? AND event=? AND session=?",
-                    (row_now, still_open, target_qid, event, session_str),
-                )
-                added += cur.rowcount
-                continue
             cur = c.execute(
                 "INSERT OR IGNORE INTO owner_question_events "
-                "(question_id, event, session, ts, still_open) VALUES (?,?,?,?,?)",
-                (target_qid, event, session_str, row_now, still_open),
+                "(question_id, event, session, occurrence_ts, ts, still_open) "
+                "VALUES (?,?,?,?,?,?)",
+                (target_qid, event, session_str, bound_occ_ts, row_now, still_open),
             )
             added += cur.rowcount
     if event == "deferred":
@@ -6011,19 +6073,29 @@ def _owner_question_snapshot(now: int) -> dict | None:
     }
 
 
-def _queue_owner_question_events(question_ids, event: str, session: str, ts: int) -> bool:
+def _queue_owner_question_events(
+    question_ids,
+    event: str,
+    session: str,
+    ts: int,
+    *,
+    occurrence_ts: int | None = None,
+) -> bool:
     """Append events the Brain could not take now. False when even the queue cannot be written."""
     path = _owner_question_state_path(OWNER_QUESTION_PENDING_FILE)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a") as fh:
             for qid in question_ids:
-                fh.write(
-                    json.dumps(
-                        {"question_id": qid, "event": event, "session": session, "ts": int(ts)}
-                    )
-                    + "\n"
-                )
+                row: dict[str, Any] = {
+                    "question_id": qid,
+                    "event": event,
+                    "session": session,
+                    "ts": int(ts),
+                }
+                if occurrence_ts is not None:
+                    row["occurrence_ts"] = int(occurrence_ts)
+                fh.write(json.dumps(row) + "\n")
         return True
     except OSError:
         return False
@@ -6071,21 +6143,25 @@ def flush_owner_question_pending_events(*, timeout: float = 2.0) -> int:
     done = 0
     try:
         for row in rows:
+            occ = row.get("occurrence_ts")
             record_owner_question_events(
                 [row["question_id"]],
                 str(row["event"]),
                 str(row.get("session") or ""),
                 timeout=timeout,
                 ts=int(row.get("ts") or 0) or None,
+                occurrence_ts=int(occ) if occ is not None else None,
             )
             done += 1
     except Exception:
         for row in rows[done:]:
+            occ = row.get("occurrence_ts")
             _queue_owner_question_events(
                 [row["question_id"]],
                 str(row["event"]),
                 str(row.get("session") or ""),
                 int(row.get("ts") or 0),
+                occurrence_ts=int(occ) if occ is not None else None,
             )
         raise
     finally:
@@ -6523,11 +6599,17 @@ def owner_question_session_start(env=None, stream=None, now: int | None = None) 
             )
         except sqlite3.Error:
             # The list was read: show it, and queue its listing record for the next run.
-            recorded = (
-                "queued"
-                if _queue_owner_question_events(ids, "surfaced", session, run_ts)
-                else "unrecorded"
-            )
+            queued = True
+            for row in view["selected"]:
+                if not _queue_owner_question_events(
+                    [row["question_id"]],
+                    "surfaced",
+                    session,
+                    run_ts,
+                    occurrence_ts=int(row["ts"]),
+                ):
+                    queued = False
+            recorded = "queued" if queued else "unrecorded"
     tag = " (snapshot)" if from_snapshot else ""
     if view["selected"]:
         _record_owner_question_hook_run(
