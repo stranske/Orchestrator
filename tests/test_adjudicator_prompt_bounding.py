@@ -231,6 +231,7 @@ def test_the_role_prompt_explains_references_and_omissions(bounded):
     )
     assert "bytes_ref means the same bytes as the named source record" in prompt
     assert "bytes_omitted" in prompt
+    assert "omitted bytes without such a substitute are missing semantic content" in prompt
 
 
 BOOT = "<!-- bootstrap for codex on issue #12 run:44002003775-1 -->\n"

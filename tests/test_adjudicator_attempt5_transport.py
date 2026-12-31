@@ -84,7 +84,12 @@ def test_lead_in_line_between_item_groups_is_a_label_not_an_end():
         "Same contract as every round:\n1. four, then\n   continued\n\n"
         "A closing note that ends the list.\n"
     )
-    assert retro._criterion_texts(body) == ["one", "two", "three", "four, then continued"]
+    assert retro._criterion_texts(body) == [
+        "one",
+        "two",
+        "Previously approved coverage retained from `o/r#abc`: three",
+        "Same contract as every round: four, then continued",
+    ]
 
 
 def test_prose_that_is_not_a_lead_in_still_refuses_resumed_items():
@@ -111,6 +116,8 @@ def test_binary_blob_is_bound_by_hash_without_a_complete_patch(tmp_path):
     ).stdout.strip()
     strict, gaps = retro._collect_git_blob(repo, sha, "log.gz", 1_000)
     assert {"kind": "unsupported_source_encoding", "path": "log.gz"} in gaps
-    record, gaps = retro._collect_git_blob(repo, sha, "log.gz", 1_000, omit_binary=True)
+    record, gaps = retro._collect_git_blob(
+        repo, sha, "log.gz", 1_000, omit_binary=True, binary_omit_paths=frozenset({"log.gz"})
+    )
     assert gaps == [] and record["bytes_omitted"] == retro.OMITTED_BINARY
     assert "bytes_utf8" not in record and record["complete"] is True and record["sha256"]
