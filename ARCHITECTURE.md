@@ -2012,7 +2012,9 @@ arriving), `vetoed` (never invoked until cleared, `lane_hooks.py veto <hook> <ca
 Improvement comes before retirement: `capability_improvement` raises an owner question once both arms hold
 15 judged targets and the invoke arm does no better. The weekly switch review (`lane_hooks_section`)
 proposes retirement when both arms hold `MIN_PER_ARM` (30) judged targets and the uplift is still <= 0; the
-proposal applies after `PROPOSAL_DAYS` (7) unless vetoed or the uplift recovers, else it is withdrawn. A
+proposal applies after `PROPOSAL_DAYS` (7) unless retirement is vetoed
+(`lane_hooks.py veto-retirement <hook> <capability>`, which keeps the capability `active` and collecting
+both arms until cleared) or the uplift recovers, else it is withdrawn. A
 retired capability reactivates when its uplift reaches max(`MIN_UPLIFT` 10 points, 2 standard errors).
 There is no cap on active capabilities: retirement on evidence is the bound, not admission.
 `lane_hooks.py coverage` prints the pass number for the program, `hooked: K of 17` lane-fit capabilities
