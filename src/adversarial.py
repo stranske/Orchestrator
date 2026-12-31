@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 from collections.abc import Mapping
@@ -325,8 +326,17 @@ def review_enabled(env: Mapping[str, str] | None = None) -> bool:
     return str(env.get("ORCH_RUN_ADVERSARIAL_REVIEW", "1")).strip() != "0"
 
 
-def refute_prompt(context: str) -> str:
+def refute_prompt(context: str, *, further_findings: bool = False) -> str:
     """Refute-mode: the reviewer's job is to find the fatal flaw, not to bless. Default to blocked."""
+    trailer = (
+        '"confidence": 0.0-1.0}'
+        if not further_findings
+        else (
+            '"confidence": 0.0-1.0, "others": [up to four '
+            '{"severity": "none|low|medium|high|critical", "finding": "<file:line ...>"} '
+            "entries naming other code-confirmed problems, or an empty list]}"
+        )
+    )
     return (
         "You are an ADVERSARIAL reviewer. Your job is to REFUTE this change — find the flaw that makes it "
         "unsafe to merge. Read the actual code in this worktree. Assume it is broken until proven sound; do "
@@ -334,9 +344,208 @@ def refute_prompt(context: str) -> str:
         "edge cases, security holes, data-loss risk, and anything that would fail in production.\n\n"
         f"CONTEXT: {context}\n\n"
         'Return STRICT JSON only: {"blocker": true|false, "severity": "none|low|medium|high|critical", '
-        '"finding": "<the single most serious problem, with file:line if possible>", '
-        '"confidence": 0.0-1.0}'
+        f'"finding": "<the single most serious problem, with file:line if possible>", {trailer}'
     )
+
+
+CLAUDE_CODE_REVIEW_MIN_TIMEOUT = 900
+_CODE_REVIEW_SEVERITY_RANK = {
+    "critical": 5,
+    "fatal": 5,
+    "high": 4,
+    "medium": 3,
+    "low": 2,
+    "none": 1,
+    "unknown": 0,
+}
+_KNOWN_STORED_SEVERITIES = frozenset(_CODE_REVIEW_SEVERITY_RANK)
+
+
+def _git_rev_parse(worktree: str, spec: str) -> str:
+    proc = subprocess.run(
+        ["git", "-C", worktree, "rev-parse", spec],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def _git_merge_base(worktree: str, *revs: str) -> str:
+    proc = subprocess.run(
+        ["git", "-C", worktree, "merge-base", *revs],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def review_command_range(worktree: str) -> tuple[str, str]:
+    """`<base>..<head>` for Claude's `/code-review`: merge-base with main, or first parent on a squash."""
+    head = _git_rev_parse(worktree, "HEAD")
+    base = _git_merge_base(worktree, "HEAD", "origin/main")
+    if base and head and base == head:
+        base = _git_rev_parse(worktree, "HEAD^") or base
+    return base, head
+
+
+def claude_code_review_prompt(worktree: str) -> str:
+    base, head = review_command_range(worktree)
+    return f"/code-review high {base}..{head}"
+
+
+def _normalize_code_review_severity(value: object) -> str | None:
+    severity = str(value or "").strip().lower()
+    if severity == "pre_existing":
+        return None
+    if severity == "important":
+        return "high"
+    if severity == "nit":
+        return "low"
+    if severity in _KNOWN_STORED_SEVERITIES:
+        return severity
+    return "unknown"
+
+
+def _first_json_list(text: str) -> list | None:
+    if not text:
+        return None
+    decoder = json.JSONDecoder()
+    candidates: list[str] = []
+    if "```" in text:
+        parts = text.split("```")
+        for idx in range(1, len(parts), 2):
+            block = parts[idx].strip()
+            if block.lower().startswith("json"):
+                block = block[4:].lstrip("\n\r ")
+            if block:
+                candidates.append(block)
+    candidates.append(text)
+    fallback: list | None = None
+    for candidate in candidates:
+        for idx, char in enumerate(candidate):
+            if char != "[":
+                continue
+            try:
+                parsed, _end = decoder.raw_decode(candidate[idx:])
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(parsed, list):
+                continue
+            if not parsed or all(isinstance(item, Mapping) for item in parsed):
+                return parsed
+            if fallback is None:
+                fallback = parsed
+    return fallback
+
+
+def _code_review_line(entry: Mapping) -> str | None:
+    file_part = str(entry.get("file") or "").strip()
+    line_part = str(entry.get("line") or "").strip()
+    summary = str(entry.get("summary") or "").strip()
+    if not file_part or not line_part or not summary:
+        return None
+    return f"{file_part}:{line_part}: {summary}"
+
+
+def code_review_answer_to_verdict(text: str, *, exit_code: int = 0) -> dict | None:
+    """Turn `/code-review` JSON into the refute-shaped verdict used by further-findings storage."""
+    items = _first_json_list(text)
+    if items is None:
+        return None
+    if not items:
+        return (
+            {"blocker": False, "severity": "none", "finding": "", "others": []}
+            if exit_code == 0
+            else None
+        )
+    ranked: list[tuple[int, str, str]] = []
+    for entry in items:
+        if not isinstance(entry, Mapping):
+            continue
+        severity = _normalize_code_review_severity(entry.get("severity"))
+        if severity is None:
+            continue
+        line = _code_review_line(entry)
+        if not line:
+            continue
+        ranked.append((_CODE_REVIEW_SEVERITY_RANK.get(severity, 0), severity, line))
+    if not ranked:
+        return None
+    ranked.sort(key=lambda row: (-row[0], row[2]))
+    primary_severity = ranked[0][1]
+    finding = ranked[0][2]
+    others = [{"severity": row[1], "finding": row[2]} for row in ranked[1:5]]
+    blocker = any(row[1] in VETO_SEVERITIES for row in ranked)
+    return {
+        "blocker": blocker,
+        "severity": primary_severity,
+        "finding": finding,
+        "others": others,
+        "confidence": 0.0,
+    }
+
+
+def _claude_code_review_session_proven(worktree: str, *, not_before: float | None = None) -> bool:
+    """True when Claude Code's transcript shows `/code-review` actually ran in this workspace."""
+    import adapters
+
+    try:
+        directory = adapters._claude_project_dir(worktree)
+        with os.scandir(directory) as entries:
+            transcripts = sorted(
+                (
+                    (Path(entry.path), entry.stat().st_mtime)
+                    for entry in entries
+                    if entry.name.endswith(".jsonl")
+                ),
+                key=lambda row: row[1],
+                reverse=True,
+            )
+    except OSError:
+        return False
+    if not_before is not None:
+        transcripts = [(path, mtime) for path, mtime in transcripts if mtime >= not_before - 5]
+    markers = ("completed (forked execution)", "The command below was run directly in Claude Code")
+    skill_re = re.compile(r'"name"\s*:\s*"Skill"[^}]*"code-review"', re.S)
+    for path, _mtime in transcripts[:6]:
+        try:
+            blob = path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if not skill_re.search(blob):
+            continue
+        if any(marker in blob for marker in markers):
+            return True
+    return False
+
+
+def _stored_others(entries: object) -> list[dict]:
+    if not isinstance(entries, list):
+        return []
+    kept: list[dict] = []
+    for item in entries:
+        if not isinstance(item, Mapping):
+            continue
+        finding = str(item.get("finding") or "").strip()
+        severity = str(item.get("severity") or "").strip().lower()
+        if not finding or severity not in _KNOWN_STORED_SEVERITIES or severity == "unknown":
+            continue
+        kept.append({"severity": severity, "finding": finding})
+        if len(kept) >= 4:
+            break
+    return kept
+
+
+def _normalize_stored_verdict(verdict: dict) -> dict:
+    out = dict(verdict)
+    others = _stored_others(out.get("others"))
+    if others:
+        out["others"] = others
+    else:
+        out.pop("others", None)
+    return out
 
 
 def _first_json(text: str) -> dict | None:
@@ -376,8 +585,8 @@ def _coverage_floor(
 ) -> tuple[int | None, int | None]:
     """(claims a verdict COULD have settled, claims that provably got none). None means unknown.
 
-    Both are floors, not estimates: `refute_prompt` asks for one problem and `_first_json` keeps one
-    object, so a reviewer settles at most one claim. Named, like `_threshold_reachable`, so the
+    Both are floors, not estimates: a reviewer settles at most one claim for veto purposes though it
+    may name more in `others`. Named, like `_threshold_reachable`, so the
     selftest can break it and prove the coverage branch is load-bearing.
     """
     if findings_submitted is None:
@@ -548,21 +757,23 @@ def review(
     veto_threshold: int = 2,
     timeout: int = 900,
     findings_submitted: int | None = None,
+    *,
+    further_findings: bool = False,
 ) -> dict:
     """Run N adversarial reviewers (read-only) over a worktree and adjudicate by minority-veto. Returns the
     aggregate + raw verdicts for the orchestrator to ADJUDICATE against ground truth (never auto-obey).
 
-    ONE VERDICT PER REVIEWER. `refute_prompt` asks for "the single most serious problem" and
-    `_first_json` keeps the first object carrying a `blocker` key, so packing several refutable
-    claims into `context` does NOT get you one verdict each — it gets you one verdict, about
-    whichever claim that reviewer judged worst, and nothing says which. When `context` holds more
-    than one claim, pass `findings_submitted=<count>` so the aggregate can report the coverage
-    floor instead of implying the whole set was examined."""
+    ONE VERDICT PER REVIEWER. Each reviewer settles one problem for veto purposes, and may name more
+    in `others` when `further_findings` is on. `_first_json` keeps the first object carrying a
+    `blocker` key for the refute-shaped answer, so packing several refutable claims into `context`
+    does NOT get you one verdict each — it gets you one verdict, about whichever claim that reviewer
+    judged worst, and nothing says which. When `context` holds more than one claim, pass
+    `findings_submitted=<count>` so the aggregate can report the coverage floor instead of implying
+    the whole set was examined."""
     # Credit at the function the driver actually calls: merge_guard calls high_stakes_reason()
     # and, through review_at_head(), this (tick.py did until 2026-10-05). The heartbeat sat only
     # in main(), so the panel could run without the capability ever being credited. (2026-08-20)
     _capability_heartbeat()
-    prompt = refute_prompt(context)
     verdicts: list[dict] = []
     raw: dict[str, dict | None] = {}
     refusals: list[str] = []
@@ -571,19 +782,41 @@ def review(
         if boundary is None:
             raw[r] = {"status": "no_seat", "reason": "reviewer write boundary unavailable"}
             continue
+        if further_findings and r == "claude":
+            prompt = claude_code_review_prompt(worktree)
+            run_timeout = max(CLAUDE_CODE_REVIEW_MIN_TIMEOUT, timeout)
+        elif further_findings and r == "codex":
+            prompt = refute_prompt(context, further_findings=True)
+            run_timeout = timeout
+        else:
+            prompt = refute_prompt(context)
+            run_timeout = timeout
         mode = "assess" if r == "codex" else "full"  # read-only where supported
+        started = time.time()
         out = dispatcher.offload(
             r,
             prompt,
             cwd=worktree,
             mode=mode,
-            timeout=timeout,
+            timeout=run_timeout,
             write_boundary=boundary,
         )
-        v = _first_json(out.get("output") or "")
+        output = out.get("output") or ""
+        exit_code = out.get("exit")
+        if further_findings and r == "claude":
+            v = code_review_answer_to_verdict(
+                output, exit_code=int(exit_code) if exit_code is not None else 1
+            )
+            if v is not None and not _claude_code_review_session_proven(
+                worktree, not_before=started
+            ):
+                v = None
+        else:
+            v = _first_json(output)
         if v:
-            raw[r] = v
-            verdicts.append(v)
+            stored = _normalize_stored_verdict(v)
+            raw[r] = stored
+            verdicts.append(stored)
             continue
         refusal = _offload_refusal_text(out)
         if refusal is not None:
@@ -1583,7 +1816,13 @@ def review_at_head(
             # A plain call on the default path, so the audit's static call graph sees this entry
             # reach `review`'s heartbeat (`(review_fn or review)(...)` hides it).
             if review_fn is None:
-                outcome = review(worktree, seat, context, veto_threshold=1 if auto else 2)
+                outcome = review(
+                    worktree,
+                    seat,
+                    context,
+                    veto_threshold=1 if auto else 2,
+                    further_findings=True,
+                )
             else:
                 outcome = review_fn(worktree, seat, context)
         except Exception as exc:
