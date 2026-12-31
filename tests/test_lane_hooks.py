@@ -284,6 +284,99 @@ def test_a_retirement_whose_uplift_recovered_is_withdrawn_not_applied(tmp_path):
     assert "withdrawn" in later["lines"][0]
 
 
+def test_vetoing_a_proposed_retirement_keeps_the_capability_active_and_collecting_evidence(
+    tmp_path, monkeypatch
+):
+    """Regression (#2352 / #1588 review): vetoing a proposed retirement must keep the capability
+    active (invoking its active share and collecting both arms), not turn it into a 0% hold-back.
+    Break demo: advertise or route retirement veto through `veto()` (`status="vetoed"`) and
+    invocations drop to 0/500 (fewer than `retired`) instead of matching `active`."""
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    path = lh.state_path()
+    hook, cap = "closer:repair", "cap"
+    hooks = {hook: [cap]}
+    day = 86400
+    flat = lambda h, c: _cmp(20, 22)  # noqa: E731
+
+    proposed = lh.review(now=0, hooks=hooks, path=path, compare_fn=flat)
+    assert proposed["rows"][0]["decision"] == "retire"
+    # The proposal line must advertise the retirement-veto command, not the hold-back kill switch.
+    assert f"lane_hooks.py veto-retirement {hook} {cap}" in proposed["lines"][0]
+
+    # Run the advertised CLI command (idempotent even if run twice).
+    assert lh.main(["veto-retirement", hook, cap]) == 0
+    assert lh.main(["veto-retirement", hook, cap]) == 0
+
+    state = lh.load_state(path)
+    status = lh.status_of(state, hook, cap)
+    assert status == "active"
+    assert "retire_proposed_at" not in state[hook][cap]
+    assert isinstance(state[hook][cap].get("retire_vetoed_at"), int)
+
+    # Arms stay at the active share (~80%), strictly above retired (~20%) and never 0%.
+    targets = [f"o/r#{n}" for n in range(500)]
+    active_inv = sum(lh.arm(hook, cap, t, "active") == "invoke" for t in targets)
+    retired_inv = sum(lh.arm(hook, cap, t, "retired") == "invoke" for t in targets)
+    after_inv = sum(lh.arm(hook, cap, t, status) == "invoke" for t in targets)
+    after_hold = 500 - after_inv
+    assert after_inv == active_inv > retired_inv > 0
+    assert after_hold > 0  # hold arm also keeps collecting evidence
+    assert lh.arm_shares(hook, cap, status) == lh.arm_shares(hook, cap, "active")
+
+    # Passing PROPOSAL_DAYS with no uplift still does not retire a retirement-vetoed capability.
+    kept = lh.review(now=lh.PROPOSAL_DAYS * day, hooks=hooks, path=path, compare_fn=flat)
+    assert kept["rows"][0]["status"] == "active"
+    assert kept["rows"][0]["decision"] == "keep"
+    assert "retirement vetoed" in kept["lines"][0]
+    assert "retire_proposed_at" not in lh.load_state(path)[hook][cap]
+
+    # Clearing the retirement veto lets a later review propose and apply retirement again.
+    assert lh.main(["veto-retirement", hook, cap, "--clear"]) == 0
+    assert "retire_vetoed_at" not in lh.load_state(path)[hook][cap]
+    reproposed = lh.review(now=8 * day, hooks=hooks, path=path, compare_fn=flat)
+    assert reproposed["rows"][0]["decision"] == "retire"
+    retired = lh.review(now=(8 + lh.PROPOSAL_DAYS) * day, hooks=hooks, path=path, compare_fn=flat)
+    assert retired["rows"][0]["status"] == "retired"
+
+    # Vetoing retirement after it already applied restores active status without losing the veto.
+    restored = lh.veto_retirement(hook, cap, path=path, now=20 * day)
+    assert restored["status"] == "active" and restored["retire_vetoed_at"] == 20 * day
+
+    # Explicit hold-back (`veto`) still disables invocations (0/500) and supersedes retirement veto.
+    held = lh.veto(hook, cap, path=path)
+    assert held["status"] == "vetoed"
+    assert "retire_vetoed_at" not in held
+    assert all(lh.arm(hook, cap, t, held["status"]) == "hold" for t in targets)
+    # veto_retirement without --clear must not release a hold-back veto either.
+    still_held_no_clear = lh.veto_retirement(hook, cap, path=path)
+    assert still_held_no_clear["status"] == "vetoed"
+    assert all(lh.arm(hook, cap, t, still_held_no_clear["status"]) == "hold" for t in targets)
+    # Clearing a retirement veto never accidentally releases a hold-back veto.
+    still_held = lh.veto_retirement(hook, cap, path=path, clear=True)
+    assert still_held["status"] == "vetoed"
+
+
+@pytest.mark.parametrize("pair_member", [*lh.STOP_NOTES, *lh.RECOVERY_NOTES])
+def test_veto_retirement_applies_to_shared_draw_pair_and_clear_releases_both(tmp_path, pair_member):
+    group = lh.STOP_NOTES if pair_member in lh.STOP_NOTES else lh.RECOVERY_NOTES
+    path = tmp_path / "lane-hooks.json"
+    # Put both into retired first so we prove veto_retirement restores and protects both together.
+    lh.save_state(
+        {h: {c: {"status": "retired", "retire_proposed_at": 100}} for h, c in group}, path
+    )
+    lh.veto_retirement(*pair_member, path=path, now=500)
+    state = lh.load_state(path)
+    for h, c in group:
+        assert state[h][c]["status"] == "active"
+        assert state[h][c]["retire_vetoed_at"] == 500
+        assert "retire_proposed_at" not in state[h][c]
+    lh.veto_retirement(*pair_member, path=path, clear=True)
+    state = lh.load_state(path)
+    for h, c in group:
+        assert state[h][c]["status"] == "active"
+        assert "retire_vetoed_at" not in state[h][c]
+
+
 def test_every_bound_capability_starts_active_with_no_cap(tmp_path):
     """Owner direction 2026-12-06: activate everything, retire on evidence. No admission cap: ten
     capabilities at one hook are all active, and a flat one is retired only after the window."""

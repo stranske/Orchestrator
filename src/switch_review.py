@@ -4270,7 +4270,8 @@ def format_report(rep: dict, gh_fn=None) -> str:
         lines += [f"  {line}" for line in rep["capability_improvement"].get("lines") or []] + [""]
     if "lane_hooks" in rep:
         lines += [
-            "## Lane decision-point hooks (FYI; `lane_hooks.py veto <hook> <capability>`)",
+            "## Lane decision-point hooks (FYI; `lane_hooks.py veto <hook> <capability>` holds back, "
+            "`lane_hooks.py veto-retirement <hook> <capability>` keeps active)",
             "",
         ]
         lines += [f"  {line}" for line in rep["lane_hooks"].get("lines") or []] + [""]
@@ -5796,7 +5797,8 @@ def lane_hooks_section() -> dict:
     """Capabilities active at the lanes' decision points (lane_hooks.py): both arms per hook, and
     the retirements and reactivations this week's review applies. Weekly CLI only, because it WRITES
     `lane-hooks.json` (a due retirement applies); ORCH_LANE_HOOKS_REVIEW=0 turns it off
-    (the test suite does). FYI: it never raises a question; a veto is `lane_hooks.py veto`."""
+    (the test suite does). FYI: it never raises a question; `lane_hooks.py veto` holds back and
+    `lane_hooks.py veto-retirement` stops a proposed retirement."""
     if os.environ.get("ORCH_LANE_HOOKS_REVIEW", "1") == "0":
         return {
             "status": "disabled",
