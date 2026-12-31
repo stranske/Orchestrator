@@ -6414,6 +6414,9 @@ def report(
             )
             counts.update({f: None if chain is None else chain.get(f, 0) for f in fields})
             usable_reason = "lane-judge runs unread from Brain"
+            counts["usable_scope"] = (
+                "lane-judge picks drawn from graded review weights (bucket review, n_obs>0)"
+            )
             counts["success_scope"] = (
                 "judge runs picked from graded review weights, then graded PASS"
             )

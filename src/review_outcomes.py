@@ -363,11 +363,11 @@ def value_chain(con, since: int, now: int) -> dict:
     """The value chain over lane-judge runs in [since, now], from the Brain alone.
 
     demand: lane-judge runs (closer and opener judges' offloads). invocation: those with a recorded
-    decision. usable: those graded PASS/FAIL. acted_on: judge picks drawn from the graded weights
-    (bucket `review`, chosen agent with observations, after the first relearn that carried grades).
-    outcome: acted-on runs graded since, success: PASS. Set beside outcome: excluded (graded into an
-    excluded class), awaiting the sweep (a graded decision kind not labelled yet) and ungraded (no
-    decision, or a decision with no outcome rule)."""
+    decision. usable: judge picks drawn from the graded weights (bucket `review`, chosen agent with
+    observations, after the first relearn that carried grades). acted_on: the same picks (one unit
+    along the chain). outcome: acted-on runs graded PASS/FAIL since. success: PASS. Set beside
+    outcome: excluded (graded into an excluded class), awaiting the sweep (a graded decision kind not
+    labelled yet) and ungraded (no decision, or a decision with no outcome rule)."""
     callers = (_caller(closer_state()), _caller(opener_state()))
     prefixes = tuple(NOTE_PREFIXES.values())
     weights_since = graded_weights_since(con)
@@ -382,11 +382,12 @@ def value_chain(con, since: int, now: int) -> dict:
     ):
         n["demand"] += 1
         n["invocation_count"] += decision is not None
+        drawn = _drawn_from_grades(meta, int(ts), weights_since)
         # A NO_OUTCOME_RULE row is the module saying "no rule grades this": still ungraded here.
         ours = str(notes or "").startswith(prefixes) and fclass != feedback.NO_OUTCOME_RULE
         graded = ours and bool(verdict)
-        n["usable"] += graded
-        if not _drawn_from_grades(meta, int(ts), weights_since):
+        n["usable"] += drawn
+        if not drawn:
             continue
         n["acted_on"] += 1
         if graded:
