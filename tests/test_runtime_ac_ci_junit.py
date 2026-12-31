@@ -88,6 +88,7 @@ def merge_test_github(
     merge_sha: str = MERGE_SHA,
     main_sha: str = MAIN_SHA,
     compare_files: list[dict] | None = None,
+    compare_body: dict | None = None,
 ) -> tuple[dict[str, dict], dict[str, dict]]:
     commits = {
         merge_sha: {
@@ -95,9 +96,11 @@ def merge_test_github(
             "parents": [{"sha": main_sha}, {"sha": HEAD}],
         }
     }
-    compares = {
-        f"{HEAD}...{main_sha}": {"files": compare_files if compare_files is not None else []}
-    }
+    key = f"{HEAD}...{main_sha}"
+    if compare_body is not None:
+        compares = {key: compare_body}
+    else:
+        compares = {key: {"files": compare_files if compare_files is not None else []}}
     return commits, compares
 
 
@@ -143,12 +146,17 @@ def gate_ci(
     tested_sha=MERGE_SHA,
     version_zip_kwargs: dict[str, dict] | None = None,
     compare_files: list[dict] | None = None,
+    compare_body: dict | None = None,
 ):
     runs = [{"id": 1, "head_sha": HEAD, "conclusion": "success", "run_attempt": attempt}]
     commits, compares = (
         ({}, {})
         if tested_sha == HEAD
-        else merge_test_github(merge_sha=tested_sha, compare_files=compare_files)
+        else merge_test_github(
+            merge_sha=tested_sha,
+            compare_files=compare_files,
+            compare_body=compare_body,
+        )
     )
     jobs = [{"name": f"Python CI / python {v}", "steps": [PYTEST_STEP]} for v in versions] + list(
         extra_jobs
@@ -218,6 +226,18 @@ def test_a_test_merge_is_unknown_when_main_changed_test_collection():
     got = _collect_ci_junit(gh)
     assert got["source"] is None
     assert "tests/conftest.py" in got["unknown"]
+
+
+def test_compare_without_list_files_is_unknown():
+    for compare_body in ({"files": None}, {}):
+        gh = gate_ci(
+            junit(("tests.test_x", "test_a", "passed")),
+            per_file={"tests/test_x.py": 1},
+            compare_body=compare_body,
+        )
+        got = _collect_ci_junit(gh)
+        assert got["source"] is None
+        assert "unreadable" in got["unknown"]
 
 
 def test_a_commit_that_is_no_merge_of_the_head_is_unknown():
