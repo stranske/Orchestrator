@@ -2808,6 +2808,61 @@ def _selftest():
     _selftest_second_reader()
     p = refute_prompt("merge a payments change")
     assert "REFUTE" in p and "broken until proven sound" in p.lower() and '"blocker"' in p, p
+    baseline_prompt = refute_prompt("merge a payments change", include_others=False)
+    assert baseline_prompt == refute_prompt("merge a payments change"), baseline_prompt
+    assert '"others"' in refute_prompt("merge a payments change", include_others=True)
+    stored_others = _stored_review_verdict(
+        {
+            "blocker": False,
+            "severity": "low",
+            "finding": "main",
+            "others": [
+                {"severity": "high", "finding": "src/a.py:1"},
+                {"severity": "nope", "finding": "skip"},
+            ],
+        }
+    )
+    assert stored_others["others"] == [{"severity": "high", "finding": "src/a.py:1"}]
+    further, omitted = _pick_further_finding(
+        {
+            "codex": {
+                "others": [
+                    {"severity": "medium", "finding": "m"},
+                    {"severity": "high", "finding": "h"},
+                ]
+            }
+        }
+    )
+    assert further and further["severity"] == "high" and omitted == 1
+    _saved_store = _stored_review_verdict
+
+    def _drop_others(raw: dict) -> dict:
+        kept = _saved_store(raw)
+        kept.pop("others", None)
+        return kept
+
+    try:
+        globals()["_stored_review_verdict"] = _drop_others
+        broken_store = _stored_review_verdict(
+            {
+                "blocker": False,
+                "severity": "low",
+                "finding": "main",
+                "others": [{"severity": "high", "finding": "src/a.py:1 bug"}],
+            }
+        )
+        assert "others" not in broken_store, broken_store
+    finally:
+        globals()["_stored_review_verdict"] = _saved_store
+    restored_store = _stored_review_verdict(
+        {
+            "blocker": False,
+            "severity": "low",
+            "finding": "main",
+            "others": [{"severity": "high", "finding": "src/a.py:1 bug"}],
+        }
+    )
+    assert restored_store.get("others"), restored_store
     # minority-veto: 2 substantiated high vetoes meet threshold 2 -> BLOCKED
     vs = [
         {"blocker": True, "severity": "high", "finding": "off-by-one"},
@@ -2982,9 +3037,9 @@ def _selftest():
         globals()["_git_write_boundary"] = _saved_gwb
 
     print(
-        "adversarial.py selftest: OK (refute prompt, minority-veto aggregation, reviewer-shortfall "
-        "and finding-coverage guards each w/ break->revert, json extract, high-stakes "
-        "detection, env helpers)"
+        "adversarial.py selftest: OK (refute prompt, further-findings storage w/ break->revert, "
+        "minority-veto aggregation, reviewer-shortfall and finding-coverage guards each w/ "
+        "break->revert, json extract, high-stakes detection, env helpers)"
     )
 
 
