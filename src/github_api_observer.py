@@ -12,11 +12,13 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import uuid
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 
 def _lane():
@@ -158,14 +160,85 @@ def run_gh(args, *, timeout_s, callsite):
 # shared API quota.
 PARALLEL_READS = 4
 
+# One cap across every `map_in_order` caller in this process. Nested pools (switch-review sections
+# each running per-repo loops) used to multiply the per-caller four-worker limit.
+_GH_READ_SLOTS = threading.Semaphore(PARALLEL_READS)
 
-def map_in_order(fn: Callable, items: Iterable, *, workers: int = PARALLEL_READS) -> list:
+
+def _with_gh_slot(fn: Callable, item: Any) -> Any:
+    with _GH_READ_SLOTS:
+        return fn(item)
+
+
+def map_in_order(
+    fn: Callable,
+    items: Iterable,
+    *,
+    workers: int = PARALLEL_READS,
+    abort_if: Callable[[Any], bool] | None = None,
+) -> list:
     """`[fn(item) for item in items]`, with up to `workers` calls in flight. Results come back in
     the items' order, so a caller that merges them in that order builds exactly what its serial
-    loop built. The first exception, in item order, is raised after every call has finished."""
+    loop built. At most `PARALLEL_READS` `fn` calls run at once process-wide.
+
+    When `abort_if` is set and a result satisfies it, later items are not started and any still-
+    pending work is cancelled; the list stops at that index. The first exception in item order is
+    raised and cancels not-yet-retrieved work the same way."""
     items = list(items)
-    if workers <= 1 or len(items) <= 1:
-        return [fn(item) for item in items]
-    with ThreadPoolExecutor(max_workers=min(workers, len(items))) as pool:
-        futures = [pool.submit(fn, item) for item in items]
-        return [future.result() for future in futures]
+    count = len(items)
+    if count == 0:
+        return []
+    if workers <= 1 or count == 1:
+        out: list = []
+        for item in items:
+            value = _with_gh_slot(fn, item)
+            out.append(value)
+            if abort_if is not None and abort_if(value):
+                return out
+        return out
+
+    max_workers = min(workers, count)
+    futures: dict[int, Any] = {}
+    next_submit = 0
+    out = []
+
+    def submit(idx: int) -> None:
+        if idx not in futures and idx < count:
+            futures[idx] = pool.submit(_with_gh_slot, fn, items[idx])
+
+    def cancel_pending() -> None:
+        for future in futures.values():
+            future.cancel()
+
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        if abort_if is None:
+            while next_submit < min(max_workers, count):
+                submit(next_submit)
+                next_submit += 1
+
+        for i in range(count):
+            if abort_if is not None:
+                submit(i)
+            elif i not in futures:
+                break
+            future = futures.pop(i)
+            try:
+                value = future.result()
+            except Exception:
+                cancel_pending()
+                pool.shutdown(wait=False, cancel_futures=True)
+                raise
+            out.append(value)
+            if abort_if is not None and abort_if(value):
+                cancel_pending()
+                pool.shutdown(wait=False, cancel_futures=True)
+                return out
+            if abort_if is None and next_submit < count:
+                submit(next_submit)
+                next_submit += 1
+            elif abort_if is not None:
+                next_submit = max(next_submit, i + 1)
+                while next_submit < count and next_submit <= i + max_workers:
+                    submit(next_submit)
+                    next_submit += 1
+        return out

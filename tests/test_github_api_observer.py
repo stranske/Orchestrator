@@ -3,6 +3,9 @@
 import json
 import os
 import subprocess
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import github_api_observer as observer
@@ -114,3 +117,41 @@ def test_shared_reader_observes_requests_without_replaying_or_leaking(tmp_path, 
         json.loads(line) for line in (tmp_path / "timeout.jsonl").read_text().splitlines()
     ]
     assert all(r["coverage"] == "partial" for r in timed_rows)
+
+
+def test_map_in_order_aborts_without_scanning_the_rest_of_the_fleet():
+    calls: list[str] = []
+
+    def read_repo(repo: str) -> str | None:
+        calls.append(repo)
+        time.sleep(0.05)
+        return None if repo == repos[0] else repo
+
+    repos = [f"org/repo{i}" for i in range(17)]
+    assert observer.map_in_order(read_repo, repos, abort_if=lambda row: row is None) == [None]
+    assert len(calls) < len(repos), calls
+
+
+def test_map_in_order_caps_concurrent_reads_across_callers():
+    active = 0
+    peak = 0
+    lock = threading.Lock()
+
+    def read(item: int) -> int:
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        time.sleep(0.12)
+        with lock:
+            active -= 1
+        return item
+
+    with ThreadPoolExecutor(max_workers=3) as outer:
+        futures = [
+            outer.submit(observer.map_in_order, read, [base, base + 10, base + 20])
+            for base in range(3)
+        ]
+        for future in futures:
+            future.result()
+    assert peak <= observer.PARALLEL_READS
