@@ -21,6 +21,8 @@ import runtime_ac_gate as gate
 
 REPO = "stranske/Fleet-Repo"
 HEAD = "a" * 40
+MAIN_SHA = "b" * 40
+MERGE_SHA = "d" * 40
 TARGET = f"{REPO}#7"
 
 FAILING = {
@@ -51,7 +53,7 @@ def artifact_zip(
     per_file: dict | None = None,
     version: str = "3.13",
     *,
-    tested_sha: str | None = HEAD,
+    tested_sha: str | None = MERGE_SHA,
     resources_body: bytes | object | None = None,
 ) -> bytes:
     buf = io.BytesIO()
@@ -81,16 +83,42 @@ def artifact_zip(
 PYTEST_STEP = {"name": "Pytest (unit tests with coverage)", "conclusion": "success"}
 
 
+def merge_test_github(
+    *,
+    merge_sha: str = MERGE_SHA,
+    main_sha: str = MAIN_SHA,
+    compare_files: list[dict] | None = None,
+) -> tuple[dict[str, dict], dict[str, dict]]:
+    commits = {
+        merge_sha: {
+            "sha": merge_sha,
+            "parents": [{"sha": main_sha}, {"sha": HEAD}],
+        }
+    }
+    compares = {
+        f"{HEAD}...{main_sha}": {"files": compare_files if compare_files is not None else []}
+    }
+    return commits, compares
+
+
 class FakeGh:
     """A recorded CI: runs on the head, their jobs, artifacts and artifact zips."""
 
-    def __init__(self, runs, jobs, artifacts, zips, logs=None):
+    def __init__(self, runs, jobs, artifacts, zips, logs=None, commits=None, compares=None):
         self.runs, self.jobs, self.artifacts, self.zips = runs, jobs, artifacts, zips
         self.logs = logs or {}
+        self.commits = commits or {}
+        self.compares = compares or {}
         self.calls: list[str] = []
 
     def __call__(self, path: str) -> bytes:
         self.calls.append(path)
+        if "/git/commits/" in path:
+            sha = path.split("/git/commits/")[-1].split("?")[0]
+            return json.dumps(self.commits[sha]).encode()
+        if "/compare/" in path:
+            key = path.split("/compare/")[-1]
+            return json.dumps(self.compares[key]).encode()
         if "/actions/jobs/" in path and path.endswith("/logs"):
             return self.logs[int(path.split("/")[-2])]
         if "/actions/runs?" in path:
@@ -112,10 +140,16 @@ def gate_ci(
     versions=("3.13",),
     attempt=2,
     extra_jobs=(),
-    tested_sha=HEAD,
+    tested_sha=MERGE_SHA,
     version_zip_kwargs: dict[str, dict] | None = None,
+    compare_files: list[dict] | None = None,
 ):
     runs = [{"id": 1, "head_sha": HEAD, "conclusion": "success", "run_attempt": attempt}]
+    commits, compares = (
+        ({}, {})
+        if tested_sha == HEAD
+        else merge_test_github(merge_sha=tested_sha, compare_files=compare_files)
+    )
     jobs = [{"name": f"Python CI / python {v}", "steps": [PYTEST_STEP]} for v in versions] + list(
         extra_jobs
     )
@@ -129,7 +163,7 @@ def gate_ci(
         if version_zip_kwargs and v in version_zip_kwargs:
             kwargs = {**kwargs, **version_zip_kwargs[v]}
         zips[100 + i] = artifact_zip(junit_bytes, per_file, v, **kwargs)
-    return FakeGh(runs, {1: jobs}, {1: artifacts}, zips)
+    return FakeGh(runs, {1: jobs}, {1: artifacts}, zips, commits=commits, compares=compares)
 
 
 class JunitParsingTests(unittest.TestCase):
@@ -244,16 +278,58 @@ class CollectorTests(unittest.TestCase):
             self.assertIsNone(self.collect(gh)["source"], name)
 
     def test_tested_sha_mismatch_returns_unknown_not_ci_junit(self):
-        merge_head = "d" * 40
+        other = "c" * 40
         gh = gate_ci(
             junit(("tests.test_x", "test_a", "passed")),
             per_file={"tests/test_x.py": 1},
-            tested_sha=merge_head,
+            tested_sha=other,
         )
+        gh.commits[other] = {
+            "sha": other,
+            "parents": [{"sha": MAIN_SHA}, {"sha": "f" * 40}],
+        }
         got = self.collect(gh)
         self.assertIsNone(got["source"])
         self.assertIn("differs from requested head", got["unknown"])
-        self.assertIn(merge_head, got["unknown"])
+        self.assertIn(other, got["unknown"])
+
+    def test_a_test_merge_of_the_head_is_ci_evidence(self):
+        got = self.collect(
+            gate_ci(junit(("tests.test_x", "test_a", "passed")), per_file={"tests/test_x.py": 1})
+        )
+        self.assertEqual(got["source"], "ci_junit")
+
+    def test_a_test_merge_is_unknown_when_main_changed_test_collection(self):
+        gh = gate_ci(
+            junit(("tests.test_x", "test_a", "passed")),
+            per_file={"tests/test_x.py": 1},
+            compare_files=[{"filename": "tests/conftest.py"}],
+        )
+        got = self.collect(gh)
+        self.assertIsNone(got["source"])
+        self.assertIn("tests/conftest.py", got["unknown"])
+
+    def test_a_commit_that_is_no_merge_of_the_head_is_unknown(self):
+        wrong = "c" * 40
+        gh = gate_ci(
+            junit(("tests.test_x", "test_a", "passed")),
+            per_file={"tests/test_x.py": 1},
+            tested_sha=wrong,
+        )
+        gh.commits[wrong] = {"sha": wrong, "parents": [{"sha": MAIN_SHA}]}
+        got = self.collect(gh)
+        self.assertIsNone(got["source"])
+        self.assertIn("differs from requested head", got["unknown"])
+
+    def test_tested_sha_equal_to_head_still_accepts_evidence(self):
+        got = self.collect(
+            gate_ci(
+                junit(("tests.test_x", "test_a", "passed")),
+                per_file={"tests/test_x.py": 1},
+                tested_sha=HEAD,
+            )
+        )
+        self.assertEqual(got["source"], "ci_junit")
 
     def test_missing_tested_sha_attestation_is_unknown(self):
         buf = io.BytesIO()
@@ -284,13 +360,17 @@ class CollectorTests(unittest.TestCase):
         self.assertIn("does not attest tested_sha", got["unknown"])
 
     def test_a_later_python_artifact_mismatched_attestation_is_unknown(self):
-        other = "b" * 40
+        other = "c" * 40
         gh = gate_ci(
             junit(("tests.test_x", "test_a", "passed")),
             per_file={"tests/test_x.py": 1},
             versions=("3.13", "3.14"),
             version_zip_kwargs={"3.14": {"tested_sha": other}},
         )
+        gh.commits[other] = {
+            "sha": other,
+            "parents": [{"sha": MAIN_SHA}, {"sha": "f" * 40}],
+        }
         got = self.collect(gh)
         self.assertIsNone(got["source"])
         self.assertIn("gate-coverage-3.14", got["unknown"])
