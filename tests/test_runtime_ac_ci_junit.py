@@ -229,7 +229,7 @@ def test_a_test_merge_is_unknown_when_main_changed_test_collection():
 
 
 def test_compare_without_list_files_is_unknown():
-    for compare_body in ({"files": None}, {}):
+    for compare_body in ({"files": None}, {}, {"files": False}, {"files": {"filename": "x"}}):
         gh = gate_ci(
             junit(("tests.test_x", "test_a", "passed")),
             per_file={"tests/test_x.py": 1},
