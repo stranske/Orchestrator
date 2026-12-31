@@ -1412,6 +1412,11 @@ CI_JOB_PYTHON = re.compile(r"\bpython (\d+\.\d+)\s*$", re.I)
 CI_JUNIT_MAX_BYTES = 64 * 1024 * 1024
 CI_JUNIT_MIN_RESOLVED = 0.95
 CI_RUNS_PAGE = 100
+# GitHub may cut a compare response at this many files; treat that as unknown (#2354 / #2364).
+CI_MAIN_DRIFT_COMPARE_CEILING = 300
+_CI_COLLECTION_BASENAMES = frozenset(
+    {"conftest.py", "pyproject.toml", "pytest.ini", "tox.ini", "setup.cfg"}
+)
 # Not a CI gap: the failing node names a file this checkout does not hold, so no CI record could
 # settle it either way. Classed `unconfirmed`, never `unknown`.
 CI_NODE_NOT_IN_CHECKOUT = "a failing node's file is not in this checkout"
@@ -1425,6 +1430,61 @@ def _attested_tested_sha(raw: object) -> str | None:
     if len(candidate) not in (40, 64) or not all(c in "0123456789abcdef" for c in candidate):
         return None
     return candidate
+
+
+def _path_changes_test_collection(filename: str) -> bool:
+    path = filename.replace("\\", "/")
+    if path.split("/")[-1] in _CI_COLLECTION_BASENAMES:
+        return True
+    return path == "tests" or path.startswith("tests/")
+
+
+def _tested_sha_trust_reason(
+    repo: str,
+    head: str,
+    attested: str,
+    fetch,
+    *,
+    commit_cache: dict[str, dict | None],
+) -> str | None:
+    """Why attested must not count as CI evidence for `head`, or None when it may."""
+    if attested == head:
+        return None
+    if attested not in commit_cache:
+        try:
+            commit_cache[attested] = json.loads(fetch(f"repos/{repo}/git/commits/{attested}"))
+        except Exception:
+            commit_cache[attested] = None
+    commit = commit_cache.get(attested)
+    if not isinstance(commit, dict):
+        return f"tested_sha {attested} commit unreadable"
+    parents = [
+        str((parent or {}).get("sha") or "").strip().lower()
+        for parent in commit.get("parents") or []
+    ]
+    if len(parents) != 2 or parents[1] != head:
+        return f"tested_sha {attested} differs from requested head {head}"
+    base_sha = parents[0]
+    try:
+        cmp = json.loads(fetch(f"repos/{repo}/compare/{head}...{base_sha}"))
+    except Exception:
+        return f"main drift since branch point ({head[:8]}...{base_sha[:8]}) unreadable"
+    if not isinstance(cmp, dict):
+        return f"main drift since branch point ({head[:8]}...{base_sha[:8]}) unreadable"
+    files = cmp.get("files") or []
+    if len(files) >= CI_MAIN_DRIFT_COMPARE_CEILING:
+        return (
+            f"main drift since branch point may be incomplete "
+            f"({len(files)} files, ceiling {CI_MAIN_DRIFT_COMPARE_CEILING})"
+        )
+    for fr in files:
+        name = str((fr or {}).get("filename") or "")
+        if _path_changes_test_collection(name):
+            return f"main changed {name} since branch point"
+        prev = (fr or {}).get("previous_filename")
+        if isinstance(prev, str) and _path_changes_test_collection(prev):
+            return f"main changed {prev} since branch point"
+    return None
 
 
 # A GitHub answer that a second ask usually gets (2 of 30 heads read on 2026-12-13 failed one jobs
@@ -1693,6 +1753,7 @@ def ci_junit_collection(repo: str, head: str, *, gh=None) -> dict:
         )
         if int(listing.get("total_count") or 0) > CI_RUNS_PAGE:
             return {"source": None, "unknown": "more pull_request runs on this head than one page"}
+        commit_cache: dict[str, dict | None] = {}
         cases: dict[tuple[str, str], str] = {}
         files: set[str] | None = set()
         runs: list[int] = []
@@ -1778,11 +1839,13 @@ def ci_junit_collection(repo: str, head: str, *, gh=None) -> dict:
                             "source": None,
                             "unknown": f"artifact {art.get('name')!r} does not attest tested_sha",
                         }
-                    if attested != head:
+                    untrust = _tested_sha_trust_reason(
+                        repo, head, attested, fetch, commit_cache=commit_cache
+                    )
+                    if untrust:
                         return {
                             "source": None,
-                            "unknown": f"artifact {art.get('name')!r} tested_sha {attested} "
-                            f"differs from requested head {head}",
+                            "unknown": f"artifact {art.get('name')!r} {untrust}",
                         }
                     junits += 1
                     for key, outcome in item["cases"].items():

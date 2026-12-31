@@ -4800,9 +4800,28 @@ def record_owner_question(
         deliverable = True
     status = "open" if deliverable else "informational"
     with _conn() as c:
-        row = c.execute("SELECT status FROM owner_questions WHERE question_id=?", (qid,)).fetchone()
+        row = c.execute(
+            "SELECT status, ts FROM owner_questions WHERE question_id=?", (qid,)
+        ).fetchone()
         if row and row[0] in ("open", "answered", "informational", "settled", "duplicate"):
             return {"question_id": qid, "status": row[0], "deduped": True}
+        # A new occurrence (after expiry or first ask) gets a fresh row ts strictly after every
+        # prior event so append-only history stays scoped by ts < that row ts.
+        if row:
+            if row[0] == "expired_default":
+                ratified = c.execute(
+                    "SELECT answered_ts FROM owner_questions WHERE question_id=?", (qid,)
+                ).fetchone()
+                if ratified and ratified[0] is not None:
+                    now = max(now, int(ratified[0]) + 1)
+            elif row[1] is not None:
+                now = max(now, int(row[1]) + 1)
+        last_event = c.execute(
+            "SELECT MAX(ts) FROM owner_question_events WHERE question_id=?", (qid,)
+        ).fetchone()[0]
+        if last_event is not None:
+            now = max(now, int(last_event) + 1)
+        _drop_owner_question_snapshot()
         c.execute(
             "INSERT OR REPLACE INTO owner_questions "
             "(question_id, ts, run_id, target, repo, question, default_action, options, "
@@ -5025,6 +5044,9 @@ OWNER_QUESTION_REJUDGE_TARGETS = frozenset(
     }
 )
 OWNER_QUESTION_EVENTS = ("surfaced", "deferred")
+_OWNER_QUESTION_EVENT_OCCURRENCE_JOIN = (
+    "JOIN owner_questions q ON q.question_id = e.question_id AND e.ts >= q.ts"
+)
 # The surface's pass number is read once this many post-deploy questions are resolved.
 OWNER_QUESTION_PASS_MIN = 10
 OWNER_QUESTION_OPEN_PASS_MIN = 9
@@ -5709,13 +5731,15 @@ def owner_questions_for_session(
         deferred = {
             q
             for (q,) in c.execute(
-                "SELECT DISTINCT question_id FROM owner_question_events WHERE event='deferred'"
+                "SELECT DISTINCT e.question_id FROM owner_question_events e "
+                f"{_OWNER_QUESTION_EVENT_OCCURRENCE_JOIN} WHERE e.event='deferred'"
             ).fetchall()
         }
         surfaced = {
             q
             for (q,) in c.execute(
-                "SELECT DISTINCT question_id FROM owner_question_events WHERE event='surfaced'"
+                "SELECT DISTINCT e.question_id FROM owner_question_events e "
+                f"{_OWNER_QUESTION_EVENT_OCCURRENCE_JOIN} WHERE e.event='surfaced'"
             ).fetchall()
         }
         ask_ts = [
@@ -5729,8 +5753,9 @@ def owner_questions_for_session(
         ask_ts += [
             int(ts)
             for (ts,) in c.execute(
-                "SELECT MIN(ts) FROM owner_question_events WHERE event='deferred' "
-                "GROUP BY question_id HAVING MIN(ts) >= ?",
+                "SELECT MIN(e.ts) FROM owner_question_events e "
+                f"{_OWNER_QUESTION_EVENT_OCCURRENCE_JOIN} WHERE e.event='deferred' "
+                "GROUP BY e.question_id HAVING MIN(e.ts) >= ?",
                 (window_start,),
             ).fetchall()
         ]
@@ -5880,6 +5905,7 @@ def record_owner_question_events(
     ids = [str(q).strip() for q in question_ids or [] if str(q).strip()]
     if not ids:
         return 0
+    event_ts_explicit = ts is not None
     now = int(ts if ts is not None else time.time())
     added = 0
     with _conn(timeout=timeout) as c:
@@ -5894,15 +5920,37 @@ def record_owner_question_events(
                 if event == "deferred" and q_row[0] == "duplicate" and q_row[1]
                 else qid
             )
+            occ_row = c.execute(
+                "SELECT ts FROM owner_questions WHERE question_id=?", (target_qid,)
+            ).fetchone()
+            occ_ts = int(occ_row[0] or 0) if occ_row else 0
+            row_now = now
+            if event == "deferred" and event_ts_explicit and occ_ts and row_now < occ_ts:
+                continue
+            if not event_ts_explicit and occ_ts:
+                row_now = max(row_now, occ_ts)
+            session_str = str(session or "")
             still_open = (
-                _owner_question_still_open_in_conn(c, target_qid, now)
+                _owner_question_still_open_in_conn(c, target_qid, row_now)
                 if event == "surfaced"
                 else None
             )
+            existing = c.execute(
+                "SELECT ts FROM owner_question_events WHERE question_id=? AND event=? AND session=?",
+                (target_qid, event, session_str),
+            ).fetchone()
+            if existing and occ_ts and int(existing[0] or 0) < occ_ts:
+                cur = c.execute(
+                    "UPDATE owner_question_events SET ts=?, still_open=? "
+                    "WHERE question_id=? AND event=? AND session=?",
+                    (row_now, still_open, target_qid, event, session_str),
+                )
+                added += cur.rowcount
+                continue
             cur = c.execute(
                 "INSERT OR IGNORE INTO owner_question_events "
                 "(question_id, event, session, ts, still_open) VALUES (?,?,?,?,?)",
-                (target_qid, event, str(session or ""), now, still_open),
+                (target_qid, event, session_str, row_now, still_open),
             )
             added += cur.rowcount
     if event == "deferred":
