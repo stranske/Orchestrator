@@ -52,6 +52,7 @@ def artifact_zip(
     version: str = "3.13",
     *,
     tested_sha: str | None = HEAD,
+    resources_body: bytes | object | None = None,
 ) -> bytes:
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
@@ -62,7 +63,14 @@ def artifact_zip(
                 f"{prefix}pytest-collection.json",
                 json.dumps({"complete": True, "per_file": per_file}),
             )
-        if tested_sha is not None:
+        if resources_body is not None:
+            payload = (
+                resources_body
+                if isinstance(resources_body, bytes)
+                else json.dumps(resources_body).encode()
+            )
+            zf.writestr(f"{prefix}pytest-resources.json", payload)
+        elif tested_sha is not None:
             zf.writestr(
                 f"{prefix}pytest-resources.json",
                 json.dumps({"context": {"tested_sha": tested_sha}, "status": "COMPLETE"}),
@@ -105,6 +113,7 @@ def gate_ci(
     attempt=2,
     extra_jobs=(),
     tested_sha=HEAD,
+    version_zip_kwargs: dict[str, dict] | None = None,
 ):
     runs = [{"id": 1, "head_sha": HEAD, "conclusion": "success", "run_attempt": attempt}]
     jobs = [{"name": f"Python CI / python {v}", "steps": [PYTEST_STEP]} for v in versions] + list(
@@ -114,10 +123,12 @@ def gate_ci(
         {"id": 100 + i, "name": f"gate-coverage-{v}-{attempt}", "size_in_bytes": 1000}
         for i, v in enumerate(versions)
     ]
-    zips = {
-        100 + i: artifact_zip(junit_bytes, per_file, v, tested_sha=tested_sha)
-        for i, v in enumerate(versions)
-    }
+    zips = {}
+    for i, v in enumerate(versions):
+        kwargs: dict = {"tested_sha": tested_sha}
+        if version_zip_kwargs and v in version_zip_kwargs:
+            kwargs = {**kwargs, **version_zip_kwargs[v]}
+        zips[100 + i] = artifact_zip(junit_bytes, per_file, v, **kwargs)
     return FakeGh(runs, {1: jobs}, {1: artifacts}, zips)
 
 
@@ -144,6 +155,11 @@ class JunitParsingTests(unittest.TestCase):
     def test_outcome_merge_prefers_failure_then_pass(self):
         self.assertEqual(gate._merge_outcome("skipped", "passed"), "passed")
         self.assertEqual(gate._merge_outcome("passed", "failed"), "failed")
+
+    def test_attested_tested_sha_accepts_only_valid_object_names(self):
+        self.assertEqual(gate._attested_tested_sha(HEAD.upper()), HEAD)
+        for bad in (None, 1, "", "z" * 40, "a" * 39, "a" * 41, "g" * 40):
+            self.assertIsNone(gate._attested_tested_sha(bad), repr(bad))
 
 
 class CollectorTests(unittest.TestCase):
@@ -250,6 +266,54 @@ class CollectorTests(unittest.TestCase):
             {1: [{"name": "Python CI / python 3.13", "steps": [PYTEST_STEP]}]},
             {1: [{"id": 100, "name": "gate-coverage-3.13-2", "size_in_bytes": 1000}]},
             {100: buf.getvalue()},
+        )
+        got = self.collect(gh)
+        self.assertIsNone(got["source"])
+        self.assertIn("does not attest tested_sha", got["unknown"])
+
+    def test_a_later_python_artifact_missing_attestation_is_unknown(self):
+        gh = gate_ci(
+            junit(("tests.test_x", "test_a", "passed")),
+            per_file={"tests/test_x.py": 1},
+            versions=("3.13", "3.14"),
+            version_zip_kwargs={"3.14": {"tested_sha": None}},
+        )
+        got = self.collect(gh)
+        self.assertIsNone(got["source"])
+        self.assertIn("gate-coverage-3.14", got["unknown"])
+        self.assertIn("does not attest tested_sha", got["unknown"])
+
+    def test_a_later_python_artifact_mismatched_attestation_is_unknown(self):
+        other = "b" * 40
+        gh = gate_ci(
+            junit(("tests.test_x", "test_a", "passed")),
+            per_file={"tests/test_x.py": 1},
+            versions=("3.13", "3.14"),
+            version_zip_kwargs={"3.14": {"tested_sha": other}},
+        )
+        got = self.collect(gh)
+        self.assertIsNone(got["source"])
+        self.assertIn("gate-coverage-3.14", got["unknown"])
+        self.assertIn("differs from requested head", got["unknown"])
+
+    def test_malformed_resources_receipt_is_unknown(self):
+        gh = gate_ci(
+            junit(("tests.test_x", "test_a", "passed")),
+            version_zip_kwargs={"3.13": {"resources_body": b"not-json", "tested_sha": None}},
+        )
+        got = self.collect(gh)
+        self.assertIsNone(got["source"])
+        self.assertIn("does not attest tested_sha", got["unknown"])
+
+    def test_invalid_attested_sha_in_receipt_is_unknown(self):
+        gh = gate_ci(
+            junit(("tests.test_x", "test_a", "passed")),
+            version_zip_kwargs={
+                "3.13": {
+                    "resources_body": {"context": {"tested_sha": "g" * 40}, "status": "COMPLETE"},
+                    "tested_sha": None,
+                }
+            },
         )
         got = self.collect(gh)
         self.assertIsNone(got["source"])
