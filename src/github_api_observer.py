@@ -177,18 +177,20 @@ def map_in_order(
     workers: int = PARALLEL_READS,
     abort_if: Callable[[Any], bool] | None = None,
 ) -> list:
-    """`[fn(item) for item in items]`, with up to `workers` calls in flight. Results come back in
-    the items' order, so a caller that merges them in that order builds exactly what its serial
-    loop built. At most `PARALLEL_READS` `fn` calls run at once process-wide.
+    """`[fn(item) for item in items]`, with up to `workers` calls in flight when no abort
+    predicate is set. Results come back in the items' order, so a caller that merges them in that
+    order builds exactly what its serial loop built. At most `PARALLEL_READS` `fn` calls run at
+    once process-wide (including on the serial abort path, via `_with_gh_slot`).
 
-    When `abort_if` is set and a result satisfies it, later items are not started and any still-
-    pending work is cancelled; the list stops at that index. The first exception in item order is
-    raised and cancels not-yet-retrieved work the same way."""
+    When `abort_if` is set, each item runs only after the prior result is accepted: no later call
+    starts until the previous one returns, so a refusal cannot leave speculative reads in flight.
+    If a result satisfies `abort_if`, the list stops at that index. The first exception in item
+    order is raised; on the parallel path only, that cancels not-yet-retrieved work."""
     items = list(items)
     count = len(items)
     if count == 0:
         return []
-    if workers <= 1 or count == 1:
+    if workers <= 1 or count == 1 or abort_if is not None:
         out: list = []
         for item in items:
             value = _with_gh_slot(fn, item)
@@ -211,15 +213,12 @@ def map_in_order(
             future.cancel()
 
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        if abort_if is None:
-            while next_submit < min(max_workers, count):
-                submit(next_submit)
-                next_submit += 1
+        while next_submit < min(max_workers, count):
+            submit(next_submit)
+            next_submit += 1
 
         for i in range(count):
-            if abort_if is not None:
-                submit(i)
-            elif i not in futures:
+            if i not in futures:
                 break
             future = futures.pop(i)
             try:
@@ -229,16 +228,7 @@ def map_in_order(
                 pool.shutdown(wait=False, cancel_futures=True)
                 raise
             out.append(value)
-            if abort_if is not None and abort_if(value):
-                cancel_pending()
-                pool.shutdown(wait=False, cancel_futures=True)
-                return out
-            if abort_if is None and next_submit < count:
+            if next_submit < count:
                 submit(next_submit)
                 next_submit += 1
-            elif abort_if is not None:
-                next_submit = max(next_submit, i + 1)
-                while next_submit < count and next_submit <= i + max_workers:
-                    submit(next_submit)
-                    next_submit += 1
         return out
