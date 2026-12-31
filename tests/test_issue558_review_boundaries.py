@@ -302,7 +302,9 @@ def test_an_ordinary_clone_can_be_reviewed(tmp_path, monkeypatch):
             boundary["protect"], boundary["allow"], clone, agent=agent
         )
         assert str(git_dir) in protect, agent
-        assert allow == [str(clone.resolve())], agent
+        # Claude alone gets one folder more: its own session record of this checkout.
+        record = [str(adapters._claude_project_dir(clone))] if agent == "claude" else []
+        assert allow == [str(clone.resolve()), *record], agent
         wrapped = adapters.apply_write_boundary(agent, ["true"], protect, allow)
         if agent != "codex":
             assert wrapped[0] == adapters.SANDBOX_EXEC and wrapped[1] == "-p", agent
