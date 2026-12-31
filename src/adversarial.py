@@ -336,16 +336,19 @@ def review_enabled(env: Mapping[str, str] | None = None) -> bool:
 
 def refute_prompt(context: str, *, include_others: bool = False) -> str:
     """Refute-mode: the reviewer's job is to find the fatal flaw, not to bless. Default to blocked."""
+    further_instructions = ""
     json_tail = (
         '"finding": "<the single most serious problem, with file:line if possible>", '
         '"confidence": 0.0-1.0}'
     )
     if include_others:
+        further_instructions = (
+            "List up to four additional problems confirmed in the code in others. "
+            "Each entry in others must cite a file:line. Use an empty list if there are none.\n\n"
+        )
         json_tail = (
             '"finding": "<the single most serious problem, with file:line if possible>", '
-            '"others": [<up to four additional problems confirmed in the code, each '
-            '{"severity": "none|low|medium|high|critical", "finding": "<with file:line if possible>"}>, '
-            "or []], "
+            '"others": [{"severity": "none|low|medium|high|critical", "finding": "<problem with file:line>"}], '
             '"confidence": 0.0-1.0}'
         )
     return (
@@ -354,6 +357,7 @@ def refute_prompt(context: str, *, include_others: bool = False) -> str:
         "NOT give the benefit of the doubt. Look for: incorrect logic, missed spec requirements, broken "
         "edge cases, security holes, data-loss risk, and anything that would fail in production.\n\n"
         f"CONTEXT: {context}\n\n"
+        f"{further_instructions}"
         'Return STRICT JSON only: {"blocker": true|false, "severity": "none|low|medium|high|critical", '
         f"{json_tail}"
     )
@@ -370,11 +374,15 @@ def _stored_review_verdict(raw: dict) -> dict:
     for item in others:
         if not isinstance(item, Mapping):
             continue
-        text = str(item.get("finding") or "").strip()
+        finding = item.get("finding")
         severity = str(item.get("severity") or "").strip().lower()
-        if not text or severity not in FURTHER_FINDING_SEVERITIES:
+        if (
+            not isinstance(finding, str)
+            or not finding.strip()
+            or severity not in FURTHER_FINDING_SEVERITIES
+        ):
             continue
-        cleaned.append({"severity": severity, "finding": text})
+        cleaned.append({"severity": severity, "finding": finding.strip()})
         if len(cleaned) >= 4:
             break
     kept["others"] = cleaned
@@ -444,10 +452,10 @@ def _coverage_floor(
 ) -> tuple[int | None, int | None]:
     """(claims a verdict COULD have settled, claims that provably got none). None means unknown.
 
-      Both are floors, not estimates: `refute_prompt` settles one problem per reviewer (and may ask
+    Both are floors, not estimates: `refute_prompt` settles one problem per reviewer (and may ask
     for more); `_first_json` keeps one object, so aggregate coverage still counts at most one claim
-      per reviewer verdict. Named, like `_threshold_reachable`, so the selftest can break it and
-      prove the coverage branch is load-bearing.
+    per reviewer verdict. Named, like `_threshold_reachable`, so the selftest can break it and
+    prove the coverage branch is load-bearing.
     """
     if findings_submitted is None:
         return None, None
@@ -1968,10 +1976,10 @@ def followup_body(
         if further:
             further_line = f"- **{further.get('severity')}**: {further.get('finding')}"
             further_section = (
-                f"\n### Further finding of the same reading\n\n"
+                f"### Further finding of the same reading\n\n"
                 f"{further_line}\n\n"
                 f"{omitted} further finding{'s' if omitted != 1 else ''} from the same reading "
-                "were omitted from this issue.\n"
+                f"{'were' if omitted != 1 else 'was'} omitted from this issue.\n\n"
             )
             where = _finding_where([further], target)
             further_tasks = FURTHER_FOLLOWUP_TASK.format(where=where)
@@ -1981,8 +1989,8 @@ def followup_body(
         f"{marker}\n"
         "## Why\n\n"
         f"{why}\n\n"
-        f"{findings}"
-        f"{further_section}\n"
+        f"{findings}\n\n"
+        f"{further_section}"
         "## Scope\n\n"
         f"{scope}\n\n"
         "## Non-Goals\n\n"
@@ -2810,7 +2818,8 @@ def _selftest():
     assert "REFUTE" in p and "broken until proven sound" in p.lower() and '"blocker"' in p, p
     baseline_prompt = refute_prompt("merge a payments change", include_others=False)
     assert baseline_prompt == refute_prompt("merge a payments change"), baseline_prompt
-    assert '"others"' in refute_prompt("merge a payments change", include_others=True)
+    further_prompt = refute_prompt("merge a payments change", include_others=True)
+    assert '"others"' in further_prompt and "must cite a file:line" in further_prompt
     stored_others = _stored_review_verdict(
         {
             "blocker": False,

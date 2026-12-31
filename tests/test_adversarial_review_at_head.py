@@ -331,6 +331,7 @@ def test_the_format_check_accepts_the_text_as_filed(finding, place, passed, monk
     spec.loader.exec_module(issue_format)
     report = issue_format.validate(body)
     assert report.ok, report.problems
+    assert f"{finding['finding']}\n\n## Scope\n" in body
     task_boxes, criterion_boxes = _followup_boxes(body)
     assert all(place in box for box in task_boxes), task_boxes
     assert len(task_boxes) == 2 and len(criterion_boxes) == 1
@@ -619,6 +620,8 @@ def test_further_findings_are_kept_and_do_not_change_the_verdict(monkeypatch):
         "others": [
             {"severity": "high", "finding": "src/pkg/io.py:9 drops errors"},
             {"severity": "bogus", "finding": "skip me"},
+            {"severity": "medium", "finding": {"detail": "not finding text"}},
+            {"severity": "medium", "finding": 42},
         ],
     }
     monkeypatch.setattr(adversarial, "_capability_heartbeat", lambda: None)
@@ -694,22 +697,27 @@ def test_an_answer_without_others_is_read_as_before(monkeypatch, others):
         assert stored.get("others") == [{"severity": "low", "finding": "x"}]
 
 
-def test_the_issue_lists_at_most_two_findings(monkeypatch):
+@pytest.mark.parametrize("passed", [False, True])
+def test_the_issue_lists_at_most_two_findings(monkeypatch, passed):
     others = [
         {"severity": "low", "finding": "low only"},
         {"severity": "medium", "finding": "first medium in src/a.py:1"},
         {"severity": "medium", "finding": "second medium"},
         {"severity": "medium", "finding": "third medium"},
     ]
+    main = [{"severity": "medium" if passed else "high", "finding": "main in src/main.py:2"}]
     outcome = {
         **_blocked_followup(),
+        "verdict": "PASS" if passed else "BLOCKED",
         "result": {
-            "blockers": [{"severity": "high", "finding": "main in src/main.py:2"}],
+            "blockers": [] if passed else main,
             "by_reviewer": {"codex": {"others": others}},
         },
     }
-    body = adversarial.followup_body(TARGET, "a" * 40, outcome)
-    assert "### Further finding of the same reading" in body
+    body = adversarial.followup_body(
+        TARGET, "a" * 40, outcome, passed_findings=main if passed else None
+    )
+    assert "src/main.py:2\n\n### Further finding of the same reading" in body
     assert "first medium in src/a.py:1" in body
     assert "second medium" not in body
     assert "3 further findings from the same reading were omitted" in body
@@ -736,6 +744,7 @@ def test_only_the_first_codex_reading_asks_for_others(monkeypatch):
     baseline = adversarial.refute_prompt("ctx", include_others=False)
     longer = adversarial.refute_prompt("ctx", include_others=True)
     assert '"others"' not in baseline and '"others"' in longer
+    assert "Each entry in others must cite a file:line" in longer
     adversarial.review("/wt", ["codex", "gemini", "claude"], "ctx", include_others=True)
     assert '"others"' in prompts["codex"]
     assert prompts["gemini"] == baseline
