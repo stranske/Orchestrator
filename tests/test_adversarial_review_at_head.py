@@ -608,3 +608,137 @@ def test_followup_crashed_process_keeps_pending_create_and_releases_lock(brain):
             proc.terminate()
         proc.join(5)
         results.close()
+
+
+def test_further_findings_are_kept_and_do_not_change_the_verdict(monkeypatch):
+    payload = {
+        "blocker": False,
+        "severity": "low",
+        "finding": "minor nit",
+        "confidence": 0.5,
+        "others": [
+            {"severity": "high", "finding": "src/pkg/io.py:9 drops errors"},
+            {"severity": "bogus", "finding": "skip me"},
+        ],
+    }
+    monkeypatch.setattr(adversarial, "_capability_heartbeat", lambda: None)
+    monkeypatch.setattr(adversarial, "_git_write_boundary", lambda *a: {"protect": [], "allow": []})
+
+    def offload(agent, prompt, **kwargs):
+        return {"output": json.dumps(payload)}
+
+    monkeypatch.setattr(adversarial.dispatcher, "offload", offload)
+    out = adversarial.review("/wt", ["codex"], "ctx", veto_threshold=1, include_others=True)
+    assert out["verdict"] == "PASS"
+    assert out["blockers"] == []
+    stored = out["by_reviewer"]["codex"]
+    assert stored["others"] == [{"severity": "high", "finding": "src/pkg/io.py:9 drops errors"}]
+
+
+def test_storage_without_others_fails_further_findings_check(monkeypatch):
+    """Deliberate break: omitting `others` at storage must make the keeper test fail."""
+    payload = {
+        "blocker": False,
+        "severity": "low",
+        "finding": "minor nit",
+        "others": [{"severity": "high", "finding": "src/a.py:1 bug"}],
+    }
+    monkeypatch.setattr(adversarial, "_capability_heartbeat", lambda: None)
+    monkeypatch.setattr(adversarial, "_git_write_boundary", lambda *a: {"protect": [], "allow": []})
+    monkeypatch.setattr(
+        adversarial.dispatcher,
+        "offload",
+        lambda *a, **k: {"output": json.dumps(payload)},
+    )
+
+    def drop_others(raw):
+        kept = dict(raw)
+        kept.pop("others", None)
+        return kept
+
+    monkeypatch.setattr(adversarial, "_stored_review_verdict", drop_others)
+    out = adversarial.review("/wt", ["codex"], "ctx", veto_threshold=1, include_others=True)
+    assert "others" not in (out["by_reviewer"].get("codex") or {})
+
+
+@pytest.mark.parametrize(
+    "others",
+    [
+        None,
+        "not-a-list",
+        [{"severity": "medium", "finding": ""}, {"severity": "low", "finding": "x"}],
+    ],
+)
+def test_an_answer_without_others_is_read_as_before(monkeypatch, others):
+    payload = {
+        "blocker": True,
+        "severity": "high",
+        "finding": "main problem",
+        "confidence": 0.9,
+    }
+    if others is not None:
+        payload["others"] = others
+    monkeypatch.setattr(adversarial, "_capability_heartbeat", lambda: None)
+    monkeypatch.setattr(adversarial, "_git_write_boundary", lambda *a: {"protect": [], "allow": []})
+    monkeypatch.setattr(
+        adversarial.dispatcher,
+        "offload",
+        lambda *a, **k: {"output": json.dumps(payload)},
+    )
+    out = adversarial.review("/wt", ["codex"], "ctx", include_others=True)
+    stored = out["by_reviewer"]["codex"]
+    assert stored["finding"] == "main problem"
+    if others is None or not isinstance(others, list):
+        assert "others" not in stored
+    else:
+        assert stored.get("others") == [{"severity": "low", "finding": "x"}]
+
+
+def test_the_issue_lists_at_most_two_findings(monkeypatch):
+    others = [
+        {"severity": "low", "finding": "low only"},
+        {"severity": "medium", "finding": "first medium in src/a.py:1"},
+        {"severity": "medium", "finding": "second medium"},
+        {"severity": "medium", "finding": "third medium"},
+    ]
+    outcome = {
+        **_blocked_followup(),
+        "result": {
+            "blockers": [{"severity": "high", "finding": "main in src/main.py:2"}],
+            "by_reviewer": {"codex": {"others": others}},
+        },
+    }
+    body = adversarial.followup_body(TARGET, "a" * 40, outcome)
+    assert "### Further finding of the same reading" in body
+    assert "first medium in src/a.py:1" in body
+    assert "second medium" not in body
+    assert "3 further findings from the same reading were omitted" in body
+    assert "Only the findings above" in body
+    guard = paths.REPO_ROOT / ".github/scripts/issue_format.py"
+    spec = importlib.util.spec_from_file_location("issue_format_further", guard)
+    issue_format = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, issue_format)
+    spec.loader.exec_module(issue_format)
+    report = issue_format.validate(body)
+    assert report.ok, report.problems
+
+
+def test_only_the_first_codex_reading_asks_for_others(monkeypatch):
+    prompts: dict[str, str] = {}
+    monkeypatch.setattr(adversarial, "_capability_heartbeat", lambda: None)
+    monkeypatch.setattr(adversarial, "_git_write_boundary", lambda *a: {"protect": [], "allow": []})
+
+    def offload(agent, prompt, **kwargs):
+        prompts[agent] = prompt
+        return {"output": '{"blocker": false, "severity": "none", "others": []}'}
+
+    monkeypatch.setattr(adversarial.dispatcher, "offload", offload)
+    baseline = adversarial.refute_prompt("ctx", include_others=False)
+    longer = adversarial.refute_prompt("ctx", include_others=True)
+    assert '"others"' not in baseline and '"others"' in longer
+    adversarial.review("/wt", ["codex", "gemini", "claude"], "ctx", include_others=True)
+    assert '"others"' in prompts["codex"]
+    assert prompts["gemini"] == baseline
+    assert prompts["claude"] == baseline
+    adversarial.review("/wt", [adversarial.SECOND_READER_AGENT], "ctx", include_others=False)
+    assert '"others"' not in prompts[adversarial.SECOND_READER_AGENT]

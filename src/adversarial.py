@@ -26,6 +26,15 @@ import dispatcher
 
 # Reviewer auth/PATH handled by dispatcher.offload (read-only). Severity that counts as a veto.
 VETO_SEVERITIES = {"high", "critical", "fatal"}
+FURTHER_FINDING_SEVERITIES = frozenset({"none", "low", "medium", "high", "critical", "fatal"})
+FURTHER_FINDING_SEVERITY_RANK = {
+    "none": 0,
+    "low": 1,
+    "medium": 2,
+    "high": 3,
+    "critical": 4,
+    "fatal": 5,
+}
 # One reviewer per run, never the agent that wrote the change. The seat is offered in REVIEW_SEAT_TIERS
 # order, a fixed list (owner decision 2026-12-25), and the router chooses only within a tier (ability
 # on the `review` route first, then capacity and load). The panel key carries this token instead of a
@@ -325,8 +334,20 @@ def review_enabled(env: Mapping[str, str] | None = None) -> bool:
     return str(env.get("ORCH_RUN_ADVERSARIAL_REVIEW", "1")).strip() != "0"
 
 
-def refute_prompt(context: str) -> str:
+def refute_prompt(context: str, *, include_others: bool = False) -> str:
     """Refute-mode: the reviewer's job is to find the fatal flaw, not to bless. Default to blocked."""
+    json_tail = (
+        '"finding": "<the single most serious problem, with file:line if possible>", '
+        '"confidence": 0.0-1.0}'
+    )
+    if include_others:
+        json_tail = (
+            '"finding": "<the single most serious problem, with file:line if possible>", '
+            '"others": [<up to four additional problems confirmed in the code, each '
+            '{"severity": "none|low|medium|high|critical", "finding": "<with file:line if possible>"}>, '
+            "or []], "
+            '"confidence": 0.0-1.0}'
+        )
     return (
         "You are an ADVERSARIAL reviewer. Your job is to REFUTE this change — find the flaw that makes it "
         "unsafe to merge. Read the actual code in this worktree. Assume it is broken until proven sound; do "
@@ -334,9 +355,56 @@ def refute_prompt(context: str) -> str:
         "edge cases, security holes, data-loss risk, and anything that would fail in production.\n\n"
         f"CONTEXT: {context}\n\n"
         'Return STRICT JSON only: {"blocker": true|false, "severity": "none|low|medium|high|critical", '
-        '"finding": "<the single most serious problem, with file:line if possible>", '
-        '"confidence": 0.0-1.0}'
+        f"{json_tail}"
     )
+
+
+def _stored_review_verdict(raw: dict) -> dict:
+    """Normalize one reviewer JSON object before it is kept in `by_reviewer`."""
+    kept = dict(raw)
+    others = raw.get("others")
+    if others is None or not isinstance(others, list):
+        kept.pop("others", None)
+        return kept
+    cleaned: list[dict] = []
+    for item in others:
+        if not isinstance(item, Mapping):
+            continue
+        text = str(item.get("finding") or "").strip()
+        severity = str(item.get("severity") or "").strip().lower()
+        if not text or severity not in FURTHER_FINDING_SEVERITIES:
+            continue
+        cleaned.append({"severity": severity, "finding": text})
+        if len(cleaned) >= 4:
+            break
+    kept["others"] = cleaned
+    return kept
+
+
+def _pick_further_finding(by_reviewer: Mapping, agent: str = "codex") -> tuple[dict | None, int]:
+    """Return one medium-or-higher `others` entry and how many siblings were omitted."""
+    raw = by_reviewer.get(agent)
+    if not isinstance(raw, Mapping):
+        return None, 0
+    others = raw.get("others")
+    if not isinstance(others, list) or not others:
+        return None, 0
+    chosen: dict | None = None
+    best_rank = -1
+    for item in others:
+        if not isinstance(item, Mapping):
+            continue
+        text = str(item.get("finding") or "").strip()
+        severity = str(item.get("severity") or "").strip().lower()
+        rank = FURTHER_FINDING_SEVERITY_RANK.get(severity, -1)
+        if not text or rank < FURTHER_FINDING_SEVERITY_RANK["medium"]:
+            continue
+        if rank > best_rank:
+            chosen = {"severity": severity, "finding": text}
+            best_rank = rank
+    if chosen is None:
+        return None, 0
+    return chosen, len(others) - 1
 
 
 def _first_json(text: str) -> dict | None:
@@ -376,9 +444,10 @@ def _coverage_floor(
 ) -> tuple[int | None, int | None]:
     """(claims a verdict COULD have settled, claims that provably got none). None means unknown.
 
-    Both are floors, not estimates: `refute_prompt` asks for one problem and `_first_json` keeps one
-    object, so a reviewer settles at most one claim. Named, like `_threshold_reachable`, so the
-    selftest can break it and prove the coverage branch is load-bearing.
+      Both are floors, not estimates: `refute_prompt` settles one problem per reviewer (and may ask
+    for more); `_first_json` keeps one object, so aggregate coverage still counts at most one claim
+      per reviewer verdict. Named, like `_threshold_reachable`, so the selftest can break it and
+      prove the coverage branch is load-bearing.
     """
     if findings_submitted is None:
         return None, None
@@ -548,21 +617,22 @@ def review(
     veto_threshold: int = 2,
     timeout: int = 900,
     findings_submitted: int | None = None,
+    *,
+    include_others: bool = False,
 ) -> dict:
     """Run N adversarial reviewers (read-only) over a worktree and adjudicate by minority-veto. Returns the
     aggregate + raw verdicts for the orchestrator to ADJUDICATE against ground truth (never auto-obey).
 
-    ONE VERDICT PER REVIEWER. `refute_prompt` asks for "the single most serious problem" and
-    `_first_json` keeps the first object carrying a `blocker` key, so packing several refutable
-    claims into `context` does NOT get you one verdict each — it gets you one verdict, about
-    whichever claim that reviewer judged worst, and nothing says which. When `context` holds more
-    than one claim, pass `findings_submitted=<count>` so the aggregate can report the coverage
-    floor instead of implying the whole set was examined."""
+    ONE VERDICT PER REVIEWER for adjudication. `refute_prompt` settles one problem per reviewer
+    (and may ask for more); `_first_json` keeps the first object carrying a `blocker` key, so
+    packing several refutable claims into `context` does NOT get you one verdict each — it gets
+    you one verdict, about whichever claim that reviewer judged worst, and nothing says which.
+    When `context` holds more than one claim, pass `findings_submitted=<count>` so the aggregate
+    can report the coverage floor instead of implying the whole set was examined."""
     # Credit at the function the driver actually calls: merge_guard calls high_stakes_reason()
     # and, through review_at_head(), this (tick.py did until 2026-10-05). The heartbeat sat only
     # in main(), so the panel could run without the capability ever being credited. (2026-08-20)
     _capability_heartbeat()
-    prompt = refute_prompt(context)
     verdicts: list[dict] = []
     raw: dict[str, dict | None] = {}
     refusals: list[str] = []
@@ -571,6 +641,7 @@ def review(
         if boundary is None:
             raw[r] = {"status": "no_seat", "reason": "reviewer write boundary unavailable"}
             continue
+        prompt = refute_prompt(context, include_others=include_others and r == "codex")
         mode = "assess" if r == "codex" else "full"  # read-only where supported
         out = dispatcher.offload(
             r,
@@ -582,8 +653,9 @@ def review(
         )
         v = _first_json(out.get("output") or "")
         if v:
-            raw[r] = v
-            verdicts.append(v)
+            stored = _stored_review_verdict(v)
+            raw[r] = stored
+            verdicts.append(stored)
             continue
         refusal = _offload_refusal_text(out)
         if refusal is not None:
@@ -1583,7 +1655,13 @@ def review_at_head(
             # A plain call on the default path, so the audit's static call graph sees this entry
             # reach `review`'s heartbeat (`(review_fn or review)(...)` hides it).
             if review_fn is None:
-                outcome = review(worktree, seat, context, veto_threshold=1 if auto else 2)
+                outcome = review(
+                    worktree,
+                    seat,
+                    context,
+                    veto_threshold=1 if auto else 2,
+                    include_others=SECOND_READER_PRIMARY in seat,
+                )
             else:
                 outcome = review_fn(worktree, seat, context)
         except Exception as exc:
@@ -1803,6 +1881,16 @@ PASSED_FOLLOWUP_ACCEPTANCE = (
     "- [ ] Every fault on the list has one or the other, and its tests pass with `python -m pytest` or "
     "`node --test`. A repair of only some of them does not close this issue.\n"
 )
+FURTHER_FOLLOWUP_TASK = (
+    "- [ ] Reproduce the further finding{where} against current main (a failing test, or a cited code path).\n"
+    "- [ ] Fix it{where}, with a regression test that fails before the fix; or, if it does not "
+    "reproduce or is intended, write the evidence as a comment on this issue.\n"
+)
+FURTHER_FOLLOWUP_ACCEPTANCE = (
+    "- [ ] Either a regression test in this change, run with `python -m pytest` or `node --test`, fails "
+    "on the code before the fix and passes with it, or a comment on this issue cites the code or the "
+    "test that shows the further finding is not a defect.\n"
+)
 
 
 def _finding_where(findings: list[dict], target: str) -> str:
@@ -1871,19 +1959,39 @@ def followup_body(
             f"returned BLOCKED (reviewer: {reviewer}). The merge was not held: the panel is "
             "advisory. Its finding is a claim to verify, not a confirmed defect."
         )
+    further_section = ""
+    further_tasks = ""
+    further_acceptance = ""
+    scope = f"Only the finding above, in the code {repo}#{num} merged."
+    if not second_reader:
+        further, omitted = _pick_further_finding(result.get("by_reviewer") or {})
+        if further:
+            further_line = f"- **{further.get('severity')}**: {further.get('finding')}"
+            further_section = (
+                f"\n### Further finding of the same reading\n\n"
+                f"{further_line}\n\n"
+                f"{omitted} further finding{'s' if omitted != 1 else ''} from the same reading "
+                "were omitted from this issue.\n"
+            )
+            where = _finding_where([further], target)
+            further_tasks = FURTHER_FOLLOWUP_TASK.format(where=where)
+            further_acceptance = FURTHER_FOLLOWUP_ACCEPTANCE
+            scope = f"Only the findings above, in the code {repo}#{num} merged."
     return (
         f"{marker}\n"
         "## Why\n\n"
         f"{why}\n\n"
-        f"{findings}\n\n"
+        f"{findings}"
+        f"{further_section}\n"
         "## Scope\n\n"
-        f"Only the finding above, in the code {repo}#{num} merged.\n\n"
+        f"{scope}\n\n"
         "## Non-Goals\n\n"
         "- Re-reviewing the rest of the PR.\n- Unrelated refactors.\n\n"
         "## Tasks\n\n"
-        f"{tasks.format(where=_finding_where(blockers, target))}\n"
+        f"{tasks.format(where=_finding_where(blockers, target))}"
+        f"{further_tasks}\n"
         "## Acceptance criteria\n\n"
-        f"{acceptance}"
+        f"{acceptance}{further_acceptance}"
     )
 
 
