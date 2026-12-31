@@ -174,6 +174,41 @@ def test_decision_producers_first_then_soonest_expiry_and_at_most_one_batch(tmp_
     assert view["selected"][0]["options"] == ["yes", "no"]
 
 
+def test_a_re_raised_question_is_offered_after_a_prior_occurrence_was_deferred(
+    tmp_path,
+    monkeypatch,
+):
+    """Deferrals bind to one open occurrence: after expiry and record_owner_question re-opens the
+    same id, a historical defer must not hide the new row from the session hook."""
+    _brain(tmp_path, monkeypatch)
+    q = feedback.record_owner_question(
+        "Enable nightly cache warmup?",
+        "keep off",
+        repo="stranske/Orchestrator",
+        expires_days=1,
+    )
+    assert feedback.record_owner_question_events([q["question_id"]], "deferred") == 1
+    view_deferred = feedback.owner_questions_for_session()
+    assert view_deferred["selected"] == []
+
+    assert feedback.expire_owner_questions(now=int(time.time()) + 2 * DAY) >= 1
+    re_asked = feedback.record_owner_question(
+        "Enable nightly cache warmup?",
+        "keep off",
+        repo="stranske/Orchestrator",
+        expires_days=7,
+    )
+    assert re_asked == {"question_id": q["question_id"], "status": "open", "deduped": False}
+    view_fresh = feedback.owner_questions_for_session()
+    assert [r["question_id"] for r in view_fresh["eligible"]] == [q["question_id"]]
+    assert view_fresh["selected"]
+    out = feedback.owner_question_session_start(
+        env=TOP_LEVEL,
+        stream=io.StringIO('{"session_id": "s-reask"}'),
+    )
+    assert f"[{q['question_id']}]" in out
+
+
 def test_a_deferred_question_is_not_offered_again_and_still_ratifies_its_default(
     tmp_path, monkeypatch
 ):

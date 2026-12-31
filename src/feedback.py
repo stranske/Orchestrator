@@ -4803,6 +4803,13 @@ def record_owner_question(
         row = c.execute("SELECT status FROM owner_questions WHERE question_id=?", (qid,)).fetchone()
         if row and row[0] in ("open", "answered", "informational", "settled", "duplicate"):
             return {"question_id": qid, "status": row[0], "deduped": True}
+        # A new occurrence (after expiry or first ask) must not inherit prior session events.
+        c.execute(
+            "DELETE FROM owner_question_events WHERE question_id=? "
+            "AND event IN ('deferred','surfaced')",
+            (qid,),
+        )
+        _drop_owner_question_snapshot()
         c.execute(
             "INSERT OR REPLACE INTO owner_questions "
             "(question_id, ts, run_id, target, repo, question, default_action, options, "
