@@ -433,6 +433,63 @@ def _diff_patch_covered_paths(diff_patch: object, diff_summary: object) -> set[s
     return (covered & summary_paths) - shortened_paths
 
 
+def _diff_patch_binary_paths(diff_patch: object, diff_summary: object) -> frozenset[str]:
+    """Paths whose diff hunk is only ``Binary files ... differ`` (no textual hunk)."""
+    if not isinstance(diff_patch, dict):
+        return frozenset()
+    text = diff_patch.get("text")
+    if not isinstance(text, str) or not text.strip() or text == OMITTED_CLIPPED_PATCH:
+        return frozenset()
+    summary_paths = {
+        item["path"]
+        for item in (diff_summary if isinstance(diff_summary, list) else [])
+        if isinstance(item, dict) and isinstance(item.get("path"), str) and item["path"]
+    }
+    if not summary_paths:
+        return frozenset()
+    binary: set[str] = set()
+    in_header = False
+    section_paths: set[str] = set()
+    section_binary = False
+
+    def flush_binary_section() -> None:
+        if section_binary:
+            binary.update(section_paths & summary_paths)
+
+    for line in text.splitlines():
+        if line.startswith("diff --git "):
+            flush_binary_section()
+            in_header = True
+            section_paths = set()
+            section_binary = False
+            parts = line.split()
+            if len(parts) >= 4:
+                for token, prefix in ((parts[2], "a/"), (parts[3], "b/")):
+                    path = _unquote_git_diff_path(token, prefix)
+                    if path is not None:
+                        section_paths.add(path)
+            continue
+        if not in_header:
+            continue
+        if line.startswith("@@ "):
+            flush_binary_section()
+            in_header = False
+            continue
+        if line.startswith("Binary files ") and line.endswith(" differ"):
+            section_binary = True
+            continue
+        if line.startswith("--- "):
+            path = _unquote_git_diff_path(line[4:].split("\t", 1)[0], "a/")
+            if path is not None:
+                section_paths.add(path)
+        elif line.startswith("+++ "):
+            path = _unquote_git_diff_path(line[4:].split("\t", 1)[0], "b/")
+            if path is not None:
+                section_paths.add(path)
+    flush_binary_section()
+    return frozenset(binary)
+
+
 def _normalize_substantive_blobs(
     collection: dict,
     *,
@@ -2342,6 +2399,7 @@ def _collect_git_blob(
     *,
     omit_unreadable: bool = False,
     omit_binary: bool = False,
+    binary_omit_paths: frozenset[str] = frozenset(),
 ) -> tuple[dict[str, Any], list[dict]]:
     """Read one regular evaluated-revision blob without lazy fetch or replacements.
 
@@ -2349,6 +2407,7 @@ def _collect_git_blob(
     the byte limit or not UTF-8 is still read and identified (blob sha, sha256, length) but its bytes
     are left out and the record says why (``bytes_omitted``), instead of failing the whole case. The
     change itself is in the complete diff patch. Without it the collector fails closed as before.
+    ``omit_binary`` applies only to paths git renders as ``Binary files ... differ`` (``binary_omit_paths``).
     """
     gaps: list[dict] = []
     record: dict[str, Any] = {
@@ -2426,8 +2485,11 @@ def _collect_git_blob(
     try:
         record["bytes_utf8"] = data.decode("utf-8")
     except UnicodeDecodeError:
-        if omit_unreadable or omit_binary:
-            record["bytes_omitted"] = OMITTED_NOT_UTF8 if omit_unreadable else OMITTED_BINARY
+        if omit_unreadable:
+            record["bytes_omitted"] = OMITTED_NOT_UTF8
+            record["complete"] = len(data) == record["byte_length"]
+        elif omit_binary and path in binary_omit_paths:
+            record["bytes_omitted"] = OMITTED_BINARY
             record["complete"] = len(data) == record["byte_length"]
         else:
             gaps.append({"kind": "unsupported_source_encoding", "path": path})
@@ -2443,6 +2505,7 @@ def collect_case_evidence(
     byte_limit: int = MAX_COLLECTION_SOURCE_BYTES,
     omit_unreadable: bool = False,
     omit_binary: bool = False,
+    binary_omit_paths: frozenset[str] = frozenset(),
 ) -> dict:
     """Collect source bytes from the case's evaluated commit, without side effects.
 
@@ -2487,6 +2550,7 @@ def collect_case_evidence(
                 byte_limit,
                 omit_unreadable=omit_unreadable,
                 omit_binary=omit_binary,
+                binary_omit_paths=binary_omit_paths,
             )
             result["sources"].append(record)
             result["gaps"].extend(gaps)
@@ -2500,6 +2564,7 @@ def collect_case_evidence(
                     byte_limit,
                     omit_unreadable=omit_unreadable,
                     omit_binary=omit_binary,
+                    binary_omit_paths=binary_omit_paths,
                 )
             else:
                 record = {"complete": False, "evaluated_sha": evaluated_sha}
@@ -2628,6 +2693,8 @@ def _criterion_items(body: str) -> list[str]:
     it, and items resuming after prose are still refused rather than guessed.
     """
     criteria: list[str] = []
+    group_label: str | None = None
+    colon_group_pending = False
     active = False
     blank = False
     closed = False
@@ -2658,7 +2725,12 @@ def _criterion_items(body: str) -> list[str]:
         if item:
             if closed:
                 raise ValueError("acceptance items resume after prose; qualify explicitly")
+            if blank and not colon_group_pending:
+                group_label = None
+            colon_group_pending = False
             text = item[1].strip()
+            if group_label:
+                text = f"{group_label} {text}"
             if text not in criteria:
                 criteria.append(text)
         elif line.strip().startswith("<"):
@@ -2666,11 +2738,14 @@ def _criterion_items(body: str) -> list[str]:
             active = False
         elif criteria and blank and not closed and line.rstrip().endswith(":"):
             # A one-line lead-in ending in ":" between item groups ("Previously approved coverage
-            # retained from ...:", "Same contract as every round in this initiative:") labels the
-            # next group; it is not a criterion and does not end the list (PAEM#2366, MD#1830).
-            pass
+            # retained from ...:", "For existing records only:") qualifies the next item(s); it is
+            # not its own criterion and does not end the list (Orchestrator#2368, PAEM#2366, MD#1830).
+            group_label = line.strip()
+            colon_group_pending = True
         elif criteria and blank and not closed:
             closed = True
+            group_label = None
+            colon_group_pending = False
         elif not closed:
             raise ValueError("unsupported multiline acceptance criterion; qualify explicitly")
         blank = False
@@ -2921,12 +2996,17 @@ def qualify_collected_case(
     if not isinstance(mappings, list) or len(mappings) != len(criteria):
         raise ValueError("every explicit acceptance criterion needs one evidence/UNKNOWN mapping")
     patch_complete = _diff_patch_complete(packet["ground_truth_evidence"])
+    binary_omit_paths = _diff_patch_binary_paths(
+        packet["ground_truth_evidence"].get("diff_patch"),
+        packet["ground_truth_evidence"].get("diff_summary"),
+    )
     collection = collect_case_evidence(
         row,
         repository=repository,
         byte_limit=byte_limit,
         omit_unreadable=patch_complete,
         omit_binary=True,
+        binary_omit_paths=binary_omit_paths,
     )
     if not collection["complete"]:
         raise ValueError("incomplete collected case: " + json.dumps(collection["gaps"]))
@@ -2940,6 +3020,7 @@ def qualify_collected_case(
                 byte_limit,
                 omit_unreadable=patch_complete,
                 omit_binary=True,
+                binary_omit_paths=binary_omit_paths,
             )
             if before_gaps or not before["complete"]:
                 raise ValueError("incomplete before-source evidence: " + json.dumps(before_gaps))
