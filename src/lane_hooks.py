@@ -25,20 +25,23 @@ then check effectiveness and retire the ineffective ones; this replaced the 2026
                        only so the effect can be measured on the lane's own outcome.
   retired            — the comparison showed no uplift: invoked on only ACTIVE_HOLDBACK of eligible
                        targets, so evidence keeps arriving and an improved capability can come back.
-  vetoed             — the owner said no; never invoked until the veto is cleared.
+  vetoed             — the owner held the capability back (`lane_hooks.py veto`); never invoked
+                       until cleared (`--clear`).
 
 Before retirement comes improvement: capability_improvement raises an owner question once both arms
 hold 15 judged targets and the invoke arm does no better (the improvement conversation). A capability
 is PROPOSED for retirement when both arms hold MIN_PER_ARM judged targets and the uplift is still
-<= 0; the proposal applies by itself after PROPOSAL_DAYS unless vetoed or the uplift recovers
-(owner-question protocol: non-blocking, auto-expiring default). A retired capability REACTIVATES when
-its uplift reaches max(MIN_UPLIFT, 2 standard errors). Legacy states `offered` and `required` read as
-`active`. There is no cap on active capabilities: retirement is the bound, not admission.
+<= 0; the proposal applies by itself after PROPOSAL_DAYS unless retirement is vetoed
+(`lane_hooks.py veto-retirement`, which keeps it `active` and collecting both arms until cleared)
+or the uplift recovers (owner-question protocol: non-blocking, auto-expiring default). A retired
+capability REACTIVATES when its uplift reaches max(MIN_UPLIFT, 2 standard errors). Legacy states
+`offered` and `required` read as `active`. There is no cap on active capabilities: retirement is
+the bound, not admission.
 
 Latched-gate check (CLAUDE.md, global): (1) what decrements a proposal: time (PROPOSAL_DAYS, a clock the
-module reads, not "someone notices"), a veto, or a recovered uplift; a retired status: the comparison,
+module reads, not "someone notices"), a retirement veto, or a recovered uplift; a retired status: the comparison,
 which keeps running. (2) Both run while the status holds: the hold arm keeps collecting under
-`active` and the invoke arm under `retired`. (3) One window: compare() reads
+`active` (including with retirement vetoed) and the invoke arm under `retired`. (3) One window: compare() reads
 one population, the arm records of this hook, joined to the lane outcome for the same targets. (4) The
 review prints invoke n/success, hold n/success and the decision for every row, including "short: k of
 MIN_PER_ARM" and "none bound"; an unreadable outcome source prints `unmeasured`, never zero.
@@ -164,10 +167,10 @@ def load_state(path: Path | None = None) -> dict:
 
 @contextlib.contextmanager
 def _state_lock(path: Path | None = None):
-    """Serialize the review state's WRITERS (review() with write, veto()): each re-reads the state
-    under the lock, decides, and saves before the next one reads. Readers (offer, at_decision) never
-    take it. Without it two reviews that loaded the same file both save, and the second replaces a
-    pre-registered verdict the first froze."""
+    """Serialize the review state's WRITERS (review() with write, veto(), veto_retirement()): each
+    re-reads the state under the lock, decides, and saves before the next one reads. Readers (offer,
+    at_decision) never take it. Without it two reviews that loaded the same file both save, and the
+    second replaces a pre-registered verdict the first froze."""
     p = path or state_path()
     p.parent.mkdir(parents=True, exist_ok=True)
     with open(p.with_name(p.name + ".lock"), "a", encoding="utf-8") as fh:
@@ -2797,7 +2800,11 @@ def review(
             cmp = compare_fn(hook, cid)
             verdict = decide(cmp, entry["status"])
             proposed = entry.get("retire_proposed_at")
-            if proposed is not None and entry["status"] == "active":
+            if entry["status"] == "active" and entry.get("retire_vetoed_at") is not None:
+                entry.pop("retire_proposed_at", None)
+                if verdict == "retire":
+                    verdict = "keep"
+            elif proposed is not None and entry["status"] == "active":
                 # A retirement applies only if the comparison STILL shows no uplift when it comes
                 # due; an uplift that recovered withdraws it.
                 if verdict != "retire":
@@ -2859,15 +2866,20 @@ def _line(hook: str, cid: str, entry: dict, verdict: str, cmp: dict, now: int) -
         "retire": "no uplift: proposed for retirement"
         + (
             f", applies in {max(0, PROPOSAL_DAYS - (now - entry['retire_proposed_at']) // 86400)} d "
-            "unless vetoed or the uplift recovers"
+            f"unless retirement is vetoed (`lane_hooks.py veto-retirement {hook} {cid}`) "
+            "or the uplift recovers"
             if entry.get("retire_proposed_at") is not None
             else ""
         ),
-        "retired": f"retired after {PROPOSAL_DAYS} d with no uplift and no veto (still invoked on "
-        f"{round(ACTIVE_HOLDBACK * 100)}% so it can come back)",
+        "retired": f"retired after {PROPOSAL_DAYS} d with no uplift and no retirement veto "
+        f"(still invoked on {round(ACTIVE_HOLDBACK * 100)}% so it can come back)",
         "reactivate": "reactivated: the uplift returned",
         "withdrawn": "retirement withdrawn: the uplift recovered",
-        "keep": "no change",
+        "keep": (
+            "retirement vetoed: staying active"
+            if entry.get("retire_vetoed_at") is not None
+            else "no change"
+        ),
     }[verdict]
     return (
         f"lane hook {hook} {cid}: {entry['status']}; {arms}; {tail}{power}"
@@ -3787,6 +3799,36 @@ def veto(hook: str, capability: str, *, path: Path | None = None, clear: bool = 
             entry = state.setdefault(h, {}).setdefault(cid, {"status": "active"})
             entry["status"] = "active" if clear else "vetoed"
             entry.pop("retire_proposed_at", None)
+            if not clear:
+                entry.pop("retire_vetoed_at", None)
+        save_state(state, path)
+        return state[hook][capability]
+
+
+def veto_retirement(
+    hook: str,
+    capability: str,
+    *,
+    path: Path | None = None,
+    clear: bool = False,
+    now: int | None = None,
+) -> dict:
+    """Veto a proposed retirement so the pair stays active (or clear that veto), with every note of
+    its shared draw. Unlike `veto()`, this keeps the pair invoked on its active share and keeps
+    collecting invoke-arm evidence."""
+    pair = (hook, capability)
+    group = ONE_TEST[SHARED_DRAW[pair]][0] if pair in SHARED_DRAW else (pair,)
+    stamp = int(time.time()) if now is None else int(now)
+    with _state_lock(path):
+        state = load_state(path)
+        for h, cid in group:
+            entry = state.setdefault(h, {}).setdefault(cid, {"status": "active"})
+            if clear:
+                entry.pop("retire_vetoed_at", None)
+            else:
+                entry["status"] = "active"
+                entry.pop("retire_proposed_at", None)
+                entry["retire_vetoed_at"] = stamp
         save_state(state, path)
         return state[hook][capability]
 
@@ -3868,8 +3910,24 @@ def _selftest() -> None:
         r2b = review(now=1000 + 8 * 86400, hooks={"closer:t": ["a"]}, path=p, compare_fn=good)
         assert r2b["rows"][0]["decision"] == "reactivate", r2b["lines"]
         assert load_state(p)["closer:t"]["a"]["status"] == "active"
+        # Vetoing a proposed retirement keeps the pair active and collecting invoke-arm evidence.
+        r2c = review(now=1000 + 9 * 86400, hooks={"closer:t": ["a"]}, path=p, compare_fn=flat)
+        assert r2c["rows"][0]["decision"] == "retire"
+        assert "veto-retirement closer:t a" in r2c["lines"][0]
+        veto_retirement("closer:t", "a", path=p, now=1000 + 10 * 86400)
+        r2d = review(
+            now=1000 + (9 + PROPOSAL_DAYS) * 86400,
+            hooks={"closer:t": ["a"]},
+            path=p,
+            compare_fn=flat,
+        )
+        assert r2d["rows"][0]["status"] == "active" and r2d["rows"][0]["decision"] == "keep"
+        assert "invoke" in [
+            arm("closer:t", "a", f"o/r#{n}", status_of(load_state(p), "closer:t", "a"))
+            for n in range(20)
+        ]
         veto("closer:t", "a", path=p)
-        r3 = review(now=1000 + 9 * 86400, hooks={"closer:t": ["a"]}, path=p, compare_fn=good)
+        r3 = review(now=1000 + 20 * 86400, hooks={"closer:t": ["a"]}, path=p, compare_fn=good)
         assert r3["rows"][0]["status"] == "vetoed" and r3["rows"][0]["decision"] == "keep"
         empty = review(now=1, hooks={}, path=p, compare_fn=good)
         assert empty["lines"] == [
@@ -3971,10 +4029,19 @@ def main(argv: list[str] | None = None) -> int:
     cov.add_argument(
         "--json", action="store_true", help="machine form, for the fleet status dashboard"
     )
-    v = sub.add_parser("veto", help="never promote this capability at this hook")
+    v = sub.add_parser(
+        "veto", help="hold this capability back at this hook (never invoke until --clear)"
+    )
     v.add_argument("hook")
     v.add_argument("capability")
     v.add_argument("--clear", action="store_true")
+    vr = sub.add_parser(
+        "veto-retirement",
+        help="veto a proposed retirement and keep this capability active (until --clear)",
+    )
+    vr.add_argument("hook")
+    vr.add_argument("capability")
+    vr.add_argument("--clear", action="store_true")
     parser.add_argument("--selftest", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
@@ -3998,6 +4065,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.cmd == "veto":
         print(json.dumps(veto(args.hook, args.capability, clear=args.clear)))
+        return 0
+    if args.cmd == "veto-retirement":
+        print(json.dumps(veto_retirement(args.hook, args.capability, clear=args.clear)))
         return 0
     result = review(write=not args.dry_run)
     print("\n".join(result["lines"]))
