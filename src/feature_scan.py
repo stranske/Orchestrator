@@ -218,10 +218,13 @@ def judge_new_module(path: Path, root: Path) -> dict:
     text = " ".join(found.group(1).split()) if found else ""
     named = [f"{n}.py" for n in _MODULE_NAME.findall(text)]
     difference = re.findall(r"[A-Za-z]{3,}", _MODULE_NAME.sub(" ", text))
-    if not listed:
-        problem = None  # nothing in the tree resembles it, so there is nothing to compare
-    elif not text:
+    if not text:
         problem = "its docstring has no `Nearest:` line"
+    elif not listed:
+        if len(difference) < 3:
+            problem = "its `Nearest:` line does not say how it differs"
+        else:
+            problem = None  # no description overlap, but the line must still explain novelty
     elif not set(named) & set(listed):
         problem = "its `Nearest:` line names none of the closest modules"
     elif len(difference) < 3:
