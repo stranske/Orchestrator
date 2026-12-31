@@ -174,6 +174,105 @@ def test_decision_producers_first_then_soonest_expiry_and_at_most_one_batch(tmp_
     assert view["selected"][0]["options"] == ["yes", "no"]
 
 
+def test_a_re_raised_question_is_offered_after_a_prior_occurrence_was_deferred(
+    tmp_path,
+    monkeypatch,
+):
+    """Deferrals bind to one open occurrence: after expiry and record_owner_question re-opens the
+    same id, a historical defer must not hide the new row from the session hook."""
+    _brain(tmp_path, monkeypatch)
+    q = feedback.record_owner_question(
+        "Enable nightly cache warmup?",
+        "keep off",
+        repo="stranske/Orchestrator",
+        expires_days=1,
+    )
+    assert feedback.record_owner_question_events([q["question_id"]], "deferred") == 1
+    view_deferred = feedback.owner_questions_for_session()
+    assert view_deferred["selected"] == []
+
+    assert feedback.expire_owner_questions(now=int(time.time()) + 2 * DAY) >= 1
+    re_asked = feedback.record_owner_question(
+        "Enable nightly cache warmup?",
+        "keep off",
+        repo="stranske/Orchestrator",
+        expires_days=7,
+    )
+    assert re_asked == {"question_id": q["question_id"], "status": "open", "deduped": False}
+    view_fresh = feedback.owner_questions_for_session()
+    assert [r["question_id"] for r in view_fresh["eligible"]] == [q["question_id"]]
+    assert view_fresh["selected"]
+    out = feedback.owner_question_session_start(
+        env=TOP_LEVEL,
+        stream=io.StringIO('{"session_id": "s-reask"}'),
+    )
+    assert f"[{q['question_id']}]" in out
+
+
+def test_re_ask_preserves_prior_surfaced_events_for_funnel_history(tmp_path, monkeypatch):
+    """Surfaced events stay append-only when the same question_id is re-opened."""
+    _brain(tmp_path, monkeypatch)
+    q = feedback.record_owner_question(
+        "Enable nightly cache warmup?",
+        "keep off",
+        repo="stranske/Orchestrator",
+        expires_days=1,
+    )
+    with feedback._conn() as c:
+        shown_at = int(
+            c.execute(
+                "SELECT ts FROM owner_questions WHERE question_id=?", (q["question_id"],)
+            ).fetchone()[0]
+        )
+    assert (
+        feedback.record_owner_question_events(
+            [q["question_id"]], "surfaced", "s-first", ts=shown_at
+        )
+        == 1
+    )
+    assert feedback.expire_owner_questions(now=int(time.time()) + 2 * DAY) >= 1
+    feedback.record_owner_question(
+        "Enable nightly cache warmup?",
+        "keep off",
+        repo="stranske/Orchestrator",
+        expires_days=7,
+    )
+    with feedback._conn() as c:
+        surfaced = c.execute(
+            "SELECT ts, session FROM owner_question_events "
+            "WHERE question_id=? AND event='surfaced' ORDER BY ts",
+            (q["question_id"],),
+        ).fetchall()
+    assert surfaced == [(shown_at, "s-first")]
+    funnel = feedback.owner_question_funnel()
+    assert funnel["measurable"] is True
+    assert funnel["since_ts"] == shown_at
+
+
+def test_late_queued_deferral_does_not_hide_a_new_occurrence(tmp_path, monkeypatch):
+    """A deferral queued for a prior occurrence is ignored after record_owner_question re-opens."""
+    _brain(tmp_path, monkeypatch)
+    t0 = int(time.time())
+    q = feedback.record_owner_question(
+        "Pause stale mirror drift checks?",
+        "keep running",
+        repo="stranske/Orchestrator",
+        expires_days=1,
+    )
+    assert feedback.record_owner_question_events([q["question_id"]], "deferred", ts=t0) == 1
+    assert feedback._queue_owner_question_events([q["question_id"]], "deferred", "", t0 + 60)
+    assert feedback.expire_owner_questions(now=t0 + 2 * DAY) >= 1
+    feedback.record_owner_question(
+        "Pause stale mirror drift checks?",
+        "keep running",
+        repo="stranske/Orchestrator",
+        expires_days=7,
+    )
+    assert feedback.flush_owner_question_pending_events() == 1
+    view = feedback.owner_questions_for_session(now=t0 + 2 * DAY + 120)
+    assert [r["question_id"] for r in view["eligible"]] == [q["question_id"]]
+
+
 def test_a_deferred_question_is_not_offered_again_and_still_ratifies_its_default(
     tmp_path, monkeypatch
 ):
