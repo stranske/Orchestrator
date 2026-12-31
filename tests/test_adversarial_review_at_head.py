@@ -885,6 +885,7 @@ NIT = '{"file": "m.py", "line": 1, "summary": "style", "severity": "nit"}'
         ),
         (f"[{NIT}]\nOFFLOAD_INCOMPLETE: two files unread", 70, None),
         (f"[{IMPORTANT}]", 70, "BLOCKED"),
+        ('[{"file": "x.py", "severity": "important"}]', 0, "BLOCKED"),
         ('[{"file": "x.py", "line": 3, "summary": "drops rows"}]', 0, None),
         ("The function returns [] here, and I stopped.", 0, None),
         ("Nothing found.\n```json\n[]\n```", 0, "PASS"),
@@ -919,7 +920,9 @@ def test_the_proof_is_the_call_itself_in_the_folder_claude_writes(monkeypatch, t
     ):
         worktree = tmp_path / name
         worktree.mkdir()
-        encoded = "".join(c if c.isalnum() else "-" for c in str(worktree.resolve()))
+        encoded = "".join(
+            c if c.isascii() and c.isalnum() else "-" for c in str(worktree.resolve())
+        )
         _session_record(tmp_path / "projects" / encoded, *parts)
         assert adversarial._claude_code_review_session_proven(str(worktree)) is proven, name
 

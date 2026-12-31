@@ -464,7 +464,10 @@ def _first_json_list(text: str) -> list | None:
         if (
             isinstance(parsed, list)
             and len(parsed) > len(best)
-            and all(isinstance(item, Mapping) and "summary" in item for item in parsed)
+            and all(
+                isinstance(item, Mapping) and ("summary" in item or "severity" in item)
+                for item in parsed
+            )
         ):
             best = parsed
     if best:
