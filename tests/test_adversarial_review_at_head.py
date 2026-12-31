@@ -774,8 +774,11 @@ def test_the_proof_is_the_call_itself_in_the_folder_claude_writes(monkeypatch, t
         assert adversarial._claude_code_review_session_proven(str(worktree)) is proven, name
 
 
-def test_only_claude_may_write_its_session_record_and_only_for_this_checkout(tmp_path):
+def test_only_claude_may_write_its_session_record_and_only_for_this_checkout(monkeypatch, tmp_path):
     import adapters
+
+    # CI runs on Linux, where the boundary itself does not exist.
+    monkeypatch.setattr(adapters, "write_boundary_unenforceable", lambda agent: None)
 
     worktree = tmp_path / "review__tree"
     worktree.mkdir()
