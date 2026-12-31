@@ -594,18 +594,14 @@ def _normalize_stored_verdict(verdict: dict) -> dict:
 def _first_json(text: str) -> dict | None:
     if not text:
         return None
-    for s in (m.start() for m in re.finditer(r"\{", text)):
-        depth = 0
-        for i in range(s, len(text)):
-            depth += 1 if text[i] == "{" else (-1 if text[i] == "}" else 0)
-            if depth == 0:
-                try:
-                    o = json.loads(text[s : i + 1])
-                    if isinstance(o, dict) and "blocker" in o:
-                        return o
-                except Exception:
-                    pass
-                break
+    decoder = json.JSONDecoder()
+    for match in re.finditer(r"\{", text):
+        try:
+            answer, _ = decoder.raw_decode(text, match.start())
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(answer, dict) and "blocker" in answer:
+            return answer
     return None
 
 
@@ -3190,6 +3186,9 @@ def _selftest():
         _first_json('noise {"blocker":true,"severity":"high","finding":"f"} tail')["severity"]
         == "high"
     )
+    cited = {"severity": "high", "finding": "src/a.py:1 rejects '}'"}
+    answer = {"blocker": False, "others": [cited]}
+    assert _first_json(f"noise {{broken}} {json.dumps(answer)} tail") == answer
     # high-stakes detection: closer-only and explicit risk metadata only.
     assert not is_high_stakes(
         {"lane": "opener", "labels": ["high-risk"], "title": "auth migration"}

@@ -612,13 +612,14 @@ def test_followup_crashed_process_keeps_pending_create_and_releases_lock(brain):
 
 
 def test_further_findings_are_kept_and_do_not_change_the_verdict(monkeypatch):
+    cited_finding = "src/pkg/io.py:9 treats the closing brace '}' as a separator"
     payload = {
         "blocker": False,
         "severity": "low",
         "finding": "minor nit",
         "confidence": 0.5,
         "others": [
-            {"severity": "high", "finding": "src/pkg/io.py:9 drops errors"},
+            {"severity": "high", "finding": cited_finding},
             {"severity": "bogus", "finding": "skip me"},
             {"severity": "medium", "finding": {"detail": "not finding text"}},
             {"severity": "medium", "finding": 42},
@@ -635,7 +636,7 @@ def test_further_findings_are_kept_and_do_not_change_the_verdict(monkeypatch):
     assert out["verdict"] == "PASS"
     assert out["blockers"] == []
     stored = out["by_reviewer"]["codex"]
-    assert stored["others"] == [{"severity": "high", "finding": "src/pkg/io.py:9 drops errors"}]
+    assert stored["others"] == [{"severity": "high", "finding": cited_finding}]
 
 
 def test_storage_without_others_fails_further_findings_check(monkeypatch):
