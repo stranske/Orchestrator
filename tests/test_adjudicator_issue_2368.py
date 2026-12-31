@@ -20,6 +20,17 @@ def test_colon_group_leadin_qualifies_every_item_in_the_group():
     ]
 
 
+def test_colon_group_leadin_does_not_carry_to_later_unlabeled_group():
+    body = (
+        "## Acceptance Criteria\n\n- [ ] a\n\n" "For existing records only:\n\n- [ ] b\n\n- [ ] c\n"
+    )
+    assert retro._criterion_texts(body) == [
+        "a",
+        "For existing records only: b",
+        "c",
+    ]
+
+
 def test_colon_group_leadin_qualifies_the_following_criterion():
     body = (
         "## Acceptance Criteria\n\n- [ ] one\n\n"

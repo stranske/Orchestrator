@@ -2694,6 +2694,7 @@ def _criterion_items(body: str) -> list[str]:
     """
     criteria: list[str] = []
     group_label: str | None = None
+    colon_group_pending = False
     active = False
     blank = False
     closed = False
@@ -2724,6 +2725,9 @@ def _criterion_items(body: str) -> list[str]:
         if item:
             if closed:
                 raise ValueError("acceptance items resume after prose; qualify explicitly")
+            if blank and not colon_group_pending:
+                group_label = None
+            colon_group_pending = False
             text = item[1].strip()
             if group_label:
                 text = f"{group_label} {text}"
@@ -2737,9 +2741,11 @@ def _criterion_items(body: str) -> list[str]:
             # retained from ...:", "For existing records only:") qualifies the next item(s); it is
             # not its own criterion and does not end the list (Orchestrator#2368, PAEM#2366, MD#1830).
             group_label = line.strip()
+            colon_group_pending = True
         elif criteria and blank and not closed:
             closed = True
             group_label = None
+            colon_group_pending = False
         elif not closed:
             raise ValueError("unsupported multiline acceptance criterion; qualify explicitly")
         blank = False
