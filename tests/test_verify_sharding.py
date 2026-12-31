@@ -10,6 +10,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 from collections import Counter
 from unittest.mock import Mock
 
@@ -54,6 +55,8 @@ def test_shard_lists_partition_every_collected_test_exactly_once():
     assert len(modules) == len(set(modules))
     if verify.tree_shape()[0] == verify.CHECKOUT:
         node_test_inventory.check_tracked_inventory(verify.ROOT)
+        _assert_gate_matrix_matches_plan(verify.ROOT, plan)
+    _assert_gate_shard_args_match_plan(plan)
     node_plan = node_test_inventory.assign_shards(plan, collected_nodeids=assigned)
     expected_suites = Counter(suite.path for suite in node_test_inventory.automated_suites())
     assert Counter(suite.path for shard in node_plan for suite in shard) == expected_suites
@@ -786,14 +789,232 @@ def test_the_resolved_plan_is_the_shard_identity(tmp_path, monkeypatch):
     assert verify.shard_identity() == shard_plan.identity(shard_plan.resolve(root))
 
 
+def _gate_matrix_job_and_step(
+    gate_path: pathlib.Path | None = None,
+) -> tuple[str, dict, dict]:
+    path = gate_path or (verify.ROOT / ".github/workflows/pr-00-gate.yml")
+    gate = yaml.safe_load(path.read_text(encoding="utf-8"))
+    for job_name, job in gate["jobs"].items():
+        for step in job.get("steps") or ():
+            if step.get("id") == "python_ci_matrix":
+                return job_name, job, step
+    raise AssertionError(f"no python_ci_matrix step found in {path}")
+
+
+def _run_gate_matrix_step(
+    tmp_path: pathlib.Path,
+    *,
+    ci_tree: pathlib.Path,
+    main_tip: pathlib.Path,
+    head: pathlib.Path | None = None,
+    stale_base: pathlib.Path | None = None,
+    gate_path: pathlib.Path | None = None,
+    symlink_dirs: bool = False,
+) -> tuple[subprocess.CompletedProcess[str], list[dict[str, object]] | None]:
+    _, job, step = _gate_matrix_job_and_step(gate_path)
+    steps = job["steps"]
+    refs = {
+        "${{ github.event.pull_request.head.sha || github.sha }}": head or ci_tree,
+        (
+            "${{ (fromJSON(needs.resolve-pr.outputs.pull_request).base.ref == 'main' "
+            "&& fromJSON(needs.resolve-pr.outputs.pull_request).base.sha) "
+            "|| (github.ref == 'refs/heads/main' && github.sha) || 'refs/heads/main' }}"
+        ): stale_base
+        or main_tip,
+        "${{ github.ref == 'refs/heads/main' && github.sha || 'refs/heads/main' }}": main_tip,
+        "${{ github.sha }}": ci_tree,
+    }
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(parents=True, exist_ok=True)
+    checkouts = [
+        item["with"] for item in steps if item.get("uses", "").startswith("actions/checkout@")
+    ]
+    for checkout in checkouts:
+        source = refs[checkout["ref"]]
+        target = workspace / checkout.get("path", ".")
+        for pattern in checkout["sparse-checkout"].splitlines():
+            path = pattern.strip().strip("/")
+            if not path:
+                continue
+            src_path = source / path
+            dst_path = target / path
+            if src_path.is_dir():
+                if symlink_dirs:
+                    dst_path.parent.mkdir(parents=True, exist_ok=True)
+                    if dst_path.is_symlink() or dst_path.exists():
+                        if dst_path.is_symlink() or dst_path.is_file():
+                            dst_path.unlink()
+                        else:
+                            shutil.rmtree(dst_path)
+                    dst_path.symlink_to(src_path)
+                else:
+                    shutil.copytree(src_path, dst_path, dirs_exist_ok=True)
+            elif src_path.is_file():
+                dst_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src_path, dst_path)
+
+    shim_bin = tmp_path / "bin"
+    shim_bin.mkdir(exist_ok=True)
+    python_shim = shim_bin / "python"
+    if not python_shim.exists():
+        python_shim.symlink_to(sys.executable)
+    output = tmp_path / "matrix.out"
+    if output.exists():
+        output.unlink()
+    result = subprocess.run(
+        ["bash", "-e", "-c", step["run"]],
+        cwd=workspace,
+        # A caller's PYTHONPATH can otherwise hide a missing checkout module.
+        env={
+            "PATH": os.pathsep.join([str(shim_bin), os.defpath]),
+            "GITHUB_OUTPUT": str(output),
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if result.returncode != 0:
+        return result, None
+    key, payload = output.read_text(encoding="utf-8").split("=", 1)
+    assert key == "matrix", output.read_text(encoding="utf-8")
+    return result, json.loads(payload)["include"]
+
+
+def _assert_gate_matrix_matches_plan(
+    root: pathlib.Path,
+    plan: list[list[str]],
+    *,
+    gate_path: pathlib.Path | None = None,
+    main_tip: pathlib.Path | None = None,
+) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = pathlib.Path(tmp)
+        if main_tip is None:
+            main_tip = tmp_dir / "sentinel_main"
+            (main_tip / "src").mkdir(parents=True)
+            (main_tip / "src" / "shard_plan.py").write_text(
+                "def resolve(_root):\n"
+                "    raise RuntimeError('mutable main planner must not override candidate resolver')\n",
+                encoding="utf-8",
+            )
+        result, include = _run_gate_matrix_step(
+            tmp_dir,
+            ci_tree=root,
+            main_tip=main_tip,
+            gate_path=gate_path,
+            symlink_dirs=True,
+        )
+        assert result.returncode == 0, result.stderr or result.stdout
+        assert include is not None
+        gate_shards = [shlex.split(str(row["pytest_args"])) for row in include]
+    gate_modules = [module for shard in gate_shards for module in shard]
+    plan_modules = [module for shard in plan for module in shard]
+    omitted = sorted(set(plan_modules) - set(gate_modules))
+    extra = sorted(set(gate_modules) - set(plan_modules))
+    assert (
+        gate_shards == plan
+    ), f"Gate matrix differs from candidate shard plan; omitted={omitted}, extra={extra}"
+
+
+def _assert_gate_shard_args_match_plan(
+    plan: list[list[str]],
+    pytest_args: str | None = None,
+) -> None:
+    raw = os.environ.get("PYTEST_ARGS", "") if pytest_args is None else pytest_args
+    if not raw.strip():
+        return
+    gate_shard = shlex.split(raw)
+    if "tests/test_verify_sharding.py" not in gate_shard:
+        return
+    expected = next(
+        (shard for shard in plan if "tests/test_verify_sharding.py" in shard),
+        None,
+    )
+    assert expected is not None, "candidate shard plan omits tests/test_verify_sharding.py"
+    omitted = sorted(set(expected) - set(gate_shard))
+    extra = sorted(set(gate_shard) - set(expected))
+    assert gate_shard == expected, (
+        f"Gate PYTEST_ARGS shard differs from candidate shard plan; "
+        f"omitted={omitted}, extra={extra}"
+    )
+
+
+def _expanded_discovery_tree(
+    tmp_path: pathlib.Path,
+) -> tuple[pathlib.Path, pathlib.Path, list[list[str]]]:
+    """Build main_tip (unexpanded) vs ci_tree (expands discovery to check_*.py + tests/check_new.py)."""
+    import shard_plan
+
+    base_source = pathlib.Path(shard_plan.__file__).read_text(encoding="utf-8")
+    expanded_source = base_source.replace(
+        'name.startswith("test_") or name.endswith("_test.py")',
+        'name.startswith(("test_", "check_")) or name.endswith("_test.py")',
+    )
+    assert expanded_source != base_source
+
+    main_tip = tmp_path / "main_tip"
+    (main_tip / "src").mkdir(parents=True)
+    (main_tip / "src" / "shard_plan.py").write_text(base_source, encoding="utf-8")
+
+    pinned_names = [f"test_pin_{index}.py" for index in range(5)] + ["test_verify_sharding.py"]
+    ci_tree = tmp_path / "candidate"
+    ci_tree.mkdir()
+    _tree(ci_tree, [[f"tests/{name}"] for name in pinned_names], [*pinned_names, "check_new.py"])
+    (ci_tree / "pyproject.toml").write_text(
+        '[tool.pytest.ini_options]\npython_files = ["test_*.py", "*_test.py", "check_*.py"]\n',
+        encoding="utf-8",
+    )
+    (ci_tree / "src").mkdir(parents=True)
+    (ci_tree / "src" / "shard_plan.py").write_text(expanded_source, encoding="utf-8")
+
+    spec = importlib.util.spec_from_file_location(
+        "candidate_shard_plan", ci_tree / "src" / "shard_plan.py"
+    )
+    assert spec is not None and spec.loader is not None
+    candidate_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(candidate_mod)
+    candidate_shards = candidate_mod.resolve(ci_tree)
+    assert sum(shard.count("tests/check_new.py") for shard in candidate_shards) == 1
+    assert sum(shard.count("tests/check_new.py") for shard in shard_plan.resolve(ci_tree)) == 0
+    return main_tip, ci_tree, candidate_shards
+
+
 def test_the_pr_gate_matrix_uses_the_resolver_not_the_bare_list():
-    gate = (verify.ROOT / ".github/workflows/pr-00-gate.yml").read_text()
-    assert "shard_plan.resolve(" in gate
-    assert "/src/shard_plan.py" in gate and "/tests/" in gate  # sparse checkout reaches both
-    assert "json.loads(plan_path.read_text" not in gate
-    detect = yaml.safe_load(gate)["jobs"]["detect"]
+    gate_text = (verify.ROOT / ".github/workflows/pr-00-gate.yml").read_text(encoding="utf-8")
+    assert "shard_plan.resolve(" in gate_text
+    assert "/src/shard_plan.py" in gate_text and "/tests/" in gate_text
+    assert "json.loads(plan_path.read_text" not in gate_text
+
+    workflow = yaml.safe_load(gate_text)
+    detect = workflow["jobs"]["detect"]
     assert detect["permissions"] == {"contents": "read", "pull-requests": "read"}
     assert not any("create-github-app-token" in step.get("uses", "") for step in detect["steps"])
+    assert not any(step.get("id") == "python_ci_matrix" for step in detect["steps"])
+    detect_sparse = "\n".join(
+        step["with"].get("sparse-checkout", "")
+        for step in detect["steps"]
+        if step.get("uses", "").startswith("actions/checkout@")
+    )
+    assert "/src/shard_plan.py" not in detect_sparse and "/tests/" not in detect_sparse
+
+    plan_job = workflow["jobs"]["plan-python-ci"]
+    assert plan_job["needs"] == ["detect", "environment-gate"]
+    assert plan_job["permissions"] == {"contents": "read"}
+    assert "secrets" not in plan_job
+    assert not any("create-github-app-token" in step.get("uses", "") for step in plan_job["steps"])
+    assert any(step.get("id") == "python_ci_matrix" for step in plan_job["steps"])
+
+    python_ci = workflow["jobs"]["python-ci"]
+    assert "plan-python-ci" in python_ci["needs"]
+    assert (
+        python_ci["strategy"]["matrix"]
+        == "${{ fromJSON(needs.plan-python-ci.outputs.python_ci_matrix) }}"
+    )
+
+    summary = workflow["jobs"]["summary"]
+    assert "plan-python-ci" in summary["needs"]
+    summarize = next(step for step in summary["steps"] if step.get("id") == "summarize")
+    assert "needs.plan-python-ci.result" in summarize["env"]["PYTHON_RESULT"]
 
 
 @pytest.mark.parametrize(
@@ -818,64 +1039,165 @@ def test_gate_detect_plans_the_ci_tree_with_base_resolver(tmp_path, head_has_res
     stale_base = tmp_path / "stale_base"
     stale_base.mkdir()
     planner = pathlib.Path(shard_plan.__file__)
-    # A stale PR's head and pull_request.base.sha can both predate src/shard_plan.py
-    # (e.g. PRs #561, #1563, #1697); trusted refs/heads/main always carries the resolver.
-    # No fixture runs code obtained from a PR ref.
-    for root in [main_tip, head, stale_base] if head_has_resolver else [main_tip]:
-        (root / "src").mkdir(parents=True)
+    # A stale commit may predate src/shard_plan.py (e.g. PRs #561, #1563, #1697);
+    # fallback to trusted refs/heads/main only when the event commit lacks it.
+    roots = [main_tip, head, stale_base, ci_tree] if head_has_resolver else [main_tip]
+    for root in roots:
+        (root / "src").mkdir(parents=True, exist_ok=True)
         shutil.copyfile(planner, root / "src/shard_plan.py")
 
-    gate = yaml.safe_load((verify.ROOT / ".github/workflows/pr-00-gate.yml").read_text())
-    steps = gate["jobs"]["detect"]["steps"]
-    refs = {
-        "${{ github.event.pull_request.head.sha || github.sha }}": head,
-        (
-            "${{ (fromJSON(needs.resolve-pr.outputs.pull_request).base.ref == 'main' "
-            "&& fromJSON(needs.resolve-pr.outputs.pull_request).base.sha) "
-            "|| (github.ref == 'refs/heads/main' && github.sha) || 'refs/heads/main' }}"
-        ): stale_base,
-        "${{ github.ref == 'refs/heads/main' && github.sha || 'refs/heads/main' }}": main_tip,
-        "${{ github.sha }}": ci_tree,
-    }
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    checkouts = [
-        step["with"] for step in steps if step.get("uses", "").startswith("actions/checkout@")
-    ]
-    for checkout in checkouts:
-        source = refs[checkout["ref"]]
-        target = workspace / checkout.get("path", ".")
-        for pattern in checkout["sparse-checkout"].splitlines():
-            path = pattern.strip("/")
-            if (source / path).is_dir():
-                shutil.copytree(source / path, target / path, dirs_exist_ok=True)
-            elif (source / path).is_file():
-                (target / path).parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(source / path, target / path)
-
-    step = next(step for step in steps if step.get("id") == "python_ci_matrix")
-    shim_bin = tmp_path / "bin"
-    shim_bin.mkdir()
-    (shim_bin / "python").symlink_to(sys.executable)
-    output = tmp_path / "matrix.out"
-    result = subprocess.run(
-        ["bash", "-e", "-c", step["run"]],
-        cwd=workspace,
-        # A caller's PYTHONPATH can otherwise hide the missing checkout module.
-        env={
-            "PATH": os.pathsep.join([str(shim_bin), os.defpath]),
-            "GITHUB_OUTPUT": str(output),
-        },
-        capture_output=True,
-        text=True,
-        timeout=10,
+    result, include = _run_gate_matrix_step(
+        tmp_path,
+        ci_tree=ci_tree,
+        main_tip=main_tip,
+        head=head,
+        stale_base=stale_base,
     )
     assert result.returncode == 0, result.stderr
-
-    key, payload = output.read_text().split("=", 1)
-    assert key == "matrix"
-    shards = [shlex.split(row["pytest_args"]) for row in json.loads(payload)["include"]]
+    assert include is not None
+    shards = [shlex.split(str(row["pytest_args"])) for row in include]
     assert shards == shard_plan.resolve(ci_tree)
+
+
+def test_gate_matrix_plans_candidate_discovery_expansion(tmp_path):
+    """A PR expanding test discovery must have its new tests planned by Gate, not omitted by main."""
+    main_tip, ci_tree, candidate_shards = _expanded_discovery_tree(tmp_path)
+
+    result, include = _run_gate_matrix_step(tmp_path, ci_tree=ci_tree, main_tip=main_tip)
+    assert result.returncode == 0, result.stderr
+    assert include is not None
+    gate_shards = [shlex.split(str(row["pytest_args"])) for row in include]
+    assert sum(shard.count("tests/check_new.py") for shard in gate_shards) == 1, gate_shards
+    assert gate_shards == candidate_shards
+    _assert_gate_matrix_matches_plan(ci_tree, candidate_shards, main_tip=main_tip)
+
+
+def test_gate_matrix_scrubs_env_and_requires_partition_check(tmp_path):
+    """Candidate shard_plan cannot tamper with GITHUB_OUTPUT or drop tests/test_verify_sharding.py."""
+    main_tip = tmp_path / "main_tip"
+    (main_tip / "src").mkdir(parents=True)
+    (main_tip / "src" / "shard_plan.py").write_text("def resolve(_):\n    raise RuntimeError()\n")
+
+    pinned = [f"test_pin_{index}.py" for index in range(5)] + ["test_verify_sharding.py"]
+    env_tree = tmp_path / "env_tree"
+    env_tree.mkdir()
+    _tree(env_tree, [[f"tests/{name}"] for name in pinned], pinned)
+    (env_tree / "src").mkdir(parents=True)
+    (env_tree / "src" / "shard_plan.py").write_text(
+        "import os\n"
+        "def resolve(root):\n"
+        "    if any(k.startswith('GITHUB_') for k in os.environ):\n"
+        "        raise RuntimeError('workflow env leaked into candidate planner')\n"
+        f"    return {[ [f'tests/{name}'] for name in pinned ]!r}\n",
+        encoding="utf-8",
+    )
+    result, include = _run_gate_matrix_step(
+        tmp_path / "run_env", ci_tree=env_tree, main_tip=main_tip
+    )
+    assert result.returncode == 0, result.stderr
+    assert include is not None
+    assert [row["run_static"] for row in include] == [True, False, False, False, False, False]
+
+    drop_tree = tmp_path / "drop_tree"
+    drop_tree.mkdir()
+    _tree(
+        drop_tree,
+        [[f"tests/test_pin_{index}.py"] for index in range(6)],
+        [*pinned, "test_pin_5.py"],
+    )
+    (drop_tree / "src").mkdir(parents=True)
+    (drop_tree / "src" / "shard_plan.py").write_text(
+        "def resolve(_root):\n" "    return [[f'tests/test_pin_{i}.py'] for i in range(6)]\n",
+        encoding="utf-8",
+    )
+    drop_result, drop_include = _run_gate_matrix_step(
+        tmp_path / "run_drop", ci_tree=drop_tree, main_tip=main_tip
+    )
+    assert drop_result.returncode != 0
+    assert drop_include is None
+    assert "tests/test_verify_sharding.py" in (drop_result.stderr + drop_result.stdout)
+
+
+def test_partition_check_compares_candidate_resolver_with_gate_matrix(tmp_path):
+    """The partition check rejects a Gate matrix or PYTEST_ARGS shard that omits candidate tests."""
+    main_tip, ci_tree, candidate_shards = _expanded_discovery_tree(tmp_path)
+
+    stale_gate = tmp_path / "stale-gate.yml"
+    stale_gate.write_text(
+        yaml.safe_dump(
+            {
+                "jobs": {
+                    "detect": {
+                        "steps": [
+                            {
+                                "uses": "actions/checkout@v7",
+                                "with": {
+                                    "ref": (
+                                        "${{ github.ref == 'refs/heads/main' "
+                                        "&& github.sha || 'refs/heads/main' }}"
+                                    ),
+                                    "sparse-checkout": "/src/shard_plan.py\n",
+                                },
+                            },
+                            {
+                                "uses": "actions/checkout@v7",
+                                "with": {
+                                    "ref": "${{ github.sha }}",
+                                    "path": ".gate-test-tree",
+                                    "sparse-checkout": "/config/test-shards.json\n/tests/\n",
+                                },
+                            },
+                            {
+                                "id": "python_ci_matrix",
+                                "run": (
+                                    "python -I - <<'PY'\n"
+                                    "import json, os, shlex, sys\n"
+                                    "from pathlib import Path\n"
+                                    "sys.path.insert(0, str(Path('src').resolve()))\n"
+                                    "import shard_plan\n"
+                                    "shards = shard_plan.resolve(Path('.gate-test-tree'))\n"
+                                    "include = [{'shard': i, 'pytest_args': shlex.join(s)} "
+                                    "for i, s in enumerate(shards, 1)]\n"
+                                    "Path(os.environ['GITHUB_OUTPUT']).write_text("
+                                    "'matrix=' + json.dumps({'include': include}) + '\\n')\n"
+                                    "PY\n"
+                                ),
+                            },
+                        ]
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(AssertionError, match=r"tests/check_new\.py"):
+        _assert_gate_matrix_matches_plan(
+            ci_tree, candidate_shards, gate_path=stale_gate, main_tip=main_tip
+        )
+    _assert_gate_matrix_matches_plan(ci_tree, candidate_shards, main_tip=main_tip)
+
+    target_shard = next(
+        shard for shard in candidate_shards if "tests/test_verify_sharding.py" in shard
+    )
+    target_without_new = [m for m in target_shard if m != "tests/check_new.py"]
+    target_with_new = [*target_without_new, "tests/check_new.py"]
+    plan_with_new_in_target = [
+        (
+            target_with_new
+            if shard is target_shard
+            else [m for m in shard if m != "tests/check_new.py"]
+        )
+        for shard in candidate_shards
+    ]
+    _assert_gate_shard_args_match_plan(
+        plan_with_new_in_target,
+        pytest_args=shlex.join(target_with_new),
+    )
+    with pytest.raises(AssertionError, match=r"tests/check_new\.py"):
+        _assert_gate_shard_args_match_plan(
+            plan_with_new_in_target,
+            pytest_args=shlex.join(target_without_new),
+        )
 
 
 def test_noncanonical_pin_spellings_are_rejected(tmp_path):
