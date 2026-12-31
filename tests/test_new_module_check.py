@@ -3,6 +3,7 @@
 Owner decision 2026-12-23. The check replaced a daily list nobody acted on, and is retired if none of
 the first 15 new modules changes course because of it."""
 
+import ast
 import json
 import subprocess
 
@@ -89,6 +90,29 @@ def test_naming_a_module_does_not_make_it_a_match(repo):
     assert "render.py" not in [
         m["module"] for m in feature_scan.nearest_modules(src / "lease.py", src)
     ]
+
+
+def test_no_nearest_match_still_needs_a_nearest_line(repo, capsys):
+    """A duplicate with no docstring has no bag overlap; it must not auto-pass (#2349)."""
+    claims_src = paths.MODULE_DIR / "claims.py"
+    tree = ast.parse(claims_src.read_text(encoding="utf-8"))
+    tree.body = [
+        node
+        for node in tree.body
+        if not (
+            isinstance(node, ast.Expr)
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+        )
+    ]
+    src = repo(lck=ast.unparse(tree))
+    verdict = feature_scan.judge_new_module(src / "lck.py", src)
+    assert verdict["matches"] == []
+    assert verdict["ok"] is False
+    assert verdict["problem"] == "its docstring has no `Nearest:` line"
+    code = feature_scan.main(["--new-modules", "HEAD^1", "--root", str(src)])
+    assert code == 1
+    assert "its docstring has no `Nearest:` line" in capsys.readouterr().out
 
 
 def test_the_workflow_runs_the_check_on_added_modules_only():
