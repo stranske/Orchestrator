@@ -331,6 +331,7 @@ def test_the_format_check_accepts_the_text_as_filed(finding, place, passed, monk
     spec.loader.exec_module(issue_format)
     report = issue_format.validate(body)
     assert report.ok, report.problems
+    assert f"{finding['finding']}\n\n## Scope\n" in body
     task_boxes, criterion_boxes = _followup_boxes(body)
     assert all(place in box for box in task_boxes), task_boxes
     assert len(task_boxes) == 2 and len(criterion_boxes) == 1
@@ -608,6 +609,155 @@ def test_followup_crashed_process_keeps_pending_create_and_releases_lock(brain):
             proc.terminate()
         proc.join(5)
         results.close()
+
+
+def test_further_findings_are_kept_and_do_not_change_the_verdict(monkeypatch):
+    cited_finding = "src/pkg/io.py:9 treats the closing brace '}' as a separator"
+    payload = {
+        "blocker": False,
+        "severity": "low",
+        "finding": "minor nit",
+        "confidence": 0.5,
+        "others": [
+            {"severity": "high", "finding": cited_finding},
+            {"severity": "bogus", "finding": "skip me"},
+            {"severity": "medium", "finding": {"detail": "not finding text"}},
+            {"severity": "medium", "finding": 42},
+        ],
+    }
+    monkeypatch.setattr(adversarial, "_capability_heartbeat", lambda: None)
+    monkeypatch.setattr(adversarial, "_git_write_boundary", lambda *a: {"protect": [], "allow": []})
+
+    def offload(agent, prompt, **kwargs):
+        return {"output": json.dumps(payload)}
+
+    monkeypatch.setattr(adversarial.dispatcher, "offload", offload)
+    out = adversarial.review("/wt", ["codex"], "ctx", veto_threshold=1, further_findings=True)
+    assert out["verdict"] == "PASS"
+    assert out["blockers"] == []
+    stored = out["by_reviewer"]["codex"]
+    assert stored["others"] == [{"severity": "high", "finding": cited_finding}]
+
+
+def test_storage_without_others_fails_further_findings_check(monkeypatch):
+    """Deliberate break: omitting `others` at storage must make the keeper test fail."""
+    payload = {
+        "blocker": False,
+        "severity": "low",
+        "finding": "minor nit",
+        "others": [{"severity": "high", "finding": "src/a.py:1 bug"}],
+    }
+    monkeypatch.setattr(adversarial, "_capability_heartbeat", lambda: None)
+    monkeypatch.setattr(adversarial, "_git_write_boundary", lambda *a: {"protect": [], "allow": []})
+    monkeypatch.setattr(
+        adversarial.dispatcher,
+        "offload",
+        lambda *a, **k: {"output": json.dumps(payload)},
+    )
+
+    def drop_others(raw):
+        kept = dict(raw)
+        kept.pop("others", None)
+        return kept
+
+    monkeypatch.setattr(adversarial, "_normalize_stored_verdict", drop_others)
+    out = adversarial.review("/wt", ["codex"], "ctx", veto_threshold=1, further_findings=True)
+    assert "others" not in (out["by_reviewer"].get("codex") or {})
+
+
+@pytest.mark.parametrize(
+    "others",
+    [
+        None,
+        "not-a-list",
+        [{"severity": "medium", "finding": ""}, {"severity": "low", "finding": "x"}],
+    ],
+)
+def test_an_answer_without_others_is_read_as_before(monkeypatch, others):
+    payload = {
+        "blocker": True,
+        "severity": "high",
+        "finding": "main problem",
+        "confidence": 0.9,
+    }
+    if others is not None:
+        payload["others"] = others
+    monkeypatch.setattr(adversarial, "_capability_heartbeat", lambda: None)
+    monkeypatch.setattr(adversarial, "_git_write_boundary", lambda *a: {"protect": [], "allow": []})
+    monkeypatch.setattr(
+        adversarial.dispatcher,
+        "offload",
+        lambda *a, **k: {"output": json.dumps(payload)},
+    )
+    out = adversarial.review("/wt", ["codex"], "ctx", further_findings=True)
+    stored = out["by_reviewer"]["codex"]
+    assert stored["finding"] == "main problem"
+    if others is None or not isinstance(others, list):
+        assert "others" not in stored
+    else:
+        assert stored.get("others") == [{"severity": "low", "finding": "x"}]
+
+
+@pytest.mark.parametrize("passed", [False, True])
+def test_the_issue_lists_at_most_two_findings(monkeypatch, passed):
+    others = [
+        {"severity": "critical", "finding": 42},
+        {"severity": "high", "finding": " "},
+        {"severity": "unknown", "finding": "not a ranked finding"},
+        {"severity": "low", "finding": "low only"},
+        {"severity": "medium", "finding": "first medium in src/a.py:1"},
+        {"severity": "medium", "finding": "second medium"},
+        {"severity": "medium", "finding": "third medium"},
+    ]
+    main = [{"severity": "medium" if passed else "high", "finding": "main in src/main.py:2"}]
+    outcome = {
+        **_blocked_followup(),
+        "verdict": "PASS" if passed else "BLOCKED",
+        "result": {
+            "blockers": [] if passed else main,
+            "by_reviewer": {"codex": {"others": others}},
+        },
+    }
+    body = adversarial.followup_body(
+        TARGET, "a" * 40, outcome, passed_findings=main if passed else None
+    )
+    assert "src/main.py:2\n\n### Further finding of the same reading" in body
+    assert "first medium in src/a.py:1" in body
+    assert "second medium" not in body
+    assert "3 further findings from the same reading were omitted" in body
+    assert "Only the findings above" in body
+    task_boxes, criterion_boxes = _followup_boxes(body)
+    assert len(task_boxes) == 4 and len(criterion_boxes) == 2
+    assert all("src/a.py:1" in box for box in task_boxes[-2:])
+    assert "further finding" in criterion_boxes[-1]
+    guard = paths.REPO_ROOT / ".github/scripts/issue_format.py"
+    spec = importlib.util.spec_from_file_location("issue_format_further", guard)
+    issue_format = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, issue_format)
+    spec.loader.exec_module(issue_format)
+    report = issue_format.validate(body)
+    assert report.ok, report.problems
+
+
+def test_only_the_first_codex_reading_asks_for_others(monkeypatch):
+    prompts: dict[str, str] = {}
+    monkeypatch.setattr(adversarial, "_capability_heartbeat", lambda: None)
+    monkeypatch.setattr(adversarial, "_git_write_boundary", lambda *a: {"protect": [], "allow": []})
+
+    def offload(agent, prompt, **kwargs):
+        prompts[agent] = prompt
+        return {"output": '{"blocker": false, "severity": "none", "others": []}'}
+
+    monkeypatch.setattr(adversarial.dispatcher, "offload", offload)
+    baseline = adversarial.refute_prompt("ctx", further_findings=False)
+    longer = adversarial.refute_prompt("ctx", further_findings=True)
+    assert '"others"' not in baseline and '"others"' in longer
+    assert "Each entry in others must cite a file:line" in longer
+    adversarial.review("/wt", ["codex", "gemini"], "ctx", further_findings=True)
+    assert '"others"' in prompts["codex"]
+    assert prompts["gemini"] == baseline
+    adversarial.review("/wt", [adversarial.SECOND_READER_AGENT], "ctx", further_findings=False)
+    assert '"others"' not in prompts[adversarial.SECOND_READER_AGENT]
 
 
 def test_claude_as_first_reader_gets_its_own_command(monkeypatch, tmp_path):
