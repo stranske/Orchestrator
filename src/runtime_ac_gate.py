@@ -1471,7 +1471,9 @@ def _tested_sha_trust_reason(
         return f"main drift since branch point ({head[:8]}...{base_sha[:8]}) unreadable"
     if not isinstance(cmp, dict):
         return f"main drift since branch point ({head[:8]}...{base_sha[:8]}) unreadable"
-    files = cmp.get("files") or []
+    if not isinstance(cmp.get("files"), list):
+        return f"main drift since branch point ({head[:8]}...{base_sha[:8]}) unreadable"
+    files = cmp["files"]
     if len(files) >= CI_MAIN_DRIFT_COMPARE_CEILING:
         return (
             f"main drift since branch point may be incomplete "
