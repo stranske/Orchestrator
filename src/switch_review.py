@@ -5496,7 +5496,8 @@ def _selftest_review(gh_calls: list) -> None:
 
 
 # The pool for main()'s independent read-only sections. Four: the gh reads it overlaps stay a
-# handful at a time against the account's shared API quota, never a burst.
+# handful at a time against the account's shared API quota, never a burst. Per-repo loops in those
+# sections also use `github_api_observer.map_in_order`, which holds the same four slots process-wide.
 SECTION_WORKERS = 4
 
 

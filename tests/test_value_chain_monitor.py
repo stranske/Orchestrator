@@ -507,6 +507,16 @@ def test_fleet_population_paginates_and_rejects_partial_evidence():
     assert any("states:OPEN" in q for q in calls)
     assert monitor.fleet_issues(lambda args: (False, "", "inaccessible"), 0, NOW, ["a/b"]) is None
 
+    rate_limited_calls: list[int] = []
+
+    def rate_limited(_args):
+        rate_limited_calls.append(1)
+        return (False, "", "rate limited")
+
+    big_fleet = [f"org/repo{i}" for i in range(17)]
+    assert monitor.fleet_issues(rate_limited, 0, NOW, big_fleet) is None
+    assert len(rate_limited_calls) == 1
+
     def broken(args):
         return (
             True,

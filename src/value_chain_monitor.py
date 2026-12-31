@@ -5629,7 +5629,9 @@ def fleet_issues(
     merged: dict[tuple[str, int], dict] = {}
     # Merged in repo order: one repo's keys never collide with another's, so this is the dict the
     # serial loop built. A failed read anywhere still invalidates the whole population.
-    for issues in github_api_observer.map_in_order(read_repo, repos):
+    for issues in github_api_observer.map_in_order(
+        read_repo, repos, abort_if=lambda row: row is None
+    ):
         if issues is None:
             return None
         merged.update(issues)
