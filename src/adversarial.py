@@ -27,6 +27,14 @@ import dispatcher
 
 # Reviewer auth/PATH handled by dispatcher.offload (read-only). Severity that counts as a veto.
 VETO_SEVERITIES = {"high", "critical", "fatal"}
+FURTHER_FINDING_SEVERITY_RANK = {
+    "none": 0,
+    "low": 1,
+    "medium": 2,
+    "high": 3,
+    "critical": 4,
+    "fatal": 5,
+}
 # One reviewer per run, never the agent that wrote the change. The seat is offered in REVIEW_SEAT_TIERS
 # order, a fixed list (owner decision 2026-12-25), and the router chooses only within a tier (ability
 # on the `review` route first, then capacity and load). The panel key carries this token instead of a
@@ -328,24 +336,43 @@ def review_enabled(env: Mapping[str, str] | None = None) -> bool:
 
 def refute_prompt(context: str, *, further_findings: bool = False) -> str:
     """Refute-mode: the reviewer's job is to find the fatal flaw, not to bless. Default to blocked."""
-    trailer = (
-        '"confidence": 0.0-1.0}'
-        if not further_findings
-        else (
-            '"confidence": 0.0-1.0, "others": [up to four '
-            '{"severity": "none|low|medium|high|critical", "finding": "<file:line ...>"} '
-            "entries naming other code-confirmed problems, or an empty list]}"
+    further_instructions = ""
+    json_others = ""
+    if further_findings:
+        further_instructions = (
+            "List up to four additional problems confirmed in the code in others. "
+            "Each entry in others must cite a file:line. Use an empty list if there are none.\n\n"
         )
-    )
+        json_others = (
+            '"others": [{"severity": "none|low|medium|high|critical", '
+            '"finding": "<problem with file:line>"}], '
+        )
     return (
         "You are an ADVERSARIAL reviewer. Your job is to REFUTE this change — find the flaw that makes it "
         "unsafe to merge. Read the actual code in this worktree. Assume it is broken until proven sound; do "
         "NOT give the benefit of the doubt. Look for: incorrect logic, missed spec requirements, broken "
         "edge cases, security holes, data-loss risk, and anything that would fail in production.\n\n"
         f"CONTEXT: {context}\n\n"
+        f"{further_instructions}"
         'Return STRICT JSON only: {"blocker": true|false, "severity": "none|low|medium|high|critical", '
-        f'"finding": "<the single most serious problem, with file:line if possible>", {trailer}'
+        '"finding": "<the single most serious problem, with file:line if possible>", '
+        f"{json_others}"
+        '"confidence": 0.0-1.0}'
     )
+
+
+def _pick_further_finding(by_reviewer: Mapping, agent: str = "codex") -> tuple[dict | None, int]:
+    """Return the highest-ranked additional finding and count the other valid entries."""
+    raw = by_reviewer.get(agent)
+    if not isinstance(raw, Mapping):
+        return None, 0
+    others = _stored_others(raw.get("others"))
+    if not others:
+        return None, 0
+    chosen = max(others, key=lambda item: FURTHER_FINDING_SEVERITY_RANK[item["severity"]])
+    if FURTHER_FINDING_SEVERITY_RANK[chosen["severity"]] < FURTHER_FINDING_SEVERITY_RANK["medium"]:
+        return None, 0
+    return chosen, len(others) - 1
 
 
 CLAUDE_CODE_REVIEW_MIN_TIMEOUT = 900
@@ -528,11 +555,15 @@ def _stored_others(entries: object) -> list[dict]:
     for item in entries:
         if not isinstance(item, Mapping):
             continue
-        finding = str(item.get("finding") or "").strip()
+        finding = item.get("finding")
         severity = str(item.get("severity") or "").strip().lower()
-        if not finding or severity not in _KNOWN_STORED_SEVERITIES or severity == "unknown":
+        if (
+            not isinstance(finding, str)
+            or not finding.strip()
+            or severity not in FURTHER_FINDING_SEVERITY_RANK
+        ):
             continue
-        kept.append({"severity": severity, "finding": finding})
+        kept.append({"severity": severity, "finding": finding.strip()})
         if len(kept) >= 4:
             break
     return kept
@@ -551,18 +582,14 @@ def _normalize_stored_verdict(verdict: dict) -> dict:
 def _first_json(text: str) -> dict | None:
     if not text:
         return None
-    for s in (m.start() for m in re.finditer(r"\{", text)):
-        depth = 0
-        for i in range(s, len(text)):
-            depth += 1 if text[i] == "{" else (-1 if text[i] == "}" else 0)
-            if depth == 0:
-                try:
-                    o = json.loads(text[s : i + 1])
-                    if isinstance(o, dict) and "blocker" in o:
-                        return o
-                except Exception:
-                    pass
-                break
+    decoder = json.JSONDecoder()
+    for match in re.finditer(r"\{", text):
+        try:
+            answer, _ = decoder.raw_decode(text, match.start())
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(answer, dict) and "blocker" in answer:
+            return answer
     return None
 
 
@@ -782,14 +809,12 @@ def review(
         if boundary is None:
             raw[r] = {"status": "no_seat", "reason": "reviewer write boundary unavailable"}
             continue
-        if further_findings and r == "claude":
+        use_claude_command = further_findings and r == "claude"
+        if use_claude_command:
             prompt = claude_code_review_prompt(worktree)
             run_timeout = max(CLAUDE_CODE_REVIEW_MIN_TIMEOUT, timeout)
-        elif further_findings and r == "codex":
-            prompt = refute_prompt(context, further_findings=True)
-            run_timeout = timeout
         else:
-            prompt = refute_prompt(context)
+            prompt = refute_prompt(context, further_findings=further_findings and r == "codex")
             run_timeout = timeout
         mode = "assess" if r == "codex" else "full"  # read-only where supported
         started = time.time()
@@ -803,7 +828,7 @@ def review(
         )
         output = out.get("output") or ""
         exit_code = out.get("exit")
-        if further_findings and r == "claude":
+        if use_claude_command:
             v = code_review_answer_to_verdict(
                 output, exit_code=int(exit_code) if exit_code is not None else 1
             )
@@ -2042,6 +2067,16 @@ PASSED_FOLLOWUP_ACCEPTANCE = (
     "- [ ] Every fault on the list has one or the other, and its tests pass with `python -m pytest` or "
     "`node --test`. A repair of only some of them does not close this issue.\n"
 )
+FURTHER_FOLLOWUP_TASK = (
+    "- [ ] Reproduce the further finding{where} against current main (a failing test, or a cited code path).\n"
+    "- [ ] Fix it{where}, with a regression test that fails before the fix; or, if it does not "
+    "reproduce or is intended, write the evidence as a comment on this issue.\n"
+)
+FURTHER_FOLLOWUP_ACCEPTANCE = (
+    "- [ ] Either a regression test in this change, run with `python -m pytest` or `node --test`, fails "
+    "on the code before the fix and passes with it, or a comment on this issue cites the code or the "
+    "test that shows the further finding is not a defect.\n"
+)
 
 
 def _finding_where(findings: list[dict], target: str) -> str:
@@ -2110,19 +2145,39 @@ def followup_body(
             f"returned BLOCKED (reviewer: {reviewer}). The merge was not held: the panel is "
             "advisory. Its finding is a claim to verify, not a confirmed defect."
         )
+    further_section = ""
+    further_tasks = ""
+    further_acceptance = ""
+    scope = f"Only the finding above, in the code {repo}#{num} merged."
+    if not second_reader:
+        further, omitted = _pick_further_finding(result.get("by_reviewer") or {})
+        if further:
+            further_line = f"- **{further.get('severity')}**: {further.get('finding')}"
+            further_section = (
+                f"### Further finding of the same reading\n\n"
+                f"{further_line}\n\n"
+                f"{omitted} further finding{'s' if omitted != 1 else ''} from the same reading "
+                f"{'were' if omitted != 1 else 'was'} omitted from this issue.\n\n"
+            )
+            where = _finding_where([further], target)
+            further_tasks = FURTHER_FOLLOWUP_TASK.format(where=where)
+            further_acceptance = FURTHER_FOLLOWUP_ACCEPTANCE
+            scope = f"Only the findings above, in the code {repo}#{num} merged."
     return (
         f"{marker}\n"
         "## Why\n\n"
         f"{why}\n\n"
         f"{findings}\n\n"
+        f"{further_section}"
         "## Scope\n\n"
-        f"Only the finding above, in the code {repo}#{num} merged.\n\n"
+        f"{scope}\n\n"
         "## Non-Goals\n\n"
         "- Re-reviewing the rest of the PR.\n- Unrelated refactors.\n\n"
         "## Tasks\n\n"
-        f"{tasks.format(where=_finding_where(blockers, target))}\n"
+        f"{tasks.format(where=_finding_where(blockers, target))}"
+        f"{further_tasks}\n"
         "## Acceptance criteria\n\n"
-        f"{acceptance}"
+        f"{acceptance}{further_acceptance}"
     )
 
 
@@ -2939,6 +2994,63 @@ def _selftest():
     _selftest_second_reader()
     p = refute_prompt("merge a payments change")
     assert "REFUTE" in p and "broken until proven sound" in p.lower() and '"blocker"' in p, p
+    baseline_prompt = refute_prompt("merge a payments change", further_findings=False)
+    assert baseline_prompt == refute_prompt("merge a payments change"), baseline_prompt
+    further_prompt = refute_prompt("merge a payments change", further_findings=True)
+    assert '"others"' in further_prompt and "must cite a file:line" in further_prompt
+    stored_others = _normalize_stored_verdict(
+        {
+            "blocker": False,
+            "severity": "low",
+            "finding": "main",
+            "others": [
+                {"severity": "high", "finding": "src/a.py:1"},
+                {"severity": "nope", "finding": "skip"},
+            ],
+        }
+    )
+    assert stored_others["others"] == [{"severity": "high", "finding": "src/a.py:1"}]
+    further, omitted = _pick_further_finding(
+        {
+            "codex": {
+                "others": [
+                    {"severity": "critical", "finding": 42},
+                    {"severity": "medium", "finding": "m"},
+                    {"severity": "high", "finding": "h"},
+                ]
+            }
+        }
+    )
+    assert further and further["severity"] == "high" and omitted == 1
+    _saved_store = _normalize_stored_verdict
+
+    def _drop_others(raw: dict) -> dict:
+        kept = _saved_store(raw)
+        kept.pop("others", None)
+        return kept
+
+    try:
+        globals()["_normalize_stored_verdict"] = _drop_others
+        broken_store = _normalize_stored_verdict(
+            {
+                "blocker": False,
+                "severity": "low",
+                "finding": "main",
+                "others": [{"severity": "high", "finding": "src/a.py:1 bug"}],
+            }
+        )
+        assert "others" not in broken_store, broken_store
+    finally:
+        globals()["_normalize_stored_verdict"] = _saved_store
+    restored_store = _normalize_stored_verdict(
+        {
+            "blocker": False,
+            "severity": "low",
+            "finding": "main",
+            "others": [{"severity": "high", "finding": "src/a.py:1 bug"}],
+        }
+    )
+    assert restored_store.get("others"), restored_store
     # minority-veto: 2 substantiated high vetoes meet threshold 2 -> BLOCKED
     vs = [
         {"blocker": True, "severity": "high", "finding": "off-by-one"},
@@ -3063,6 +3175,9 @@ def _selftest():
         _first_json('noise {"blocker":true,"severity":"high","finding":"f"} tail')["severity"]
         == "high"
     )
+    cited = {"severity": "high", "finding": "src/a.py:1 rejects '}'"}
+    answer = {"blocker": False, "others": [cited]}
+    assert _first_json(f"noise {{broken}} {json.dumps(answer)} tail") == answer
     # high-stakes detection: closer-only and explicit risk metadata only.
     assert not is_high_stakes(
         {"lane": "opener", "labels": ["high-risk"], "title": "auth migration"}
@@ -3113,9 +3228,9 @@ def _selftest():
         globals()["_git_write_boundary"] = _saved_gwb
 
     print(
-        "adversarial.py selftest: OK (refute prompt, minority-veto aggregation, reviewer-shortfall "
-        "and finding-coverage guards each w/ break->revert, json extract, high-stakes "
-        "detection, env helpers)"
+        "adversarial.py selftest: OK (refute prompt, further-findings storage w/ break->revert, "
+        "minority-veto aggregation, reviewer-shortfall and finding-coverage guards each w/ "
+        "break->revert, json extract, high-stakes detection, env helpers)"
     )
 
 
