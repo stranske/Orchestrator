@@ -411,17 +411,33 @@ def _normalize_code_review_severity(value: object) -> str | None:
 def _first_json_list(text: str) -> list | None:
     if not text:
         return None
-    fenced = re.search(r"```(?:json)?\s*(\[[\s\S]*?\])\s*```", text)
-    candidates = [fenced.group(1)] if fenced else []
-    candidates.extend(m.group(0) for m in re.finditer(r"\[[\s\S]*?\]", text))
+    decoder = json.JSONDecoder()
+    candidates: list[str] = []
+    if "```" in text:
+        parts = text.split("```")
+        for idx in range(1, len(parts), 2):
+            block = parts[idx].strip()
+            if block.lower().startswith("json"):
+                block = block[4:].lstrip("\n\r ")
+            if block:
+                candidates.append(block)
+    candidates.append(text)
+    fallback: list | None = None
     for candidate in candidates:
-        try:
-            parsed = json.loads(candidate)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(parsed, list):
-            return parsed
-    return None
+        for idx, char in enumerate(candidate):
+            if char != "[":
+                continue
+            try:
+                parsed, _end = decoder.raw_decode(candidate[idx:])
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(parsed, list):
+                continue
+            if not parsed or all(isinstance(item, Mapping) for item in parsed):
+                return parsed
+            if fallback is None:
+                fallback = parsed
+    return fallback
 
 
 def _code_review_line(entry: Mapping) -> str | None:
@@ -479,9 +495,13 @@ def _claude_code_review_session_proven(worktree: str, *, not_before: float | Non
         directory = adapters._claude_project_dir(worktree)
         with os.scandir(directory) as entries:
             transcripts = sorted(
-                (Path(entry.path), entry.stat().st_mtime)
-                for entry in entries
-                if entry.name.endswith(".jsonl")
+                (
+                    (Path(entry.path), entry.stat().st_mtime)
+                    for entry in entries
+                    if entry.name.endswith(".jsonl")
+                ),
+                key=lambda row: row[1],
+                reverse=True,
             )
     except OSError:
         return False
@@ -489,7 +509,7 @@ def _claude_code_review_session_proven(worktree: str, *, not_before: float | Non
         transcripts = [(path, mtime) for path, mtime in transcripts if mtime >= not_before - 5]
     markers = ("completed (forked execution)", "The command below was run directly in Claude Code")
     skill_re = re.compile(r'"name"\s*:\s*"Skill"[^}]*"code-review"', re.S)
-    for path, _mtime in reversed(transcripts[:6]):
+    for path, _mtime in transcripts[:6]:
         try:
             blob = path.read_text(encoding="utf-8", errors="ignore")
         except OSError:
