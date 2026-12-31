@@ -196,10 +196,46 @@ class JunitParsingTests(unittest.TestCase):
             self.assertIsNone(gate._attested_tested_sha(bad), repr(bad))
 
 
+def _collect_ci_junit(gh):
+    with patch.dict(os.environ, {gate.CI_JUNIT_FLAG: "1"}):
+        return gate.ci_junit_collection(REPO, HEAD, gh=gh)
+
+
+# Issue #2364 names these at module scope (`path::test_*`); unittest class methods do not collect.
+def test_a_test_merge_of_the_head_is_ci_evidence():
+    got = _collect_ci_junit(
+        gate_ci(junit(("tests.test_x", "test_a", "passed")), per_file={"tests/test_x.py": 1})
+    )
+    assert got["source"] == "ci_junit"
+
+
+def test_a_test_merge_is_unknown_when_main_changed_test_collection():
+    gh = gate_ci(
+        junit(("tests.test_x", "test_a", "passed")),
+        per_file={"tests/test_x.py": 1},
+        compare_files=[{"filename": "tests/conftest.py"}],
+    )
+    got = _collect_ci_junit(gh)
+    assert got["source"] is None
+    assert "tests/conftest.py" in got["unknown"]
+
+
+def test_a_commit_that_is_no_merge_of_the_head_is_unknown():
+    wrong = "c" * 40
+    gh = gate_ci(
+        junit(("tests.test_x", "test_a", "passed")),
+        per_file={"tests/test_x.py": 1},
+        tested_sha=wrong,
+    )
+    gh.commits[wrong] = {"sha": wrong, "parents": [{"sha": MAIN_SHA}]}
+    got = _collect_ci_junit(gh)
+    assert got["source"] is None
+    assert "differs from requested head" in got["unknown"]
+
+
 class CollectorTests(unittest.TestCase):
     def collect(self, gh):
-        with patch.dict(os.environ, {gate.CI_JUNIT_FLAG: "1"}):
-            return gate.ci_junit_collection(REPO, HEAD, gh=gh)
+        return _collect_ci_junit(gh)
 
     def test_complete_evidence_unions_every_python_job(self):
         gh = gate_ci(
@@ -292,34 +328,6 @@ class CollectorTests(unittest.TestCase):
         self.assertIsNone(got["source"])
         self.assertIn("differs from requested head", got["unknown"])
         self.assertIn(other, got["unknown"])
-
-    def test_a_test_merge_of_the_head_is_ci_evidence(self):
-        got = self.collect(
-            gate_ci(junit(("tests.test_x", "test_a", "passed")), per_file={"tests/test_x.py": 1})
-        )
-        self.assertEqual(got["source"], "ci_junit")
-
-    def test_a_test_merge_is_unknown_when_main_changed_test_collection(self):
-        gh = gate_ci(
-            junit(("tests.test_x", "test_a", "passed")),
-            per_file={"tests/test_x.py": 1},
-            compare_files=[{"filename": "tests/conftest.py"}],
-        )
-        got = self.collect(gh)
-        self.assertIsNone(got["source"])
-        self.assertIn("tests/conftest.py", got["unknown"])
-
-    def test_a_commit_that_is_no_merge_of_the_head_is_unknown(self):
-        wrong = "c" * 40
-        gh = gate_ci(
-            junit(("tests.test_x", "test_a", "passed")),
-            per_file={"tests/test_x.py": 1},
-            tested_sha=wrong,
-        )
-        gh.commits[wrong] = {"sha": wrong, "parents": [{"sha": MAIN_SHA}]}
-        got = self.collect(gh)
-        self.assertIsNone(got["source"])
-        self.assertIn("differs from requested head", got["unknown"])
 
     def test_tested_sha_equal_to_head_still_accepts_evidence(self):
         got = self.collect(
