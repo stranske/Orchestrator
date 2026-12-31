@@ -608,3 +608,103 @@ def test_followup_crashed_process_keeps_pending_create_and_releases_lock(brain):
             proc.terminate()
         proc.join(5)
         results.close()
+
+
+def test_claude_as_first_reader_gets_its_own_command(monkeypatch, tmp_path):
+    prompts: list[tuple[str, str]] = []
+    ranges = {"branch": ("a" * 40, "b" * 40), "squash": ("c" * 40, "d" * 40)}
+    scenario = {"name": "branch"}
+    worktree = str(tmp_path)
+
+    def offload(agent, prompt, **kwargs):
+        prompts.append((agent, prompt))
+        return {"output": "[]", "exit": 0}
+
+    monkeypatch.setattr(adversarial, "review_command_range", lambda _wt: ranges[scenario["name"]])
+    monkeypatch.setattr(adversarial, "_claude_code_review_session_proven", lambda *a, **k: True)
+    monkeypatch.setattr(adversarial, "_capability_heartbeat", lambda: None)
+    monkeypatch.setattr(adversarial, "_git_write_boundary", lambda *a: {"protect": [], "allow": []})
+    monkeypatch.setattr(adversarial.dispatcher, "offload", offload)
+
+    for name in ("branch", "squash"):
+        scenario["name"] = name
+        prompts.clear()
+        adversarial.review(
+            worktree, ["claude"], "merge context", veto_threshold=1, further_findings=True
+        )
+        base, head = ranges[name]
+        assert prompts == [("claude", f"/code-review high {base}..{head}")]
+
+    prompts.clear()
+    adversarial.review(
+        worktree, ["claude"], "merge context", veto_threshold=1, further_findings=False
+    )
+    assert prompts[0][0] == "claude"
+    assert prompts[0][1] == adversarial.refute_prompt("merge context")
+
+
+def test_the_command_answer_becomes_finding_and_others():
+    body = """```json
+[
+  {"file": "src/a.py", "line": 10, "summary": "alpha", "severity": "important"},
+  {"file": "src/b.py", "line": 2, "summary": "beta", "severity": "important"},
+  {"file": "src/c.py", "line": 3, "summary": "charlie", "severity": "nit"},
+  {"file": "src/d.py", "line": 4, "summary": "delta", "severity": "pre_existing"}
+]
+```"""
+    verdict = adversarial.code_review_answer_to_verdict(body)
+    assert verdict["finding"] == "src/a.py:10: alpha"
+    assert verdict["severity"] == "high"
+    assert verdict["blocker"] is True
+    assert verdict["others"] == [
+        {"severity": "high", "finding": "src/b.py:2: beta"},
+        {"severity": "low", "finding": "src/c.py:3: charlie"},
+    ]
+    assert all("pre_existing" not in o["finding"] for o in verdict["others"])
+
+    nit_only = adversarial.code_review_answer_to_verdict(
+        '[{"file": "m.py", "line": 1, "summary": "style", "severity": "nit"}]'
+    )
+    panel = adversarial.aggregate_veto([nit_only], veto_threshold=1)
+    assert panel["verdict"] == "PASS"
+
+
+def _review_claude_command(monkeypatch, tmp_path, output: str, exit_code: int, session_ok: bool):
+    monkeypatch.setattr(adversarial, "_capability_heartbeat", lambda: None)
+    monkeypatch.setattr(adversarial, "_git_write_boundary", lambda *a: {"protect": [], "allow": []})
+    monkeypatch.setattr(
+        adversarial, "claude_code_review_prompt", lambda _wt: "/code-review high x..y"
+    )
+    monkeypatch.setattr(
+        adversarial,
+        "_claude_code_review_session_proven",
+        lambda *a, **k: session_ok,
+    )
+    monkeypatch.setattr(
+        adversarial.dispatcher,
+        "offload",
+        lambda *a, **k: {"output": output, "exit": exit_code},
+    )
+    return adversarial.review(
+        str(tmp_path),
+        ["claude"],
+        "context",
+        veto_threshold=1,
+        further_findings=True,
+    )
+
+
+def test_an_unreadable_or_unproven_command_answer_is_no_verdict(monkeypatch, tmp_path):
+    assert (
+        _review_claude_command(monkeypatch, tmp_path, "no json here", 0, True)["verdict"]
+        == adversarial.INCONCLUSIVE
+    )
+    assert (
+        _review_claude_command(monkeypatch, tmp_path, "[]", 1, True)["verdict"]
+        == adversarial.INCONCLUSIVE
+    )
+    readable = '[{"file": "x.py", "line": 1, "summary": "bug", "severity": "important"}]'
+    assert (
+        _review_claude_command(monkeypatch, tmp_path, readable, 0, False)["verdict"]
+        == adversarial.INCONCLUSIVE
+    )
