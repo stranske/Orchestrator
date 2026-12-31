@@ -701,6 +701,9 @@ def test_an_answer_without_others_is_read_as_before(monkeypatch, others):
 @pytest.mark.parametrize("passed", [False, True])
 def test_the_issue_lists_at_most_two_findings(monkeypatch, passed):
     others = [
+        {"severity": "critical", "finding": 42},
+        {"severity": "high", "finding": " "},
+        {"severity": "unknown", "finding": "not a ranked finding"},
         {"severity": "low", "finding": "low only"},
         {"severity": "medium", "finding": "first medium in src/a.py:1"},
         {"severity": "medium", "finding": "second medium"},
@@ -723,6 +726,10 @@ def test_the_issue_lists_at_most_two_findings(monkeypatch, passed):
     assert "second medium" not in body
     assert "3 further findings from the same reading were omitted" in body
     assert "Only the findings above" in body
+    task_boxes, criterion_boxes = _followup_boxes(body)
+    assert len(task_boxes) == 4 and len(criterion_boxes) == 2
+    assert all("src/a.py:1" in box for box in task_boxes[-2:])
+    assert "further finding" in criterion_boxes[-1]
     guard = paths.REPO_ROOT / ".github/scripts/issue_format.py"
     spec = importlib.util.spec_from_file_location("issue_format_further", guard)
     issue_format = importlib.util.module_from_spec(spec)

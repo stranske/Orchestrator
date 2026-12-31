@@ -362,27 +362,15 @@ def refute_prompt(context: str, *, further_findings: bool = False) -> str:
 
 
 def _pick_further_finding(by_reviewer: Mapping, agent: str = "codex") -> tuple[dict | None, int]:
-    """Return one medium-or-higher `others` entry and how many siblings were omitted."""
+    """Return the highest-ranked additional finding and count the other valid entries."""
     raw = by_reviewer.get(agent)
     if not isinstance(raw, Mapping):
         return None, 0
-    others = raw.get("others")
-    if not isinstance(others, list) or not others:
+    others = _stored_others(raw.get("others"))
+    if not others:
         return None, 0
-    chosen: dict | None = None
-    best_rank = -1
-    for item in others:
-        if not isinstance(item, Mapping):
-            continue
-        text = str(item.get("finding") or "").strip()
-        severity = str(item.get("severity") or "").strip().lower()
-        rank = FURTHER_FINDING_SEVERITY_RANK.get(severity, -1)
-        if not text or rank < FURTHER_FINDING_SEVERITY_RANK["medium"]:
-            continue
-        if rank > best_rank:
-            chosen = {"severity": severity, "finding": text}
-            best_rank = rank
-    if chosen is None:
+    chosen = max(others, key=lambda item: FURTHER_FINDING_SEVERITY_RANK[item["severity"]])
+    if FURTHER_FINDING_SEVERITY_RANK[chosen["severity"]] < FURTHER_FINDING_SEVERITY_RANK["medium"]:
         return None, 0
     return chosen, len(others) - 1
 
@@ -3026,6 +3014,7 @@ def _selftest():
         {
             "codex": {
                 "others": [
+                    {"severity": "critical", "finding": 42},
                     {"severity": "medium", "finding": "m"},
                     {"severity": "high", "finding": "h"},
                 ]
