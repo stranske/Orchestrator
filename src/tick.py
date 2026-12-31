@@ -200,29 +200,16 @@ research_v2_arms = exp_abcd.research_v2_arms
 def _record_producer_strategy(exp_id: str, target: str, arm_id: str) -> dict:
     """A producer launch that fielded a pair arm IS a strategy-experiments invocation.
 
-    Writes the experiment's `strategy.json` (so the producer's own evaluation projects the
-    pair-vs-single receipt) and heartbeats the capability at the code path that ran it. The ref is the
-    experiment id and the metadata carries no `experiment_id` key, because the value-chain monitor
-    counts only events without one as production invocations. Never raises: the launch already
-    happened, and recording it must not undo or hide that."""
-    out: dict = {"arm_id": arm_id}
+    Delegates to `strategy_experiment.record_producer_launch`, which writes `strategy.json`
+    (so the producer's own evaluation projects the pair-vs-single receipt) and heartbeats the
+    capability at its declared entrypoint module. Never raises: the launch already happened, and
+    recording it must not undo or hide that."""
     try:
         import strategy_experiment
 
-        path = strategy_experiment.record_producer_strategy(exp_id)
-        out["metadata"] = str(path) if path else None
+        return strategy_experiment.record_producer_launch(exp_id, target, arm_id)
     except Exception as exc:
-        out["error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
-    try:
-        out["heartbeat"] = capabilities.production_heartbeat(
-            "strategy-experiments",
-            "invocation",
-            ref=exp_id,
-            metadata={"source": "experiment_producer", "target": target, "arm_id": arm_id},
-        )
-    except Exception as exc:
-        out["heartbeat_error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
-    return out
+        return {"arm_id": arm_id, "error": f"{type(exc).__name__}: {str(exc)[:200]}"}
 
 
 def research_planner_retired() -> bool:

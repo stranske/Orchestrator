@@ -517,6 +517,41 @@ def record_producer_strategy(exp_id: str, *, exp_dir: Path | None = None) -> Pat
     return path
 
 
+def record_producer_launch(
+    exp_id: str,
+    target: str,
+    arm_id: str,
+    *,
+    exp_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Record `strategy.json` and the invocation heartbeat for a producer pair-arm launch.
+
+    Writes the experiment's `strategy.json` (so the producer's own evaluation projects the
+    pair-vs-single receipt) and heartbeats `strategy-experiments` at its declared entrypoint
+    module. The ref is the experiment id and the metadata carries no `experiment_id` key, because
+    the value-chain monitor counts only events without one as production invocations. Never raises:
+    the launch already happened, and recording it must not undo or hide that.
+    """
+    out: dict[str, Any] = {"arm_id": arm_id}
+    try:
+        path = record_producer_strategy(exp_id, exp_dir=exp_dir)
+        out["metadata"] = str(path) if path else None
+    except Exception as exc:
+        out["error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
+    try:
+        import capabilities
+
+        out["heartbeat"] = capabilities.production_heartbeat(
+            "strategy-experiments",
+            "invocation",
+            ref=exp_id,
+            metadata={"source": "experiment_producer", "target": target, "arm_id": arm_id},
+        )
+    except Exception as exc:
+        out["heartbeat_error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
+    return out
+
+
 def build_strategy_plan(
     repo: str,
     spec_file: str,
@@ -1296,6 +1331,39 @@ def _selftest() -> None:
         parallel_cost = costs[plan["arms"][1]["arm_id"]]
         assert parallel_cost["observed_attempt_count"] == 3, parallel_cost
         assert parallel_cost["tokens_in"] == 30 and parallel_cost["cost_usd"] == 3.0, parallel_cost
+
+        pair_dir = tmp / "experiments" / "producer-selftest"
+        pair_dir.mkdir(parents=True, exist_ok=True)
+        (pair_dir / "meta.json").write_text(
+            json.dumps(
+                {
+                    "repo": "stranske/Workflows",
+                    "subject": "stranske/Workflows#1",
+                    "agents": ["codex", "claude"],
+                    "arms": [
+                        {
+                            "arm_id": "arm-01-pair-codex-claude",
+                            "strategy": "pair",
+                            "agents": ["claude"],
+                            "members": [{"member_id": "m-rev", "agent": "claude"}],
+                        }
+                    ],
+                }
+            )
+        )
+        prev_hb_env = os.environ.pop("ORCH_CAPABILITY_HEARTBEATS", None)
+        try:
+            launch_rec = record_producer_launch(
+                "producer-selftest",
+                "stranske/Workflows#1",
+                "arm-01-pair-codex-claude",
+                exp_dir=tmp / "experiments",
+            )
+        finally:
+            if prev_hb_env is not None:
+                os.environ["ORCH_CAPABILITY_HEARTBEATS"] = prev_hb_env
+        assert launch_rec["metadata"] == str(pair_dir / "strategy.json"), launch_rec
+        assert launch_rec["heartbeat"] is False and "error" not in launch_rec, launch_rec
 
     print("strategy_experiment.py selftest: OK (plan, normalize, guarded prepare metadata)")
 
