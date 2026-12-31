@@ -620,7 +620,7 @@ def test_v1_brain_migrates_cleanly_to_current_schema(tmp_path, monkeypatch):
         }
         ver = c.execute("PRAGMA user_version").fetchone()[0]
     assert {"settled_evidence", "duplicate_of"}.issubset(oq_cols)
-    assert "still_open" in oqe_cols
+    assert {"still_open", "occurrence_ts"}.issubset(oqe_cols)
     assert "owner_question_checks" in tables
     assert ver == feedback.BRAIN_SCHEMA_VERSION
 

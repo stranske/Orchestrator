@@ -238,15 +238,145 @@ def test_re_ask_preserves_prior_surfaced_events_for_funnel_history(tmp_path, mon
         expires_days=7,
     )
     with feedback._conn() as c:
+        re_ask_occ = int(
+            c.execute(
+                "SELECT ts FROM owner_questions WHERE question_id=?", (q["question_id"],)
+            ).fetchone()[0]
+        )
+    assert re_ask_occ > shown_at
+    session_key = "shared-session"
+    assert (
+        feedback.record_owner_question_events(
+            [q["question_id"]],
+            "surfaced",
+            session_key,
+            ts=re_ask_occ,
+            occurrence_ts=re_ask_occ,
+        )
+        == 1
+    )
+    assert (
+        feedback.record_owner_question_events(
+            [q["question_id"]],
+            "surfaced",
+            session_key,
+            ts=re_ask_occ,
+            occurrence_ts=re_ask_occ,
+        )
+        == 0
+    )
+    with feedback._conn() as c:
         surfaced = c.execute(
-            "SELECT ts, session FROM owner_question_events "
-            "WHERE question_id=? AND event='surfaced' ORDER BY ts",
+            "SELECT occurrence_ts, ts, session, still_open FROM owner_question_events "
+            "WHERE question_id=? AND event='surfaced' ORDER BY occurrence_ts",
             (q["question_id"],),
         ).fetchall()
-    assert surfaced == [(shown_at, "s-first")]
+    assert surfaced == [
+        (shown_at, shown_at, "s-first", None),
+        (re_ask_occ, re_ask_occ, session_key, None),
+    ]
     funnel = feedback.owner_question_funnel()
     assert funnel["measurable"] is True
     assert funnel["since_ts"] == shown_at
+
+
+def test_owner_question_events_migration_preserves_legacy_rows(tmp_path, monkeypatch):
+    """Pre-occurrence rows keep ts, session, still_open and gain occurrence_ts on upgrade."""
+    db = tmp_path / "legacy.db"
+    monkeypatch.setattr(feedback, "DB_PATH", db)
+    monkeypatch.setattr(feedback, "_SCHEMA_ENSURED", set())
+    con = sqlite3.connect(db)
+    con.executescript("""
+        CREATE TABLE runs (run_id TEXT PRIMARY KEY, ts INTEGER, source TEXT);
+        CREATE TABLE outcomes (run_id TEXT PRIMARY KEY);
+        CREATE TABLE owner_questions (
+          question_id TEXT PRIMARY KEY, ts INTEGER, run_id TEXT, target TEXT, repo TEXT,
+          question TEXT, default_action TEXT, options TEXT,
+          expires_ts INTEGER, status TEXT DEFAULT 'open',
+          answer TEXT, answered_ts INTEGER, settled_evidence TEXT, duplicate_of TEXT
+        );
+        CREATE TABLE owner_question_events (
+          question_id TEXT NOT NULL, event TEXT NOT NULL, session TEXT NOT NULL DEFAULT '',
+          ts INTEGER NOT NULL, still_open INTEGER,
+          PRIMARY KEY (question_id, event, session)
+        );
+        INSERT INTO owner_questions VALUES (
+          'q-old', 100, NULL, 'switch:X', NULL, 'old?', 'default', '[]',
+          999999, 'open', NULL, NULL, NULL, NULL
+        );
+        INSERT INTO owner_question_events VALUES ('q-old', 'surfaced', 's-legacy', 120, 1);
+        PRAGMA user_version = 1;
+        """)
+    con.commit()
+    con.close()
+    with feedback._conn() as c:
+        cols = {r[1] for r in c.execute("PRAGMA table_info(owner_question_events)").fetchall()}
+        row = c.execute(
+            "SELECT question_id, event, session, occurrence_ts, ts, still_open "
+            "FROM owner_question_events"
+        ).fetchone()
+    assert "occurrence_ts" in cols
+    assert row == ("q-old", "surfaced", "s-legacy", 100, 120, 1)
+
+
+def test_same_second_reask_queues_current_deferral_but_not_stale(tmp_path, monkeypatch):
+    """A current-occurrence queued deferral binds; a prior-occurrence one does not."""
+    _brain(tmp_path, monkeypatch)
+    t0 = int(time.time())
+    q = feedback.record_owner_question(
+        "Rotate webhook signing keys?",
+        "keep current keys",
+        repo="stranske/Orchestrator",
+        expires_days=1,
+    )
+    with feedback._conn() as c:
+        occ1 = int(
+            c.execute(
+                "SELECT ts FROM owner_questions WHERE question_id=?", (q["question_id"],)
+            ).fetchone()[0]
+        )
+    assert feedback._queue_owner_question_events(
+        [q["question_id"]], "deferred", "s-same", occ1, occurrence_ts=occ1
+    )
+    assert feedback.expire_owner_questions(now=t0 + 2 * DAY) >= 1
+    feedback.record_owner_question(
+        "Rotate webhook signing keys?",
+        "keep current keys",
+        repo="stranske/Orchestrator",
+        expires_days=7,
+    )
+    with feedback._conn() as c:
+        occ2 = int(
+            c.execute(
+                "SELECT ts FROM owner_questions WHERE question_id=?", (q["question_id"],)
+            ).fetchone()[0]
+        )
+    assert occ2 > occ1
+    assert (
+        feedback.record_owner_question_events(
+            [q["question_id"]], "surfaced", "s-same", ts=occ2, occurrence_ts=occ2
+        )
+        == 1
+    )
+    assert feedback._queue_owner_question_events(
+        [q["question_id"]], "deferred", "s-same", occ2, occurrence_ts=occ2
+    )
+    assert feedback._queue_owner_question_events(
+        [q["question_id"]], "deferred", "s-same", occ1, occurrence_ts=occ1
+    )
+    assert feedback.flush_owner_question_pending_events() == 3
+    view = feedback.owner_questions_for_session(now=occ2 + 120)
+    assert view["selected"] == []
+    with feedback._conn() as c:
+        rows = c.execute(
+            "SELECT occurrence_ts, event, session FROM owner_question_events "
+            "WHERE question_id=? ORDER BY occurrence_ts, event",
+            (q["question_id"],),
+        ).fetchall()
+    assert rows == [
+        (occ2, "deferred", "s-same"),
+        (occ2, "surfaced", "s-same"),
+    ]
 
 
 def test_late_queued_deferral_does_not_hide_a_new_occurrence(tmp_path, monkeypatch):
@@ -433,9 +563,13 @@ def test_a_lock_longer_than_the_wait_lists_the_last_read_and_queues_its_record(
     assert "[q-a] switch:ORCH_A" in out and "unreadable" not in out
     as_of = time.strftime("%H:%M UTC", time.gmtime(now))
     assert f"(as of {as_of}; the Brain was busy)" in out
-    assert feedback.owner_question_pending_events() == [
-        {"question_id": "q-a", "event": "surfaced", "session": "s-2", "ts": now + 600}
-    ]
+    pending = feedback.owner_question_pending_events()
+    assert len(pending) == 1
+    assert pending[0]["question_id"] == "q-a"
+    assert pending[0]["event"] == "surfaced"
+    assert pending[0]["session"] == "s-2"
+    assert pending[0]["ts"] == now + 600
+    assert "occurrence_ts" in pending[0]
     runs = feedback.owner_question_hook_runs()
     assert runs["counts"] == {"offered": 1, "offered (snapshot) (surfaced queued)": 1}
     assert "surfaced events queued 1" in feedback.format_owner_question_funnel(
