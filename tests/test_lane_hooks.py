@@ -347,6 +347,10 @@ def test_vetoing_a_proposed_retirement_keeps_the_capability_active_and_collectin
     assert held["status"] == "vetoed"
     assert "retire_vetoed_at" not in held
     assert all(lh.arm(hook, cap, t, held["status"]) == "hold" for t in targets)
+    # veto_retirement without --clear must not release a hold-back veto either.
+    still_held_no_clear = lh.veto_retirement(hook, cap, path=path)
+    assert still_held_no_clear["status"] == "vetoed"
+    assert all(lh.arm(hook, cap, t, still_held_no_clear["status"]) == "hold" for t in targets)
     # Clearing a retirement veto never accidentally releases a hold-back veto.
     still_held = lh.veto_retirement(hook, cap, path=path, clear=True)
     assert still_held["status"] == "vetoed"

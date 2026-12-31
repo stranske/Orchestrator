@@ -3825,6 +3825,8 @@ def veto_retirement(
             entry = state.setdefault(h, {}).setdefault(cid, {"status": "active"})
             if clear:
                 entry.pop("retire_vetoed_at", None)
+            elif entry.get("status") == "vetoed":
+                pass  # hold-back veto: retirement veto must not release invoke suppression
             else:
                 entry["status"] = "active"
                 entry.pop("retire_proposed_at", None)
