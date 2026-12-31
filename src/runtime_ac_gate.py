@@ -1383,8 +1383,11 @@ def _head_ci_modules(worktree: str | Path, target: str) -> set[str] | None:
 # artifact `<prefix>coverage-<python>-<attempt>`. The evidence counts only when it is COMPLETE:
 # every successful pull_request run on the exact head is read, every job of it that executed a
 # test step (CI_TEST_STEP) must be matched, by python version, by a junit artifact of that run's
-# latest attempt, and the junit test cases must map onto this checkout's files. Anything less is
-# `unknown` with its reason, and unknown never confirms (it is counted apart in the arrival line).
+# latest attempt, each junit artifact must carry pytest-resources.json attesting the git HEAD pytest
+# actually ran on (`context.tested_sha`), matching the requested PR head, and the junit test cases
+# must map onto this checkout's files. A workflow run's `head_sha` alone is not proof of checkout.
+# Anything less is `unknown` with its reason, and unknown never confirms (it is counted apart in the
+# arrival line).
 # Read only when a failure REPRODUCED, so a passing head costs no API call; one failure costs one
 # runs call, one jobs call per successful run, one artifacts call and one download per test run.
 # Kill switch: ORCH_RUNTIME_AC_CI_JUNIT=0 answers `unknown` (the pre-2026-12-12 behaviour).
@@ -1412,6 +1415,16 @@ CI_RUNS_PAGE = 100
 # Not a CI gap: the failing node names a file this checkout does not hold, so no CI record could
 # settle it either way. Classed `unconfirmed`, never `unknown`.
 CI_NODE_NOT_IN_CHECKOUT = "a failing node's file is not in this checkout"
+
+
+def _attested_tested_sha(raw: object) -> str | None:
+    """A lowercase git object name from a pytest-resources receipt, or None if absent or malformed."""
+    if not isinstance(raw, str):
+        return None
+    candidate = raw.strip().lower()
+    if len(candidate) not in (40, 64) or not all(c in "0123456789abcdef" for c in candidate):
+        return None
+    return candidate
 
 
 # A GitHub answer that a second ask usually gets (2 of 30 heads read on 2026-12-13 failed one jobs
@@ -1479,7 +1492,8 @@ def _merge_outcome(old: str | None, new: str) -> str:
 
 def _artifact_junits(zip_bytes: bytes) -> list[dict] | None:
     """Every `pytest-junit.xml` in an artifact zip, read in memory (nothing is extracted), with the
-    `pytest-collection.json` beside it when present. None when the zip is unreadable or too big."""
+    `pytest-collection.json` and `pytest-resources.json` beside it when present. None when the zip
+    is unreadable or too big."""
     import io
     import zipfile
 
@@ -1504,7 +1518,17 @@ def _artifact_junits(zip_bytes: bytes) -> list[dict] | None:
                     files = set(per_file) if isinstance(per_file, dict) else None
                 except (ValueError, AttributeError):
                     files = None
-            found.append({"cases": cases, "files": files})
+            tested_sha = None
+            resources = name[: -len("pytest-junit.xml")] + "pytest-resources.json"
+            if resources in infos and infos[resources].file_size <= CI_JUNIT_MAX_BYTES:
+                try:
+                    receipt = json.loads(archive.read(infos[resources]))
+                    tested_sha = _attested_tested_sha(
+                        (receipt.get("context") or {}).get("tested_sha")
+                    )
+                except (ValueError, AttributeError):
+                    tested_sha = None
+            found.append({"cases": cases, "files": files, "tested_sha": tested_sha})
         return found
     except (zipfile.BadZipFile, OSError, ValueError):
         return None
@@ -1657,6 +1681,9 @@ def ci_junit_collection(repo: str, head: str, *, gh=None) -> dict:
     fetch = gh or _gh_api_bytes
     if str(os.environ.get(CI_JUNIT_FLAG, "1")).strip() == "0":
         return {"source": None, "unknown": f"{CI_JUNIT_FLAG}=0"}
+    head = head.strip().lower()
+    if len(head) not in (40, 64) or not all(c in "0123456789abcdef" for c in head):
+        return {"source": None, "unknown": "requested head is not a git object name"}
     try:
         listing = json.loads(
             fetch(
@@ -1676,7 +1703,8 @@ def ci_junit_collection(repo: str, head: str, *, gh=None) -> dict:
         repo_name = repo.split("/", 1)[-1]
         logs_enabled = str(os.environ.get(CI_LOG_FLAG, "1")).strip() != "0"
         for run in listing.get("workflow_runs") or []:
-            if run.get("head_sha") != head or run.get("conclusion") != "success":
+            run_head = str(run.get("head_sha") or "").strip().lower()
+            if run_head != head or run.get("conclusion") != "success":
                 continue
             jobs = json.loads(fetch(f"repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100"))
             if int(jobs.get("total_count") or 0) > 100:
@@ -1744,6 +1772,18 @@ def ci_junit_collection(repo: str, head: str, *, gh=None) -> dict:
                     continue
                 have[match.group(1)] = have.get(match.group(1), 0) + 1
                 for item in payload:
+                    attested = item.get("tested_sha")
+                    if not attested:
+                        return {
+                            "source": None,
+                            "unknown": f"artifact {art.get('name')!r} does not attest tested_sha",
+                        }
+                    if attested != head:
+                        return {
+                            "source": None,
+                            "unknown": f"artifact {art.get('name')!r} tested_sha {attested} "
+                            f"differs from requested head {head}",
+                        }
                     junits += 1
                     for key, outcome in item["cases"].items():
                         cases[key] = _merge_outcome(cases.get(key), outcome)

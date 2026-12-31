@@ -46,14 +46,26 @@ def junit(*cases: tuple[str, str, str]) -> bytes:
     ).encode()
 
 
-def artifact_zip(junit_bytes: bytes, per_file: dict | None = None, version: str = "3.13") -> bytes:
+def artifact_zip(
+    junit_bytes: bytes,
+    per_file: dict | None = None,
+    version: str = "3.13",
+    *,
+    tested_sha: str | None = HEAD,
+) -> bytes:
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
-        zf.writestr(f"runtimes/{version}/pytest-junit.xml", junit_bytes)
+        prefix = f"runtimes/{version}/"
+        zf.writestr(f"{prefix}pytest-junit.xml", junit_bytes)
         if per_file is not None:
             zf.writestr(
-                f"runtimes/{version}/pytest-collection.json",
+                f"{prefix}pytest-collection.json",
                 json.dumps({"complete": True, "per_file": per_file}),
+            )
+        if tested_sha is not None:
+            zf.writestr(
+                f"{prefix}pytest-resources.json",
+                json.dumps({"context": {"tested_sha": tested_sha}, "status": "COMPLETE"}),
             )
     return buf.getvalue()
 
@@ -85,7 +97,15 @@ class FakeGh:
         return json.dumps({"total_count": len(arts), "artifacts": arts}).encode()
 
 
-def gate_ci(junit_bytes: bytes, *, per_file=None, versions=("3.13",), attempt=2, extra_jobs=()):
+def gate_ci(
+    junit_bytes: bytes,
+    *,
+    per_file=None,
+    versions=("3.13",),
+    attempt=2,
+    extra_jobs=(),
+    tested_sha=HEAD,
+):
     runs = [{"id": 1, "head_sha": HEAD, "conclusion": "success", "run_attempt": attempt}]
     jobs = [{"name": f"Python CI / python {v}", "steps": [PYTEST_STEP]} for v in versions] + list(
         extra_jobs
@@ -94,7 +114,10 @@ def gate_ci(junit_bytes: bytes, *, per_file=None, versions=("3.13",), attempt=2,
         {"id": 100 + i, "name": f"gate-coverage-{v}-{attempt}", "size_in_bytes": 1000}
         for i, v in enumerate(versions)
     ]
-    zips = {100 + i: artifact_zip(junit_bytes, per_file, v) for i, v in enumerate(versions)}
+    zips = {
+        100 + i: artifact_zip(junit_bytes, per_file, v, tested_sha=tested_sha)
+        for i, v in enumerate(versions)
+    }
     return FakeGh(runs, {1: jobs}, {1: artifacts}, zips)
 
 
@@ -203,6 +226,34 @@ class CollectorTests(unittest.TestCase):
             job = {"name": "integration", "steps": [{"name": name, "conclusion": "success"}]}
             gh = gate_ci(junit(("tests.test_x", "test_a", "passed")), extra_jobs=[job])
             self.assertIsNone(self.collect(gh)["source"], name)
+
+    def test_tested_sha_mismatch_returns_unknown_not_ci_junit(self):
+        merge_head = "d" * 40
+        gh = gate_ci(
+            junit(("tests.test_x", "test_a", "passed")),
+            per_file={"tests/test_x.py": 1},
+            tested_sha=merge_head,
+        )
+        got = self.collect(gh)
+        self.assertIsNone(got["source"])
+        self.assertIn("differs from requested head", got["unknown"])
+        self.assertIn(merge_head, got["unknown"])
+
+    def test_missing_tested_sha_attestation_is_unknown(self):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr(
+                "runtimes/3.13/pytest-junit.xml", junit(("tests.test_x", "test_a", "passed"))
+            )
+        gh = FakeGh(
+            [{"id": 1, "head_sha": HEAD, "conclusion": "success", "run_attempt": 2}],
+            {1: [{"name": "Python CI / python 3.13", "steps": [PYTEST_STEP]}]},
+            {1: [{"id": 100, "name": "gate-coverage-3.13-2", "size_in_bytes": 1000}]},
+            {100: buf.getvalue()},
+        )
+        got = self.collect(gh)
+        self.assertIsNone(got["source"])
+        self.assertIn("does not attest tested_sha", got["unknown"])
 
     def test_kill_switch_and_errors_are_unknown(self):
         with patch.dict(os.environ, {gate.CI_JUNIT_FLAG: "0"}):
