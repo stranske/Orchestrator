@@ -53,7 +53,7 @@ def brain(monkeypatch, tmp_path):
 
 
 def _fake_readers(*relations: str):
-    agents = stated_repair_reader.READER_AGENTS
+    agents = stated_repair_reader.READER_AGENTS[: stated_repair_reader.READERS_NEEDED]
 
     def resolve(*_args, **_kwargs):
         answers = {agent: relations[i] for i, agent in enumerate(agents)}
@@ -736,7 +736,94 @@ def test_the_sweep_line_counts_answers_and_names_why_the_rest_failed(brain):
         _reader_fn=lambda _agent, _prompt: {"exit": 2, "output": "", "error": refusal},
     )
     line = durability_sweep.summary_line(res)
-    assert f"offloads used 1, answered 0; unanswered 1x gemini: {refusal}, deferred" in line, line
+    asked = len(stated_repair_reader.READER_AGENTS)  # each refusal moves on to the next reader
+    assert f"offloads used {asked}, answered 0; unanswered 1x codex: {refusal}" in line, line
+
+
+def _hold(monkeypatch, *agents: str):
+    import dispatcher
+
+    monkeypatch.setattr(
+        dispatcher, "shed_hold", lambda agent: f"{agent} is held" if agent in agents else None
+    )
+
+
+def _resolve(reader, judgments: dict) -> dict:
+    fix_ctx = {"number": 1301, "title": "fix: docs", "body": TEXT_1297}
+    return stated_repair_reader.resolve(
+        ORCH, 1297, "earlier", fix_ctx, _offload_fn=reader, judgments=judgments, now=NOW
+    )
+
+
+@pytest.mark.parametrize("held", [("codex",), ("gemini", "cursor"), ("codex", "gemini")])
+def test_a_reader_on_hold_is_replaced_and_never_asked(monkeypatch, held):
+    """On 2026-12-31 all 40 questions of a sweep went to a held Gemini, and nothing was read."""
+    _hold(monkeypatch, *held)
+    asked: list[str] = []
+
+    def reader(agent: str, _prompt: str) -> dict:
+        asked.append(agent)
+        return {"exit": 0, "output": '{"relation": "left_out"}'}
+
+    assert _resolve(reader, {})["status"] == "rejected"
+    assert len(asked) == 2 and not set(asked) & set(held), asked
+
+
+def test_a_reader_that_fails_is_replaced(monkeypatch):
+    first = stated_repair_reader.READER_AGENTS[0]
+
+    def reader(agent: str, _prompt: str) -> dict | None:
+        return None if agent == first else {"exit": 0, "output": '{"relation": "left_out"}'}
+
+    out = _resolve(reader, {})
+    assert out["status"] == "rejected" and first not in out["answers"], out
+
+
+def test_an_answer_from_another_readers_family_does_not_count(monkeypatch):
+    """Gemini's tool can fall back to a Claude model; Claude twice is one family, not two."""
+    import dispatcher
+
+    models = {
+        "claude": "claude-sonnet-5-6",
+        "gemini": "claude-sonnet-5-5-high",
+        "cursor": "composer",
+    }
+
+    def offload(agent: str, _prompt: str, **_kwargs) -> dict:
+        if agent == "codex":
+            return {"exit": 1, "error": "down"}
+        return {"exit": 0, "model": models[agent], "output": '{"relation": "fault_repaired"}'}
+
+    monkeypatch.setattr(dispatcher, "offload", offload)
+    assert set(_resolve(None, {})["answers"]) == {"claude", "cursor"}
+
+
+def test_answers_stored_by_the_earlier_readers_still_count():
+    stored = {"gemini": "fault_repaired", "cursor": "fault_repaired", "status": "confirmed"}
+    key = stated_repair_reader.pair_key(ORCH, 1297, 1301)
+    asked: list[str] = []
+    out = _resolve(lambda agent, _prompt: asked.append(agent), {key: stored})
+    assert out["status"] == "confirmed" and asked == []
+
+
+@pytest.mark.parametrize("free", [0, 1])
+def test_a_sweep_with_too_few_free_readers_asks_nobody_and_says_so(brain, monkeypatch, free):
+    """One free reader cannot give a verdict, and a question would start the row's 7-day clock."""
+    _hold(monkeypatch, *stated_repair_reader.READER_AGENTS[free:])
+    merged_at = NOW - 40 * DAY
+    _backfill_row("run-held", 1297, merged_at)
+    asked: list[str] = []
+    for now in (NOW, NOW + RETRY + DAY):
+        res = _sweep(
+            PrView({(ORCH, 1297): _merged_pr(1297, merged_at)}),
+            FixSearch({ORCH: [_fix(1301, merged_at + DAY, TEXT_1297)]}),
+            _reader_fn=lambda agent, _prompt: asked.append(agent),
+            now=now,
+        )
+        line = durability_sweep.summary_line(res)
+        assert asked == [] and _row("run-held")[0] == "broke_later"
+        assert "offloads used 0, answered 0; on a quota hold" in line, line
+        assert "deferred 0 (reader offload budget) and 1 (too few readers free)" in line, line
 
 
 def test_the_sweep_line_counts_two_answers(brain):
