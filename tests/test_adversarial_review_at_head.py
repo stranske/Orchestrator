@@ -760,6 +760,47 @@ def test_only_the_first_codex_reading_asks_for_others(monkeypatch):
     assert '"others"' not in prompts[adversarial.SECOND_READER_AGENT]
 
 
+def test_a_merged_change_is_read_against_newer_main(monkeypatch, tmp_path):
+    """On 2026-12-31, 6 of 20 further findings named faults that main had lost days before."""
+
+    def git(*args: str) -> str:
+        ident = ("-c", "user.name=t", "-c", "user.email=t@example.invalid")
+        done = subprocess.run(
+            ["git", "-C", str(tmp_path), *ident, *args], capture_output=True, text=True, check=True
+        )
+        return done.stdout.strip()
+
+    prompts: list[str] = []
+
+    def offload(_agent, prompt, **_kwargs):
+        prompts.append(prompt)
+        return {"output": '{"blocker": false, "severity": "none"}', "exit": 0}
+
+    monkeypatch.setattr(adversarial, "_capability_heartbeat", lambda: None)
+    monkeypatch.setattr(adversarial, "_git_write_boundary", lambda *a: {"protect": [], "allow": []})
+    monkeypatch.setattr(adversarial.dispatcher, "offload", offload)
+
+    git("init", "-q")
+    commits = []
+    for name in ("base", "merged", "newer"):
+        git("commit", "-q", "--allow-empty", "-m", name)
+        commits.append(git("rev-parse", "HEAD"))
+    _base, merged, newer = commits
+
+    def asked(head: str, main: str) -> bool:
+        git("update-ref", "refs/remotes/origin/main", main)
+        git("checkout", "-q", "--detach", head)
+        adversarial.review(str(tmp_path), ["codex"], "ctx", further_findings=True)
+        told = "git show origin/main:" in prompts[-1]
+        # pass_followups looks the cited line up in the reviewed commit, so that is where it counts.
+        assert told == ("file:line as it stands in this worktree" in prompts[-1])
+        return told
+
+    assert asked(merged, newer)  # merged earlier, main moved on
+    assert not asked(newer, newer)  # merged just now: both are the same code
+    assert not asked(newer, merged)  # not merged yet: main cannot have its faults
+
+
 def test_claude_as_first_reader_gets_its_own_command(monkeypatch, tmp_path):
     prompts: list[tuple[str, str]] = []
     ranges = {"branch": ("a" * 40, "b" * 40), "squash": ("c" * 40, "d" * 40)}
