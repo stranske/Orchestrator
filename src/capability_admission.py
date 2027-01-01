@@ -910,7 +910,7 @@ def admit(
 def preflight(
     spec: dict,
     *,
-    scan_root: pathlib.Path | None = None,
+    scan_root: pathlib.Path | str | None = None,
     feature_registry: pathlib.Path | None = None,
 ) -> dict:
     """Answer admission for a capability that does NOT exist yet, from a proposed record.
@@ -1151,7 +1151,7 @@ def _docstring_at(path: pathlib.Path) -> tuple[int, str]:
 def existing_structures(
     spec: dict,
     *,
-    root: pathlib.Path | None = None,
+    root: pathlib.Path | str | None = None,
     registry_path: pathlib.Path | None = None,
 ) -> dict:
     """Structures the feature scan sees that match the spec's concept terms. Never raises.
@@ -1174,6 +1174,9 @@ def existing_structures(
         import feature_scan
         import features
 
+        # Path("") becomes ".", which can replay a different tree.
+        if root == "":
+            raise ValueError("scan root path is empty")
         scan_root = pathlib.Path(root) if root is not None else feature_scan.HERE
         if root is not None and not scan_root.is_dir():
             raise NotADirectoryError(f"scan root is not a directory: {scan_root}")
@@ -2105,8 +2108,11 @@ def _selftest() -> None:
     with tempfile.TemporaryDirectory(prefix="admission-replay-") as scratch:
         root = pathlib.Path(scratch)
         missing = root / "absent"
-        for overrides in ({"scan_root": missing}, {"feature_registry": missing}):
-            replay = preflight(spec, **overrides)
+        for replay in (
+            preflight(spec, scan_root=""),
+            preflight(spec, scan_root=missing),
+            preflight(spec, feature_registry=missing),
+        ):
             assert replay["dedup_scan"]["status"] == "unavailable", replay
         malformed = preflight({**spec, "concept_terms": 42}, scan_root=root)
         assert malformed["dedup_scan"]["status"] == "unavailable", malformed
@@ -2177,7 +2183,6 @@ def main() -> int:
     )
     ap.add_argument(
         "--scan-root",
-        type=pathlib.Path,
         metavar="DIR",
         help="with --preflight: module directory the dedup scan reads (replay a past tree)",
     )

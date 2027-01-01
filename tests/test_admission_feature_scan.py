@@ -212,26 +212,44 @@ def test_cli_preflight_rejects_unavailable_replay_paths(tree, invalid_input, mon
     assert recorded["scan_status"] == "unavailable"
 
 
-def test_cli_preflight_keeps_the_verdict_when_concept_terms_are_invalid(tree):
+def test_cli_preflight_distinguishes_empty_scan_root_from_current_directory(tree, monkeypatch):
+    root, registry = tree
+    monkeypatch.chdir(root)
+    args = ["--preflight", json.dumps(SPEC), "--feature-registry", str(registry)]
+
+    code, out, err = _cli([*args, "--scan-root", "."])
+    assert code == 0 and not err
+    assert json.loads(out)["dedup_scan"]["hits"] == 1
+
+    code, out, err = _cli([*args, "--scan-root", ""])
+    scan = json.loads(out)["dedup_scan"]
+    assert code == 0 and scan["status"] == "unavailable", scan
+    assert "scan root path is empty" in scan["reason"]
+    assert scan["note"] in err
+    assert admission.scan_hits()["scan_unavailable"] == 1
+
+
+@pytest.mark.parametrize("invalid_terms", [42, 0])
+def test_cli_preflight_keeps_the_verdict_when_concept_terms_are_invalid(tree, invalid_terms):
     root, registry = tree
     proposal = (
         admission.paths.TESTS_DIR
         / "rail_exercises/capability-admission-gate/arm-b/fixtures/admission_spec_ok.json"
     )
     spec = json.loads(proposal.read_text())
+    args = ["--scan-root", str(root), "--feature-registry", str(registry)]
+    code, out, err = _cli(["--preflight", json.dumps(spec), *args])
+    expected = json.loads(out)
+    assert code == 0 and not err and expected["ready_to_build"] is True
+
     code, out, err = _cli(
-        [
-            "--preflight",
-            json.dumps({**spec, "concept_terms": 42}),
-            "--scan-root",
-            str(root),
-            "--feature-registry",
-            str(registry),
-        ]
+        ["--preflight", json.dumps({**spec, "concept_terms": invalid_terms}), *args]
     )
     result = json.loads(out)
     scan = result["dedup_scan"]
-    assert code == 0 and result["ready_to_build"] is True
+    assert code == 0
+    assert result["ready_to_build"] == expected["ready_to_build"]
+    assert result["declarable_missing"] == expected["declarable_missing"]
     assert scan["status"] == "unavailable" and "concept_terms" in scan["reason"]
     assert scan["note"] in err
     assert admission.scan_hits()["scan_unavailable"] == 1
