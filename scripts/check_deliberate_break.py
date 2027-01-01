@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import importlib.util
 import json
 import os
 import re
@@ -480,7 +481,7 @@ def _infer_break_file(break_line: str, named_line: str, markdown: str) -> str | 
         r"\b(?:drop|remove|omit)\s+`[^`]+`\s+from\s+the\s+text\b", break_line, re.IGNORECASE
     )
     if text_mutation:
-        implementation_paths = [
+        implementation_paths: list[str] = [
             path
             for path in re.findall(r"`(src/[^`:]+\.py)(?::[^`]+)?`", markdown)
             if _is_repo_relative_path(path)
@@ -1341,12 +1342,14 @@ def _count_direct_body_assertions(node: ast.AST) -> int:
     if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
         return 0
     count = 0
-    for child in node.body:
+    pending: list[ast.AST] = list(node.body)
+    while pending:
+        child = pending.pop()
+        # A nested function may never run, wherever it is defined.
         if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
-        for sub in ast.walk(child):
-            if _is_assertion_check(sub):
-                count += 1
+        count += _is_assertion_check(child)
+        pending.extend(ast.iter_child_nodes(child))
     return count
 
 
@@ -1914,6 +1917,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--pr-body-file")
     parser.add_argument("--pr-body-env", default="PR_BODY")
     parser.add_argument("--no-tamper-check", action="store_true")
+    parser.add_argument(
+        "--artifact-out", type=Path, help="Write gate-deliberate-break/v1 JSON for the verifier"
+    )
+    parser.add_argument("--pull-number", type=int)
+    parser.add_argument("--head-sha")
     args = parser.parse_args(argv)
 
     try:
@@ -1951,6 +1959,27 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(marker_hint, file=sys.stderr)
     _write_github_output(verdict=str(result["verdict"]))
+    if args.artifact_out is not None and result.get("verdict") != VERDICT_SKIPPED:
+        helper_path = (
+            Path(__file__).resolve().parent / "verifier" / "gate_deliberate_break_evidence.py"
+        )
+        helper_spec = importlib.util.spec_from_file_location(
+            "gate_deliberate_break_evidence", helper_path
+        )
+        if helper_spec is None or helper_spec.loader is None:
+            raise ImportError(f"unable to load gate deliberate-break helper from {helper_path}")
+        helper = importlib.util.module_from_spec(helper_spec)
+        helper_spec.loader.exec_module(helper)
+        build_gate_artifact_document = helper.build_gate_artifact_document
+
+        pull_number = args.pull_number
+        if pull_number is None:
+            raw_pull = os.environ.get("GATE_PR_NUMBER") or os.environ.get("PR_NUMBER")
+            if raw_pull and str(raw_pull).isdigit():
+                pull_number = int(raw_pull)
+        head_sha = args.head_sha or os.environ.get("GATE_HEAD_SHA") or args.head
+        payload = build_gate_artifact_document(result, pull_number=pull_number, head_sha=head_sha)
+        args.artifact_out.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
     print(json.dumps(result, sort_keys=True))
     return 0 if passed else 1
 
