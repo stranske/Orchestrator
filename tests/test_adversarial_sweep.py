@@ -225,12 +225,13 @@ def test_the_passes_of_a_day_reach_the_daily_limit(tmp_path):
     """On 31 December 77 merges arrived and 48 reviews started: a day of passes must start more."""
     facts = {f"{R}#{n}": fact() for n in range(1, 131)}
     rows = {ref: ("codex/x", "stranske") for ref in facts}
-    begun = 0
-    for n in range(14):  # each review is over before the next pass
-        _, panels = go(tmp_path, rows, facts, now=NOW + n * 6000)
+    for n in range(14):  # each review is over, with its verdict, before the next pass
+        now = NOW + n * 6000
+        report, panels = go(tmp_path, rows, facts, now=now)
         assert len(panels.calls) <= sweep.MAX_RUNNING
-        begun += len(panels.calls)
-    assert begun == sweep.MAX_STARTS_PER_DAY > 77
+        for target, head, *_ in panels.calls:
+            record(tmp_path, target, "PASS", head, recorded_at=now + 90)
+    assert report["last_24h"]["first_starts"] == sweep.MAX_STARTS_PER_DAY > 77
 
 
 def test_many_open_followups_slow_the_reviews(tmp_path, monkeypatch):
