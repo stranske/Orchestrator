@@ -180,37 +180,33 @@ def test_cli_preflight_reports_an_unavailable_scan_on_stderr(tree):
     assert admission.scan_hits()["scan_unavailable"] == 1
 
 
-@pytest.mark.parametrize("invalid_input", ["missing-root", "file-root", "missing-registry"])
-def test_cli_preflight_rejects_unavailable_replay_paths(tree, invalid_input, monkeypatch):
+@pytest.mark.parametrize(
+    ("option", "path", "error"),
+    [
+        ("--scan-root", "src/missing", "NotADirectoryError"),
+        ("--scan-root", "src/stall_detector.py", "NotADirectoryError"),
+        ("--feature-registry", "missing.json", "FileNotFoundError"),
+        ("--feature-registry", "missing-parent/features.json", "FileNotFoundError"),
+    ],
+)
+def test_cli_preflight_rejects_unavailable_replay_paths(tree, option, path, error, monkeypatch):
     root, registry = tree
-    snapshot = root.parent
-    monkeypatch.chdir(snapshot)
-    if invalid_input == "missing-root":
-        bad_path = root = root / "missing"
-    elif invalid_input == "file-root":
-        bad_path = root = root / "stall_detector.py"
-    else:
-        bad_path = registry = registry.with_name("missing.json")
+    monkeypatch.chdir(root.parent)
+    replay_inputs = {"--scan-root": root.name, "--feature-registry": registry.name}
+    replay_inputs[option] = path
 
-    code, out, err = _cli(
-        [
-            "--preflight",
-            json.dumps(SPEC),
-            "--scan-root",
-            str(root.relative_to(snapshot)),
-            "--feature-registry",
-            str(registry.relative_to(snapshot)),
-        ]
-    )
+    args = [arg for pair in replay_inputs.items() for arg in pair]
+    code, out, err = _cli(["--preflight", json.dumps(SPEC), *args])
     result = json.loads(out)
     scan = result["dedup_scan"]
     assert code == 0 and scan["status"] == "unavailable", scan
-    assert bad_path.name in scan["reason"]
+    assert scan["reason"].startswith(f"{error}:") and path in scan["reason"]
     assert scan["note"] in err
     assert scan["matches"] == scan["registry_matches"] == []
     assert result["checks"]["dedup_recorded"]["ok"] is True
     recorded = json.loads(admission.preflight_runs_path().read_text())
     assert recorded["scan_status"] == "unavailable"
+    assert recorded["hits"] == recorded["registry_hits"] == 0
 
 
 def test_cli_preflight_distinguishes_empty_scan_root_from_current_directory(tree, monkeypatch):
@@ -257,7 +253,9 @@ def test_cli_preflight_reports_a_replay_root_that_cannot_be_listed(tree, monkeyp
     assert admission.scan_hits()["scan_unavailable"] == 1
 
 
-@pytest.mark.parametrize("invalid_terms", [42, 0])
+@pytest.mark.parametrize(
+    "invalid_terms", [42, 0, {"stall": True}], ids=["integer", "zero", "object"]
+)
 def test_cli_preflight_keeps_the_verdict_when_concept_terms_are_invalid(tree, invalid_terms):
     root, registry = tree
     proposal = (
