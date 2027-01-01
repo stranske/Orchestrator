@@ -135,30 +135,43 @@ def test_vetoed_offers_do_not_enter_the_pooled_bar(tmp_path, monkeypatch, group)
     for target in before_veto:
         offer(target, T0)
 
+    veto_at = T0 + DAY
+    veto_read_at = veto_at + lh.CLEAN_READ_S
+    ledger = capabilities.load(ledger_path, create=False)
+    rate_before_veto = {
+        pair: _read(ledger, before_veto, pair=pair, now=veto_at)["rate"] for pair in group
+    }
+    entries = {pair: {} for pair in group}
     lh.veto(hook, capability, path=hooks_path)
     for target in sorted(veto_only | reoffered):
-        held = offer(target, T0 + DAY)
+        held = offer(target, veto_at)
         assert held["hold"] == caps and held["invoke"] == [] and held["append"] == ""
     ledger = capabilities.load(ledger_path, create=False)
     for pair in group:
-        reading = _read(ledger, before_veto, pair=pair)
+        during_veto = _read(ledger, before_veto, pair=pair, now=veto_at)
+        assert during_veto["rate"] == rate_before_veto[pair] > 0
+        reading = _read(ledger, before_veto, pair=pair, now=veto_read_at, entry=entries[pair])
         assert reading["counts"] == {
             "invoke": {"judged": 1, "success": 1, "pending": 0},
             "hold": {"judged": 1, "success": 1, "pending": 0},
         }
+        assert entries[pair]["pooled_bar_results"] == dict.fromkeys(before_veto, True)
 
     lh.veto(hook, capability, path=hooks_path, clear=True)
+    reoffered_at = veto_read_at + DAY
     for target in reoffered:
-        offer(target, T0 + 2 * DAY)
+        offer(target, reoffered_at)
     ledger = capabilities.load(ledger_path, create=False)
     clean = before_veto | reoffered
     for pair in group:
-        reading = _read(ledger, clean, pair=pair, now=T0 + DAY + lh.CLEAN_READ_S)
+        entry = entries[pair]
+        reading = _read(ledger, clean, pair=pair, now=reoffered_at, entry=entry)
         for counts in reading["counts"].values():
             assert counts == {"judged": 1, "success": 1, "pending": 1}
-        reading = _read(ledger, clean, pair=pair)
+        reading = _read(ledger, clean, pair=pair, now=reoffered_at + lh.CLEAN_READ_S, entry=entry)
         for counts in reading["counts"].values():
             assert counts == {"judged": 2, "success": 2, "pending": 0}
+        assert entry["pooled_bar_results"] == dict.fromkeys(clean, True)
 
 
 def test_the_arrival_rate_counts_stalls_from_before_the_shared_test():
