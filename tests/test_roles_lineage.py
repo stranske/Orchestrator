@@ -185,8 +185,9 @@ def test_accepted_role_outcome_auto_links(
 
 
 @pytest.mark.parametrize("peer_verifier_verdict", [None, "PASS"])
+@pytest.mark.parametrize("pass_first", [True, False], ids=["pass-first", "peer-first"])
 def test_pending_pass_survives_unadjudicated_acting_run(
-    isolated_feedback: Path, peer_verifier_verdict: str | None
+    isolated_feedback: Path, peer_verifier_verdict: str | None, pass_first: bool
 ) -> None:
     target = "owner/repo#2389"
     role_run_id = "role:triage"
@@ -196,14 +197,19 @@ def test_pending_pass_survives_unadjudicated_acting_run(
         feedback.record_run(
             run_id, target, "implement", "cursor", influenced_by_role_run_ids=[role_run_id]
         )
-    feedback.record_outcome(
-        passed_run, adjudicated_verdict="PASS", merged=True, durability="pending"
+    outcomes = (
+        (passed_run, {"adjudicated_verdict": "PASS"}),
+        (pending_run, {"verifier_verdict": peer_verifier_verdict}),
     )
+    # The unadjudicated peer has the larger run ID in either arrival order.
+    for run_id, verdicts in outcomes if pass_first else reversed(outcomes):
+        feedback.record_outcome(run_id, merged=True, durability="pending", **verdicts)
 
-    # Both outcomes are pending. The unadjudicated peer has the larger run ID.
-    feedback.record_outcome(
-        pending_run, verifier_verdict=peer_verifier_verdict, merged=True, durability="pending"
-    )
+    with feedback._conn() as conn:
+        mirrored = conn.execute(
+            "SELECT adjudicated_verdict,durability FROM outcomes WHERE run_id=?", (role_run_id,)
+        ).fetchone()
+    assert mirrored == ("PASS", "pending")
 
     role_task = "role:triage"
     prior = 0.5
@@ -211,12 +217,6 @@ def test_pending_pass_survives_unadjudicated_acting_run(
     (weight,) = feedback.current_weights(role_task, version)
     assert weight["n_obs"] == 1, weight
     assert weight["posterior"] > prior, weight
-
-    with feedback._conn() as conn:
-        mirrored = conn.execute(
-            "SELECT adjudicated_verdict,durability FROM outcomes WHERE run_id=?", (role_run_id,)
-        ).fetchone()
-    assert mirrored == ("PASS", "pending")
 
 
 def test_rejected_role_records_disagreement_without_copied_success(
