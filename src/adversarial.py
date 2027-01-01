@@ -334,10 +334,28 @@ def review_enabled(env: Mapping[str, str] | None = None) -> bool:
     return str(env.get("ORCH_RUN_ADVERSARIAL_REVIEW", "1")).strip() != "0"
 
 
-def refute_prompt(context: str, *, further_findings: bool = False) -> str:
+def main_moved_on(worktree: str) -> bool:
+    """The reviewed commit is on main already and main has newer commits."""
+    head, main = _git_rev_parse(worktree, "HEAD"), _git_rev_parse(worktree, "origin/main")
+    return bool(head and main) and head != main and _git_merge_base(worktree, head, main) == head
+
+
+def refute_prompt(
+    context: str, *, further_findings: bool = False, main_is_newer: bool = False
+) -> str:
     """Refute-mode: the reviewer's job is to find the fatal flaw, not to bless. Default to blocked."""
     further_instructions = ""
     json_others = ""
+    # 6 of the first 20 further findings and 18 of 136 follow-up issues named a fault that main had
+    # already lost: the sweep reviews merges that can be days old (2027-01-01).
+    newer = (
+        "This change is on main already, and `origin/main` has newer commits. A problem counts only if "
+        "`origin/main` still has it. Before you name one, read the same code there "
+        "(`git show origin/main:<path>`, `git grep <name> origin/main`) and leave out what is already "
+        "fixed.\n\n"
+        if main_is_newer
+        else ""
+    )
     if further_findings:
         further_instructions = (
             "List up to four additional problems confirmed in the code in others. "
@@ -353,7 +371,7 @@ def refute_prompt(context: str, *, further_findings: bool = False) -> str:
         "NOT give the benefit of the doubt. Look for: incorrect logic, missed spec requirements, broken "
         "edge cases, security holes, data-loss risk, and anything that would fail in production.\n\n"
         f"CONTEXT: {context}\n\n"
-        f"{further_instructions}"
+        f"{newer}{further_instructions}"
         'Return STRICT JSON only: {"blocker": true|false, "severity": "none|low|medium|high|critical", '
         '"finding": "<the single most serious problem, with file:line if possible>", '
         f"{json_others}"
@@ -832,7 +850,11 @@ def review(
             prompt = claude_code_review_prompt(worktree)
             run_timeout = max(CLAUDE_CODE_REVIEW_MIN_TIMEOUT, timeout)
         else:
-            prompt = refute_prompt(context, further_findings=further_findings and r == "codex")
+            prompt = refute_prompt(
+                context,
+                further_findings=further_findings and r == "codex",
+                main_is_newer=main_moved_on(worktree),
+            )
             run_timeout = timeout
         mode = "assess" if r == "codex" else "full"  # read-only where supported
         started = time.time()

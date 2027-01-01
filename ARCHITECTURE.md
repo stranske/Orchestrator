@@ -1386,6 +1386,11 @@ the lane that merged. `merge_guard` still starts its own panel at once for the c
 switch: `ORCH_DISABLE_STEPS=adversarial-sweep`. (A trigger of the existing panel; the diagram's panel
 box is unchanged apart from its description.)
 
+**A merged change is read against newer main (2027-01-01).** The sweep reaches merges that are days old, and
+6 of its first 20 further findings, like 18 of 136 follow-up issues, named faults main had already lost. When
+the reviewed commit is on main and main has newer commits, the reviewer is told to look the same code up on
+`origin/main` and to name only what is still there. Claude's own review command does not get this text.
+
 **What a passing review found is filed too (2026-12-28, #2168).** A medium or high finding beside a PASS
 was stored and read by nobody: 52 of 115 passing reviews carried one, and 36 of 48 checked by another
 model were real. The same hourly step now calls `pass_followups.step`. It files one issue for each merge
