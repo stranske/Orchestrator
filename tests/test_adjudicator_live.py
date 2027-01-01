@@ -468,6 +468,31 @@ def test_failure_detail_unavailable_keeps_the_check_conclusion():
     assert runs[0]["log_unavailable"] == "check-run detail unavailable"
 
 
+def test_a_source_file_between_one_and_three_mib_reaches_the_prompt_limit(tmp_path):
+    live._toy_repository(tmp_path)
+    repository = tmp_path / "repo"
+    source_size = 1_170_000
+    (repository / "proof.txt").write_text("x" * source_size, encoding="utf-8")
+    live.retro._local_git(repository, "commit", "--amend", "--no-edit", "-a")
+    sha = live.retro._local_git(repository, "rev-parse", "HEAD").decode().strip()
+    row = {"target": "owner/repo#1"}
+    row["packet"] = live.retro.build_packet(row, live._evidence_for(sha))
+
+    case = live.certify(
+        row,
+        repository,
+        {"number": 1, "headRefOid": sha, "body": live.AC_BODY},
+        github_reader=lambda _args: {"total_count": 0, "check_runs": []},
+        runtime_events_reader=lambda: [],
+    )
+
+    collection = live.roles._collected_snapshot(case)["ground_truth_evidence"]["collected_evidence"]
+    assert "source_byte_limit_exceeded" not in {gap["kind"] for gap in collection["gaps"]}
+    (source,) = collection["sources"]
+    assert source["byte_length"] == source_size
+    assert source["complete"] and "bytes_utf8" in source
+
+
 def test_certification_keeps_the_qualified_prompt_size_refusal(world, monkeypatch):
     row = {
         "target": "owner/repo#1",
