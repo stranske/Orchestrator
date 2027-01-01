@@ -2352,14 +2352,30 @@ def continue_template(path: Path | None = None) -> str:
     raise RuntimeError(f"CONTINUE_PROMPT not found in {path or CLOSER_CORE / 'closer_core.py'}")
 
 
-def stall_context(c: dict, agent: str) -> dict:
+def _pr_only_stall(c: dict) -> bool:
+    return c.get("source") == "closer" and c.get("issue") is not None and c.get("pr") == c["issue"]
+
+
+def stall_context(c: dict, agent: str, snap: dict | None = None) -> dict:
     """The closer's `context` for closer:stall's preparers, as `start_repair` passes it."""
+    stall = {**(c.get("stall") or {}), "next_agent": agent}
+    if c.get("source") == "closer":
+        labels = (snap or {}).get("labels") or []
+        stall["pr_labels"] = labels
+        stall.pop("keepalive_comment", None)  # old selections used the live keepalive label
+        if "agents:keepalive" in labels:
+            for comment in reversed((snap or {}).get("comments") or []):
+                if "keepalive-state" in comment["body"]:
+                    stall["keepalive_comment"] = comment["body"][-20000:]
+                    break
+        if snap is not None:
+            stall["checks"] = snapshot_rollup(snap)
     return {
         "target": f"{c['repo']}#{c['issue']}",
-        "issue_body": c.get("body") or "",
+        "issue_body": ((snap or {}).get("body") if _pr_only_stall(c) else c.get("body")) or "",
         "lane": "closer",
         "paths": [],
-        "stall": {**(c.get("stall") or {}), "next_agent": agent},
+        "stall": stall,
     }
 
 
@@ -2371,21 +2387,28 @@ def stall_brief(
     template: str | None = None,
 ) -> str | None:
     """The continuation brief every arm shares, plus each capability's block (None when one has nothing
-    to add here). The judge's real plan is not retained, so `done`/`criteria`/`brief` are rebuilt from
-    the issue: identical in every arm, so only the capability's block differs between them."""
+    to add here). The judge's plan is rebuilt from the issue and the stall-time PR snapshot. Only
+    the capability's block differs between arms."""
     prep = preparers() if prep is None else prep
     template = continue_template() if template is None else template
     snap = load_snapshot(c)
-    cmds = "\n".join(f"- [ ] `{cmd}` passes" for cmd in c.get("commands") or [])
+    ctx = stall_context(c, agent or "replay", snap)
+    pr_only = _pr_only_stall(c)
+    commands = c.get("commands") or []
+    if pr_only and c.get("commands_from") == "issue":
+        commands = []  # legacy selections extracted these commands from the live PR body
+    cmds = "\n".join(f"- [ ] `{cmd}` passes" for cmd in commands)
     if snap is not None:  # what the PR's own checklist still listed at the stall, then the tests
         cmds = "\n".join(unchecked_boxes(snap["body"]) + ([cmds] if cmds else []))
+    subject = "The PR at the stall" if pr_only else "The issue this PR implements"
+    title = (snap or {}).get("title") if pr_only else c.get("title")
     text = template.format(
         target=f"{c['repo']}#{c['issue']}",
         issue=c["issue"],
         pr=c.get("pr") or "?",
         done="the commits already on this branch (see `git log`): the previous worker's attempt",
         criteria=cmds or "- (see the issue)",
-        brief=f"The issue this PR implements:\n{c.get('title') or ''}\n\n{c.get('body') or ''}",
+        brief=f"{subject}:\n{title or ''}\n\n{ctx['issue_body']}",
     )
     text += "\n\n" + ENV_NOTE + "\n" + REPLAY_REMOTE_NOTE
     if snap is not None:
@@ -2397,9 +2420,6 @@ def stall_brief(
             + (f"; failing: {', '.join(failing[:8])}" if failing else "")
             + "."
         )
-    ctx = stall_context(c, agent or "replay")
-    if snap is not None:
-        ctx["stall"]["checks"] = snapshot_rollup(snap)
     for cap in sorted(set(caps)):
         fn = prep.get(cap)
         block = fn(ctx) if fn else None
@@ -2473,34 +2493,44 @@ def continuations(rounds: Path, since: str = STALL_SINCE) -> dict[tuple[str, int
 
 
 STALL_PR_QUERY = """query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){
- merged mergeCommit{oid} labels(first:50){nodes{name}} files(first:100){nodes{path}}
+ merged mergeCommit{oid} files(first:100){nodes{path}}
  commits(last:100){nodes{commit{oid committedDate}}}
- closingIssuesReferences(first:5){nodes{number title body}}
- comments(last:100){nodes{body createdAt userContentEdits(first:100){nodes{editedAt diff}}}}}}}"""
+ closingIssuesReferences(first:5){nodes{number title body}}}}}"""
 
 
 # ---- the PR as it stood at the stall (2026-12-10)
 # A takeover agent in production reads the stalled PR: its body (the keepalive checklist says what is
 # left), comments, reviews, diff and CI. The replay serves exactly that, frozen at the stall: the body
-# and comments as they read then (edit history), reviews submitted before it, check runs completed by
-# it, the diff of the stall head, and the failing jobs' log tails. Measured on the 14 usable real
-# stalls: 7 carried unchecked boxes at the stall, 2 a red test check; 4 bodies changed afterwards, so
+# and comments as they read then (edit history), labels from the timeline, reviews submitted before
+# it, checks completed by it, the diff of the stall head, and the failing jobs' log tails. On the 14
+# usable real stalls, 7 carried unchecked boxes at the stall and 2 a red test check. 4 bodies changed, so
 # the live PR would leak the ending. Every arm of a situation gets the same snapshot.
-SNAPSHOT_VERSION = (
-    "2"  # 2: diff from the base commit; identity-checked cache; failures never cached
-)
+SNAPSHOT_VERSION = "3"  # 3: the brief, preparers and gh use historical PR body and labels
+LABEL_EVENTS = """pageInfo{hasNextPage endCursor} nodes{__typename
+ ... on LabeledEvent{createdAt label{name}} ... on UnlabeledEvent{createdAt label{name}}}"""
+LABEL_TYPES = "[LABELED_EVENT,UNLABELED_EVENT]"
 SNAPSHOT_QUERY = """query($o:String!,$r:String!,$n:Int!,$h:GitObjectID!){repository(owner:$o,name:$r){
  pullRequest(number:$n){number title body createdAt baseRefName baseRefOid headRefName url
   userContentEdits(first:100){nodes{editedAt diff}}
   comments(first:100){totalCount pageInfo{hasNextPage endCursor} nodes{author{login} body createdAt
    userContentEdits(first:50){nodes{editedAt diff}}}}
-  reviews(first:100){nodes{author{login} state body submittedAt}}}
+  reviews(first:100){nodes{author{login} state body submittedAt}}
+  timelineItems(first:100,itemTypes:%s){%s}}
  object(oid:$h){... on Commit{checkSuites(first:50){nodes{workflowRun{workflow{name}}
-  checkRuns(first:80){nodes{name status conclusion startedAt completedAt databaseId title summary}}}}}}}}"""
+  checkRuns(first:80){nodes{name status conclusion startedAt completedAt databaseId title summary}}}}}}}}""" % (
+    LABEL_TYPES,
+    LABEL_EVENTS,
+)
 COMMENTS_PAGE_QUERY = """query($o:String!,$r:String!,$n:Int!,$after:String!){repository(owner:$o,name:$r){
  pullRequest(number:$n){comments(first:100,after:$after){pageInfo{hasNextPage endCursor}
   nodes{author{login} body createdAt userContentEdits(first:50){nodes{editedAt diff}}}}}}}"""
+LABELS_PAGE_QUERY = """query($o:String!,$r:String!,$n:Int!,$after:String!){repository(owner:$o,name:$r){
+ pullRequest(number:$n){timelineItems(first:100,after:$after,itemTypes:%s){%s}}}}""" % (
+    LABEL_TYPES,
+    LABEL_EVENTS,
+)
 MAX_COMMENT_PAGES = 10  # 1,000 comments before a stall; past that the snapshot says it is short
+MAX_LABEL_PAGES = 10
 FAILING_CONCLUSIONS = {"FAILURE", "TIMED_OUT", "CANCELLED", "STARTUP_FAILURE", "ACTION_REQUIRED"}
 SNAPSHOT_LOGS, SNAPSHOT_LOG_TAIL, SNAPSHOT_DIFF_CAP = 3, 3000, 300_000
 
@@ -2526,6 +2556,15 @@ def snapshot_from(d: dict, c: dict) -> dict:
             who = (cm.get("author") or {}).get("login")
             comments.append({"author": {"login": who}, "body": text, "createdAt": cm["createdAt"]})
     reviews = [r for r in pr["reviews"]["nodes"] if r.get("submittedAt") and r["submittedAt"] <= at]
+    labels: set[str] = set()
+    for event in (pr.get("timelineItems") or {}).get("nodes", []):
+        name = (event.get("label") or {}).get("name")
+        if not name or event["createdAt"] > at:
+            continue
+        if event["__typename"] == "LabeledEvent":
+            labels.add(name)
+        else:
+            labels.discard(name)
     checks = []
     for suite in ((d.get("object") or {}).get("checkSuites") or {}).get("nodes") or []:
         wf = ((suite.get("workflowRun") or {}).get("workflow") or {}).get("name")
@@ -2557,7 +2596,7 @@ def snapshot_from(d: dict, c: dict) -> dict:
         "baseRefOid": pr.get("baseRefOid"),
         "headRefName": pr.get("headRefName"),
         "url": pr.get("url"),
-        "labels": list((c.get("stall") or {}).get("pr_labels") or []),
+        "labels": sorted(labels),
         "comments": comments,
         "comments_truncated": truncated,
         "reviews": reviews,
@@ -2648,9 +2687,10 @@ def capture_snapshot(c: dict) -> dict:
     if have is not None:
         return have
     owner, name = c["repo"].split("/")
+    pr_args = {"o": owner, "r": name, "n": c["pr"]}
     repo_d = _graphql(
         SNAPSHOT_QUERY,
-        {"o": owner, "r": name, "n": c["pr"]},
+        pr_args,
         {"h": c["base"]},
         f"{c['repo']}#{c['pr']}",
     )
@@ -2662,12 +2702,31 @@ def capture_snapshot(c: dict) -> dict:
             break
         more = _graphql(
             COMMENTS_PAGE_QUERY,
-            {"o": owner, "r": name, "n": c["pr"]},
+            pr_args,
             {"after": page["endCursor"]},
             f"comments {c['repo']}#{c['pr']}",
         )["pullRequest"]["comments"]
         comments["nodes"] = nodes + more["nodes"]
         comments["pageInfo"] = more["pageInfo"]
+    timeline = repo_d["pullRequest"].get("timelineItems") or {}
+    page_info = timeline.get("pageInfo") or {}
+    nodes = timeline.get("nodes") or []
+    for page_index in range(MAX_LABEL_PAGES):
+        if not page_info.get("hasNextPage") or (nodes and nodes[-1]["createdAt"] > c["stall_at"]):
+            break
+        if page_index == MAX_LABEL_PAGES - 1:
+            raise RuntimeError(
+                f"snapshot label history does not reach the stall for {c['repo']}#{c['pr']}"
+            )
+        page = _graphql(
+            LABELS_PAGE_QUERY,
+            pr_args,
+            {"after": page_info["endCursor"]},
+            f"labels {c['repo']}#{c['pr']}",
+        )["pullRequest"]["timelineItems"]
+        nodes = page["nodes"]
+        timeline["nodes"].extend(nodes)
+        page_info = page["pageInfo"]
     snap = snapshot_from(repo_d, c)
     snap["comments_paged"] = True
     # The base as a commit, never the branch: a merged PR's base branch now contains the stall head,
@@ -2801,7 +2860,19 @@ def stall_population(cands: list[dict], constructed: bool = False) -> list[dict]
     constructed (S2) situations the named commands PASS at the stall tree; only the merged PR's later
     tests fail, which no agent at the stall could know. Their rows stay on file (this filters the
     situations, never the stored rows); --constructed brings them back."""
-    return list(cands) if constructed else [x for x in cands if x.get("source") != "attempt"]
+    out = []
+    for c in cands:
+        if not constructed and c.get("source") == "attempt":
+            continue
+        if _pr_only_stall(c) and c.get("commands_from") == "issue":
+            # Reuse the touched tests in saved selections without running commands from the live PR.
+            cmds, files, why = pr_test_command(c.get("test_files") or [])
+            if not cmds:
+                print(f"reselect stall {c['repo']}#{c['pr']}: {why}", file=sys.stderr)
+                continue
+            c = {**c, "commands": cmds, "test_files": files, "commands_from": "pr-tests"}
+        out.append(c)
+    return out
 
 
 def closer_stall(
@@ -2835,12 +2906,10 @@ def closer_stall(
         return None, "no continuation left work after it"
     i, head = chosen
     at = dispatches[i]["ts"]
-    labels = [n["name"] for n in d["labels"]["nodes"]]
     stall: dict[str, Any] = {
         "pr": f"{repo}#{pr}",
         "attempt": i,
         "agents": [x["agent"] for x in dispatches[:i]],
-        "pr_labels": labels,
         "stage": None,
         "checks": None,
         "head_moved": False,
@@ -2857,15 +2926,6 @@ def closer_stall(
             own.parent.mkdir(parents=True, exist_ok=True)
             own.write_text(cut, encoding="utf-8")
             stall["log"] = str(own)
-    if "agents:keepalive" in labels:
-        bodies = [
-            comment_at(cm, at)
-            for cm in d["comments"]["nodes"]
-            if "keepalive-state" in (cm.get("body") or "")
-        ]
-        known = [b for b in bodies if b and "keepalive-state" in b]
-        if known:
-            stall["keepalive_comment"] = known[-1][-20000:]
     return {
         "kind": "stall",
         "source": "closer",
@@ -2920,8 +2980,15 @@ def select_closer_stalls(
                 ).stdout
             )["data"]["repository"]["pullRequest"]
             number = int(target.split("#")[1])
-            issue = next(
-                (x for x in d["closingIssuesReferences"]["nodes"] if x["number"] == number), None
+            # GitHub's issues endpoint also accepts PR numbers and would return the live PR body.
+            # PR-only targets use the touched tests for scoring and the snapshot for brief text.
+            issue = (
+                {}
+                if number == pr
+                else next(
+                    (x for x in d["closingIssuesReferences"]["nodes"] if x["number"] == number),
+                    None,
+                )
             )
             if issue is None:
                 await_api_budget()
@@ -4258,7 +4325,6 @@ def selftest() -> int:
     fz_c = {
         "stall_at": "2026-11-10T05:00:00Z",
         "base": "h1",
-        "stall": {"pr_labels": ["agents:keepalive"]},
     }
     fz_d: dict[str, Any] = {
         "pullRequest": {
@@ -4270,6 +4336,20 @@ def selftest() -> int:
                 "nodes": [
                     {"editedAt": "2026-11-09T01:00:00Z", "diff": "- [x] a\n- [ ] b"},
                     {"editedAt": "2026-11-11T00:00:00Z", "diff": "- [x] a\n- [x] b"},
+                ]
+            },
+            "timelineItems": {
+                "nodes": [
+                    {
+                        "__typename": "LabeledEvent",
+                        "createdAt": "2026-11-09T01:00:00Z",
+                        "label": {"name": "agents:keepalive"},
+                    },
+                    {
+                        "__typename": "UnlabeledEvent",
+                        "createdAt": "2026-11-11T00:00:00Z",
+                        "label": {"name": "agents:keepalive"},
+                    },
                 ]
             },
             "comments": {
@@ -4510,7 +4590,6 @@ def selftest() -> int:
     gh = {
         "merged": True,
         "mergeCommit": {"oid": "M"},
-        "labels": {"nodes": [{"name": "agents:keepalive"}]},
         "files": {"nodes": [{"path": "tests/test_a.py"}]},
         "commits": {
             "nodes": [
@@ -4519,9 +4598,7 @@ def selftest() -> int:
                 {"commit": {"oid": "c3", "committedDate": "2026-12-04T00:00:00Z"}},
             ]
         },
-        "comments": {"nodes": [{**cm, "body": "<!-- keepalive-state:v1 {} -->"}]},
     }
-    cm["userContentEdits"]["nodes"][1]["diff"] = "<!-- keepalive-state:v1 {} --> first"
     issue = {
         "title": "t",
         "body": "## Acceptance Criteria\n- [ ] `pytest tests/test_a.py` passes\n",
@@ -4552,8 +4629,12 @@ def selftest() -> int:
         sit is not None and sit["stall"]["agents"] == ["vibe"] and "log" not in sit["stall"],
         "prior agents named; a log that is gone is left out (stall-watcher not applicable)",
     )
+    historical = {**snap, "comments": [{"body": "<!-- keepalive-state:v1 {} --> first"}]}
     ok(
-        sit is not None and sit["stall"].get("keepalive_comment", "").endswith("first"),
+        sit is not None
+        and stall_context(sit, "cursor", historical)["stall"]
+        .get("keepalive_comment", "")
+        .endswith("first"),
         "the keepalive state as it read at the stall",
     )
     ok(
