@@ -141,6 +141,7 @@ R = "stranske/Ready"
 
 def test_a_backlog_fills_every_free_place(tmp_path, monkeypatch):
     monkeypatch.setattr(sweep, "MAX_RUNNING", 2)
+    monkeypatch.setattr(sweep, "MAX_STARTS_PER_DAY", 48)
     facts = {f"{R}#{n}": fact() for n in range(1, 31)}
     rows = {ref: ("codex/x", "stranske") for ref in facts}
     report, panels = go(tmp_path, rows, facts)
@@ -152,7 +153,7 @@ def test_a_backlog_fills_every_free_place(tmp_path, monkeypatch):
     report, panels = go(tmp_path, rows, facts, now=NOW + 1, alive=lambda pid: pid == 1001)
     assert report["counts"]["running"] == 1 and len(panels.calls) == 1
 
-    # A retry spends one of the 48 slots even though it does not count as a first start.
+    # A retry spends one of the daily slots even though it does not count as a first start.
     state_path = tmp_path / sweep.STATE_FILE
     state = json.loads(state_path.read_text())
     cap_now = NOW + 3600
@@ -221,15 +222,16 @@ def test_a_merge_leaves_the_list_after_three_days_and_is_counted(tmp_path):
 
 
 def test_the_passes_of_a_day_reach_the_daily_limit(tmp_path):
-    """Two for each of the 14 passes a day (30 December) gave 28 starts; the limit of 48 was never reached."""
-    facts = {f"{R}#{n}": fact() for n in range(1, 71)}
+    """On 31 December 77 merges arrived and 48 reviews started: a day of passes must start more."""
+    facts = {f"{R}#{n}": fact() for n in range(1, 131)}
     rows = {ref: ("codex/x", "stranske") for ref in facts}
-    begun = 0
-    for n in range(14):  # each review is over before the next pass
-        _, panels = go(tmp_path, rows, facts, now=NOW + n * 6000)
+    for n in range(14):  # each review is over, with its verdict, before the next pass
+        now = NOW + n * 6000
+        report, panels = go(tmp_path, rows, facts, now=now)
         assert len(panels.calls) <= sweep.MAX_RUNNING
-        begun += len(panels.calls)
-    assert begun == sweep.MAX_STARTS_PER_DAY == 48
+        for target, head, *_ in panels.calls:
+            record(tmp_path, target, "PASS", head, recorded_at=now + 90)
+    assert report["last_24h"]["first_starts"] == sweep.MAX_STARTS_PER_DAY > 77
 
 
 def test_many_open_followups_slow_the_reviews(tmp_path, monkeypatch):

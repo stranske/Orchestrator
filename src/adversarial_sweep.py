@@ -48,9 +48,11 @@ RUNNING_MAX_S = 6 * 3600  # a recycled pid cannot hold a slot longer than this
 RETRY_AFTER_S = 12 * 3600  # an inconclusive panel is usually a provider out of capacity
 MAX_STARTS = 3
 MAX_START_FAILURES = 3  # one run: an outage must not walk the whole backlog inside the tick
-MAX_RUNNING = 4  # 14 passes a day (measured 2026-12-30) times 2 gave 28 starts, never the 48 below
+# 2026-12-31: 77 merges arrived and 48 reviews started, so 336 waited and the line could only grow. A
+# review takes 1.5 minutes (90% under 2.7), so the 8 of one pass are over before the next pass.
+MAX_RUNNING = 8
 DAY_S = 86400
-MAX_STARTS_PER_DAY = 48
+MAX_STARTS_PER_DAY = 112  # the 14 passes a day (measured 2026-12-30) times MAX_RUNNING
 FIRST_START_WINDOW_S = 3 * DAY_S
 FOLLOWUP_LIMIT = 30
 FOLLOWUP_PREFIX = adversarial.FOLLOWUP_TITLE.partition(":")[0]
