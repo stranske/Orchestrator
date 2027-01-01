@@ -277,6 +277,45 @@ def _env_float_or_none(name: str):
 #   `-p`/stream-json with an unknown --conversation ID exit non-zero instead of silently starting a
 #   new conversation (exit 0), so a resumed offload can no longer fake success; --print-timeout now
 #   defaults to 0 (wait for the turn). No auth-flag loss on any CLI. No re-tiering warranted.
+# 2027-01-01: all seats re-verified. NO cap-VALUE changes (no vendor published a number to swap in for
+#   the local placeholders). Public vendor facts only; this box's observations are in
+#   CAPACITY_RECHECK.local.md.
+#   - codex  = ChatGPT Pro. The December shared ChatGPT+Codex allowance is now on OpenAI's rate card:
+#              one token-metered pool on Pro (and eligible Business seats; rolling out to Plus);
+#              Instant text chat excluded; reasoning models, voice and images count. Pro 100/200/500
+#              still have NO five-hour limit in Work/Codex (weekly only). A 2026-12-14 start date is
+#              reported by third parties only. No numbers published; model unchanged (see 12-01).
+#              [help.openai.com/en/articles/12642688]
+#   - claude = Max $100 standing limits UNCHANGED. One-off holiday promotion: usage counted at half
+#              weight toward the 5h and weekly limits from 2026-12-21 11:00 PT to 2027-01-03 16:00 PT,
+#              plus one limit reset usable until 12-24. Standing limits return on 01-03. Not modeled
+#              (temporary). [support.claude.com/en/articles/19096155]
+#   - gemini = Antigravity AI Pro: Google's plans page still lists no quota numbers and no change.
+#              UNVERIFIED user reports of a broad ~40% weekly quota cut after the 12-01 reset.
+#              Wokey's third-party measurement found Carbon's quota weight doubled from 1.5× to
+#              3× list price. Hydrogen (cheap/mid) and Neon (full) stayed at 1× list price in that
+#              measurement. Explicit hard/hardest routes select Carbon High. Google
+#              reportedly gave one-off resets on 12-24 and 12-28, and trial Pro now gets less quota than
+#              paid Pro. Catalog adds Gemini Helium (low..xhigh). Not re-modeled.
+#              [antigravity.google/docs/plans; discuss.ai.google.dev/t/209085;
+#              wokey.ai/antigravity-limits]
+#   - cursor = RENAMED: the Cursor app became Grok Build on 2026-11-30; cursor.com/pricing redirects to
+#              grok.com/pricing. Old plans are now "Legacy Grok Build plans" and keep price and features
+#              (Pro+ $60, two monthly pools); new buyers get The X Subscription only, and switching is
+#              permanent. Still no forced-migration date. `cursor-agent` is still the CLI name and its
+#              lane key still lists composer-2.5 and third-party ids. Model unchanged.
+#              [en.wikipedia.org/wiki/Cursor_(company); grok.com/pricing]
+#   - vibe   = Mistral Vibe Pro $14.99 UNCHANGED, fair use with PAYG overflow at API rates. The
+#              included API credit is still quoted as $15, $25.50 or $30 by different third parties;
+#              unverified, not modeled. [mistral.ai/pricing]
+#   - muse   = Muse Code Everyday $5 / High $15 (5x) / Power $50 (20x) / Maximum $200 (80x)
+#              UNCHANGED. window="5h+weekly" stays on Meta's own subscription docs.
+#              [dev.meta.ai/docs/muse-code/subscriptions]
+#   CLI surface: agy 1.6.x keeps every headless flag (-p, --output-format json/stream-json,
+#   --input-format stream-json, --json-schema, --print-timeout, --dangerously-skip-permissions) and
+#   adds --remote-agent and `agentview`. `agy usage --json` (remaining_fraction per bucket) is the
+#   quota surface gemini-usage-poll.py already reads. No auth-flag loss on any CLI. No re-tiering
+#   warranted.
 AGENTS = {
     # block_token_limit (optional): projected-tokens ceiling for the active 5h block. Unset =>
     # the seat is OK (usable) and 429-shed is the authoritative limiter; set it (env, from your
