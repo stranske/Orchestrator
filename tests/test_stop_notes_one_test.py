@@ -102,6 +102,48 @@ def test_both_rows_read_one_bar_and_a_pr_with_both_notes_counts_once():
     assert "one test with stall-watcher" in lh.format_bar(got[1])
 
 
+def test_vetoed_offers_do_not_enter_the_pooled_bar(tmp_path):
+    hook, capability = WATCH
+    path = tmp_path / "lane-hooks.json"
+    targets = [target for side in _targets(2).values() for target in side]
+    caps = [cid for _, cid in lh.STOP_NOTES]
+    events = []
+
+    def offer(target, ts):
+        return lh.offer(
+            hook,
+            target=target,
+            repository="o/r",
+            text="stalled",
+            state=lh.load_state(path),
+            advise=lambda *a, **k: {
+                "experiment_id": "advice:stall",
+                "capabilities": [{"capability_id": cid, "bound": True} for cid in caps],
+            },
+            prepare={cid: lambda ctx: "stop note" for cid in caps},
+            recorder=lambda cid, _exp, **arm: events.append((cid, arm["target"], ts, arm["side"])),
+        )
+
+    lh.veto(hook, capability, path=path)
+    for target in targets:
+        held = offer(target, T0)
+        assert held["hold"] == caps and held["invoke"] == [] and held["payload"] == {}
+    for pair in lh.STOP_NOTES:
+        reading = _read(_ledger(events), set(), pair=pair)
+        assert {side: counts["judged"] for side, counts in reading["counts"].items()} == {
+            "invoke": 0,
+            "hold": 0,
+        }
+
+    lh.veto(hook, capability, path=path, clear=True)
+    for target in targets:
+        offer(target, T0 + DAY)
+    for pair in lh.STOP_NOTES:
+        reading = _read(_ledger(events), set(targets), pair=pair)
+        for counts in reading["counts"].values():
+            assert counts == {"judged": 2, "success": 2, "pending": 0}
+
+
 def test_the_arrival_rate_counts_stalls_from_before_the_shared_test():
     early = lh.STOP_NOTES_EPOCH - 3 * DAY
     ledger = _ledger([(WATCH[1], f"o/r#{n}", early, "invoke") for n in range(28)])

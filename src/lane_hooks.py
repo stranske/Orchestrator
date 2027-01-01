@@ -229,7 +229,8 @@ def offer(
     `context`. It runs BEFORE the arm is drawn, for both arms, so the two arms come from one
     population: a capability with nothing to add (`None`) is `not_applicable` and gets no arm, and a
     bound capability with no preparer is `no_invoker` and gets no arm either. The invoke arm's text
-    is returned in `payload`; the hold arm's is discarded."""
+    is returned in `payload`; the hold arm's is discarded. A veto supplies a forced hold to the
+    caller and pauses experiment enrollment."""
     out: dict[str, Any] = {
         "hook": hook,
         "target": target,
@@ -279,11 +280,12 @@ def offer(
             if not text_for_invoke:
                 out["not_applicable"].append(cid)
                 continue
-        side = arm(hook, cid, target, status_of(state, hook, cid))
+        status = status_of(state, hook, cid)
+        side = arm(hook, cid, target, status)
         out[side].append(cid)
         if side == "invoke" and text_for_invoke:
             out["payload"][cid] = text_for_invoke
-        if record and experiment:
+        if record and experiment and status != "vetoed":
             (recorder or _record_arm)(cid, experiment, hook=hook, target=target, side=side)
     return out
 
@@ -3512,10 +3514,10 @@ def arrival_rate(records: list[dict], *, now: float, since: float = 0) -> float:
 
 
 def arm_shares(hook: str, cid: str, status: str) -> dict[str, float]:
-    """The expected share of eligible targets each arm draws under this status."""
+    """The expected share of eligible targets assigned to each experiment arm."""
     hold = HOLDBACK.get((hook, cid), ACTIVE_HOLDBACK)
     if status == "vetoed":
-        return {"invoke": 0.0, "hold": 1.0}
+        return {"invoke": 0.0, "hold": 0.0}
     if status == "retired":  # arm(): a retired pair is invoked on its holdback share
         return {"invoke": hold, "hold": 1 - hold}
     return {"invoke": 1 - hold, "hold": hold}

@@ -1936,6 +1936,10 @@ def names_a_fix(refs: list[str] | None) -> bool:
     return any(FIX_REF_PATTERN.search(str(ref or "")) for ref in refs or [])
 
 
+def _covers_renewal_window(expiry: int | None, *, now: int) -> bool:
+    return expiry is not None and int(expiry) >= now + GATED_TTL_DAYS * 86400
+
+
 def renewal_blocker(
     cap: dict[str, Any],
     *,
@@ -1979,7 +1983,7 @@ def renewal_blocker(
             "it was retired by a decision, not by its expiry. A renewal undoes a timeout and never "
             "a decision; `transition` is the way back from one"
         )
-    if stop is None and expiry is not None and int(expiry) >= now + GATED_TTL_DAYS * 86400:
+    if stop is None and expiry is not None and _covers_renewal_window(expiry, now=now):
         return (
             f"it already runs to {utc_date(int(expiry))}, at or past a fresh "
             f"{GATED_TTL_DAYS}-day window, so a renewal would not extend it"
@@ -2042,7 +2046,8 @@ def renew_command(capability_id: str) -> str:
 # settlement does (`on_fail`: retire, the pre-committed verdict, or report). The expiry stays as
 # the stop rule. `renewal_conditions.settle` is the periodic reader: it runs each pending row's
 # probe and acts at the first read where the condition completes, whatever the date. A pass keeps
-# the row through `renew` (a fresh window from now, under every rule `renewal_blocker` enforces); a
+# the row through `renew` (a fresh window from now, under every rule `renewal_blocker` enforces).
+# An early pass stays pending while the existing hold covers that entire window. A
 # failing settlement with `on_fail: retire` retires it as a DECISION with `cause: "condition"`; a
 # decision recorded after the hold settles it as `decided`. Every settlement is one
 # `condition_settled` event, so nothing is settled twice.
@@ -2398,7 +2403,8 @@ def settle_condition(
 ) -> dict[str, Any]:
     """Act on the row's pending completion condition, once, and record what was done.
 
-    `pass` keeps the row through the renewal path, so every `renewal_blocker` rule still applies:
+    `pass` keeps the row through the renewal path. The hold stays pending until a fresh window
+    would extend the current expiry, and every `renewal_blocker` rule still applies at renewal:
     a refused renewal settles the condition and keeps the row to its current expiry, and says why.
     `fail` retires the row as a decision (`cause: "condition"`) when the condition's `on_fail` is
     `retire` (including confirming a prior expiry timeout as a decision so timeout revival is
@@ -2447,6 +2453,16 @@ def settle_condition(
             verdict, action = "decided", "decided"
             detail = str((held["decision"] or {}).get("reason") or "")[:300] or None
         elif verdict == "pass":
+            expiry = cap.get("expiry")
+            if _covers_renewal_window(expiry, now=ts):
+                return {
+                    "capability_id": capability_id,
+                    "settled": False,
+                    "verdict": verdict,
+                    "action": "renewal_pending",
+                    "detail": "a fresh renewal window would leave the current expiry in place",
+                    "expiry": expiry,
+                }
             blocker = renewal_blocker(cap, now=ts, acting=acting, evidence_refs=[evidence])
             if blocker:
                 action, detail = "kept_to_expiry", f"renewal refused: {blocker}"
