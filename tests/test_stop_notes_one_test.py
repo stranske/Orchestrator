@@ -188,6 +188,47 @@ def test_vetoed_offers_do_not_enter_the_pooled_bar(tmp_path, monkeypatch, group)
         assert entry["pooled_bar_results"] == {pr: pr in clean for pr in before_veto | reoffered}
 
 
+def test_veto_pauses_only_its_own_shared_draw(tmp_path):
+    path = tmp_path / "lane-hooks.json"
+    hook, capability = WATCH
+    target = "o/r#2"  # A randomized hold for stop notes and an invoke for recovery notes.
+    stop_notes = [cid for _, cid in lh.STOP_NOTES]
+    recovery_notes = [cid for _, cid in lh.RECOVERY_NOTES]
+    caps = stop_notes + recovery_notes
+    recorded = {}
+
+    def recorder(cid, _experiment, *, hook, target, side):
+        recorded[cid] = side
+
+    def offer():
+        recorded.clear()
+        return lh.at_decision(
+            hook,
+            target=target,
+            repository="o/r",
+            text="stalled",
+            state=lh.load_state(path),
+            advise=lambda *a, **k: {
+                "experiment_id": "advice:stall",
+                "capabilities": [{"capability_id": cid, "bound": True} for cid in caps],
+            },
+            prepare={cid: lambda ctx: "note" for cid in caps},
+            recorder=recorder,
+        )
+
+    lh.veto(hook, capability, path=path)
+    held = offer()
+    assert held["hold"] == stop_notes and held["invoke"] == recovery_notes
+    assert recorded == dict.fromkeys(recovery_notes, "invoke")
+
+    lh.veto(hook, capability, path=path, clear=True)
+    offer()
+    assert recorded == {
+        **dict.fromkeys(stop_notes, "hold"),
+        **dict.fromkeys(recovery_notes, "invoke"),
+    }
+
+
 def test_the_arrival_rate_counts_stalls_from_before_the_shared_test():
     early = lh.STOP_NOTES_EPOCH - 3 * DAY
     ledger = _ledger([(WATCH[1], f"o/r#{n}", early, "invoke") for n in range(28)])
@@ -298,11 +339,21 @@ def test_early_pooled_pass_renews_the_hold_when_the_window_can_extend_it(tmp_pat
     capabilities.register(WATCH[1], {"status": "generated"}, path=path)
     hold = _renew(path, _hold(stop="2027-06-30"))
     before = capabilities.load(path, create=False)[WATCH[1]]
-    frozen = {"verdict": "PASS", "uplift": 0.75, "p": 0.001, "invoke": [50, 56], "hold": [8, 56]}
-    state = {WATCH[0]: {WATCH[1]: {"pooled_bar": frozen}}}
-    (tmp_path / "lane-hooks.json").write_text(json.dumps(state), encoding="utf-8")
 
     early_at = calendar.timegm((2027, 4, 1, 0, 0, 0))
+    bar = lh.bar_for(*WATCH)
+    sides = _targets(max(bar["invoke_n"], bar["hold_n"]))
+    clean = set(sides["invoke"][: bar["invoke_n"]])
+    controls = sides["hold"][: bar["hold_n"]]
+    ledger = _ledger(
+        [(WATCH[1], target, T0, "invoke") for target in sorted(clean)]
+        + [(KEEPALIVE[1], target, T0, "hold") for target in controls]
+    )
+    entry = {}
+    reading = _read(ledger, clean, now=early_at, entry=entry)
+    assert reading["frozen"]["verdict"] == "PASS"
+    lh.save_state({WATCH[0]: {WATCH[1]: entry}})
+
     early = renewal_conditions.settle(now=early_at, path=path, env={}, acting={})
     assert early["counts"]["pass"] == 1
     assert early["still_held"] == [WATCH[1]]
@@ -317,6 +368,9 @@ def test_early_pooled_pass_renews_the_hold_when_the_window_can_extend_it(tmp_pat
     after = capabilities.load(path, create=False)[WATCH[1]]
     assert after["expiry"] == later_at + ttl
     assert capabilities.pending_condition(after) is None
+    again = renewal_conditions.settle(now=later_at + DAY, path=path, env={}, acting={})
+    assert again["settled"] == []
+    assert capabilities.load(path, create=False)[WATCH[1]] == after
 
 
 def test_a_hold_runs_to_the_stop_its_condition_names(tmp_path):
