@@ -100,7 +100,8 @@ def test_preflight_names_an_unlogged_structure_that_matches_the_concept(tree):
 
 def test_preflight_reports_a_matching_module_with_a_whitespace_only_docstring(tree):
     root, registry = tree
-    (root / "stall_detector.py").write_text(GOOD.format(doc="\n    \t \n"))
+    (root / "stall_detector.py").write_text("\n\n" + GOOD.format(doc="\n    \t \n"))
+    (root / "stall_report.py").write_text(GOOD.format(doc="Report stalled lanes."))
 
     code, out, err = _cli(
         [
@@ -116,10 +117,12 @@ def test_preflight_reports_a_matching_module_with_a_whitespace_only_docstring(tr
     assert code == 0 and not err
     result = json.loads(out)
     scan = result["dedup_scan"]
-    assert scan["status"] == "ok" and scan["hits"] == 1
-    match = next(row for row in scan["matches"] if row["module"] == "stall_detector.py")
-    assert match["at"] == "src/stall_detector.py:1"
+    assert scan["status"] == "ok" and scan["hits"] == 2
+    by_module = {row["module"]: row for row in scan["matches"]}
+    match = by_module["stall_detector.py"]
+    assert match["at"] == "src/stall_detector.py:3"
     assert match["summary"] == ""
+    assert by_module["stall_report.py"]["summary"] == "Report stalled lanes."
     assert result["checks"]["dedup_recorded"]["ok"] is True
 
 
