@@ -291,12 +291,13 @@ def _env_float_or_none(name: str):
 #              plus one limit reset usable until 12-24. Standing limits return on 01-03. Not modeled
 #              (temporary). [support.claude.com/en/articles/19096155]
 #   - gemini = Antigravity AI Pro: Google's plans page still lists no quota numbers and no change.
-#              UNVERIFIED user reports of a ~40% weekly cut after the 12-01 reset, and a third-party
-#              measurement that Carbon's quota weight tripled (Neon and others at list). Google
+#              UNVERIFIED user reports of a broad ~40% weekly quota cut after the 12-01 reset.
+#              Wokey's third-party measurement found Carbon's quota weight doubled from 1.5× to
+#              3× list price. Hydrogen (cheap/mid) and Neon (full) stayed at 1× list price in that
+#              measurement. Explicit hard/hardest routes select Carbon High. Google
 #              reportedly gave one-off resets on 12-24 and 12-28, and trial Pro now gets less quota than
-#              paid Pro. Catalog adds Gemini Helium (low..xhigh); MODEL_TIERS pins Hydrogen and Neon,
-#              not Carbon, so the reported Carbon weight change does not touch a routed rung. Not
-#              re-modeled. [antigravity.google/docs/plans; discuss.ai.google.dev/t/209085;
+#              paid Pro. Catalog adds Gemini Helium (low..xhigh). Not re-modeled.
+#              [antigravity.google/docs/plans; discuss.ai.google.dev/t/209085;
 #              wokey.ai/antigravity-limits]
 #   - cursor = RENAMED: the Cursor app became Grok Build on 2026-11-30; cursor.com/pricing redirects to
 #              grok.com/pricing. Old plans are now "Legacy Grok Build plans" and keep price and features
