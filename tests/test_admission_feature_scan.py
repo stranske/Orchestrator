@@ -286,6 +286,33 @@ def test_cli_preflight_rejects_unavailable_replay_paths(
     assert recorded["hits"] == recorded["registry_hits"] == 0
 
 
+def test_cli_preflight_distinguishes_empty_replay_from_missing_inputs(tmp_path):
+    root = tmp_path / "src"
+    root.mkdir()
+    registry = tmp_path / "features.json"
+    registry.write_text("{}")
+
+    empty = _preflight_process(SPEC, cwd=tmp_path, scan_root=root.name, registry=registry.name)
+    assert empty.returncode == 0 and not empty.stderr, empty.stderr
+    scan = json.loads(empty.stdout)["dedup_scan"]
+    assert scan["status"] == "ok"
+    assert scan["qualifying"] == scan["hits"] == scan["registry_hits"] == 0
+
+    for scan_root, registry_name in [("absent", registry.name), (root.name, "absent.json")]:
+        missing = _preflight_process(
+            SPEC, cwd=tmp_path, scan_root=scan_root, registry=registry_name
+        )
+        assert missing.returncode == 0, missing.stderr
+        scan = json.loads(missing.stdout)["dedup_scan"]
+        assert scan["status"] == "unavailable", scan
+        assert missing.stderr.strip() == scan["note"]
+
+    summary = admission.scan_hits()
+    assert summary["runs"] == 3
+    assert summary["scan_unavailable"] == 2
+    assert summary["runs_with_scan_hit"] == summary["runs_with_registry_hit"] == 0
+
+
 @pytest.mark.parametrize(
     ("scan_root", "registry", "missing_path"),
     [
@@ -450,15 +477,15 @@ def test_cli_preflight_keeps_the_verdict_when_concept_terms_are_invalid(
     tree, ready_spec, invalid_terms
 ):
     root, registry = tree
-    valid = _preflight_process(
-        ready_spec, cwd=root.parent, scan_root=root.name, registry=registry.name
-    )
+    spec = {**ready_spec, "concept_terms": ["stall"]}
+    valid = _preflight_process(spec, cwd=root.parent, scan_root=root.name, registry=registry.name)
     assert valid.returncode == 0 and not valid.stderr, valid.stderr
     expected = json.loads(valid.stdout)
     assert expected["ready_to_build"] is True
+    assert expected["dedup_scan"]["hits"] == expected["dedup_scan"]["registry_hits"] == 1
 
     run = _preflight_process(
-        {**ready_spec, "concept_terms": invalid_terms},
+        {**spec, "concept_terms": invalid_terms},
         cwd=root.parent,
         scan_root=root.name,
         registry=registry.name,
@@ -469,9 +496,11 @@ def test_cli_preflight_keeps_the_verdict_when_concept_terms_are_invalid(
     assert result["ready_to_build"] == expected["ready_to_build"]
     assert result["declarable_missing"] == expected["declarable_missing"]
     assert scan["status"] == "unavailable" and "concept_terms" in scan["reason"]
+    assert scan["matches"] == scan["registry_matches"] == []
     assert run.stderr.strip() == scan["note"]
     recorded = admission.scan_hits()
     assert (recorded["runs"], recorded["scan_unavailable"]) == (2, 1)
+    assert recorded["runs_with_scan_hit"] == recorded["runs_with_registry_hit"] == 1
 
 
 def test_scan_hits_window_and_unreadable_record(tmp_path):
