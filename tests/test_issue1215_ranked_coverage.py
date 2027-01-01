@@ -546,7 +546,8 @@ def test_switch_review_fleet_measures_validation_guards() -> None:
         )
 
     with pytest.raises(
-        switch_review._FleetReadError, match="would need issue closure timestamps at or before now"
+        switch_review._FleetReadError,
+        match="0 observed pairs; 1 still open; 0 closed before merge; 0 left out",
     ):
         switch_review._fleet_pr_measures(
             make_pr_gh({"state": "closed", "closed_at": "2026-10-10T13:00:00Z"}),
