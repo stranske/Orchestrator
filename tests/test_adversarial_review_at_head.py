@@ -791,7 +791,10 @@ def test_a_merged_change_is_read_against_newer_main(monkeypatch, tmp_path):
         git("update-ref", "refs/remotes/origin/main", main)
         git("checkout", "-q", "--detach", head)
         adversarial.review(str(tmp_path), ["codex"], "ctx", further_findings=True)
-        return "git show origin/main:" in prompts[-1]
+        told = "git show origin/main:" in prompts[-1]
+        # pass_followups looks the cited line up in the reviewed commit, so that is where it counts.
+        assert told == ("file:line as it stands in this worktree" in prompts[-1])
+        return told
 
     assert asked(merged, newer)  # merged earlier, main moved on
     assert not asked(newer, newer)  # merged just now: both are the same code

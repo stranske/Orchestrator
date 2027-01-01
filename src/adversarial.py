@@ -352,7 +352,8 @@ def refute_prompt(
         "This change is on main already, and `origin/main` has newer commits. A problem counts only if "
         "`origin/main` still has it. Before you name one, read the same code there "
         "(`git show origin/main:<path>`, `git grep <name> origin/main`) and leave out what is already "
-        "fixed.\n\n"
+        "fixed. Cite every file:line as it stands in this worktree, not as it stands on `origin/main`: "
+        "the line is looked up in the reviewed commit.\n\n"
         if main_is_newer
         else ""
     )
