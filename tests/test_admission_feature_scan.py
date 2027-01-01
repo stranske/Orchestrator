@@ -282,6 +282,34 @@ def test_cli_preflight_rejects_unavailable_replay_paths(tree, ready_spec, option
     assert recorded["hits"] == recorded["registry_hits"] == 0
 
 
+@pytest.mark.parametrize(
+    ("scan_root", "registry", "missing_path"),
+    [
+        ("missing", "features.json", "missing"),
+        ("src", "absent.json", "absent.json"),
+    ],
+    ids=["missing-root", "missing-registry"],
+)
+def test_cli_preflight_validates_replay_paths_without_concept_terms(
+    tree, scan_root, registry, missing_path
+):
+    root, snapshot = tree
+    spec = {"capability_id": "capability:x"}
+    control = _preflight_process(spec, cwd=root.parent, scan_root=root.name, registry=snapshot.name)
+    assert control.returncode == 0 and not control.stderr, control.stderr
+    expected = json.loads(control.stdout)
+    assert expected["dedup_scan"]["status"] == "no_terms"
+
+    replay = _preflight_process(spec, cwd=root.parent, scan_root=scan_root, registry=registry)
+    assert replay.returncode == 0, replay.stderr
+    result = json.loads(replay.stdout)
+    scan = result["dedup_scan"]
+    assert scan["status"] == "unavailable", scan
+    assert missing_path in scan["reason"]
+    assert replay.stderr.strip() == scan["note"]
+    assert result["declarable_missing"] == expected["declarable_missing"]
+
+
 def test_cli_preflight_distinguishes_empty_scan_root_from_current_directory(tree, monkeypatch):
     root, registry = tree
     monkeypatch.chdir(root)
