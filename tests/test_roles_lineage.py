@@ -184,6 +184,34 @@ def test_accepted_role_outcome_auto_links(
     assert mirrored == ("PASS", "durable"), "accepted role outcome was not mirrored"
 
 
+@pytest.mark.parametrize("peer_verifier_verdict", [None, "PASS"])
+def test_pending_pass_survives_unadjudicated_acting_run(
+    isolated_feedback: Path, peer_verifier_verdict: str | None
+) -> None:
+    target = "owner/repo#2389"
+    role_run_id = "role:triage"
+    passed_run, pending_run = "work:1", "work:2"
+    feedback.record_role_run(role_run_id, "triage", target, "codex")
+    for run_id in (passed_run, pending_run):
+        feedback.record_run(
+            run_id, target, "implement", "cursor", influenced_by_role_run_ids=[role_run_id]
+        )
+    feedback.record_outcome(
+        passed_run, adjudicated_verdict="PASS", merged=True, durability="pending"
+    )
+
+    # Both outcomes are pending. The unadjudicated peer has the larger run ID.
+    feedback.record_outcome(
+        pending_run, verifier_verdict=peer_verifier_verdict, merged=True, durability="pending"
+    )
+
+    with feedback._conn() as conn:
+        mirrored = conn.execute(
+            "SELECT adjudicated_verdict,durability FROM outcomes WHERE run_id=?", (role_run_id,)
+        ).fetchone()
+    assert mirrored == ("PASS", "pending")
+
+
 def test_rejected_role_records_disagreement_without_copied_success(
     isolated_feedback: Path,
 ) -> None:
