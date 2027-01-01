@@ -2500,26 +2500,30 @@ STALL_PR_QUERY = """query($o:String!,$r:String!,$n:Int!){repository(owner:$o,nam
 
 # ---- the PR as it stood at the stall (2026-12-10)
 # A takeover agent in production reads the stalled PR: its body (the keepalive checklist says what is
-# left), comments, reviews, diff and CI. The replay serves exactly that, frozen at the stall: the body
-# and comments as they read then (edit history), labels from the timeline, reviews submitted before
+# left), comments, reviews, diff and CI. The replay serves that frozen at the stall: title and
+# labels from the timeline, body and comments from edit history, reviews submitted before
 # it, checks completed by it, the diff of the stall head, and the failing jobs' log tails. On the 14
 # usable real stalls, 7 carried unchecked boxes at the stall and 2 a red test check. 4 bodies changed, so
 # the live PR would leak the ending. Every arm of a situation gets the same snapshot.
-SNAPSHOT_VERSION = "3"  # 3: the brief, preparers and gh use historical PR body and labels
+SNAPSHOT_VERSION = "4"  # 4: the brief and gh also use the historical PR title
 LABEL_EVENTS = """pageInfo{hasNextPage endCursor} nodes{__typename
  ... on LabeledEvent{createdAt label{name}} ... on UnlabeledEvent{createdAt label{name}}}"""
 LABEL_TYPES = "[LABELED_EVENT,UNLABELED_EVENT]"
+TITLE_RENAME_EVENTS = """pageInfo{hasNextPage endCursor}
+ nodes{... on RenamedTitleEvent{createdAt previousTitle currentTitle}}"""
 SNAPSHOT_QUERY = """query($o:String!,$r:String!,$n:Int!,$h:GitObjectID!){repository(owner:$o,name:$r){
  pullRequest(number:$n){number title body createdAt baseRefName baseRefOid headRefName url
   userContentEdits(first:100){nodes{editedAt diff}}
   comments(first:100){totalCount pageInfo{hasNextPage endCursor} nodes{author{login} body createdAt
    userContentEdits(first:50){nodes{editedAt diff}}}}
   reviews(first:100){nodes{author{login} state body submittedAt}}
-  timelineItems(first:100,itemTypes:%s){%s}}
+  timelineItems(first:100,itemTypes:%s){%s}
+  titleRenames:timelineItems(first:100,itemTypes:[RENAMED_TITLE_EVENT]){%s}}
  object(oid:$h){... on Commit{checkSuites(first:50){nodes{workflowRun{workflow{name}}
   checkRuns(first:80){nodes{name status conclusion startedAt completedAt databaseId title summary}}}}}}}}""" % (
     LABEL_TYPES,
     LABEL_EVENTS,
+    TITLE_RENAME_EVENTS,
 )
 COMMENTS_PAGE_QUERY = """query($o:String!,$r:String!,$n:Int!,$after:String!){repository(owner:$o,name:$r){
  pullRequest(number:$n){comments(first:100,after:$after){pageInfo{hasNextPage endCursor}
@@ -2528,6 +2532,12 @@ LABELS_PAGE_QUERY = """query($o:String!,$r:String!,$n:Int!,$after:String!){repos
  pullRequest(number:$n){timelineItems(first:100,after:$after,itemTypes:%s){%s}}}}""" % (
     LABEL_TYPES,
     LABEL_EVENTS,
+)
+TITLE_RENAMES_PAGE_QUERY = (
+    """query($o:String!,$r:String!,$n:Int!,$after:String!){
+ repository(owner:$o,name:$r){pullRequest(number:$n){
+  titleRenames:timelineItems(first:100,after:$after,itemTypes:[RENAMED_TITLE_EVENT]){%s}}}}"""
+    % TITLE_RENAME_EVENTS
 )
 MAX_COMMENT_PAGES = 10  # 1,000 comments before a stall; past that the snapshot says it is short
 MAX_LABEL_PAGES = 10
@@ -2543,6 +2553,11 @@ def snapshot_from(d: dict, c: dict) -> dict:
     """The stall-time view of a PR from SNAPSHOT_QUERY's `repository` answer (pure)."""
     at, pr = c["stall_at"], d["pullRequest"]
     body = comment_at(pr, at)
+    renames = (pr.get("titleRenames") or {}).get("nodes", [])
+    title = next(
+        (event["previousTitle"] for event in renames if event["createdAt"] > at),
+        pr.get("title") or "",
+    )
     comments = []
     nodes = pr["comments"]["nodes"]
     # The earliest 100 are read: everything before the stall is held unless more than 100 comments
@@ -2589,7 +2604,7 @@ def snapshot_from(d: dict, c: dict) -> dict:
         "at": at,
         "head": c["base"],
         "number": pr["number"],
-        "title": pr.get("title") or "",
+        "title": title,
         "body": body or "",
         "body_known": body is not None,
         "baseRefName": pr.get("baseRefName"),
@@ -2727,6 +2742,18 @@ def capture_snapshot(c: dict) -> dict:
         nodes = page["nodes"]
         timeline["nodes"].extend(nodes)
         page_info = page["pageInfo"]
+    renames = repo_d["pullRequest"].get("titleRenames") or {}
+    page = renames
+    while (page.get("pageInfo") or {}).get("hasNextPage") and not any(
+        event["createdAt"] > c["stall_at"] for event in page["nodes"]
+    ):
+        page = _graphql(
+            TITLE_RENAMES_PAGE_QUERY,
+            pr_args,
+            {"after": page["pageInfo"]["endCursor"]},
+            f"title renames {c['repo']}#{c['pr']}",
+        )["pullRequest"]["titleRenames"]
+        renames["nodes"].extend(page["nodes"])
     snap = snapshot_from(repo_d, c)
     snap["comments_paged"] = True
     # The base as a commit, never the branch: a merged PR's base branch now contains the stall head,

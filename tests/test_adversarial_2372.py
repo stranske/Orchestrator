@@ -146,3 +146,75 @@ def test_replay_uses_labels_at_the_stall_for_gh_and_preparers(monkeypatch, tmp_p
 
     rt.stall_brief(candidate, ("example",), "cursor", prep={"example": prepare}, template="{brief}")
     assert seen == [["agents:keepalive"]]
+
+
+def test_pr_only_replay_recovers_title_from_first_rename_after_stall(monkeypatch, tmp_path):
+    stall_title = "Rebuild the index"
+    live_title = "Index repair complete"
+    candidate = {
+        "kind": "stall",
+        "source": "closer",
+        "repo": "o/r",
+        "issue": 1610,
+        "pr": 1610,
+        "base": "head",
+        "stall_at": AT,
+        "title": live_title,
+    }
+    pr = {
+        "number": 1610,
+        "title": live_title,
+        "createdAt": "2026-12-10T08:00:00Z",
+        "comments": {"nodes": []},
+        "reviews": {"nodes": []},
+        "titleRenames": {
+            "nodes": [{"createdAt": AT, "previousTitle": "Index", "currentTitle": stall_title}],
+            "pageInfo": {"hasNextPage": True, "endCursor": "renames-one"},
+        },
+    }
+    later_renames = {
+        "nodes": [
+            {
+                "createdAt": "2026-12-10T12:00:00Z",
+                "previousTitle": stall_title,
+                "currentTitle": "Verify the repair",
+            },
+            {
+                "createdAt": "2026-12-10T13:00:00Z",
+                "previousTitle": "Verify the repair",
+                "currentTitle": live_title,
+            },
+        ],
+        "pageInfo": {"hasNextPage": True, "endCursor": "renames-two"},
+    }
+    reads = []
+
+    def github(argv, **kwargs):
+        reads.append(argv)
+        response = {"titleRenames": later_renames} if "after=renames-one" in argv else pr
+        return CompletedProcess(
+            argv, 0, json.dumps({"data": {"repository": {"pullRequest": response}}})
+        )
+
+    monkeypatch.setattr(rt, "DATA", tmp_path)
+    monkeypatch.setattr(rt, "sh", github)
+    monkeypatch.setattr(rt, "_gh_bytes", lambda *args: b"diff")
+    path = rt.snapshot_path(candidate)
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        json.dumps({"version": "3", "title": live_title, "number": 1610, "head": "head", "at": AT})
+    )
+
+    snapshot = rt.capture_snapshot(candidate)
+    assert snapshot["title"] == stall_title
+    brief = rt.stall_brief(candidate, (), "cursor", prep={}, template="{brief}")
+    assert brief is not None and stall_title in brief and live_title not in brief
+    assert json.loads(rt.gh_answer(["pr", "view", "--json", "title"], snapshot)[1]) == {
+        "title": stall_title
+    }
+    assert rt.capture_snapshot(candidate) == snapshot
+    assert len(reads) == 2
+    assert all(any("RENAMED_TITLE_EVENT" in arg for arg in read) for read in reads)
+
+    pr["titleRenames"]["pageInfo"] = {"hasNextPage": False}
+    assert rt.snapshot_from({"pullRequest": pr}, candidate)["title"] == live_title
