@@ -179,6 +179,64 @@ def test_cli_preflight_reports_an_unavailable_scan_on_stderr(tree):
     assert admission.scan_hits()["scan_unavailable"] == 1
 
 
+@pytest.mark.parametrize("invalid_input", ["missing-root", "file-root", "missing-registry"])
+def test_cli_preflight_rejects_unavailable_replay_paths(tree, invalid_input, monkeypatch):
+    root, registry = tree
+    snapshot = root.parent
+    monkeypatch.chdir(snapshot)
+    if invalid_input == "missing-root":
+        bad_path = root = root / "missing"
+    elif invalid_input == "file-root":
+        bad_path = root = root / "stall_detector.py"
+    else:
+        bad_path = registry = registry.with_name("missing.json")
+
+    code, out, err = _cli(
+        [
+            "--preflight",
+            json.dumps(SPEC),
+            "--scan-root",
+            str(root.relative_to(snapshot)),
+            "--feature-registry",
+            str(registry.relative_to(snapshot)),
+        ]
+    )
+    result = json.loads(out)
+    scan = result["dedup_scan"]
+    assert code == 0 and scan["status"] == "unavailable", scan
+    assert bad_path.name in scan["reason"]
+    assert scan["note"] in err
+    assert scan["matches"] == scan["registry_matches"] == []
+    assert result["checks"]["dedup_recorded"]["ok"] is True
+    recorded = json.loads(admission.preflight_runs_path().read_text())
+    assert recorded["scan_status"] == "unavailable"
+
+
+def test_cli_preflight_keeps_the_verdict_when_concept_terms_are_invalid(tree):
+    root, registry = tree
+    proposal = (
+        admission.paths.TESTS_DIR
+        / "rail_exercises/capability-admission-gate/arm-b/fixtures/admission_spec_ok.json"
+    )
+    spec = json.loads(proposal.read_text())
+    code, out, err = _cli(
+        [
+            "--preflight",
+            json.dumps({**spec, "concept_terms": 42}),
+            "--scan-root",
+            str(root),
+            "--feature-registry",
+            str(registry),
+        ]
+    )
+    result = json.loads(out)
+    scan = result["dedup_scan"]
+    assert code == 0 and result["ready_to_build"] is True
+    assert scan["status"] == "unavailable" and "concept_terms" in scan["reason"]
+    assert scan["note"] in err
+    assert admission.scan_hits()["scan_unavailable"] == 1
+
+
 def test_scan_hits_window_and_unreadable_record(tmp_path):
     path = tmp_path / "runs.jsonl"
     now = 1_800_000_000

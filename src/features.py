@@ -218,8 +218,10 @@ def _default_seed(path: Path, *, initialize: bool = False) -> dict:
     )
 
 
-def load(path: Path = REG, *, create: bool = False) -> dict:
-    """Read without mutation; initialization requires an explicit create=True."""
+def load(path: Path = REG, *, create: bool = False, require_existing: bool = False) -> dict:
+    """Read without mutation by default. Replay can require an existing snapshot."""
+    if require_existing:
+        return mutable_registry.read(path, None, _validate_registry)
     if create:
         return mutable_registry.initialize(
             path, lambda: _default_seed(path, initialize=True), _validate_registry
@@ -387,6 +389,12 @@ def _selftest_in(root: Path) -> None:
     assert s["counts_by_maturity"]["reused"] >= 1 and s["promotion_candidates"], s
     missing = p.with_name("__features_missing_selftest.json")
     missing.unlink(missing_ok=True)
+    try:
+        load(missing, require_existing=True)
+    except FileNotFoundError:
+        assert not missing.exists()
+    else:
+        raise AssertionError("missing feature snapshot must fail")
     empty = summary(missing, create=False)
     assert empty["total"] == 0 and not missing.exists(), empty
     reflected = record_use(

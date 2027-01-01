@@ -106,7 +106,8 @@ def unlogged_structures(root: Path, reg: dict) -> tuple[list[dict], list[str], l
     known_modules = {str((v or {}).get("module") or "").strip() for v in reg.values()}
     known_names = {str(k).strip().lower() for k in reg}
     unlogged, qualifying, skipped = [], [], []
-    for file in sorted(root.glob("*.py")):
+    # Directory read errors must reach callers instead of looking like an empty scan.
+    for file in sorted(file for file in root.iterdir() if file.match("*.py")):
         ok, why = is_reusable_structure(file)
         if not ok:
             skipped.append({"module": file.name, "why": why})
