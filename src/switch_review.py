@@ -921,9 +921,7 @@ def _fleet_pr_measures(gh, now: int, repos: list[str], *, flow: bool) -> dict:
                     elif closed <= now:
                         intervals.append((closed - merged_at) / 60)
                     else:
-                        raise _FleetReadError(
-                            "would need issue closure timestamps at or before now"
-                        )
+                        pending += 1
                 else:
                     raise _FleetReadError("would need issue state and closed_at")
             if flow and released:
