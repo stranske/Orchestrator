@@ -88,6 +88,31 @@ def test_preflight_names_an_unlogged_structure_that_matches_the_concept(tree):
     assert result["declarable_missing"] == bare["declarable_missing"]
 
 
+def test_preflight_reports_a_matching_module_with_a_whitespace_only_docstring(tree):
+    root, registry = tree
+    (root / "stall_detector.py").write_text(GOOD.format(doc="\n    \t \n"))
+
+    code, out, err = _cli(
+        [
+            "--preflight",
+            json.dumps(SPEC),
+            "--scan-root",
+            str(root),
+            "--feature-registry",
+            str(registry),
+        ]
+    )
+
+    assert code == 0 and not err
+    result = json.loads(out)
+    scan = result["dedup_scan"]
+    assert scan["status"] == "ok" and scan["hits"] == 1
+    match = next(row for row in scan["matches"] if row["module"] == "stall_detector.py")
+    assert match["at"] == "src/stall_detector.py:1"
+    assert match["summary"] == ""
+    assert result["checks"]["dedup_recorded"]["ok"] is True
+
+
 def test_the_scan_never_writes_the_registry(tree):
     root, registry = tree
     before = registry.read_bytes()

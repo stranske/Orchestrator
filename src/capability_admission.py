@@ -1144,7 +1144,8 @@ def _docstring_at(path: pathlib.Path) -> tuple[int, str]:
         and isinstance(first.value, ast.Constant)
         and isinstance(first.value.value, str)
     ):
-        return first.lineno, first.value.value.strip().splitlines()[0][:120]
+        lines = first.value.value.strip().splitlines()
+        return first.lineno, lines[0][:120] if lines else ""
     return 1, ""
 
 
