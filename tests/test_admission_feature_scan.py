@@ -159,19 +159,20 @@ def _cli(argv: list[str]) -> tuple[int, str, str]:
 
 
 def _preflight_process(
-    spec: dict, *, cwd: pathlib.Path, scan_root: str, registry: str
+    spec: dict, *, cwd: pathlib.Path, scan_root: str, registry: str | None = None
 ) -> subprocess.CompletedProcess[str]:
+    args = [
+        sys.executable,
+        str(admission.paths.MODULE_DIR / "capability_admission.py"),
+        "--preflight",
+        json.dumps(spec),
+        "--scan-root",
+        scan_root,
+    ]
+    if registry is not None:
+        args.extend(["--feature-registry", registry])
     return subprocess.run(
-        [
-            sys.executable,
-            str(admission.paths.MODULE_DIR / "capability_admission.py"),
-            "--preflight",
-            json.dumps(spec),
-            "--scan-root",
-            scan_root,
-            "--feature-registry",
-            registry,
-        ],
+        args,
         cwd=cwd,
         capture_output=True,
         text=True,
@@ -273,6 +274,27 @@ def test_cli_preflight_distinguishes_empty_scan_root_from_current_directory(tree
     assert "scan root path is empty" in scan["reason"]
     assert scan["note"] in err
     assert admission.scan_hits()["scan_unavailable"] == 1
+
+
+def test_cli_preflight_requires_the_explicit_registry_even_at_the_default_path(tree, monkeypatch):
+    root, _ = tree
+    missing = root.parent / "missing-features.json"
+    monkeypatch.setenv("ORCH_FEATURES_PATH", str(missing))
+
+    implicit = _preflight_process(SPEC, cwd=root.parent, scan_root=root.name)
+    assert implicit.returncode == 0 and not implicit.stderr, implicit.stderr
+    implicit_scan = json.loads(implicit.stdout)["dedup_scan"]
+    assert implicit_scan["status"] == "ok"
+    assert "stall-watcher" in {match["name"] for match in implicit_scan["registry_matches"]}
+
+    explicit = _preflight_process(SPEC, cwd=root.parent, scan_root=root.name, registry=str(missing))
+    assert explicit.returncode == 0, explicit.stderr
+    explicit_scan = json.loads(explicit.stdout)["dedup_scan"]
+    assert explicit_scan["status"] == "unavailable", explicit_scan
+    assert explicit_scan["reason"].startswith("FileNotFoundError:")
+    assert explicit_scan["registry_matches"] == []
+    assert explicit.stderr.strip() == explicit_scan["note"]
+    assert not missing.exists()
 
 
 def test_cli_preflight_reports_a_replay_root_that_cannot_be_listed(tree, monkeypatch):
