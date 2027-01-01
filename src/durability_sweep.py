@@ -881,7 +881,7 @@ READER_BACKFILL_PER_RUN = 300
 READER_OFFLOADS_PER_RUN_ENV = "ORCH_DURABILITY_STATED_REPAIR_READER_OFFLOADS_PER_RUN"
 READER_WALL_SECONDS_ENV = "ORCH_DURABILITY_STATED_REPAIR_READER_WALL_S"
 # Paid reader offloads per sweep tick (two per pair). Rows left unread stay in DRAIN_REPAIR_READER.
-READER_OFFLOADS_PER_RUN = int(os.environ.get(READER_OFFLOADS_PER_RUN_ENV, "40"))
+READER_OFFLOADS_PER_RUN = int(os.environ.get(READER_OFFLOADS_PER_RUN_ENV, "100"))
 READER_WALL_SECONDS_PER_RUN = int(os.environ.get(READER_WALL_SECONDS_ENV, "600"))
 
 
@@ -3200,7 +3200,9 @@ def sweep_durability(
             how=found.get("how"),
         )
     for run, found in reader_backfill:
-        if reader_budget.exhausted:
+        if reader_budget.exhausted or len(stated_repair_reader.held_readers()) == len(
+            stated_repair_reader.READER_AGENTS
+        ):
             summary["reader_backfill"]["deferred"] += 1
             continue
         _recheck_reader_backfill(
@@ -3225,6 +3227,7 @@ def sweep_durability(
     summary["reader_backfill"]["offloads_used"] = reader_budget.offloads_used
     summary["reader_backfill"]["answered"] = reader_budget.answered
     summary["reader_backfill"]["unanswered"] = dict(reader_budget.unanswered)
+    summary["reader_backfill"]["held"] = sorted(stated_repair_reader.held_readers())
     for run in role_runs:
         acting = _acting_runs(run["run_id"])
         if _current_durability(run["run_id"]) != "pending":
@@ -4352,7 +4355,7 @@ def summary_line(summary: dict) -> str:
     backfill = summary.get("reader_backfill") or {}
     deferred = int(backfill.get("deferred") or 0)
     offloads_used = int(backfill.get("offloads_used") or 0)
-    per_change = len(stated_repair_reader.READER_AGENTS)
+    per_change = stated_repair_reader.READERS_NEEDED
     next_readable = (
         min(deferred, READER_OFFLOADS_PER_RUN // per_change) if deferred and per_change else 0
     )
@@ -4360,8 +4363,9 @@ def summary_line(summary: dict) -> str:
     why = "".join(f"; unanswered {times}x {reason}" for reason, times in unanswered.most_common(2))
     head += (
         f"; stated-repair reader offloads used {offloads_used}, "
-        f"answered {int(backfill.get('answered') or 0)}{why}, "
-        f"deferred {deferred}, next sweep up to {next_readable}"
+        f"answered {int(backfill.get('answered') or 0)}{why}"
+        + (f"; on a quota hold {', '.join(backfill['held'])}" if backfill.get("held") else "")
+        + f", deferred {deferred}, next sweep up to {next_readable}"
     )
     if backfill.get("remaining") is None:
         head += f"; stated-repair backfill off ({READER_RECHECK_SWITCH}=0)"

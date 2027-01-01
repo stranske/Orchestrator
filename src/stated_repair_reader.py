@@ -19,7 +19,10 @@ from typing import Any, Callable
 
 import durability_sweep
 
-READER_AGENTS = ("gemini", "cursor")
+# The first READERS_NEEDED of these that are free and answer decide. Codex and Claude answered a real
+# pair in 6 s each on 2027-01-01; Gemini and Cursor took about 55 s, which left 5 pairs a sweep.
+READER_AGENTS = ("codex", "claude", "gemini", "cursor")
+READERS_NEEDED = 2
 CONTEXT_LIMIT = 1300
 JUDGMENTS_FILE = "stated-repair-judgments.json"
 JUDGMENTS_PATH_ENV = "ORCH_STATED_REPAIR_JUDGMENTS"
@@ -192,13 +195,23 @@ def answer_or_reason(result: dict | None) -> tuple[str | None, str]:
     return relation, "" if relation else "no single valid answer in the output"
 
 
+def held_readers() -> dict[str, str]:
+    """Readers on a quota hold, with why. Asking one is refused before any process starts.
+
+    On 2026-12-31 a sweep spent all 40 of its questions on a held Gemini and read nothing."""
+    import dispatcher  # noqa: PLC0415
+
+    holds = {agent: dispatcher.shed_hold(agent) for agent in READER_AGENTS}
+    return {agent: why for agent, why in holds.items() if why}
+
+
 def _ask_reader(agent: str, prompt: str, _offload_fn: Callable[..., dict | None]) -> str | None:
     return answer_or_reason(_offload_fn(agent, prompt))[0]
 
 
 def _combine(answers: dict[str, str]) -> str:
-    values = [answers[agent] for agent in READER_AGENTS if agent in answers]
-    if len(values) != len(READER_AGENTS):
+    values = [answers[agent] for agent in READER_AGENTS if agent in answers][:READERS_NEEDED]
+    if len(values) < READERS_NEEDED:
         return "pending"
     if all(value == RELATION_FAULT for value in values):
         return "confirmed"
@@ -223,7 +236,7 @@ def resolve(
     now: int | None = None,
     ask_readers: bool = True,
 ) -> dict[str, Any]:
-    """Judge one (earlier PR, later fix PR) pair; reuse a stored answer when both exist."""
+    """Judge one (earlier PR, later fix PR) pair; stored answers are never asked for again."""
     offload = _offload_fn or _default_offload
     fix_number = int(fix_ctx["number"])
     key = pair_key(repo, earlier_number, fix_number)
@@ -240,33 +253,25 @@ def resolve(
     later_text = f"{later_title}\n\n{later_body}"
     mention = mention_excerpt(later_text, earlier_number, repo)
     prompt = reader_prompt(earlier_title, later_title, mention, earlier_number)
-    for agent in READER_AGENTS:
-        if agent in answers:
-            continue
-        if not ask_readers:
-            pending_no_ask: dict[str, Any] = {
-                "status": "pending",
-                "answers": answers,
-                "pair_key": key,
-            }
-            if answers:
-                pending_no_ask["note"] = readers_note(answers)
-            return pending_no_ask
-        relation = _ask_reader(agent, prompt, offload)
-        if relation is None:
-            if answers:
-                store[key] = {**entry, **answers}
-                if owned:
-                    _save_judgments(store)
-            pending: dict[str, Any] = {
-                "status": "pending",
-                "answers": answers,
-                "pair_key": key,
-            }
-            if answers:
-                pending["note"] = readers_note(answers)
-            return pending
-        answers[agent] = relation
+    if len(answers) < READERS_NEEDED and ask_readers:
+        held = held_readers()
+        for agent in READER_AGENTS:
+            if len(answers) >= READERS_NEEDED:
+                break
+            if agent in answers or agent in held:
+                continue
+            relation = _ask_reader(agent, prompt, offload)
+            if relation is not None:
+                answers[agent] = relation
+        if 0 < len(answers) < READERS_NEEDED:
+            store[key] = {**entry, **answers}
+            if owned:
+                _save_judgments(store)
+    if len(answers) < READERS_NEEDED:
+        pending: dict[str, Any] = {"status": "pending", "answers": answers, "pair_key": key}
+        if answers:
+            pending["note"] = readers_note(answers)
+        return pending
     status = _combine(answers)
     entry = {
         **answers,
