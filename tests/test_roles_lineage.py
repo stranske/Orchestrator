@@ -205,6 +205,13 @@ def test_pending_pass_survives_unadjudicated_acting_run(
         pending_run, verifier_verdict=peer_verifier_verdict, merged=True, durability="pending"
     )
 
+    role_task = "role:triage"
+    prior = 0.5
+    version = feedback.relearn_quality({role_task: {"codex": prior}})
+    (weight,) = feedback.current_weights(role_task, version)
+    assert weight["n_obs"] == 1, weight
+    assert weight["posterior"] > prior, weight
+
     with feedback._conn() as conn:
         mirrored = conn.execute(
             "SELECT adjudicated_verdict,durability FROM outcomes WHERE run_id=?", (role_run_id,)
