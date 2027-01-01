@@ -61,6 +61,15 @@ SPEC = {
 }
 
 
+@pytest.fixture
+def ready_spec():
+    proposal = (
+        admission.paths.TESTS_DIR
+        / "rail_exercises/capability-admission-gate/arm-b/fixtures/admission_spec_ok.json"
+    )
+    return json.loads(proposal.read_text())
+
+
 def test_preflight_names_an_unlogged_structure_that_matches_the_concept(tree):
     root, registry = tree
     result = admission.preflight(SPEC, scan_root=root, feature_registry=registry)
@@ -238,10 +247,19 @@ def test_cli_preflight_reports_an_unavailable_scan_on_stderr(tree):
         ("--feature-registry", "missing-parent/features.json", "FileNotFoundError"),
     ],
 )
-def test_cli_preflight_rejects_unavailable_replay_paths(tree, option, path, error):
+def test_cli_preflight_rejects_unavailable_replay_paths(tree, ready_spec, option, path, error):
     root, registry = tree
+    spec = {**ready_spec, "concept_terms": ["stall"]}
+    available = _preflight_process(
+        spec, cwd=root.parent, scan_root=root.name, registry=registry.name
+    )
+    assert available.returncode == 0 and not available.stderr, available.stderr
+    control = json.loads(available.stdout)
+    assert control["ready_to_build"] is True
+    assert control["dedup_scan"]["hits"] == control["dedup_scan"]["registry_hits"] == 1
+
     run = _preflight_process(
-        SPEC,
+        spec,
         cwd=root.parent,
         scan_root=path if option == "--scan-root" else root.name,
         registry=path if option == "--feature-registry" else registry.name,
@@ -253,8 +271,13 @@ def test_cli_preflight_rejects_unavailable_replay_paths(tree, option, path, erro
     assert scan["reason"].startswith(f"{error}:") and path in scan["reason"]
     assert run.stderr.strip() == scan["note"]
     assert scan["matches"] == scan["registry_matches"] == []
+    assert result["ready_to_build"] is True
+    assert result["declarable_missing"] == control["declarable_missing"]
     assert result["checks"]["dedup_recorded"]["ok"] is True
-    recorded = json.loads(admission.preflight_runs_path().read_text())
+    control_record, recorded = [
+        json.loads(line) for line in admission.preflight_runs_path().read_text().splitlines()
+    ]
+    assert control_record["scan_status"] == "ok"
     assert recorded["scan_status"] == "unavailable"
     assert recorded["hits"] == recorded["registry_hits"] == 0
 
@@ -359,20 +382,19 @@ def test_cli_preflight_reports_an_unreadable_replay_module(tree, monkeypatch):
 @pytest.mark.parametrize(
     "invalid_terms", [42, 0, {"stall": True}], ids=["integer", "zero", "object"]
 )
-def test_cli_preflight_keeps_the_verdict_when_concept_terms_are_invalid(tree, invalid_terms):
+def test_cli_preflight_keeps_the_verdict_when_concept_terms_are_invalid(
+    tree, ready_spec, invalid_terms
+):
     root, registry = tree
-    proposal = (
-        admission.paths.TESTS_DIR
-        / "rail_exercises/capability-admission-gate/arm-b/fixtures/admission_spec_ok.json"
+    valid = _preflight_process(
+        ready_spec, cwd=root.parent, scan_root=root.name, registry=registry.name
     )
-    spec = json.loads(proposal.read_text())
-    valid = _preflight_process(spec, cwd=root.parent, scan_root=root.name, registry=registry.name)
     assert valid.returncode == 0 and not valid.stderr, valid.stderr
     expected = json.loads(valid.stdout)
     assert expected["ready_to_build"] is True
 
     run = _preflight_process(
-        {**spec, "concept_terms": invalid_terms},
+        {**ready_spec, "concept_terms": invalid_terms},
         cwd=root.parent,
         scan_root=root.name,
         registry=registry.name,
@@ -384,7 +406,8 @@ def test_cli_preflight_keeps_the_verdict_when_concept_terms_are_invalid(tree, in
     assert result["declarable_missing"] == expected["declarable_missing"]
     assert scan["status"] == "unavailable" and "concept_terms" in scan["reason"]
     assert run.stderr.strip() == scan["note"]
-    assert admission.scan_hits()["scan_unavailable"] == 1
+    recorded = admission.scan_hits()
+    assert (recorded["runs"], recorded["scan_unavailable"]) == (2, 1)
 
 
 def test_scan_hits_window_and_unreadable_record(tmp_path):
