@@ -39,11 +39,11 @@ def _targets(n, *, pair=WATCH):
     return sides
 
 
-def _read(ledger, clean, *, pair=WATCH, now=LATE, entry=None):
+def _read(ledger, clean, *, pair=WATCH, now=LATE, entry=None, status="active"):
     return lh.bar_reading(
         *pair,
         {},
-        status="active",
+        status=status,
         now=now,
         entry=entry,
         ledger=ledger,
@@ -153,15 +153,23 @@ def test_vetoed_offers_do_not_enter_the_pooled_bar(tmp_path, monkeypatch, group)
         assert held["hold"] == caps and held["invoke"] == [] and held["append"] == ""
     ledger = capabilities.load(ledger_path, create=False)
     for pair in group:
-        reading = _read(ledger, clean, pair=pair, now=veto_read_at, entry=entries[pair])
+        reading = _read(
+            ledger, clean, pair=pair, now=veto_read_at, entry=entries[pair], status="vetoed"
+        )
         assert reading["frozen"] is None
         assert reading["counts"] == {
             "invoke": {"judged": invoke_n, "success": invoke_n, "pending": 0},
             "hold": {"judged": hold_n - 1, "success": hold_n - 5, "pending": 0},
         }
         assert entries[pair]["pooled_bar_results"] == {pr: pr in clean for pr in before_veto}
-        during_veto = _read(ledger, clean, pair=pair, now=veto_at)
+        during_veto = _read(ledger, clean, pair=pair, now=veto_at, status="vetoed")
         assert during_veto["rate"] == rate_before_veto[pair] > 0
+        assert during_veto["reach"] == {
+            "reachable": False,
+            "projected": None,
+            "need": {"invoke": 0, "hold": 1},
+            "why": "no hold arrivals",
+        }
 
     lh.veto(hook, capability, path=hooks_path, clear=True)
     reoffered_at = veto_read_at + DAY
