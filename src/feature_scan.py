@@ -77,13 +77,15 @@ def _capability_heartbeat(event_type: str = "invocation") -> None:
             pass
 
 
-def is_reusable_structure(path: Path) -> tuple[bool, str]:
+def is_reusable_structure(path: Path, *, require_readable: bool = False) -> tuple[bool, str]:
     """(qualifies, why). A module docstring plus a `_selftest` — this project's own bar."""
     if path.name in EXCLUDE_NAMES or path.name.startswith(EXCLUDE_PREFIXES):
         return False, "excluded (test/registry module)"
     try:
         tree = ast.parse(path.read_text(errors="ignore"))
     except (OSError, SyntaxError) as exc:
+        if require_readable and not isinstance(exc, (IsADirectoryError, SyntaxError)):
+            raise
         return False, f"unparseable ({type(exc).__name__})"
     has_doc = bool(ast.get_docstring(tree))
     has_selftest = any(
@@ -100,15 +102,18 @@ def is_reusable_structure(path: Path) -> tuple[bool, str]:
     return False, ", ".join(missing)
 
 
-def unlogged_structures(root: Path, reg: dict) -> tuple[list[dict], list[str], list[dict]]:
+def unlogged_structures(
+    root: Path, reg: dict, *, require_readable: bool = False
+) -> tuple[list[dict], list[str], list[dict]]:
     """(unlogged, qualifying, skipped) for `root` against registry `reg`. Pure: no heartbeat, so
-    the value-chain monitor can count this capability's situation without crediting a scan."""
+    the value-chain monitor can count this capability's situation without crediting a scan.
+    A replay can require that candidate modules were readable before using the result."""
     known_modules = {str((v or {}).get("module") or "").strip() for v in reg.values()}
     known_names = {str(k).strip().lower() for k in reg}
     unlogged, qualifying, skipped = [], [], []
     # Directory read errors must reach callers instead of looking like an empty scan.
     for file in sorted(file for file in root.iterdir() if file.match("*.py")):
-        ok, why = is_reusable_structure(file)
+        ok, why = is_reusable_structure(file, require_readable=require_readable)
         if not ok:
             skipped.append({"module": file.name, "why": why})
             continue

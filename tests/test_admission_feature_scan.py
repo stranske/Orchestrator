@@ -253,6 +253,38 @@ def test_cli_preflight_reports_a_replay_root_that_cannot_be_listed(tree, monkeyp
     assert admission.scan_hits()["scan_unavailable"] == 1
 
 
+def test_cli_preflight_reports_an_unreadable_replay_module(tree, monkeypatch):
+    root, registry = tree
+    module = root / "stall_detector.py"
+    read_text = pathlib.Path.read_text
+
+    def fail_at_module(path, *args, **kwargs):
+        if path == module:
+            raise PermissionError(f"cannot read {path.name}")
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "read_text", fail_at_module)
+    code, out, err = _cli(
+        [
+            "--preflight",
+            json.dumps(SPEC),
+            "--scan-root",
+            str(root),
+            "--feature-registry",
+            str(registry),
+        ]
+    )
+
+    result = json.loads(out)
+    scan = result["dedup_scan"]
+    assert code == 0 and scan["status"] == "unavailable", scan
+    assert scan["reason"] == "PermissionError: cannot read stall_detector.py"
+    assert scan["note"] in err
+    assert scan["matches"] == scan["registry_matches"] == []
+    assert result["checks"]["dedup_recorded"]["ok"] is True
+    assert admission.scan_hits()["scan_unavailable"] == 1
+
+
 @pytest.mark.parametrize(
     "invalid_terms", [42, 0, {"stall": True}], ids=["integer", "zero", "object"]
 )

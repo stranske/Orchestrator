@@ -1193,7 +1193,9 @@ def existing_structures(
             }
         if registry is None:
             registry = features.load()
-        unlogged, qualifying, _ = feature_scan.unlogged_structures(scan_root, registry)
+        unlogged, qualifying, _ = feature_scan.unlogged_structures(
+            scan_root, registry, require_readable=root is not None
+        )
     except Exception as exc:  # noqa: BLE001 - fail-open: the dedup lead is advisory
         reason = f"{type(exc).__name__}: {str(exc)[:100]}"
         return {
