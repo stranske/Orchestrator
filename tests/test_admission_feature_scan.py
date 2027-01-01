@@ -12,6 +12,7 @@ import io
 import json
 import os
 import pathlib
+import subprocess
 import sys
 from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
@@ -157,6 +158,28 @@ def _cli(argv: list[str]) -> tuple[int, str, str]:
     return code, out.getvalue(), err.getvalue()
 
 
+def _preflight_process(
+    spec: dict, *, cwd: pathlib.Path, scan_root: str, registry: str
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [
+            sys.executable,
+            str(admission.paths.MODULE_DIR / "capability_admission.py"),
+            "--preflight",
+            json.dumps(spec),
+            "--scan-root",
+            scan_root,
+            "--feature-registry",
+            registry,
+        ],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+
 def test_cli_preflight_records_one_line_and_scan_hits_counts_it(tree):
     root, registry = tree
     record = admission.preflight_runs_path()
@@ -214,19 +237,20 @@ def test_cli_preflight_reports_an_unavailable_scan_on_stderr(tree):
         ("--feature-registry", "missing-parent/features.json", "FileNotFoundError"),
     ],
 )
-def test_cli_preflight_rejects_unavailable_replay_paths(tree, option, path, error, monkeypatch):
+def test_cli_preflight_rejects_unavailable_replay_paths(tree, option, path, error):
     root, registry = tree
-    monkeypatch.chdir(root.parent)
-    replay_inputs = {"--scan-root": root.name, "--feature-registry": registry.name}
-    replay_inputs[option] = path
-
-    args = [arg for pair in replay_inputs.items() for arg in pair]
-    code, out, err = _cli(["--preflight", json.dumps(SPEC), *args])
-    result = json.loads(out)
+    run = _preflight_process(
+        SPEC,
+        cwd=root.parent,
+        scan_root=path if option == "--scan-root" else root.name,
+        registry=path if option == "--feature-registry" else registry.name,
+    )
+    assert run.returncode == 0, run.stderr
+    result = json.loads(run.stdout)
     scan = result["dedup_scan"]
-    assert code == 0 and scan["status"] == "unavailable", scan
+    assert scan["status"] == "unavailable", scan
     assert scan["reason"].startswith(f"{error}:") and path in scan["reason"]
-    assert scan["note"] in err
+    assert run.stderr.strip() == scan["note"]
     assert scan["matches"] == scan["registry_matches"] == []
     assert result["checks"]["dedup_recorded"]["ok"] is True
     recorded = json.loads(admission.preflight_runs_path().read_text())
@@ -320,21 +344,24 @@ def test_cli_preflight_keeps_the_verdict_when_concept_terms_are_invalid(tree, in
         / "rail_exercises/capability-admission-gate/arm-b/fixtures/admission_spec_ok.json"
     )
     spec = json.loads(proposal.read_text())
-    args = ["--scan-root", str(root), "--feature-registry", str(registry)]
-    code, out, err = _cli(["--preflight", json.dumps(spec), *args])
-    expected = json.loads(out)
-    assert code == 0 and not err and expected["ready_to_build"] is True
+    valid = _preflight_process(spec, cwd=root.parent, scan_root=root.name, registry=registry.name)
+    assert valid.returncode == 0 and not valid.stderr, valid.stderr
+    expected = json.loads(valid.stdout)
+    assert expected["ready_to_build"] is True
 
-    code, out, err = _cli(
-        ["--preflight", json.dumps({**spec, "concept_terms": invalid_terms}), *args]
+    run = _preflight_process(
+        {**spec, "concept_terms": invalid_terms},
+        cwd=root.parent,
+        scan_root=root.name,
+        registry=registry.name,
     )
-    result = json.loads(out)
+    assert run.returncode == 0, run.stderr
+    result = json.loads(run.stdout)
     scan = result["dedup_scan"]
-    assert code == 0
     assert result["ready_to_build"] == expected["ready_to_build"]
     assert result["declarable_missing"] == expected["declarable_missing"]
     assert scan["status"] == "unavailable" and "concept_terms" in scan["reason"]
-    assert scan["note"] in err
+    assert run.stderr.strip() == scan["note"]
     assert admission.scan_hits()["scan_unavailable"] == 1
 
 
