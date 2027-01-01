@@ -352,6 +352,38 @@ def test_cli_preflight_requires_the_explicit_registry_even_at_the_default_path(t
     assert not missing.exists()
 
 
+def test_cli_preflight_rejects_a_registry_removed_during_the_read(tree, monkeypatch):
+    root, registry = tree
+    open_file = os.open
+
+    def remove_registry_at_open(path, flags, mode=0o777, *, dir_fd=None):
+        if path == registry.name and dir_fd is not None:
+            registry.unlink(missing_ok=True)
+        return open_file(path, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "open", remove_registry_at_open)
+    code, out, err = _cli(
+        [
+            "--preflight",
+            json.dumps(SPEC),
+            "--scan-root",
+            str(root),
+            "--feature-registry",
+            str(registry),
+        ]
+    )
+
+    result = json.loads(out)
+    scan = result["dedup_scan"]
+    assert not registry.exists()
+    assert code == 0 and scan["status"] == "unavailable", scan
+    assert scan["reason"].startswith("FileNotFoundError: registry not found:")
+    assert scan["matches"] == scan["registry_matches"] == []
+    assert err.strip() == scan["note"]
+    assert result["checks"]["dedup_recorded"]["ok"] is True
+    assert admission.scan_hits()["scan_unavailable"] == 1
+
+
 def test_cli_preflight_reports_a_replay_root_that_cannot_be_listed(tree, monkeypatch):
     root, registry = tree
     scandir = os.scandir
