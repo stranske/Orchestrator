@@ -1372,6 +1372,12 @@ chain (a BLOCKED verdict's follow-up closed met is a real defect); the 2026-10 r
 6 of 16 BLOCKED PRs later broken or repaired against 1 of 14 PASS.
 
 
+**Two free readers confirm a stated repair (#2011; readers chosen by availability since 2027-01-01).**
+Before `durability_sweep.py` writes `broke_later` on a later pull request's words, `stated_repair_reader.py`
+asks two models whether it repaired a fault. They are the first two of Codex, Claude, Gemini and Cursor that
+are not on a quota hold and answer. Until then the pair was fixed: on 31 December all 40 questions of a sweep
+went to a Gemini that was on hold, and nothing was read. The sweep's line names the readers on hold.
+
 **The panel follows the population, not the merge path (2026-12-22).** A panel ran only where the
 merging code asked for one. Of 160 high-stakes merges since the shape rule went live, 58 of the 84
 outside the closer lane had one and 1 of the closer's 76: closer-core passes
@@ -1381,7 +1387,9 @@ the ones that cache does not hold (it followed the Brain's keepalive rows, 444 o
 true demand was 183), and starts one detached panel for the newest high-stakes merge without a
 conclusive verdict. The monitor's demand and the sweep's backlog are one function
 (`value_chain_monitor.adversarial_live_merges`). Its line prints unreviewed and drainable together; a
-merge that three panels could not judge is named as given up. Its follow-ups leave the source issue to
+merge that three panels could not judge is named as given up. Since 2027-01-01 it starts up to 8 panels
+a pass and 112 a day (77 merges arrived on 31 December against 48 starts); above 30 open follow-up issues
+it still starts one a pass. Its follow-ups leave the source issue to
 the lane that merged. `merge_guard` still starts its own panel at once for the callers that ask. Kill
 switch: `ORCH_DISABLE_STEPS=adversarial-sweep`. (A trigger of the existing panel; the diagram's panel
 box is unchanged apart from its description.)
