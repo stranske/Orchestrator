@@ -1381,7 +1381,9 @@ the ones that cache does not hold (it followed the Brain's keepalive rows, 444 o
 true demand was 183), and starts one detached panel for the newest high-stakes merge without a
 conclusive verdict. The monitor's demand and the sweep's backlog are one function
 (`value_chain_monitor.adversarial_live_merges`). Its line prints unreviewed and drainable together; a
-merge that three panels could not judge is named as given up. Its follow-ups leave the source issue to
+merge that three panels could not judge is named as given up. Since 2027-01-01 it starts up to 8 panels
+a pass and 112 a day (77 merges arrived on 31 December against 48 starts); above 30 open follow-up issues
+it still starts one a pass. Its follow-ups leave the source issue to
 the lane that merged. `merge_guard` still starts its own panel at once for the callers that ask. Kill
 switch: `ORCH_DISABLE_STEPS=adversarial-sweep`. (A trigger of the existing panel; the diagram's panel
 box is unchanged apart from its description.)
