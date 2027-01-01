@@ -168,16 +168,16 @@ def _cli(argv: list[str]) -> tuple[int, str, str]:
 
 
 def _preflight_process(
-    spec: dict, *, cwd: pathlib.Path, scan_root: str, registry: str | None = None
+    spec: dict, *, cwd: pathlib.Path, scan_root: str | None = None, registry: str | None = None
 ) -> subprocess.CompletedProcess[str]:
     args = [
         sys.executable,
         str(admission.paths.MODULE_DIR / "capability_admission.py"),
         "--preflight",
         json.dumps(spec),
-        "--scan-root",
-        scan_root,
     ]
+    if scan_root is not None:
+        args.extend(["--scan-root", scan_root])
     if registry is not None:
         args.extend(["--feature-registry", registry])
     return subprocess.run(
@@ -238,6 +238,7 @@ def test_cli_preflight_reports_an_unavailable_scan_on_stderr(tree):
     assert admission.scan_hits()["scan_unavailable"] == 1
 
 
+@pytest.mark.parametrize("both_overrides", [True, False], ids=["both-overrides", "single-override"])
 @pytest.mark.parametrize(
     ("option", "path", "error"),
     [
@@ -247,7 +248,9 @@ def test_cli_preflight_reports_an_unavailable_scan_on_stderr(tree):
         ("--feature-registry", "missing-parent/features.json", "FileNotFoundError"),
     ],
 )
-def test_cli_preflight_rejects_unavailable_replay_paths(tree, ready_spec, option, path, error):
+def test_cli_preflight_rejects_unavailable_replay_paths(
+    tree, ready_spec, option, path, error, both_overrides
+):
     root, registry = tree
     spec = {**ready_spec, "concept_terms": ["stall"]}
     available = _preflight_process(
@@ -258,12 +261,13 @@ def test_cli_preflight_rejects_unavailable_replay_paths(tree, ready_spec, option
     assert control["ready_to_build"] is True
     assert control["dedup_scan"]["hits"] == control["dedup_scan"]["registry_hits"] == 1
 
-    run = _preflight_process(
-        spec,
-        cwd=root.parent,
-        scan_root=path if option == "--scan-root" else root.name,
-        registry=path if option == "--feature-registry" else registry.name,
-    )
+    scan_root = root.name if both_overrides else None
+    registry_path = registry.name if both_overrides else None
+    if option == "--scan-root":
+        scan_root = path
+    else:
+        registry_path = path
+    run = _preflight_process(spec, cwd=root.parent, scan_root=scan_root, registry=registry_path)
     assert run.returncode == 0, run.stderr
     result = json.loads(run.stdout)
     scan = result["dedup_scan"]
