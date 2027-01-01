@@ -132,6 +132,24 @@ def test_map_in_order_aborts_without_scanning_the_rest_of_the_fleet():
     assert len(calls) < len(repos), calls
 
 
+def test_map_in_order_abort_after_success_issues_exactly_two_reads():
+    repos = [f"org/repo{i}" for i in range(17)]
+    calls: list[str] = []
+
+    def read_repo(repo: str) -> str | None:
+        calls.append(repo)
+        time.sleep(0.05)
+        if repo == repos[0]:
+            return "ok"
+        return None
+
+    assert observer.map_in_order(read_repo, repos, abort_if=lambda row: row is None) == [
+        "ok",
+        None,
+    ]
+    assert calls == repos[:2]
+
+
 def test_map_in_order_caps_concurrent_reads_across_callers():
     active = 0
     peak = 0

@@ -517,6 +517,32 @@ def test_fleet_population_paginates_and_rejects_partial_evidence():
     assert monitor.fleet_issues(rate_limited, 0, NOW, big_fleet) is None
     assert len(rate_limited_calls) == 1
 
+    success_then_refuse_calls: list[str] = []
+    empty_page = json.dumps(
+        {
+            "data": {
+                "repository": {
+                    "issues": {
+                        "nodes": [],
+                        "pageInfo": {"hasNextPage": False, "endCursor": None},
+                    }
+                }
+            }
+        }
+    )
+
+    def success_then_refuse(args):
+        query = args[-1]
+        success_then_refuse_calls.append(query)
+        if 'name:"repo1"' in query:
+            return (False, "", "refused")
+        return (True, empty_page, "")
+
+    assert monitor.fleet_issues(success_then_refuse, 0, NOW, big_fleet) is None
+    # repo0: recent + open connections; repo1: first read refused before repo2 starts
+    assert len(success_then_refuse_calls) == 3
+    assert not any('name:"repo2"' in q for q in success_then_refuse_calls)
+
     def broken(args):
         return (
             True,
