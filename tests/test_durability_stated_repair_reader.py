@@ -779,6 +779,25 @@ def test_a_reader_that_fails_is_replaced(monkeypatch):
     assert out["status"] == "rejected" and first not in out["answers"], out
 
 
+def test_an_answer_from_another_readers_family_does_not_count(monkeypatch):
+    """Gemini's tool can fall back to a Claude model; Claude twice is one family, not two."""
+    import dispatcher
+
+    models = {
+        "claude": "claude-sonnet-5-6",
+        "gemini": "claude-sonnet-5-5-high",
+        "cursor": "composer",
+    }
+
+    def offload(agent: str, _prompt: str, **_kwargs) -> dict:
+        if agent == "codex":
+            return {"exit": 1, "error": "down"}
+        return {"exit": 0, "model": models[agent], "output": '{"relation": "fault_repaired"}'}
+
+    monkeypatch.setattr(dispatcher, "offload", offload)
+    assert set(_resolve(None, {})["answers"]) == {"claude", "cursor"}
+
+
 def test_answers_stored_by_the_earlier_readers_still_count():
     stored = {"gemini": "fault_repaired", "cursor": "fault_repaired", "status": "confirmed"}
     key = stated_repair_reader.pair_key(ORCH, 1297, 1301)

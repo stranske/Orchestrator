@@ -23,6 +23,8 @@ import durability_sweep
 # pair in 6 s each on 2027-01-01; Gemini and Cursor took about 55 s, which left 5 pairs a sweep.
 READER_AGENTS = ("codex", "claude", "gemini", "cursor")
 READERS_NEEDED = 2
+# Gemini's tool can fall back to a Claude or GPT model (agy_fallback); that is not a second family.
+FAMILY_PREFIX = {"codex": "gpt-", "claude": "claude-", "gemini": "gemini-"}
 CONTEXT_LIMIT = 1300
 JUDGMENTS_FILE = "stated-repair-judgments.json"
 JUDGMENTS_PATH_ENV = "ORCH_STATED_REPAIR_JUDGMENTS"
@@ -157,6 +159,15 @@ def _save_judgments(data: dict[str, dict[str, Any]]) -> None:
     tmp.replace(path)
 
 
+def _own_family(agent: str, result: dict | None) -> dict | None:
+    """The result, or a refusal when a model of another reader's family wrote the answer."""
+    model = str((result or {}).get("model") or "")
+    others = tuple(prefix for name, prefix in FAMILY_PREFIX.items() if name != agent)
+    if model.startswith(others):
+        return {"exit": 1, "output": "", "error": f"answered by {model}, another reader's family"}
+    return result
+
+
 def _default_offload(agent: str, prompt: str) -> dict | None:
     """One read-only question in an empty folder: the prompt carries all there is to read.
 
@@ -167,7 +178,7 @@ def _default_offload(agent: str, prompt: str) -> dict | None:
 
     try:
         with tempfile.TemporaryDirectory(prefix="stated-repair-") as scratch:
-            return dispatcher.offload(
+            result = dispatcher.offload(
                 agent,
                 prompt,
                 cwd=scratch,
@@ -176,6 +187,7 @@ def _default_offload(agent: str, prompt: str) -> dict | None:
                 write_boundary=partitioned_review.diff_review_boundary(agent),
                 task_type="review",
             )
+        return _own_family(agent, result)
     except Exception as exc:  # noqa: BLE001 - a failed reader is an unavailable reader
         print(
             f"stated_repair_reader: reader {agent} failed ({type(exc).__name__})",
