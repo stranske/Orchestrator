@@ -4593,6 +4593,27 @@ def _finite_pool_fence(observation):
     }
 
 
+def _raised_after_process_start(exc: BaseException) -> bool:
+    """True when `exc` came from a child that already existed, False when none was created.
+
+    `subprocess.run` raises the same OSError type for both, so the traceback is what tells them
+    apart: only a live `Popen` reaches `communicate` or `__exit__`, and `run_observed_offload`
+    binds `child` only once its `Popen` call has returned.
+    """
+    trace = exc.__traceback__
+    while trace is not None:
+        frame = trace.tb_frame
+        if frame.f_globals.get("__name__") == "subprocess" and frame.f_code.co_name in {
+            "communicate",
+            "__exit__",
+        }:
+            return True
+        if frame.f_code is run_observed_offload.__code__ and "child" in frame.f_locals:
+            return True
+        trace = trace.tb_next
+    return False
+
+
 def run_observed_offload(
     command,
     *,
@@ -5794,11 +5815,15 @@ def offload(
                 out["agent_log_tail"] = agent_log_tail
             return out
         except OSError as exc:
+            # Usually the start itself failed, but reading a live child can raise OSError too.
+            started = _raised_after_process_start(exc)
+            failure = "process failed after start" if started else "process start failed"
             return {
                 "agent": agent,
                 "exit": 126,
                 "output": "",
-                "error": f"process start failed: {exc}",
+                "error": f"{failure}: {exc}",
+                "process_started": started,
                 "cwd": str(run_cwd),
                 "process_cwd": str(proc_cwd),
                 "isolated_cwd": str(run_cwd) if isolate else None,
@@ -6005,6 +6030,7 @@ def offload(
     attempts = 0
     total_in = total_out = 0
     has_reported_usage = False
+    any_attempt_started = False
     for attempt in range(1, max_network_retries + 2):
         attempts = attempt
         attempt_started = time.time()
@@ -6042,6 +6068,7 @@ def offload(
             {"input_tokens": total_in, "output_tokens": total_out} if has_reported_usage else {}
         )
         out["attempts"] = attempts
+        any_attempt_started |= out.get("process_started") is not False
         if out.get("exit") == 0:
             break
         if out.get("outcome_uncertain") is True:
@@ -6061,6 +6088,10 @@ def offload(
             time.sleep(retry_backoff_s)
     if attempts > 1:
         out["retried"] = True
+        if any_attempt_started and out.get("process_started") is False:
+            # The result speaks for the whole offload: a retry that could not start does not
+            # erase the earlier attempt that did.
+            out["process_started"] = True
     if relocated:
         out["workspace_relocated"] = relocated
     if agy_log is not None:
