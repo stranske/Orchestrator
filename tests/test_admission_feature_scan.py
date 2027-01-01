@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import pathlib
 import sys
 from contextlib import redirect_stderr, redirect_stdout
@@ -225,6 +226,33 @@ def test_cli_preflight_distinguishes_empty_scan_root_from_current_directory(tree
     scan = json.loads(out)["dedup_scan"]
     assert code == 0 and scan["status"] == "unavailable", scan
     assert "scan root path is empty" in scan["reason"]
+    assert scan["note"] in err
+    assert admission.scan_hits()["scan_unavailable"] == 1
+
+
+def test_cli_preflight_reports_a_replay_root_that_cannot_be_listed(tree, monkeypatch):
+    root, registry = tree
+    scandir = os.scandir
+
+    def fail_at_replay_root(path):
+        if isinstance(path, (str, os.PathLike)) and pathlib.Path(path) == root:
+            raise PermissionError("cannot list replay root")
+        return scandir(path)
+
+    monkeypatch.setattr(os, "scandir", fail_at_replay_root)
+    code, out, err = _cli(
+        [
+            "--preflight",
+            json.dumps(SPEC),
+            "--scan-root",
+            str(root),
+            "--feature-registry",
+            str(registry),
+        ]
+    )
+    scan = json.loads(out)["dedup_scan"]
+    assert code == 0 and scan["status"] == "unavailable", scan
+    assert scan["reason"] == "PermissionError: cannot list replay root"
     assert scan["note"] in err
     assert admission.scan_hits()["scan_unavailable"] == 1
 
