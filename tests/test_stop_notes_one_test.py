@@ -105,7 +105,10 @@ def test_both_rows_read_one_bar_and_a_pr_with_both_notes_counts_once():
 def test_vetoed_offers_do_not_enter_the_pooled_bar(tmp_path):
     hook, capability = WATCH
     path = tmp_path / "lane-hooks.json"
-    targets = [target for side in _targets(2).values() for target in side]
+    sides = _targets(3)
+    before_veto = {side[0] for side in sides.values()}
+    veto_only = {side[1] for side in sides.values()}
+    reoffered = {side[2] for side in sides.values()}
     caps = [cid for _, cid in lh.STOP_NOTES]
     events = []
 
@@ -124,22 +127,29 @@ def test_vetoed_offers_do_not_enter_the_pooled_bar(tmp_path):
             recorder=lambda cid, _exp, **arm: events.append((cid, arm["target"], ts, arm["side"])),
         )
 
+    for target in before_veto:
+        offer(target, T0)
+
     lh.veto(hook, capability, path=path)
-    for target in targets:
-        held = offer(target, T0)
+    for target in sorted(veto_only | reoffered):
+        held = offer(target, T0 + DAY)
         assert held["hold"] == caps and held["invoke"] == [] and held["payload"] == {}
     for pair in lh.STOP_NOTES:
-        reading = _read(_ledger(events), set(), pair=pair)
-        assert {side: counts["judged"] for side, counts in reading["counts"].items()} == {
-            "invoke": 0,
-            "hold": 0,
+        reading = _read(_ledger(events), before_veto, pair=pair)
+        assert reading["counts"] == {
+            "invoke": {"judged": 1, "success": 1, "pending": 0},
+            "hold": {"judged": 1, "success": 1, "pending": 0},
         }
 
     lh.veto(hook, capability, path=path, clear=True)
-    for target in targets:
-        offer(target, T0 + DAY)
+    for target in reoffered:
+        offer(target, T0 + 2 * DAY)
     for pair in lh.STOP_NOTES:
-        reading = _read(_ledger(events), set(targets), pair=pair)
+        clean = before_veto | reoffered
+        reading = _read(_ledger(events), clean, pair=pair, now=T0 + DAY + lh.CLEAN_READ_S)
+        for counts in reading["counts"].values():
+            assert counts == {"judged": 1, "success": 1, "pending": 1}
+        reading = _read(_ledger(events), clean, pair=pair)
         for counts in reading["counts"].values():
             assert counts == {"judged": 2, "success": 2, "pending": 0}
 

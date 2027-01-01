@@ -513,21 +513,26 @@ def test_an_early_pass_on_a_long_hold_can_renew_when_the_window_would_extend_it(
     )
     before = _raw(path, "held")
     _fixed_clock_and_stub_probe.update(state="pass", line="stub: passed early")
+    renewal_boundary = hold["expiry"] - TTL
 
-    for read_at in (calendar.timegm((2027, 4, 1, 0, 0, 0)), hold["expiry"] - TTL):
+    for read_at in (calendar.timegm((2027, 4, 1, 0, 0, 0)), renewal_boundary):
         early = renewal_conditions.settle(now=read_at, path=path, env={}, acting={})
         assert early["counts"]["pass"] == early["completed_held"] == 1
         assert early["settled"][0]["settled"] is False
         assert early["settled"][0]["action"] == "renewal_pending"
         assert _raw(path, "held") == before
 
-    read_at = hold["expiry"] - TTL + DAY
+    read_at = renewal_boundary + 1
     done = renewal_conditions.settle(now=read_at, path=path, env={}, acting={})
     assert done["completed_held"] == 0
     assert [settlement["action"] for settlement in done["settled"]] == ["renewed"]
     row = _raw(path, "held")
-    assert row["expiry"] == read_at + TTL > hold["expiry"]
+    assert row["expiry"] == hold["expiry"] + 1
     assert capabilities.pending_condition(row) is None
+    (settled,) = [
+        e for e in row["event_history"] if e["type"] == capabilities.CONDITION_SETTLED_EVENT
+    ]
+    assert settled["timestamp"] == read_at and settled["reading"] == "stub: passed early"
     again = renewal_conditions.settle(now=read_at + DAY, path=path, env={}, acting={})
     assert again["settled"] == []
     assert _raw(path, "held") == row
