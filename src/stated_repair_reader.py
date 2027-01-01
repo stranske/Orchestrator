@@ -205,6 +205,11 @@ def held_readers() -> dict[str, str]:
     return {agent: why for agent, why in holds.items() if why}
 
 
+def readers_short() -> bool:
+    """Fewer readers are free than one verdict needs."""
+    return len(READER_AGENTS) - len(held_readers()) < READERS_NEEDED
+
+
 def _ask_reader(agent: str, prompt: str, _offload_fn: Callable[..., dict | None]) -> str | None:
     return answer_or_reason(_offload_fn(agent, prompt))[0]
 

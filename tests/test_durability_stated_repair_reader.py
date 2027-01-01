@@ -787,19 +787,24 @@ def test_answers_stored_by_the_earlier_readers_still_count():
     assert out["status"] == "confirmed" and asked == []
 
 
-def test_a_sweep_with_every_reader_on_hold_asks_nobody_and_says_so(brain, monkeypatch):
-    _hold(monkeypatch, *stated_repair_reader.READER_AGENTS)
+@pytest.mark.parametrize("free", [0, 1])
+def test_a_sweep_with_too_few_free_readers_asks_nobody_and_says_so(brain, monkeypatch, free):
+    """One free reader cannot give a verdict, and a question would start the row's 7-day clock."""
+    _hold(monkeypatch, *stated_repair_reader.READER_AGENTS[free:])
     merged_at = NOW - 40 * DAY
     _backfill_row("run-held", 1297, merged_at)
     asked: list[str] = []
-    res = _sweep(
-        PrView({(ORCH, 1297): _merged_pr(1297, merged_at)}),
-        FixSearch({ORCH: [_fix(1301, merged_at + DAY, TEXT_1297)]}),
-        _reader_fn=lambda agent, _prompt: asked.append(agent),
-    )
-    line = durability_sweep.summary_line(res)
-    assert asked == [] and res["reader_backfill"]["deferred"] == 1
-    assert "offloads used 0, answered 0; on a quota hold claude, codex, cursor, gemini" in line
+    for now in (NOW, NOW + RETRY + DAY):
+        res = _sweep(
+            PrView({(ORCH, 1297): _merged_pr(1297, merged_at)}),
+            FixSearch({ORCH: [_fix(1301, merged_at + DAY, TEXT_1297)]}),
+            _reader_fn=lambda agent, _prompt: asked.append(agent),
+            now=now,
+        )
+        line = durability_sweep.summary_line(res)
+        assert asked == [] and _row("run-held")[0] == "broke_later"
+        assert "offloads used 0, answered 0; on a quota hold" in line, line
+        assert "deferred 0 (reader offload budget) and 1 (too few readers free)" in line, line
 
 
 def test_the_sweep_line_counts_two_answers(brain):

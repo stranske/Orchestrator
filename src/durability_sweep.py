@@ -2882,6 +2882,7 @@ def sweep_durability(
             "role_runs": 0,
             "stuck": 0,
             "deferred": 0,
+            "deferred_on_hold": 0,
             "offloads_used": 0,
             "answered": 0,
             "unanswered": {},
@@ -3200,10 +3201,12 @@ def sweep_durability(
             how=found.get("how"),
         )
     for run, found in reader_backfill:
-        if reader_budget.exhausted or len(stated_repair_reader.held_readers()) == len(
-            stated_repair_reader.READER_AGENTS
-        ):
+        # Too few free readers for a verdict: wait here. Asking would start the row's 7-day clock,
+        # and its end drops the row unread.
+        short = stated_repair_reader.readers_short()
+        if short or reader_budget.exhausted:
             summary["reader_backfill"]["deferred"] += 1
+            summary["reader_backfill"]["deferred_on_hold"] += short
             continue
         _recheck_reader_backfill(
             summary,
@@ -4379,7 +4382,9 @@ def summary_line(summary: dict) -> str:
             f"waiting {backfill.get('waiting', 0)}, durable {backfill.get('durable', 0)}, "
             f"closed {backfill.get('closed', 0)}"
             + (
-                f", deferred {backfill.get('deferred', 0)} (reader offload budget)"
+                f", deferred {backfill['deferred'] - backfill.get('deferred_on_hold', 0)} "
+                f"(reader offload budget) and {backfill.get('deferred_on_hold', 0)} "
+                "(too few readers free)"
                 if backfill.get("deferred")
                 else ""
             )
