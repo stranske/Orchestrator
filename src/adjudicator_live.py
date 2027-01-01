@@ -709,7 +709,11 @@ def certify(
         ],
     }
     return retro.qualify_collected_case(
-        row, repository, qualification, prompt_byte_limit=LIVE_PROMPT_BYTE_LIMIT
+        row,
+        repository,
+        qualification,
+        byte_limit=LIVE_PROMPT_BYTE_LIMIT,
+        prompt_byte_limit=LIVE_PROMPT_BYTE_LIMIT,
     )
 
 
