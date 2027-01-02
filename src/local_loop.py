@@ -110,7 +110,7 @@ UNCHECKED_BOXES_CAUSE = "task/criterion box(es) are unchecked"
 
 CHECK_CONTEXT_FIELDS = """pageInfo{hasNextPage endCursor} nodes{__typename
 ... on CheckRun{name status conclusion detailsUrl startedAt completedAt
-    checkSuite{workflowRun{databaseId workflow{databaseId}}}}
+    checkSuite{app{databaseId} commit{oid} workflowRun{databaseId workflow{databaseId}}}}
 ... on StatusContext{context state targetUrl}}"""
 
 SEARCH = """query($q:String!,$after:String){search(query:$q,type:ISSUE,first:40,after:$after){
@@ -433,8 +433,12 @@ def _check_context_nodes(page: dict) -> list[dict]:
 def rollup(pr: dict, contexts: list[dict] | None = None) -> dict:
     """Classify checks on the PR's last commit using its complete contexts when supplied.
 
-    The newest run of a check counts. A check is a job name within ONE workflow: two workflows may each have
-    a `build`. Checks that share a name within one run (the legs of a matrix) all count.
+    The newest run of a check counts. A check is a job name within ONE workflow of ONE app: two workflows, or
+    two apps without a workflow, may each have a `build`. Checks that share a name within one run (the legs of
+    a matrix) all count.
+
+    A cancelled check's `run_id` is the workflow run GitHub reports for it on this head, else None. It never
+    comes from `detailsUrl`: the app that publishes a check writes that URL and can name any run in it.
     """
     roll = head_commit(pr).get("statusCheckRollup") or {}
     if contexts is None:
@@ -451,12 +455,21 @@ def rollup(pr: dict, contexts: list[dict] | None = None) -> dict:
                 running = True
                 continue
             conclusion = check.get("conclusion")
+            suite = check.get("checkSuite") or {}
+            run = suite.get("workflowRun") or {}
             if conclusion == "CANCELLED" and conclusion not in FAILED_CONCLUSIONS:
-                cancelled.append({"name": name, "url": check.get("detailsUrl") or ""})
+                on_head = (suite.get("commit") or {}).get("oid") == pr.get("headRefOid")
+                cancelled.append(
+                    {
+                        "name": name,
+                        "url": check.get("detailsUrl") or "",
+                        "run_id": run.get("databaseId") if on_head else None,
+                    }
+                )
                 continue
             timestamps = check.get("startedAt") or "", check.get("completedAt") or ""
-            run = (check.get("checkSuite") or {}).get("workflowRun") or {}
-            key = ((run.get("workflow") or {}).get("databaseId"), name)
+            app_id = (suite.get("app") or {}).get("databaseId")
+            key = (app_id, (run.get("workflow") or {}).get("databaseId"), name)
             run_id = run.get("databaseId") or id(
                 check
             )  # unknown run: each check stands for its own
@@ -1267,11 +1280,9 @@ class Tick:
 
         runs: dict[str, None] = {}
         for check in ci["cancelled"]:
-            path = check["url"].split("?", 1)[0].split("#", 1)[0]
-            match = re.search(r"/actions/runs/([0-9]+)(?=/|$)", path)
-            if not match:
+            if not check["run_id"]:
                 return self.handoff(st, pr, repo, labels, reason)
-            runs[match[1]] = None
+            runs[str(check["run_id"])] = None
 
         if self.apply:
             # Record the attempt before POST so an interrupted or ambiguous request cannot be repeated.

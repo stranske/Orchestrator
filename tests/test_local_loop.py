@@ -374,6 +374,15 @@ def check_run(name, conclusion, *, url="", completed_at=None):
     }
 
 
+def actions_suite(run, *, commit="h1", workflow=1):
+    """The suite GitHub itself reports for a GitHub Actions check."""
+    return {
+        "app": {"databaseId": 15368},
+        "commit": {"oid": commit},
+        "workflowRun": {"databaseId": run, "workflow": {"databaseId": workflow}},
+    }
+
+
 def check_contexts(pr):
     return pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]
 
@@ -533,6 +542,27 @@ def test_only_a_newer_run_of_the_same_workflow_replaces_a_failure():
     ) == ["run-12"]
 
 
+def test_a_passing_check_of_another_app_does_not_hide_a_failure():
+    early, late = "2026-12-27T10:00:00Z", "2026-12-27T10:01:00Z"
+
+    def failing(*checks):
+        pr = pr_node()
+        check_contexts(pr)["nodes"] = [
+            {
+                **check_run("build", conclusion, url=f"app-{app}", completed_at=at),
+                "checkSuite": {"app": {"databaseId": app}, "workflowRun": None},
+            }
+            for app, conclusion, at in checks
+        ]
+        return [f["url"] for f in ll.rollup(pr)["failing"]]
+
+    # Two apps each publish a check named build: the failure stays, in either order of the reply.
+    assert failing((7, "FAILURE", early), (8, "SUCCESS", late)) == ["app-7"]
+    assert failing((8, "SUCCESS", late), (7, "FAILURE", early)) == ["app-7"]
+    # The same app's newer check still replaces its older one.
+    assert failing((7, "FAILURE", early), (7, "SUCCESS", late)) == []
+
+
 def test_later_started_run_wins_even_if_it_finishes_first():
     pr = pr_node()
     older = {
@@ -563,7 +593,7 @@ def test_a_real_failure_beside_a_cancelled_run_is_named():
     tick.save(st)
     tick.run()
     assert ll.rollup(pr)["failing"] == [{"name": "real failure", "url": ""}]
-    assert ll.rollup(pr)["cancelled"] == [{"name": "guard", "url": ""}]
+    assert ll.rollup(pr)["cancelled"] == [{"name": "guard", "url": "", "run_id": None}]
     assert tick.items[0]["reason"] == "CI FAILURE on head h1: real failure"
     assert len(launches) == 1
     assert "guard" not in launches[0]["prompt"]
@@ -572,7 +602,10 @@ def test_a_real_failure_beside_a_cancelled_run_is_named():
 def cancelled_pr():
     pr = pr_node()
     check_contexts(pr)["nodes"] = [
-        check_run("guard", "CANCELLED", url="https://github.com/o/r/actions/runs/42/job/314")
+        {
+            **check_run("guard", "CANCELLED", url="https://github.com/o/r/actions/runs/42/job/314"),
+            "checkSuite": actions_suite(42),
+        }
     ]
     return pr
 
@@ -581,10 +614,18 @@ def test_only_cancelled_checks_are_repeated_once(monkeypatch):
     pr = cancelled_pr()
     check_contexts(pr)["nodes"].extend(
         [
-            check_run(
-                "other job", "CANCELLED", url="https://github.com/o/r/actions/runs/42/job/315"
-            ),
-            check_run("lint", "CANCELLED", url="https://github.com/o/r/actions/runs/43/job/316"),
+            {
+                **check_run(
+                    "other job", "CANCELLED", url="https://github.com/o/r/actions/runs/42/job/315"
+                ),
+                "checkSuite": actions_suite(42),
+            },
+            {
+                **check_run(
+                    "lint", "CANCELLED", url="https://github.com/o/r/actions/runs/43/job/316"
+                ),
+                "checkSuite": actions_suite(43, workflow=2),
+            },
         ]
     )
     gh = FakeGH([pr])
@@ -663,11 +704,55 @@ def test_cancelled_twice_is_handed_over(monkeypatch, still_cancelled):
     assert ("remove", 3, ll.LABEL) in gh.calls
 
 
+@pytest.mark.parametrize(
+    "suite",
+    [
+        None,
+        {"app": {"databaseId": 99}, "commit": {"oid": "h1"}, "workflowRun": None},
+        actions_suite(42, commit="another-commit"),
+        {**actions_suite(42), "commit": None},
+    ],
+    ids=["no-suite", "another-app", "another-commit", "unknown-commit"],
+)
+def test_a_details_url_alone_never_selects_the_run_to_repeat(monkeypatch, suite):
+    """An app writes its own details URL, so it can name any workflow run in the repository."""
+    pr = cancelled_pr()
+    check_contexts(pr)["nodes"].append(
+        {
+            **check_run("app", "CANCELLED", url="https://github.com/o/r/actions/runs/777/job/1"),
+            "checkSuite": suite,
+        }
+    )
+    calls = []
+    monkeypatch.setattr(ll, "_gh", lambda args, *, rest: calls.append(args) or "")
+    tick, launches, _ = make_tick(FakeGH([pr]))
+    tick.run()
+    assert calls == [] and not launches
+    assert tick.items[0]["action"] == "handed-off"
+    assert tick.items[0]["reason"] == "only cancelled checks: app, guard"
+
+
+def test_the_run_github_reports_is_repeated_whatever_the_details_url_says(monkeypatch):
+    pr = cancelled_pr()
+    check_contexts(pr)["nodes"][0]["detailsUrl"] = "https://github.com/o/r/actions/runs/777/job/1"
+    calls = []
+    monkeypatch.setattr(ll, "_gh", lambda args, *, rest: calls.append(args) or "")
+    tick, _, _ = make_tick(FakeGH([pr]))
+    tick.run()
+    assert tick.items[0]["action"] == "wait-ci"
+    assert calls == [["api", "-X", "POST", "repos/o/r/actions/runs/42/rerun"]]
+
+
+def test_both_check_queries_read_the_identity_github_reports():
+    for query in (ll.SEARCH, ll.CHECK_CONTEXT_PAGE):
+        assert "checkSuite{app{databaseId} commit{oid} workflowRun{databaseId" in query
+
+
 @pytest.mark.parametrize("refused", [False, True], ids=["missing-run-id", "refused"])
 def test_cancelled_checks_that_cannot_be_repeated_are_handed_over(monkeypatch, refused):
     pr = cancelled_pr()
     if not refused:
-        check_contexts(pr)["nodes"][0]["detailsUrl"] = "https://example.com/job/314"
+        check_contexts(pr)["nodes"][0]["checkSuite"]["workflowRun"] = None
     calls = []
 
     def post(args, *, rest):
