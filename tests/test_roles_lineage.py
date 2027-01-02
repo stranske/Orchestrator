@@ -213,10 +213,12 @@ def test_pending_pass_survives_unadjudicated_acting_run(
 
     role_task = "role:triage"
     prior = 0.5
-    version = feedback.relearn_quality({role_task: {"codex": prior}})
-    (weight,) = feedback.current_weights(role_task, version)
-    assert weight["n_obs"] == 1, weight
-    assert weight["posterior"] > prior, weight
+    priors = {role_task: {"codex": prior}}
+    for learner in (feedback.relearn, feedback.relearn_quality):
+        version = learner(priors)
+        (weight,) = feedback.current_weights(role_task, version)
+        assert weight["n_obs"] == 1, (learner.__name__, weight)
+        assert weight["posterior"] > prior, (learner.__name__, weight)
 
 
 def test_rejected_role_records_disagreement_without_copied_success(
