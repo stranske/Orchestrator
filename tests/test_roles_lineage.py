@@ -248,6 +248,42 @@ def test_pending_pass_survives_unadjudicated_acting_run(
     assert mirrored == (peer_verifier_verdict, None, "pending", None, "failure")
 
 
+def test_pending_pass_recovers_after_acting_failure_is_excluded(isolated_feedback: Path) -> None:
+    target = "owner/repo#2389"
+    role_run_id = "role:triage"
+    failed_run, passed_run, pending_run = "work:1", "work:2", "work:3"
+    feedback.record_role_run(role_run_id, "triage", target, "codex")
+    for run_id in (failed_run, passed_run, pending_run):
+        feedback.record_run(
+            run_id, target, "implement", "cursor", influenced_by_role_run_ids=[role_run_id]
+        )
+
+    feedback.record_outcome(failed_run, adjudicated_verdict="FAIL", durability="pending")
+    feedback.record_outcome(
+        passed_run, adjudicated_verdict="PASS", merged=True, durability="pending"
+    )
+    feedback.record_outcome(pending_run, merged=True, ci_status="failure", durability="pending")
+    role_outcome_sql = (
+        "SELECT adjudicated_verdict,durability,failure_class FROM outcomes WHERE run_id=?"
+    )
+    with feedback._conn() as conn:
+        assert conn.execute(role_outcome_sql, (role_run_id,)).fetchone() == (
+            "FAIL",
+            "pending",
+            None,
+        )
+
+    feedback.record_outcome(
+        failed_run, durability="unjudgeable", failure_class=feedback.UNJUDGEABLE_MERGE
+    )
+    with feedback._conn() as conn:
+        assert conn.execute(role_outcome_sql, (role_run_id,)).fetchone() == (
+            "PASS",
+            "pending",
+            None,
+        )
+
+
 def test_rejected_role_records_disagreement_without_copied_success(
     isolated_feedback: Path,
 ) -> None:
