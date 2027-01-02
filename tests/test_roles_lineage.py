@@ -216,12 +216,18 @@ def test_pending_pass_survives_unadjudicated_acting_run(
             assert feedback.join_role_to_outcome(role_run_id, run_id, accepted=True)["synced"]
 
     role_outcome_sql = (
-        "SELECT verifier_verdict,adjudicated_verdict,durability,failure_class "
+        "SELECT verifier_verdict,adjudicated_verdict,durability,failure_class,ci_status "
         "FROM outcomes WHERE run_id=?"
     )
     with feedback._conn() as conn:
         mirrored = conn.execute(role_outcome_sql, (role_run_id,)).fetchone()
-    assert mirrored == (None, "PASS", "pending", None)
+    assert mirrored == (None, "PASS", "pending", None, None)
+
+    # A later CI update propagates again while the peer is still unadjudicated.
+    feedback.record_outcome(pending_run, ci_status="success")
+    with feedback._conn() as conn:
+        mirrored = conn.execute(role_outcome_sql, (role_run_id,)).fetchone()
+    assert mirrored == (None, "PASS", "pending", None, None)
 
     role_task = "role:triage"
     prior = 0.5
@@ -238,7 +244,7 @@ def test_pending_pass_survives_unadjudicated_acting_run(
     )
     with feedback._conn() as conn:
         mirrored = conn.execute(role_outcome_sql, (role_run_id,)).fetchone()
-    assert mirrored == (peer_verifier_verdict, None, "pending", None)
+    assert mirrored == (peer_verifier_verdict, None, "pending", None, "success")
 
 
 def test_rejected_role_records_disagreement_without_copied_success(
