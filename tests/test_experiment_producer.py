@@ -2789,6 +2789,7 @@ def test_the_fallback_interpreter_finds_a_package_under_src(tmp_path, monkeypatc
     assert receipt["named_test"] == "pytest tests/test_demo.py"
     assert receipt["test_source"] == "derived"
     assert receipt["test_runner"] == [sys.executable, "-m", "pytest"]
+    assert receipt["test_pythonpath"] == ["src"]
     assert "1 failed" in (root / "test-spec-red.log").read_text(encoding="utf-8")
     assert len(seen_envs) == 1
     assert seen_envs[0].get("PYTHONPATH") == str(wt_expected / "src")
@@ -2812,7 +2813,7 @@ def test_the_fallback_interpreter_finds_a_package_under_src(tmp_path, monkeypatc
 
     no_src_root = tmp_path / "exp-no-src"
     no_src_root.mkdir()
-    producer.freeze_test(
+    no_src_receipt = producer.freeze_test(
         "stranske/NoSrc",
         "## Acceptance Criteria\n- [ ] plain check fails\n",
         "no-src-exp",
@@ -2821,6 +2822,7 @@ def test_the_fallback_interpreter_finds_a_package_under_src(tmp_path, monkeypatc
         root=no_src_root,
         derive_fn=derive_plain,
     )
+    assert "test_pythonpath" not in no_src_receipt
     assert len(seen_envs) == 1
     assert "PYTHONPATH" not in seen_envs[0]
 
@@ -3057,3 +3059,260 @@ def test_a_missing_module_is_an_environment_failure(tmp_path, monkeypatch):
     )
     assert receipt["named_test"] == "pytest tests/test_assertion_only.py"
     assert receipt["test_source"] == "derived"
+
+
+def test_missing_submodule_of_worktree_package_keeps_derive_failed(tmp_path, monkeypatch):
+    """#2394 review: a missing submodule of an existing worktree package (e.g. demo_pkg.exporter
+    not yet implemented on the base) is a bad derivation, not an environment failure, so it keeps
+    derive_failed accounting and the same-day retry limit."""
+    import sys
+
+    import tick
+
+    repo = "stranske/Demo"
+    canon, base_sha = _init_src_layout_repo(tmp_path, "submod-repo", with_src=True)
+    monkeypatch.setattr(producer, "FALLBACK_PYTHON", sys.executable)
+    monkeypatch.setattr(exp_abcd.provision, "ensure_canonical", lambda r: canon)
+    monkeypatch.setattr(exp_abcd.provision, "base_branch", lambda r: "main")
+    monkeypatch.setattr(
+        exp_abcd,
+        "exp_worktree",
+        lambda r, exp_id, agent, member: tmp_path / f"{exp_id}-{member}",
+    )
+    monkeypatch.setattr(exp_abcd, "exp_paths", lambda exp_id: tmp_path / f"edir-{exp_id}")
+    monkeypatch.setattr(producer, "_red_sandbox", lambda argv, *a: argv)
+
+    def derive_unimplemented_submodule(agent, prompt, wt):
+        (wt / "tests").mkdir(parents=True, exist_ok=True)
+        (wt / "tests/test_exporter.py").write_text(
+            "from demo_pkg.exporter import to_csv\n\n"
+            "def test_exporter():\n"
+            '    assert to_csv([]) == "id\\n"\n',
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "-C", str(wt), "add", "tests/test_exporter.py"], check=True)
+        subprocess.run(["git", "-C", str(wt), "commit", "-m", "import new submodule"], check=True)
+        (wt / "test-command.txt").write_text("pytest tests/test_exporter.py", encoding="utf-8")
+
+    spec = "## Acceptance Criteria\n- [ ] demo_pkg.exporter.to_csv returns a header row\n"
+    root = tmp_path / "exp-submod"
+    root.mkdir()
+    with pytest.raises(ValueError, match="did not collect and fail by assertion") as excinfo:
+        producer.freeze_test(
+            repo,
+            spec,
+            "submod-direct",
+            "codex",
+            base_sha,
+            root=root,
+            derive_fn=derive_unimplemented_submodule,
+        )
+    assert not isinstance(excinfo.value, producer.TestEnvironmentError)
+
+    # Through exp_abcd.prepare_arms and tick.research_tick, this is a FrozenTestError and records
+    # derive_failed so build_plan blocks retrying the same issue on later ticks the same UTC day.
+    real_freeze = producer.freeze_test
+
+    def freeze_submod(*args, derive_fn=None, **kwargs):
+        return real_freeze(*args, derive_fn=derive_fn or derive_unimplemented_submodule, **kwargs)
+
+    monkeypatch.setattr(producer, "freeze_test", freeze_submod)
+
+    cap, kwargs = plan_fixture(monkeypatch, shed=False)
+    item = {"target": f"{repo}#1901", "task_type": "implement", "body": spec}
+    monkeypatch.setattr(tick.claims, "reap_stale", lambda: None)
+    monkeypatch.setattr(tick.claims, "active_claims", lambda: {})
+    monkeypatch.setattr(tick.claims, "claim", lambda *a: True)
+    monkeypatch.setattr(tick.claims, "release", lambda *a: None)
+    monkeypatch.setattr(tick.capabilities, "production_heartbeat", lambda *a, **k: None)
+    monkeypatch.setattr(tick.research_subjects, "assess_candidate", lambda **k: {"eligible": True})
+    monkeypatch.setattr(tick.research_subjects, "record_subject", lambda *a, **k: None)
+    monkeypatch.setattr(tick.research_subjects, "record_event", lambda *a, **k: None)
+    monkeypatch.setattr(
+        tick.research_subjects,
+        "subject_identity",
+        lambda *a, **k: {"subject_id": "s", "subject_family_id": "f"},
+    )
+    monkeypatch.setattr(producer, "issue_status", lambda *a, **k: {"stdout": ""})
+    rng = random.Random(2)
+    rng.random = lambda: 0
+
+    tick_result = tick.research_tick(
+        [item],
+        cap,
+        dry_run=False,
+        learned=kwargs["learned"],
+        rng=rng,
+        issue_body_fn=lambda *a: spec,
+        prepare_fn=exp_abcd.prepare_arms,
+    )
+    assert tick_result["active"] is False
+    assert tick_result["planned"][0]["active_status"] == "failed"
+    assert "did not collect and fail by assertion" in tick_result["planned"][0]["error"]
+
+    state = producer.read_state()
+    assert state.get("derive_failed") == 1
+    assert f"{repo}#1901" in state.get("derive_failed_issues", [])
+    assert producer.build_plan([item], cap, **kwargs)["planned"] == []
+
+    # Contrast: a missing submodule of a package NOT in the worktree (e.g. an external namespace
+    # package) or a submodule that DOES exist in the worktree stays an environment failure.
+    assert not producer._is_missing_worktree_submodule("external_ns.sub", canon)
+    (canon / "src" / "demo_pkg" / "existing.py").write_text("X = 1\n", encoding="utf-8")
+    assert not producer._is_missing_worktree_submodule("demo_pkg.existing", canon)
+    assert producer._is_missing_worktree_submodule("demo_pkg.exporter", canon)
+
+
+def test_deliver_producer_winner_verifies_src_layout_arm_with_same_import_path(
+    tmp_path, monkeypatch
+):
+    """#2394 review: a derived test proven with worktree src/ on PYTHONPATH must be judged by
+    deliver_producer_winner -> local_verify.verify under each worktree's own src/ so a correct
+    fix passes green, fails red against the base, and delivers a PR."""
+    import sys
+
+    import local_verify
+
+    canon, base_sha = _init_src_layout_repo(tmp_path, "deliver-src-demo", with_src=True)
+    (canon / ".gitignore").write_text(".pytest_cache/\n__pycache__/\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(canon), "add", ".gitignore"], check=True)
+    subprocess.run(["git", "-C", str(canon), "commit", "-m", "add gitignore"], check=True)
+    base_sha = subprocess.run(
+        ["git", "-C", str(canon), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    subprocess.run(
+        ["git", "-C", str(canon), "update-ref", "refs/remotes/origin/main", base_sha], check=True
+    )
+    remote = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(canon), "remote", "add", "origin", str(remote)], check=True)
+    subprocess.run(["git", "-C", str(canon), "push", "-u", "origin", "main"], check=True)
+
+    monkeypatch.setattr(producer, "FALLBACK_PYTHON", sys.executable)
+    monkeypatch.setattr(exp_abcd.provision, "ensure_canonical", lambda repo: canon)
+    monkeypatch.setattr(exp_abcd.provision, "base_branch", lambda repo: "main")
+    monkeypatch.setattr(
+        exp_abcd,
+        "exp_worktree",
+        lambda repo, exp_id, agent, member: tmp_path / f"{exp_id}-{member or agent}",
+    )
+    monkeypatch.setattr(producer, "_red_sandbox", lambda argv, *a: argv)
+    monkeypatch.setattr(__import__("research_subjects"), "mark_lifecycle", lambda *a, **k: None)
+
+    def derive(agent, prompt, wt):
+        (wt / "tests").mkdir(parents=True, exist_ok=True)
+        (wt / "tests/test_demo.py").write_text(
+            "import demo_pkg\n\n" "def test_demo():\n" '    assert demo_pkg.VALUE == "fixed"\n',
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "-C", str(wt), "add", "tests/test_demo.py"], check=True)
+        subprocess.run(["git", "-C", str(wt), "commit", "-m", "failing test"], check=True)
+        (wt / "test-command.txt").write_text("pytest tests/test_demo.py", encoding="utf-8")
+
+    root = tmp_path / "exp-deliver-src"
+    root.mkdir()
+    spec = "## Acceptance Criteria\n- [ ] demo_pkg.VALUE equals fixed\n"
+    (root / "spec.md").write_text(spec, encoding="utf-8")
+    frozen = producer.freeze_test(
+        "stranske/Demo",
+        spec,
+        root.name,
+        "codex",
+        base_sha,
+        root=root,
+        derive_fn=derive,
+    )
+    assert frozen["test_pythonpath"] == ["src"]
+
+    # Seed an arm worktree from the frozen test commit and apply the fix in src/demo_pkg.
+    arm_wt = tmp_path / f"{root.name}-codex-1"
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(canon),
+            "worktree",
+            "add",
+            "-b",
+            "arm-codex-1",
+            str(arm_wt),
+            frozen["test_commit"],
+        ],
+        check=True,
+        capture_output=True,
+    )
+    (arm_wt / "src" / "demo_pkg" / "__init__.py").write_text('VALUE = "fixed"\n', encoding="utf-8")
+    subprocess.run(["git", "-C", str(arm_wt), "add", "src/demo_pkg/__init__.py"], check=True)
+    subprocess.run(["git", "-C", str(arm_wt), "commit", "-m", "fix demo_pkg"], check=True)
+
+    # Without pythonpath, local_verify fails on green because demo_pkg is not importable.
+    without_src = local_verify.verify(
+        arm_wt,
+        base_ref=base_sha,
+        test_cmd=frozen["named_test"],
+        test_paths=producer.named_test_paths(frozen["named_test"]),
+    )
+    assert without_src["ok"] is False
+    assert "demo_pkg" in (
+        (without_src.get("green") or {}).get("stdout_tail", "")
+        + (without_src.get("green") or {}).get("stderr_tail", "")
+    )
+
+    # Through deliver_producer_winner with real local_verify.verify, the winning arm passes green,
+    # fails red on the extracted base's src/, attributes the node cleanly, and opens the PR.
+    meta = {
+        "exp_id": root.name,
+        "repo": "stranske/Demo",
+        "subject": "stranske/Demo#42",
+        "base": "main",
+        "base_sha": base_sha,
+        "launched_ts": 1000,
+        "schema_version": 2,
+        "arms": [{"arm_id": "codex", "agents": ["codex"], "strategy": "single"}],
+        "members": [
+            {"member_id": "codex-1", "arm_id": "codex", "agent": "codex", "role": "implement"}
+        ],
+        "spec_provenance": "issue_body",
+        "spec_sha256": hashlib.sha256(spec.encode()).hexdigest(),
+        **frozen,
+    }
+    (root / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+
+    def fake_gh(argv):
+        if argv[2:4] == ["-X", "POST"] and argv[4].endswith("/pulls"):
+            return {
+                "stdout": json.dumps(
+                    {"html_url": "https://github.com/stranske/Demo/pull/99", "number": 99}
+                )
+            }
+        if argv[2:4] in (["-X", "POST"], ["-X", "DELETE"]):
+            return {"stdout": ""}
+        if "issues/42" in argv[-1]:
+            return {"stdout": json.dumps({"state": "open", "labels": []})}
+        return {"stdout": json.dumps([])}
+
+    decision = synthesis_promotion.deliver_producer_winner(
+        root,
+        meta,
+        {"ranking": [("codex-1", 10)]},
+        gh_fn=fake_gh,
+    )
+    assert decision["status"] == "delegated_or_pr", decision
+    assert decision["pr_number"] == 99
+    lv = decision["local_verify"]["codex-1"]
+    assert lv["ok"] is True
+    assert lv["verdict"] == "PASS"
+    assert lv["node_verdict"] == "PASS"
+    assert lv["hollow_nodes"] == []
+
+    # Escaping or symlinked pythonpath entries are ignored by local_verify.
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    link = arm_wt / "src_link"
+    link.symlink_to(outside)
+    assert local_verify._resolve_pythonpath_entries(
+        arm_wt, ["../outside", str(outside), "src_link", "src"]
+    ) == [str((arm_wt / "src").resolve())]
