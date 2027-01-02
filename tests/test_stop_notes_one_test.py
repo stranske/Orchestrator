@@ -157,7 +157,8 @@ def test_vetoed_offers_do_not_enter_the_pooled_bar(tmp_path, monkeypatch, group)
     already_enrolled = {sides["invoke"][0], sides["hold"][0]}
     for target in sorted(veto_only | reoffered | already_enrolled):
         held = offer(target, veto_at)
-        assert held["hold"] == caps and held["invoke"] == [] and held["append"] == ""
+        assert held["hold"] == caps and held["invoke"] == [] and held["payload"] == {}
+        assert held["append"] == ""
     ledger = capabilities.load(ledger_path, create=False)
     monkeypatch.setattr(lh, "clean_outcome", lambda *a, **kw: lambda target, ts: target in clean)
     monkeypatch.setattr(lh, "compare", lambda *a, **kw: {"unmeasured": "no disposition log"})

@@ -1443,8 +1443,9 @@ def _record_arm(capability: str, experiment: str, *, hook: str, target: str, sid
 
 def _record_veto(capability: str, experiment: str, *, hook: str, target: str) -> None:
     """A vetoed offer: a deliberate deferral, so propensity never reads it as an ignored offer. It
-    names no `arm`, so `arm_records` never counts it. Its own key, because the advice id is a hash
-    of the task text: the same offer after the veto clears must still record its control arm."""
+    names no `arm`, so `arm_records` never counts it. Its `disposition` gives it its own key: the
+    advice id is a hash of the task text, and the same offer after the veto clears must still record
+    its control arm."""
     import capability_propensity as cp
 
     try:
@@ -1455,7 +1456,6 @@ def _record_veto(capability: str, experiment: str, *, hook: str, target: str) ->
             surface=hook,
             kind=HOLD_DECLINE_KIND,
             metadata={"lane_hook": hook, "target": target, "disposition": "vetoed"},
-            idempotency_key=f"veto:{hook}:{capability}:{experiment}",
         )
     except Exception:  # noqa: BLE001 - a record failure never stops a lane
         pass
