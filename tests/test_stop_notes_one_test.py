@@ -7,6 +7,8 @@ import json
 import pytest
 
 import capabilities
+import capability_advisor
+import capability_propensity as cp
 import lane_hooks as lh
 import renewal_conditions
 
@@ -226,6 +228,70 @@ def test_vetoed_offers_do_not_enter_the_pooled_bar(tmp_path, monkeypatch, group)
     assert all(after[cid]["status"] == "retired" for cid in caps)
 
 
+def test_vetoed_offers_are_deliberate_deferrals_and_propose_no_demotion(tmp_path, monkeypatch):
+    hook, capability = WATCH
+    caps = [cid for _, cid in lh.STOP_NOTES]
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    ledger_path = tmp_path / "capabilities.json"
+    monkeypatch.setattr(capabilities, "REG", ledger_path)
+    monkeypatch.setattr(capabilities, "_now", lambda: T0)
+    for cid in caps:
+        capabilities.register(cid, {"status": "generated"}, path=ledger_path)
+
+    def advise(text, **_kw):
+        """The advisor's own match record, under its real id: a hash of the task text."""
+        advice = {
+            "task": text,
+            "experiment_id": capability_advisor.experiment_id(text),
+            "capabilities": [{"capability_id": cid, "bound": True} for cid in caps],
+        }
+        capability_advisor._record_matches(advice, surface=hook)
+        return advice
+
+    def offer(target):
+        return lh.at_decision(
+            hook,
+            target=target,
+            repository="o/r",
+            text=f"stalled {target}",
+            state=lh.load_state(),
+            advise=advise,
+            prepare={cid: lambda ctx: "stop note" for cid in caps},
+        )
+
+    per_side = cp.DEMOTION_MIN_TRIALS
+    sides = _targets(per_side)
+    targets = sides["invoke"] + sides["hold"]
+    lh.veto(hook, capability)
+    for target in targets * 2:  # a repeated offer adds nothing
+        assert offer(target)["hold"] == caps
+
+    ledger = capabilities.load(ledger_path, create=False)
+    counts = cp.surface_decline_counts(hook, path=ledger_path)
+    for pair in lh.STOP_NOTES:
+        cid = pair[1]
+        assert counts["offered"][cid] == counts["declined"][cid] == len(targets)
+        assert counts["declines_by_kind"][cid] == {"deferred": len(targets)}
+        assert counts["decline_reasons"][cid] == [lh.VETO_REASON]
+        assert cid not in counts["silent"] and cid not in counts["triggered"]
+        assert lh.arm_records(*pair, ledger=ledger) == []
+        reading = _read(ledger, set(targets), pair=pair, status="vetoed")
+        assert {side: row["judged"] for side, row in reading["counts"].items()} == {
+            "invoke": 0,
+            "hold": 0,
+        }
+    assert cp.propose_demotions(hook, path=ledger_path) == []
+
+    # The same offers after the veto clears have the same advice ids: both arms must still enrol.
+    lh.veto(hook, capability, clear=True)
+    for target in targets:
+        offer(target)
+    ledger = capabilities.load(ledger_path, create=False)
+    for pair in lh.STOP_NOTES:
+        arms = {rec["target"]: rec["arm"] for rec in lh.arm_records(*pair, ledger=ledger)}
+        assert arms == {target: side for side, group in sides.items() for target in group}
+
+
 def test_veto_pauses_only_its_own_shared_draw(tmp_path):
     path = tmp_path / "lane-hooks.json"
     hook, capability = WATCH
@@ -407,7 +473,13 @@ def test_early_pooled_pass_renews_both_holds_when_the_window_can_extend_them(tmp
         assert {
             done["capability_id"]: done["action"] for done in early["settled"]
         } == dict.fromkeys(held_ids, "renewal_pending")
-        assert capabilities.load(path, create=False) == before
+        # One saved pass per hold, written by the first read; nothing else moves.
+        held = capabilities.load(path, create=False)
+        for cid in held_ids:
+            *history, saved = held[cid]["event_history"]
+            assert saved["type"] == capabilities.CONDITION_PASSED_EVENT
+            assert saved["timestamp"] == early_at
+            assert {**held[cid], "event_history": history} == before[cid]
 
     later_at = boundary + DAY
     later = renewal_conditions.settle(now=later_at, path=path, env={}, acting={})

@@ -16,6 +16,8 @@ completes, whatever the date:
 
   pass       -> `capabilities.settle_condition` keeps the row by renewing it from now, under every
                 `renewal_blocker` rule. A refused renewal keeps the row to its current expiry and says why.
+                While the hold still covers a fresh window the renewal waits, on the FIRST passing
+                reading, saved against the hold; the probe is not read again.
   fail       -> the condition's pre-committed `on_fail`: retire, as a decision with `cause: "condition"`,
                 or report.
   decided    -> a decision recorded after the hold already settled it; the reader writes the record.
@@ -836,6 +838,10 @@ def _read_row(capability_id: str, held: Mapping, ledger: Mapping, *, now: int) -
             f"{decision.get('to')} by decision ({refs}), "
             f"last recorded {capabilities.utc_date(int(decision['timestamp']))}",
         )
+    passed = held.get("passed")
+    if passed is not None:
+        # The first read that completed the condition decided it; only the renewal waits.
+        return _reading("pass", str(passed["reading"]), passed_at=int(passed["timestamp"]))
     depends = condition.get("depends_on")
     if depends and _retired_by_decision(ledger.get(depends)):
         return _reading("cannot_arrive", f"depends on {depends}, which was retired by decision")

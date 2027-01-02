@@ -3946,6 +3946,7 @@ def record_decline(
     kind: str = DECLINE_KIND_DEFAULT,
     path=None,
     metadata: dict | None = None,
+    idempotency_key: str | None = None,
 ) -> bool:
     """This candidate was OFFERED and deliberately NOT used, for a stated reason.
 
@@ -3971,6 +3972,8 @@ def record_decline(
     Omitting it yields `unspecified`, which is recorded and can never demote.
 
     Idempotent per (capability, experiment), so replaying a backfill cannot inflate the count.
+    `idempotency_key` replaces that key for a decline that must not stand in for a later, different
+    one of the same experiment; readers count a trial's declines once either way.
     """
     if not str(reason).strip():
         raise ValueError(
@@ -3987,7 +3990,7 @@ def record_decline(
         "match",
         ref=experiment_id,
         path=path or capabilities.REG,
-        idempotency_key=f"decline:{capability_id}:{experiment_id}",
+        idempotency_key=idempotency_key or f"decline:{capability_id}:{experiment_id}",
         metadata={
             "source": DECLINE_SOURCE,
             DECLINE_REASON_KEY: _capped(reason),
