@@ -186,8 +186,12 @@ def test_accepted_role_outcome_auto_links(
 
 @pytest.mark.parametrize("peer_verifier_verdict", [None, "PASS"])
 @pytest.mark.parametrize("pass_first", [True, False], ids=["pass-first", "peer-first"])
+@pytest.mark.parametrize("link_after_outcome", [False, True], ids=["at-dispatch", "late-link"])
 def test_pending_pass_survives_unadjudicated_acting_run(
-    isolated_feedback: Path, peer_verifier_verdict: str | None, pass_first: bool
+    isolated_feedback: Path,
+    peer_verifier_verdict: str | None,
+    pass_first: bool,
+    link_after_outcome: bool,
 ) -> None:
     target = "owner/repo#2389"
     role_run_id = "role:triage"
@@ -195,7 +199,11 @@ def test_pending_pass_survives_unadjudicated_acting_run(
     feedback.record_role_run(role_run_id, "triage", target, "codex")
     for run_id in (passed_run, pending_run):
         feedback.record_run(
-            run_id, target, "implement", "cursor", influenced_by_role_run_ids=[role_run_id]
+            run_id,
+            target,
+            "implement",
+            "cursor",
+            influenced_by_role_run_ids=None if link_after_outcome else [role_run_id],
         )
     outcomes = (
         (passed_run, {"adjudicated_verdict": "PASS"}),
@@ -204,6 +212,8 @@ def test_pending_pass_survives_unadjudicated_acting_run(
     # The unadjudicated peer has the larger run ID in either arrival order.
     for run_id, verdicts in outcomes if pass_first else reversed(outcomes):
         feedback.record_outcome(run_id, merged=True, durability="pending", **verdicts)
+        if link_after_outcome:
+            assert feedback.join_role_to_outcome(role_run_id, run_id, accepted=True)["synced"]
 
     role_outcome_sql = (
         "SELECT verifier_verdict,adjudicated_verdict,durability,failure_class "
