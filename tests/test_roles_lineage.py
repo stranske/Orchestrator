@@ -205,11 +205,13 @@ def test_pending_pass_survives_unadjudicated_acting_run(
     for run_id, verdicts in outcomes if pass_first else reversed(outcomes):
         feedback.record_outcome(run_id, merged=True, durability="pending", **verdicts)
 
+    role_outcome_sql = (
+        "SELECT verifier_verdict,adjudicated_verdict,durability,failure_class "
+        "FROM outcomes WHERE run_id=?"
+    )
     with feedback._conn() as conn:
-        mirrored = conn.execute(
-            "SELECT adjudicated_verdict,durability FROM outcomes WHERE run_id=?", (role_run_id,)
-        ).fetchone()
-    assert mirrored == ("PASS", "pending")
+        mirrored = conn.execute(role_outcome_sql, (role_run_id,)).fetchone()
+    assert mirrored == (None, "PASS", "pending", None)
 
     role_task = "role:triage"
     prior = 0.5
@@ -219,6 +221,14 @@ def test_pending_pass_survives_unadjudicated_acting_run(
         (weight,) = feedback.current_weights(role_task, version)
         assert weight["n_obs"] == 1, (learner.__name__, weight)
         assert weight["posterior"] > prior, (learner.__name__, weight)
+
+    # If the sweep cannot judge the PASS, the eligible peer takes over and clears it.
+    feedback.record_outcome(
+        passed_run, durability="unjudgeable", failure_class=feedback.UNJUDGEABLE_MERGE
+    )
+    with feedback._conn() as conn:
+        mirrored = conn.execute(role_outcome_sql, (role_run_id,)).fetchone()
+    assert mirrored == (peer_verifier_verdict, None, "pending", None)
 
 
 def test_rejected_role_records_disagreement_without_copied_success(
