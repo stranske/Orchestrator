@@ -321,6 +321,11 @@ def test_without_dispatch_log_harvest_pre_fix_prunes_resumed_session(
         "_resume_tokens_from_dispatch_log",
         lambda _path: set(),
     )
+    monkeypatch.setattr(
+        disp_module,
+        "_cursor_chats_for_live_claims",
+        lambda *_args, **_kwargs: set(),
+    )
     _parent, agent_runtime, _handoff, _db_path = isolated_runtime_state
 
     chats_dir = agent_runtime / "cursor" / ".cursor" / "chats"
@@ -1078,7 +1083,8 @@ def test_live_vibe_claim_protects_matching_worktree_session(isolated_runtime_sta
     )
     _set_tree_mtime(other_session, old_time)
 
-    # 3. Old Vibe session with malformed meta.json -> skipped safely, not crashing or blinding
+    # 3. Old Vibe session with malformed meta.json -> ownership cannot be verified, so protect
+    # while a live Vibe claim relies on worktree matching
     bad_meta_session = vibe_sessions / "session_20261119_100000_bad00003"
     bad_meta_session.mkdir()
     (bad_meta_session / "meta.json").write_text("{malformed", encoding="utf-8")
@@ -1112,6 +1118,7 @@ def test_live_vibe_claim_protects_matching_worktree_session(isolated_runtime_sta
 
     harvested = _collect_active_agent_runtime_sessions(now)
     assert live_session.name in harvested
+    assert bad_meta_session.name in harvested
     assert other_session.name not in harvested
     assert symlink_session.name not in harvested
 
@@ -1120,5 +1127,407 @@ def test_live_vibe_claim_protects_matching_worktree_session(isolated_runtime_sta
     assert report["blind"] is None
     assert live_session.exists(), "Live Vibe session matching claim worktree must survive pruning"
     assert not other_session.exists(), "Unrelated expired Vibe session must be pruned"
-    assert not bad_meta_session.exists(), "Malformed expired Vibe session must be pruned"
+    assert (
+        bad_meta_session.exists()
+    ), "Vibe session with unverifiable metadata must survive while a live Vibe claim is held"
     assert outside_session.exists() and symlink_session.is_symlink()
+
+    # Once the live Vibe claim ends, expired sessions with malformed metadata can be pruned.
+    claims.release(target, "vibe")
+    after_release = prune_agent_runtime(retention_days=30.0, now=now, dry_run=False)
+    assert after_release["failed"] == 0
+    assert after_release["blind"] is None
+    assert not bad_meta_session.exists(), "Malformed expired Vibe session prunes once claim ends"
+
+
+def test_live_vibe_claim_protects_missing_unreadable_and_malformed_metadata(
+    isolated_runtime_state, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Issue #2399: while a live Vibe claim relies on meta.json, unverifiable sessions survive."""
+    _parent, agent_runtime, _handoff, _db_path = isolated_runtime_state
+
+    vibe_sessions = agent_runtime / "vibe" / ".vibe" / "logs" / "session"
+    vibe_sessions.mkdir(parents=True)
+
+    live_wt = tmp_path / "worktree-live"
+    live_wt.mkdir()
+    other_wt = tmp_path / "worktree-other"
+    other_wt.mkdir()
+
+    now = time.time()
+    old_time = now - (40 * 86400)
+
+    # 1. Missing meta.json
+    missing_meta = vibe_sessions / "session_20261119_100000_missing01"
+    missing_meta.mkdir()
+    (missing_meta / "messages.jsonl").write_text('{"role": "user"}\n', encoding="utf-8")
+    _set_tree_mtime(missing_meta, old_time)
+
+    # 2. Unreadable meta.json (OSError on read)
+    unreadable_meta = vibe_sessions / "session_20261119_100000_unread02"
+    unreadable_meta.mkdir()
+    unreadable_meta_file = unreadable_meta / "meta.json"
+    unreadable_meta_file.write_text(
+        json.dumps({"environment": {"working_directory": str(live_wt.resolve())}}),
+        encoding="utf-8",
+    )
+    _set_tree_mtime(unreadable_meta, old_time)
+
+    # 3. Malformed JSON meta.json
+    malformed_meta = vibe_sessions / "session_20261119_100000_badjson03"
+    malformed_meta.mkdir()
+    (malformed_meta / "meta.json").write_text("{truncated", encoding="utf-8")
+    _set_tree_mtime(malformed_meta, old_time)
+
+    # 4. Valid JSON missing working_directory
+    no_wd_meta = vibe_sessions / "session_20261119_100000_nowd0004"
+    no_wd_meta.mkdir()
+    (no_wd_meta / "meta.json").write_text(json.dumps({"environment": {}}), encoding="utf-8")
+    _set_tree_mtime(no_wd_meta, old_time)
+
+    # 5. Symlinked meta.json pointing outside AGENT_RUNTIME_DIR
+    outside_meta = tmp_path / "outside-vibe-meta.json"
+    outside_meta.write_text(
+        json.dumps({"environment": {"working_directory": str(other_wt.resolve())}}),
+        encoding="utf-8",
+    )
+    symlink_meta = vibe_sessions / "session_20261119_100000_symmeta05"
+    symlink_meta.mkdir()
+    (symlink_meta / "meta.json").symlink_to(outside_meta)
+    _set_tree_mtime(symlink_meta, old_time)
+
+    # 6. Verified unrelated session -> must still be pruned
+    other_session = vibe_sessions / "session_20261119_100000_other006"
+    other_session.mkdir()
+    (other_session / "meta.json").write_text(
+        json.dumps({"environment": {"working_directory": str(other_wt.resolve())}}),
+        encoding="utf-8",
+    )
+    _set_tree_mtime(other_session, old_time)
+
+    log_dir = tmp_path / "dispatch-logs"
+    log_dir.mkdir()
+    log_file = log_dir / "stranske__Orchestrator_2399.vibe.log"
+    log_file.write_text("vibe running\n", encoding="utf-8")
+
+    target = "stranske/Orchestrator#2399-vibe-unverifiable"
+    assert claims.claim(target, "vibe", pid=os.getpid())
+    assert claims.update_metadata(
+        target,
+        "vibe",
+        run_id="stranske__Orchestrator_2399-vibe-1735512345678901234",
+        log=str(log_file),
+        worktree=str(live_wt),
+    )
+
+    real_read_text = Path.read_text
+
+    def fail_unreadable(self: Path, *args, **kwargs):
+        if self == unreadable_meta_file:
+            raise PermissionError("simulated unreadable vibe meta.json")
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", fail_unreadable)
+
+    report = prune_agent_runtime(retention_days=30.0, now=now, dry_run=False)
+    assert report["failed"] == 0
+    assert report["blind"] is None
+    assert missing_meta.exists(), "Session missing meta.json must survive live Vibe claim"
+    assert (
+        unreadable_meta.exists()
+    ), "Session with unreadable meta.json must survive live Vibe claim"
+    assert malformed_meta.exists(), "Session with malformed meta.json must survive live Vibe claim"
+    assert no_wd_meta.exists(), "Session missing working_directory must survive live Vibe claim"
+    assert (
+        symlink_meta.exists()
+    ), "Session with unsafe meta.json symlink must survive live Vibe claim"
+    assert not other_session.exists(), "Verified unrelated Vibe session must still be pruned"
+
+
+def test_live_cursor_claim_protects_open_chat_before_terminal_json(
+    isolated_runtime_state, tmp_path: Path
+):
+    """Issue #2399: local Cursor runs use terminal JSON, so no chat ID is in the log mid-run."""
+    import adapters
+
+    _parent, agent_runtime, _handoff, _db_path = isolated_runtime_state
+
+    # Confirm local Cursor dispatch still uses terminal JSON output.
+    local_argv = adapters.build_command("cursor", "Implement fix.", transport="local")
+    assert local_argv[local_argv.index("--output-format") + 1] == "json"
+
+    live_wt = tmp_path / "worktree-cursor-live"
+    live_wt.mkdir()
+    other_wt = tmp_path / "worktree-cursor-other"
+    other_wt.mkdir()
+
+    now = time.time()
+    old_time = now - (40 * 86400)
+
+    # Primary CURSOR_CONFIG_DIR nested layout: config/chats/<workspace>/<chat>/
+    cfg_chats = agent_runtime / "cursor" / disp_module.CURSOR_CHAT_HISTORY_REL
+    live_chat = cfg_chats / "ws-live" / "chat-live-001"
+    live_chat.mkdir(parents=True)
+    (live_chat / "meta.json").write_text(
+        json.dumps({"cwd": str(live_wt.resolve()), "updatedAtMs": 1_000_000}),
+        encoding="utf-8",
+    )
+    (live_chat / "store.db").write_bytes(b"sqlite")
+    _set_tree_mtime(live_chat, old_time)
+
+    # Chat without meta.json (only store.db) -> ownership unverifiable while Cursor claim is live
+    no_meta_chat = cfg_chats / "ws-unknown" / "chat-nometa-002"
+    no_meta_chat.mkdir(parents=True)
+    (no_meta_chat / "store.db").write_bytes(b"sqlite")
+    _set_tree_mtime(no_meta_chat, old_time)
+
+    # Chat with malformed meta.json -> ownership unverifiable while Cursor claim is live
+    bad_meta_chat = cfg_chats / "ws-bad" / "chat-badmeta-004"
+    bad_meta_chat.mkdir(parents=True)
+    (bad_meta_chat / "meta.json").write_text("{corrupt", encoding="utf-8")
+    _set_tree_mtime(bad_meta_chat, old_time)
+
+    # Unrelated expired chat whose meta.json cleanly proves another worktree -> must be pruned
+    other_chat = cfg_chats / "ws-other" / "chat-other-003"
+    other_chat.mkdir(parents=True)
+    (other_chat / "meta.json").write_text(
+        json.dumps({"cwd": str(other_wt.resolve()), "updatedAtMs": 1_000_000}),
+        encoding="utf-8",
+    )
+    (other_chat / "store.db").write_bytes(b"sqlite")
+    _set_tree_mtime(other_chat, old_time)
+
+    # Legacy .cursor/chats layouts (flat without meta, flat with other cwd, nested with live/other cwd)
+    legacy_chats = agent_runtime / "cursor" / ".cursor" / "chats"
+    legacy_no_meta = legacy_chats / "legacy-open-chat"
+    legacy_no_meta.mkdir(parents=True)
+    (legacy_no_meta / "data.json").write_text('{"open": true}', encoding="utf-8")
+    _set_tree_mtime(legacy_no_meta, old_time)
+
+    legacy_other = legacy_chats / "legacy-other-chat"
+    legacy_other.mkdir(parents=True)
+    (legacy_other / "meta.json").write_text(
+        json.dumps({"cwd": str(other_wt.resolve())}), encoding="utf-8"
+    )
+    _set_tree_mtime(legacy_other, old_time)
+
+    legacy_nested_live = legacy_chats / "ws-hash-live" / "chat-nested-live"
+    legacy_nested_live.mkdir(parents=True)
+    (legacy_nested_live / "meta.json").write_text(
+        json.dumps({"cwd": str(live_wt.resolve())}), encoding="utf-8"
+    )
+    _set_tree_mtime(legacy_chats / "ws-hash-live", old_time)
+
+    legacy_nested_other = legacy_chats / "ws-hash-other" / "chat-nested-other"
+    legacy_nested_other.mkdir(parents=True)
+    (legacy_nested_other / "meta.json").write_text(
+        json.dumps({"cwd": str(other_wt.resolve())}), encoding="utf-8"
+    )
+    _set_tree_mtime(legacy_chats / "ws-hash-other", old_time)
+
+    # Mixed nested legacy workspace: live + unrelated chats under one workspace container
+    legacy_mixed_live = legacy_chats / "ws-hash-mixed" / "chat-mixed-live"
+    legacy_mixed_live.mkdir(parents=True)
+    (legacy_mixed_live / "meta.json").write_text(
+        json.dumps({"cwd": str(live_wt.resolve())}), encoding="utf-8"
+    )
+    legacy_mixed_other = legacy_chats / "ws-hash-mixed" / "chat-mixed-other"
+    legacy_mixed_other.mkdir(parents=True)
+    (legacy_mixed_other / "meta.json").write_text(
+        json.dumps({"cwd": str(other_wt.resolve())}), encoding="utf-8"
+    )
+    _set_tree_mtime(legacy_chats / "ws-hash-mixed", old_time)
+
+    # Cross-folder Cursor history entries (.cursor/projects and .cursor/ai-tracking)
+    projects_dir = agent_runtime / "cursor" / ".cursor" / "projects"
+    proj_live_by_chat = projects_dir / "ws-proj-live"
+    (proj_live_by_chat / "agent-transcripts").mkdir(parents=True)
+    (proj_live_by_chat / "agent-transcripts" / "chat-live-001.txt").write_text(
+        "live transcript", encoding="utf-8"
+    )
+    _set_tree_mtime(proj_live_by_chat, old_time)
+
+    proj_nested_live = projects_dir / "ws-proj-nested-live"
+    (proj_nested_live / "chat-nested-live").mkdir(parents=True)
+    (proj_nested_live / "chat-nested-live" / "transcript.json").write_text("{}", encoding="utf-8")
+    _set_tree_mtime(proj_nested_live, old_time)
+
+    proj_mixed_live = projects_dir / "ws-proj-mixed-live"
+    proj_mixed_live.mkdir(parents=True)
+    (proj_mixed_live / "chat-mixed-live.txt").write_text("mixed live", encoding="utf-8")
+    _set_tree_mtime(proj_mixed_live, old_time)
+
+    proj_mixed_other = projects_dir / "ws-proj-mixed-other"
+    proj_mixed_other.mkdir(parents=True)
+    (proj_mixed_other / "chat-mixed-other.txt").write_text("mixed other", encoding="utf-8")
+    _set_tree_mtime(proj_mixed_other, old_time)
+
+    live_slug = str(live_wt.resolve()).lstrip("/").replace("/", "-")
+    proj_live_by_slug = projects_dir / live_slug
+    (proj_live_by_slug / "terminals").mkdir(parents=True)
+    (proj_live_by_slug / "terminals" / "session.log").write_text("term", encoding="utf-8")
+    _set_tree_mtime(proj_live_by_slug, old_time)
+
+    proj_other = projects_dir / "ws-proj-other"
+    (proj_other / "agent-transcripts").mkdir(parents=True)
+    (proj_other / "agent-transcripts" / "chat-other-003.txt").write_text(
+        "other transcript", encoding="utf-8"
+    )
+    _set_tree_mtime(proj_other, old_time)
+
+    ai_tracking_dir = agent_runtime / "cursor" / ".cursor" / "ai-tracking"
+    ai_tracking_dir.mkdir(parents=True)
+    tracking_live = ai_tracking_dir / "chat-live-001.json"
+    tracking_live.write_text('{"live": true}', encoding="utf-8")
+    os.utime(tracking_live, (old_time, old_time))
+
+    tracking_other = ai_tracking_dir / "chat-other-003.json"
+    tracking_other.write_text('{"other": true}', encoding="utf-8")
+    os.utime(tracking_other, (old_time, old_time))
+
+    # Realistic in-progress local dispatch log: only the _spawn header line, no terminal JSON yet.
+    log_dir = tmp_path / "dispatch-logs"
+    log_dir.mkdir()
+    log_file = log_dir / "stranske__Orchestrator_2399.cursor.log"
+    run_id = "stranske__Orchestrator_2399-cursor-1735512345678901234"
+    log_file.write_text(
+        f"=== 2027-01-02T00:00:00Z dispatch cursor/composer -> stranske/Orchestrator#2399 "
+        f"[implement] cwd={live_wt} run_id={run_id} ===\n",
+        encoding="utf-8",
+    )
+
+    target = "stranske/Orchestrator#2399"
+    assert claims.claim(target, "cursor", pid=os.getpid())
+    assert claims.update_metadata(
+        target,
+        "cursor",
+        run_id=run_id,
+        log=str(log_file),
+        worktree=str(live_wt),
+    )
+
+    report = prune_agent_runtime(retention_days=7.0, now=now, dry_run=False)
+    assert report["failed"] == 0
+    assert report["blind"] is None
+    assert live_chat.exists(), "Live Cursor chat matching claim worktree must survive mid-run prune"
+    assert no_meta_chat.exists(), "Cursor chat without verifiable cwd must survive live claim"
+    assert bad_meta_chat.exists(), "Cursor chat with malformed meta.json must survive live claim"
+    assert (
+        legacy_no_meta.exists()
+    ), "Legacy Cursor chat without verifiable cwd must survive live claim"
+    assert legacy_nested_live.exists(), "Nested legacy Cursor chat for live worktree must survive"
+    assert legacy_mixed_live.exists(), "Mixed nested legacy workspace with live chat must survive"
+    assert (
+        proj_live_by_chat.exists()
+    ), ".cursor/projects entry referencing live Cursor chat ID must survive mid-run prune"
+    assert (
+        proj_nested_live.exists()
+    ), ".cursor/projects entry referencing nested legacy live chat ID must survive"
+    assert (
+        proj_mixed_live.exists()
+    ), ".cursor/projects entry referencing live child of mixed workspace must survive"
+    assert (
+        proj_live_by_slug.exists()
+    ), ".cursor/projects entry matching live Cursor worktree slug must survive"
+    assert (
+        tracking_live.exists()
+    ), ".cursor/ai-tracking entry named by live Cursor chat ID must survive mid-run prune"
+    assert not other_chat.exists(), "Verified unrelated Cursor chat must be pruned"
+    assert not legacy_other.exists(), "Verified unrelated legacy Cursor chat must be pruned"
+    assert not (
+        legacy_chats / "ws-hash-other"
+    ).exists(), "Verified unrelated nested legacy Cursor workspace must be pruned"
+    assert not proj_other.exists(), "Unrelated expired .cursor/projects entry must be pruned"
+    assert (
+        not proj_mixed_other.exists()
+    ), "Unrelated sibling chat in mixed workspace must not protect unrelated .cursor/projects entry"
+    assert not tracking_other.exists(), "Unrelated expired .cursor/ai-tracking entry must be pruned"
+
+    # Appended multi-run log: an earlier run's terminal JSON in the same log must not unmask Run 2.
+    prior_result = json.dumps(
+        {"type": "result", "session_id": "11111111-1111-1111-1111-111111111111", "result": "done"}
+    )
+    log_file.write_text(
+        f"=== 2027-01-01T00:00:00Z dispatch cursor/composer -> {target} [implement] "
+        f"cwd={live_wt} run_id=prior-run ===\n"
+        f"{prior_result}\n"
+        f"=== 2027-01-02T00:00:00Z dispatch cursor/composer -> {target} [implement] "
+        f"cwd={live_wt} run_id={run_id} ===\n",
+        encoding="utf-8",
+    )
+    report_run2 = prune_agent_runtime(retention_days=7.0, now=now, dry_run=False)
+    assert report_run2["failed"] == 0
+    assert live_chat.exists(), "Run 2's live Cursor chat must survive even with Run 1's JSON in log"
+    assert proj_live_by_chat.exists(), "Run 2's .cursor/projects entry must survive"
+    assert tracking_live.exists(), "Run 2's .cursor/ai-tracking entry must survive"
+
+    # Once the Cursor claim releases, expired chats without fresh resume marks are pruned.
+    claims.release(target, "cursor")
+    after_release = prune_agent_runtime(retention_days=7.0, now=now, dry_run=False)
+    assert after_release["failed"] == 0
+    assert not live_chat.exists()
+    assert not no_meta_chat.exists()
+    assert not bad_meta_chat.exists()
+    assert not legacy_no_meta.exists()
+    assert not legacy_nested_live.exists()
+    assert not (legacy_chats / "ws-hash-mixed").exists()
+    assert not proj_live_by_chat.exists()
+    assert not proj_nested_live.exists()
+    assert not proj_mixed_live.exists()
+    assert not proj_live_by_slug.exists()
+    assert not tracking_live.exists()
+
+
+def test_unscoped_live_cursor_claim_protects_chats_until_identified_or_released(
+    isolated_runtime_state, tmp_path: Path
+):
+    """A live Cursor claim with neither chat ID nor worktree must fail closed on Cursor history."""
+    _parent, agent_runtime, _handoff, _db_path = isolated_runtime_state
+
+    cfg_chats = agent_runtime / "cursor" / disp_module.CURSOR_CHAT_HISTORY_REL
+    chat = cfg_chats / "ws-any" / "chat-unscoped-001"
+    chat.mkdir(parents=True)
+    (chat / "meta.json").write_text(
+        json.dumps({"cwd": str((tmp_path / "some-wt").resolve())}), encoding="utf-8"
+    )
+    now = time.time()
+    old_time = now - (40 * 86400)
+    _set_tree_mtime(chat, old_time)
+
+    proj = agent_runtime / "cursor" / ".cursor" / "projects" / "ws-unscoped-proj"
+    proj.mkdir(parents=True)
+    (proj / "state.json").write_text('{"open": true}', encoding="utf-8")
+    _set_tree_mtime(proj, old_time)
+
+    ai_tracking = agent_runtime / "cursor" / ".cursor" / "ai-tracking"
+    ai_tracking.mkdir(parents=True)
+    tracking = ai_tracking / "unscoped-tracking.json"
+    tracking.write_text('{"open": true}', encoding="utf-8")
+    os.utime(tracking, (old_time, old_time))
+
+    target = "stranske/Orchestrator#2399-unscoped"
+    assert claims.claim(target, "cursor", pid=os.getpid())
+
+    report = prune_agent_runtime(retention_days=7.0, now=now, dry_run=False)
+    assert report["failed"] == 0
+    assert report["blind"] is None
+    assert (
+        chat.exists()
+    ), "Cursor chat must not be deleted while an unscoped live Cursor claim exists"
+    assert (
+        proj.exists()
+    ), "Cursor project entry must not be deleted while an unscoped live Cursor claim exists"
+    assert (
+        tracking.exists()
+    ), "Cursor ai-tracking entry must not be deleted while an unscoped live Cursor claim exists"
+
+    claims.release(target, "cursor")
+    after_release = prune_agent_runtime(retention_days=7.0, now=now, dry_run=False)
+    assert after_release["failed"] == 0
+    assert not chat.exists(), "Expired Cursor chat must prune once the unscoped claim releases"
+    assert (
+        not proj.exists()
+    ), "Expired Cursor project entry must prune once the unscoped claim releases"
+    assert (
+        not tracking.exists()
+    ), "Expired Cursor ai-tracking entry must prune once the unscoped claim releases"

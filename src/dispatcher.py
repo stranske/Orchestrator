@@ -1092,8 +1092,7 @@ def _agent_runtime_session_age_days(path: Path, now: float) -> float:
     return (now - max_mtime) / 86400.0
 
 
-_CLAIM_SESSION_META_KEYS = (
-    "run_id",
+_CLAIM_EXPLICIT_SESSION_KEYS = (
     "session",
     "session_id",
     "conversation_id",
@@ -1103,8 +1102,8 @@ _CLAIM_SESSION_META_KEYS = (
     "session_path",
     "conversation_path",
     "chat_path",
-    "log",
 )
+_CLAIM_SESSION_META_KEYS = ("run_id", *_CLAIM_EXPLICIT_SESSION_KEYS, "log")
 
 # Cap dispatch-log reads during retention: enough for chat/session harvest, not whole multi-day logs.
 _DISPATCH_LOG_HARVEST_MAX_BYTES = 2_000_000
@@ -1156,8 +1155,32 @@ def _normalize_worktree_path(raw: str) -> str:
         return stripped
 
 
+def _vibe_session_worktree(session_dir: Path, runtime_root: Path) -> str | None:
+    """Return normalized working_directory from a Vibe session's meta.json, or None if unverifiable."""
+    meta_path = session_dir / "meta.json"
+    try:
+        if not _is_safe_runtime_path(meta_path, runtime_root) or not meta_path.is_file():
+            return None
+        meta = json.loads(meta_path.read_text(encoding="utf-8", errors="ignore") or "{}")
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(meta, dict):
+        return None
+    env = meta.get("environment")
+    if not isinstance(env, dict):
+        return None
+    wd = env.get("working_directory")
+    if isinstance(wd, str) and wd.strip():
+        return _normalize_worktree_path(wd)
+    return None
+
+
 def _vibe_sessions_for_worktrees(worktrees: set[str]) -> set[str]:
-    """Return Vibe session directory names whose meta.json working_directory matches a live worktree."""
+    """Return Vibe session directory names matching a live worktree or whose ownership is unverifiable.
+
+    When a live Vibe claim relies on meta.json for worktree ownership, fail closed per session:
+    sessions with missing, unreadable, unsafe, or malformed metadata are protected until the live
+    Vibe claim ends, while sessions whose metadata proves another worktree remain prunable."""
     normalized = {_normalize_worktree_path(wt) for wt in worktrees if wt.strip()}
     normalized.discard("")
     if not normalized or not AGENT_RUNTIME_DIR.is_dir():
@@ -1184,22 +1207,215 @@ def _vibe_sessions_for_worktrees(worktrees: set[str]) -> set[str]:
     for session_dir in session_entries:
         if not _is_safe_runtime_path(session_dir, runtime_root) or not session_dir.is_dir():
             continue
-        meta_path = session_dir / "meta.json"
-        if not _is_safe_runtime_path(meta_path, runtime_root) or not meta_path.is_file():
-            continue
-        try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8", errors="ignore") or "{}")
-        except (OSError, json.JSONDecodeError):
-            continue
-        if not isinstance(meta, dict):
-            continue
-        env = meta.get("environment")
-        if not isinstance(env, dict):
-            continue
-        wd = env.get("working_directory")
-        if isinstance(wd, str) and wd.strip() and _normalize_worktree_path(wd) in normalized:
+        wd = _vibe_session_worktree(session_dir, runtime_root)
+        if wd is None or wd in normalized:
             matched.add(session_dir.name)
     return matched
+
+
+def _cursor_chat_worktree(chat_dir: Path, runtime_root: Path) -> str | None:
+    """Return normalized cwd from a Cursor chat's meta.json, or None if unverifiable."""
+    meta_path = chat_dir / "meta.json"
+    try:
+        if not _is_safe_runtime_path(meta_path, runtime_root) or not meta_path.is_file():
+            return None
+        meta = json.loads(meta_path.read_text(encoding="utf-8", errors="ignore") or "{}")
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(meta, dict):
+        return None
+    cwd = meta.get("cwd")
+    if isinstance(cwd, str) and cwd.strip():
+        return _normalize_worktree_path(cwd)
+    return None
+
+
+def _cursor_chat_entry_belongs_elsewhere(
+    entry: Path,
+    folder_rel: str,
+    runtime_root: Path,
+    live_worktrees: set[str],
+) -> bool:
+    """True only when verified meta.json proves `entry` belongs exclusively to other worktrees."""
+    if not entry.is_dir():
+        return False
+    cwd = _cursor_chat_worktree(entry, runtime_root)
+    if cwd is not None:
+        return cwd not in live_worktrees
+    if folder_rel.replace("\\", "/") != CURSOR_CHAT_HISTORY_REL and not os.path.lexists(
+        entry / "meta.json"
+    ):
+        try:
+            children = list(entry.iterdir())
+        except OSError:
+            return False
+        if not children:
+            return False
+        for child in children:
+            if not _is_safe_runtime_path(child, runtime_root) or not child.is_dir():
+                return False
+            child_cwd = _cursor_chat_worktree(child, runtime_root)
+            if child_cwd is None or child_cwd in live_worktrees:
+                return False
+        return True
+    return False
+
+
+def _cursor_chat_entry_tokens(
+    entry: Path,
+    folder_rel: str,
+    runtime_root: Path,
+    live_worktrees: set[str],
+    *,
+    is_dir: bool,
+) -> set[str]:
+    """Return chat identifier tokens for a protected Cursor chat entry.
+
+    Emitting the chat ID alongside the resolved path lets `_entry_matches_active_session` protect
+    associated entries in `.cursor/projects` and `.cursor/ai-tracking` just as a log-harvested
+    chat ID would."""
+    if not is_dir:
+        tokens = {entry.name}
+        if entry.stem:
+            tokens.add(entry.stem)
+        return tokens
+    if folder_rel.replace("\\", "/") == CURSOR_CHAT_HISTORY_REL or os.path.lexists(
+        entry / "meta.json"
+    ):
+        return {entry.name}
+    try:
+        children = list(entry.iterdir())
+    except OSError:
+        return {entry.name}
+    nested_chat_dirs: list[Path] = []
+    for child in children:
+        if not _is_safe_runtime_path(child, runtime_root) or not child.is_dir():
+            continue
+        if os.path.lexists(child / "meta.json") or os.path.lexists(child / "store.db"):
+            nested_chat_dirs.append(child)
+    if not nested_chat_dirs:
+        return {entry.name}
+    nested_tokens: set[str] = set()
+    for child in nested_chat_dirs:
+        child_cwd = _cursor_chat_worktree(child, runtime_root)
+        if child_cwd is None or child_cwd in live_worktrees:
+            nested_tokens.add(child.name)
+    return nested_tokens
+
+
+def _cursor_project_slugs(worktrees: set[str], normalized: set[str]) -> set[str]:
+    """Return Cursor `.cursor/projects/<slug>` directory names corresponding to live worktrees."""
+    slugs: set[str] = set()
+    for raw in (*worktrees, *normalized):
+        wt = raw.strip()
+        if not wt:
+            continue
+        slug_alnum = re.sub(r"[^A-Za-z0-9]+", "-", wt).strip("-")
+        if slug_alnum:
+            slugs.add(slug_alnum)
+        slug_sep = wt.lstrip("/\\").replace("/", "-").replace("\\", "-").strip("-")
+        if slug_sep:
+            slugs.add(slug_sep)
+    return slugs
+
+
+def _cursor_chats_for_live_claims(worktrees: set[str], *, protect_all: bool = False) -> set[str]:
+    """Return active tokens and paths to protect Cursor runtime entries while claims are live.
+
+    Local Cursor dispatches use terminal JSON (`--output-format json`), so no chat/session ID
+    appears in the dispatch log until the run finishes. While a live Cursor claim lacks an explicit
+    chat ID, protect chats matching its worktree (emitting both resolved paths and chat IDs so
+    associated `.cursor/projects` and `.cursor/ai-tracking` entries are protected too) and fail
+    closed on entries whose ownership cannot be checked or when no worktree is recorded."""
+    normalized = {_normalize_worktree_path(wt) for wt in worktrees if wt.strip()}
+    normalized.discard("")
+    if (not protect_all and not normalized) or not AGENT_RUNTIME_DIR.is_dir():
+        return set()
+    try:
+        runtime_root = AGENT_RUNTIME_DIR.resolve()
+    except OSError as exc:
+        raise RuntimeError(f"runtime root unreadable during cursor chat scan: {exc}") from exc
+    cursor_agent_dir = AGENT_RUNTIME_DIR / "cursor"
+    if not _is_safe_runtime_path(cursor_agent_dir, runtime_root) or not cursor_agent_dir.is_dir():
+        return set()
+
+    chat_folders = {CURSOR_CHAT_HISTORY_REL, ".cursor/chats"}
+    project_slugs = _cursor_project_slugs(worktrees, normalized) if not protect_all else set()
+    protected: set[str] = set()
+    for folder_rel, _is_session in AGENT_HISTORY_FOLDERS.get("cursor", ()):
+        rel = folder_rel.replace("\\", "/")
+        folder = cursor_agent_dir / folder_rel
+        if (
+            not _is_safe_runtime_path(folder, runtime_root, stop_at=cursor_agent_dir)
+            or not folder.is_dir()
+        ):
+            continue
+        try:
+            top_level = list(folder.iterdir())
+        except OSError as exc:
+            raise RuntimeError(f"cursor chat scan failed: {exc}") from exc
+        nested = rel == CURSOR_CHAT_HISTORY_REL
+        candidates: list[Path] = []
+        if not nested:
+            candidates = [
+                entry for entry in top_level if _is_safe_runtime_path(entry, runtime_root)
+            ]
+        else:
+            for middle in top_level:
+                if not _is_safe_runtime_path(middle, runtime_root, stop_at=cursor_agent_dir):
+                    continue
+                try:
+                    middle_st = middle.lstat()
+                except OSError as exc:
+                    raise RuntimeError(f"cursor chat scan failed: {exc}") from exc
+                if not stat.S_ISDIR(middle_st.st_mode) or stat.S_ISLNK(middle_st.st_mode):
+                    continue
+                try:
+                    children = list(middle.iterdir())
+                except OSError as exc:
+                    raise RuntimeError(f"cursor chat scan failed: {exc}") from exc
+                for entry in children:
+                    if _is_safe_runtime_path(entry, runtime_root):
+                        candidates.append(entry)
+        is_chat_folder = rel in chat_folders
+        for entry in candidates:
+            try:
+                entry_st = entry.lstat()
+            except OSError as exc:
+                raise RuntimeError(f"cursor chat scan failed: {exc}") from exc
+            is_dir = stat.S_ISDIR(entry_st.st_mode)
+            is_file = stat.S_ISREG(entry_st.st_mode)
+            if not (is_dir or is_file):
+                continue
+            if protect_all:
+                try:
+                    protected.add(str(entry.resolve()))
+                except OSError as exc:
+                    raise RuntimeError(f"cursor chat scan failed: {exc}") from exc
+                continue
+            if is_chat_folder:
+                if not _cursor_chat_entry_belongs_elsewhere(
+                    entry, folder_rel, runtime_root, normalized
+                ):
+                    try:
+                        protected.add(str(entry.resolve()))
+                    except OSError as exc:
+                        raise RuntimeError(f"cursor chat scan failed: {exc}") from exc
+                    protected.update(
+                        _cursor_chat_entry_tokens(
+                            entry, folder_rel, runtime_root, normalized, is_dir=is_dir
+                        )
+                    )
+            else:
+                matches_live_project = (
+                    rel == ".cursor/projects" and entry.name in project_slugs
+                ) or (is_dir and _cursor_chat_worktree(entry, runtime_root) in normalized)
+                if matches_live_project:
+                    try:
+                        protected.add(str(entry.resolve()))
+                    except OSError as exc:
+                        raise RuntimeError(f"cursor chat scan failed: {exc}") from exc
+    return protected
 
 
 def _collect_active_agent_runtime_sessions(
@@ -1212,6 +1428,8 @@ def _collect_active_agent_runtime_sessions(
     without a time counts as fresh."""
     tokens: set[str] = set()
     live_vibe_worktrees: set[str] = set()
+    live_cursor_worktrees: set[str] = set()
+    has_unscoped_live_cursor_claim = False
 
     cdir = claims._claims_dir()
     if cdir.is_dir():
@@ -1236,20 +1454,38 @@ def _collect_active_agent_runtime_sessions(
             meta = claims._read_meta(claim_dir)
             if not isinstance(meta, dict):
                 raise RuntimeError(f"held claim meta unreadable: {claim_dir.name}")
+            has_explicit_session = False
             for key in _CLAIM_SESSION_META_KEYS:
                 val = meta.get(key)
                 if isinstance(val, str) and val.strip():
                     tokens.add(val.strip())
+                    if key in _CLAIM_EXPLICIT_SESSION_KEYS:
+                        has_explicit_session = True
             log_val = meta.get("log")
+            log_tokens: set[str] = set()
             if isinstance(log_val, str) and log_val.strip():
-                tokens.update(_resume_tokens_from_dispatch_log(Path(log_val.strip())))
-            if str(meta.get("agent") or "").strip() == "vibe":
+                log_tokens = _resume_tokens_from_dispatch_log(Path(log_val.strip()))
+                tokens.update(log_tokens)
+            agent_name = str(meta.get("agent") or "").strip()
+            if agent_name == "vibe":
                 wt_val = meta.get("worktree")
                 if isinstance(wt_val, str) and wt_val.strip():
                     live_vibe_worktrees.add(wt_val.strip())
+            elif agent_name == "cursor" and not has_explicit_session:
+                wt_val = meta.get("worktree")
+                if isinstance(wt_val, str) and wt_val.strip():
+                    live_cursor_worktrees.add(wt_val.strip())
+                elif not log_tokens:
+                    has_unscoped_live_cursor_claim = True
 
     if live_vibe_worktrees:
         tokens.update(_vibe_sessions_for_worktrees(live_vibe_worktrees))
+    if live_cursor_worktrees or has_unscoped_live_cursor_claim:
+        tokens.update(
+            _cursor_chats_for_live_claims(
+                live_cursor_worktrees, protect_all=has_unscoped_live_cursor_claim
+            )
+        )
 
     try:
         with contextlib.closing(feedback._conn()) as conn:
