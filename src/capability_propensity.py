@@ -3971,6 +3971,8 @@ def record_decline(
     Omitting it yields `unspecified`, which is recorded and can never demote.
 
     Idempotent per (capability, experiment), so replaying a backfill cannot inflate the count.
+    A `disposition` in `metadata` (a lane veto) gets its own key, so it cannot stand in for a later,
+    different decline of the same experiment; readers count a trial's declines once either way.
     """
     if not str(reason).strip():
         raise ValueError(
@@ -3982,12 +3984,14 @@ def record_decline(
     kind = classify_decline_kind(capability_id, str(kind), str(reason))
     if not experiment_id.startswith(ADVICE_REF_PREFIX):
         raise ValueError(f"experiment_id must start with {ADVICE_REF_PREFIX!r}: {experiment_id!r}")
+    disposition = (metadata or {}).get("disposition")
+    scope = f"decline:{disposition}" if disposition else "decline"
     return capabilities.heartbeat(
         capability_id,
         "match",
         ref=experiment_id,
         path=path or capabilities.REG,
-        idempotency_key=f"decline:{capability_id}:{experiment_id}",
+        idempotency_key=f"{scope}:{capability_id}:{experiment_id}",
         metadata={
             "source": DECLINE_SOURCE,
             DECLINE_REASON_KEY: _capped(reason),

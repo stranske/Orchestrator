@@ -499,6 +499,156 @@ def test_a_condition_completed_before_its_stop_date_is_acted_on_at_the_next_read
     assert _raw(path, "held") == after
 
 
+def test_an_early_pass_on_a_long_hold_can_renew_when_the_window_would_extend_it(
+    tmp_path, _fixed_clock_and_stub_probe
+):
+    path = _ledger(tmp_path, held=_plain("held"))
+    hold = capabilities.renew(
+        "held",
+        reason="hold through the trial stop",
+        evidence_refs=["test#1"],
+        path=path,
+        timestamp=NOW,
+        condition=_condition(stop="2027-06-30"),
+    )
+    before = _raw(path, "held")
+    _fixed_clock_and_stub_probe.update(state="pass", line="stub: passed early")
+    renewal_boundary = hold["expiry"] - TTL
+
+    early_at = calendar.timegm((2027, 4, 1, 0, 0, 0))
+    saved = {
+        "timestamp": early_at,
+        "type": capabilities.CONDITION_PASSED_EVENT,
+        "probe": STUB,
+        "measure": "n >= 20 graded",
+        "reading": "stub: passed early",
+        "renewal_id": capabilities.pending_condition(before)["renewal_id"],
+    }
+    for read_at in (early_at, renewal_boundary):
+        early = renewal_conditions.settle(now=read_at, path=path, env={}, acting={})
+        assert early["counts"]["pass"] == early["completed_held"] == 1
+        assert early["settled"][0]["settled"] is False
+        assert early["settled"][0]["action"] == "renewal_pending"
+        # The first read saves the passing reading, the second finds it; nothing else changes.
+        assert _raw(path, "held") == {
+            **before,
+            "event_history": [*before["event_history"], saved],
+        }
+
+    read_at = renewal_boundary + 1
+    done = renewal_conditions.settle(now=read_at, path=path, env={}, acting={})
+    assert done["completed_held"] == 0
+    assert [settlement["action"] for settlement in done["settled"]] == ["renewed"]
+    row = _raw(path, "held")
+    assert row["expiry"] == read_at + TTL > hold["expiry"]
+    assert row["expiry"] == hold["expiry"] + 1
+    assert capabilities.pending_condition(row) is None
+    (settled,) = [
+        e for e in row["event_history"] if e["type"] == capabilities.CONDITION_SETTLED_EVENT
+    ]
+    assert settled["timestamp"] == read_at and settled["reading"] == "stub: passed early"
+    again = renewal_conditions.settle(now=read_at + DAY, path=path, env={}, acting={})
+    assert again["settled"] == []
+    assert _raw(path, "held") == row
+
+
+def _early_pass(path, probe, **condition) -> tuple[dict, int]:
+    """A `held` row whose condition passed on 2027-04-01 against a 2027-06-30 stop, and the last
+    second at which its renewal still waits."""
+    hold = capabilities.renew(
+        "held",
+        reason="hold through the trial stop",
+        evidence_refs=["test#1"],
+        path=path,
+        timestamp=NOW,
+        condition=_condition(stop="2027-06-30", on_fail="retire", **condition),
+    )
+    probe.update(state="pass", line="stub: passed early")
+    early = renewal_conditions.settle(
+        now=calendar.timegm((2027, 4, 1, 0, 0, 0)), path=path, env={}, acting={}
+    )
+    assert [done["action"] for done in early["settled"]] == ["renewal_pending"]
+    return hold, hold["expiry"] - TTL
+
+
+@pytest.mark.parametrize("later", ["fail", "unmeasured", "waiting", "cannot_arrive", "raise"])
+def test_the_first_pass_survives_later_readings_and_renews_once(
+    tmp_path, _fixed_clock_and_stub_probe, later
+):
+    path = _ledger(tmp_path, held=_plain("held"))
+    hold, boundary = _early_pass(path, _fixed_clock_and_stub_probe)
+    saved = _raw(path, "held")
+    _fixed_clock_and_stub_probe.update(state=later, line=f"stub: later {later}")
+
+    between = renewal_conditions.settle(now=boundary, path=path, env={}, acting={})
+    assert between["counts"]["pass"] == 1 and between["errors"] == []
+    assert [done["action"] for done in between["settled"]] == ["renewal_pending"]
+    assert between["rows"][0]["line"] == "stub: passed early"
+    # A reading taken before the pass was saved, and applied after it, cannot retract it either.
+    stale = capabilities.settle_condition(
+        "held", verdict="fail", reading="stub: stale fail", path=path, timestamp=boundary
+    )
+    assert stale["settled"] is False and stale["action"] == "renewal_pending"
+    assert _raw(path, "held") == saved
+
+    done = renewal_conditions.settle(now=boundary + 1, path=path, env={}, acting={})
+    assert [row["action"] for row in done["settled"]] == ["renewed"]
+    row = _raw(path, "held")
+    assert row["status"] == "wired" and row["expiry"] == hold["expiry"] + 1
+    (settled,) = [
+        e for e in row["event_history"] if e["type"] == capabilities.CONDITION_SETTLED_EVENT
+    ]
+    assert (settled["verdict"], settled["reading"]) == ("pass", "stub: passed early")
+    renewal = capabilities._latest_renewal(row)[1]
+    assert renewal["evidence_refs"] == [f"renewal-condition:held {STUB}: stub: passed early"]
+    again = renewal_conditions.settle(now=boundary + DAY, path=path, env={}, acting={})
+    assert again["rows"] == again["settled"] == []
+    assert _raw(path, "held") == row
+
+
+@pytest.mark.parametrize("rule", ["decision", "blocker", "replaced"])
+def test_a_saved_pass_keeps_the_decision_and_renewal_rules(
+    tmp_path, _fixed_clock_and_stub_probe, rule
+):
+    path = _ledger(tmp_path, held=_plain("held", last_invocation=NOW - DAY))
+    _, boundary = _early_pass(path, _fixed_clock_and_stub_probe)
+    _fixed_clock_and_stub_probe.update(state="fail", line="stub: later fail")
+    if rule == "decision":
+        capabilities.transition(
+            "held", "retired", reason="owner decision", path=path, timestamp=boundary
+        )
+    elif rule == "replaced":  # a pass belongs to the hold it was read for, never to the next one
+        capabilities.renew(
+            "held",
+            reason="a new hold",
+            evidence_refs=["test#2"],
+            path=path,
+            timestamp=boundary,
+            condition=_condition(stop="2027-08-30", on_fail="retire"),
+        )
+    done = renewal_conditions.settle(now=boundary + 1, path=path, env={}, acting={"held": 0})
+    expected = {
+        "decision": ("decided", "decided"),
+        "blocker": ("pass", "kept_to_expiry"),
+        "replaced": ("fail", "retired"),
+    }
+    assert [(row["verdict"], row["action"]) for row in done["settled"]] == [expected[rule]]
+    assert _held(path, "held") is None
+
+
+def test_a_saved_pass_the_reader_missed_is_not_reported_as_never_arrived(
+    tmp_path, _fixed_clock_and_stub_probe
+):
+    path = _ledger(tmp_path, held=_plain("held"))
+    hold, _ = _early_pass(path, _fixed_clock_and_stub_probe)
+    _fixed_clock_and_stub_probe.update(state="fail", line="stub: later fail")
+    assert capabilities.sweep(path, now=hold["expiry"]) == ["held"]
+    assert "condition_never_arrived" not in _raw(path, "held")["event_history"][-1]
+    done = renewal_conditions.settle(now=hold["expiry"] + DAY, path=path, env={}, acting={})
+    assert [row["action"] for row in done["settled"]] == ["renewed"]
+    assert _raw(path, "held")["status"] == "wired"
+
+
 def test_the_stop_date_reports_that_the_condition_never_arrived(tmp_path, monkeypatch):
     held_at = NOW - 100 * DAY
     path = _ledger(tmp_path, held=_plain("held", expiry=held_at + DAY))

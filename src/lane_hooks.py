@@ -144,6 +144,7 @@ JUDGE_AFTER_HOURS = 48
 PROPOSAL_DAYS = 7
 HOLD_DECLINE_KIND = "deferred"
 HOLD_REASON = "held back for comparison at a lane decision point (lane_hooks control arm)"
+VETO_REASON = "held back by the owner's veto at a lane decision point (no experiment arm)"
 STATUSES = ("active", "retired", "vetoed")
 LEGACY_STATUS = {"offered": "active", "required": "active"}
 
@@ -229,7 +230,9 @@ def offer(
     `context`. It runs BEFORE the arm is drawn, for both arms, so the two arms come from one
     population: a capability with nothing to add (`None`) is `not_applicable` and gets no arm, and a
     bound capability with no preparer is `no_invoker` and gets no arm either. The invoke arm's text
-    is returned in `payload`; the hold arm's is discarded."""
+    is returned in `payload`; the hold arm's is discarded. A veto supplies a forced hold to the
+    caller and pauses experiment enrollment: the ledger gets a `deferred` decline that names no arm.
+    `recorder` replaces the writer of arm assignments only, so it never sees a vetoed offer."""
     out: dict[str, Any] = {
         "hook": hook,
         "target": target,
@@ -279,12 +282,16 @@ def offer(
             if not text_for_invoke:
                 out["not_applicable"].append(cid)
                 continue
-        side = arm(hook, cid, target, status_of(state, hook, cid))
+        status = status_of(state, hook, cid)
+        side = arm(hook, cid, target, status)
         out[side].append(cid)
         if side == "invoke" and text_for_invoke:
             out["payload"][cid] = text_for_invoke
         if record and experiment:
-            (recorder or _record_arm)(cid, experiment, hook=hook, target=target, side=side)
+            if status != "vetoed":
+                (recorder or _record_arm)(cid, experiment, hook=hook, target=target, side=side)
+            elif recorder is None:
+                _record_veto(cid, experiment, hook=hook, target=target)
     return out
 
 
@@ -1431,6 +1438,26 @@ def _record_arm(capability: str, experiment: str, *, hook: str, target: str, sid
     except (
         Exception
     ):  # noqa: BLE001 - a record failure is visible as a missing arm, never a lane stop
+        pass
+
+
+def _record_veto(capability: str, experiment: str, *, hook: str, target: str) -> None:
+    """A vetoed offer: a deliberate deferral, so propensity never reads it as an ignored offer. It
+    names no `arm`, so `arm_records` never counts it. Its `disposition` gives it its own key: the
+    advice id is a hash of the task text, and the same offer after the veto clears must still record
+    its control arm."""
+    import capability_propensity as cp
+
+    try:
+        cp.record_decline(
+            capability,
+            experiment,
+            reason=VETO_REASON,
+            surface=hook,
+            kind=HOLD_DECLINE_KIND,
+            metadata={"lane_hook": hook, "target": target, "disposition": "vetoed"},
+        )
+    except Exception:  # noqa: BLE001 - a record failure never stops a lane
         pass
 
 
@@ -3512,10 +3539,10 @@ def arrival_rate(records: list[dict], *, now: float, since: float = 0) -> float:
 
 
 def arm_shares(hook: str, cid: str, status: str) -> dict[str, float]:
-    """The expected share of eligible targets each arm draws under this status."""
+    """The expected share of eligible targets assigned to each experiment arm."""
     hold = HOLDBACK.get((hook, cid), ACTIVE_HOLDBACK)
     if status == "vetoed":
-        return {"invoke": 0.0, "hold": 1.0}
+        return {"invoke": 0.0, "hold": 0.0}
     if status == "retired":  # arm(): a retired pair is invoked on its holdback share
         return {"invoke": hold, "hold": 1 - hold}
     return {"invoke": 1 - hold, "hold": hold}

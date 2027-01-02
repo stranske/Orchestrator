@@ -1806,7 +1806,7 @@ def _expire_in_place(capabilities: dict[str, dict[str, Any]], now: int) -> list[
             # reached its date instead records that the condition never arrived, so the timeout is
             # never a silent verdict (see RENEWAL CONDITIONS below).
             held = pending_condition(cap)
-            if held is not None and held["decision"] is None:
+            if held is not None and held["decision"] is None and held["passed"] is None:
                 event["condition_never_arrived"] = {
                     "probe": held["condition"].get("probe"),
                     "measure": held["condition"].get("measure"),
@@ -1936,6 +1936,10 @@ def names_a_fix(refs: list[str] | None) -> bool:
     return any(FIX_REF_PATTERN.search(str(ref or "")) for ref in refs or [])
 
 
+def _covers_renewal_window(expiry: int | None, *, now: int) -> bool:
+    return expiry is not None and int(expiry) >= now + GATED_TTL_DAYS * 86400
+
+
 def renewal_blocker(
     cap: dict[str, Any],
     *,
@@ -1979,7 +1983,7 @@ def renewal_blocker(
             "it was retired by a decision, not by its expiry. A renewal undoes a timeout and never "
             "a decision; `transition` is the way back from one"
         )
-    if stop is None and expiry is not None and int(expiry) >= now + GATED_TTL_DAYS * 86400:
+    if stop is None and expiry is not None and _covers_renewal_window(expiry, now=now):
         return (
             f"it already runs to {utc_date(int(expiry))}, at or past a fresh "
             f"{GATED_TTL_DAYS}-day window, so a renewal would not extend it"
@@ -2042,7 +2046,9 @@ def renew_command(capability_id: str) -> str:
 # settlement does (`on_fail`: retire, the pre-committed verdict, or report). The expiry stays as
 # the stop rule. `renewal_conditions.settle` is the periodic reader: it runs each pending row's
 # probe and acts at the first read where the condition completes, whatever the date. A pass keeps
-# the row through `renew` (a fresh window from now, under every rule `renewal_blocker` enforces); a
+# the row through `renew` (a fresh window from now, under every rule `renewal_blocker` enforces).
+# An early pass stays pending while the existing hold covers that entire window: its first reading is
+# saved as one `condition_passed` event bound to the hold, and no later reading retracts it. A
 # failing settlement with `on_fail: retire` retires it as a DECISION with `cause: "condition"`; a
 # decision recorded after the hold settles it as `decided`. Every settlement is one
 # `condition_settled` event, so nothing is settled twice.
@@ -2057,6 +2063,7 @@ def renew_command(capability_id: str) -> str:
 
 RENEW_CONDITION_PLACEHOLDER = "<the probe and threshold that settles it>"
 CONDITION_ATTACHED_EVENT = "condition_attached"
+CONDITION_PASSED_EVENT = "condition_passed"
 CONDITION_SETTLED_EVENT = "condition_settled"
 CONDITION_CAUSE = "condition"
 CONDITION_VERDICTS = ("pass", "fail", "decided")
@@ -2134,7 +2141,8 @@ def pending_condition(cap: dict[str, Any]) -> dict[str, Any] | None:
     `condition_settled` event closed it: both mean None. A retirement by DECISION after the renewal is
     returned as `decision`, which the reader settles as `decided`. A retirement by the expiry timeout
     is not a decision, so the condition stays pending. `held_since` is the renewal's time: evidence
-    from that moment on counts toward the condition, whenever the condition was attached.
+    from that moment on counts toward the condition, whenever the condition was attached. `passed` is
+    the `condition_passed` event saved for this hold while its renewal waits, or None.
     """
     decision: dict[str, Any] | None = None
     attached: dict[str, Any] | None = None
@@ -2145,6 +2153,7 @@ def pending_condition(cap: dict[str, Any]) -> dict[str, Any] | None:
     # condition to it (2026-12-12: runtime-ac-checks' hold renewed on a miscount could not be
     # reopened). A settlement without a renewal_id (none is written so) still closes any hold.
     settled_ids: set[str] = set()
+    passed: dict[str, dict[str, Any]] = {}
     history = cap.get("event_history") or []
     for index in range(len(history) - 1, -1, -1):
         event = history[index]
@@ -2153,6 +2162,9 @@ def pending_condition(cap: dict[str, Any]) -> dict[str, Any] | None:
             if not event.get("renewal_id"):
                 return None
             settled_ids.add(str(event["renewal_id"]))
+            continue
+        if kind == CONDITION_PASSED_EVENT:
+            passed[str(event.get("renewal_id"))] = event
             continue
         if kind == CONDITION_ATTACHED_EVENT:
             if attached is None and not (
@@ -2181,6 +2193,7 @@ def pending_condition(cap: dict[str, Any]) -> dict[str, Any] | None:
                 "stop_rule": event.get("expiry"),
                 "decision": decision,
                 "renewal_id": renewal_id,
+                "passed": passed.get(renewal_id),
             }
     return None
 
@@ -2398,7 +2411,9 @@ def settle_condition(
 ) -> dict[str, Any]:
     """Act on the row's pending completion condition, once, and record what was done.
 
-    `pass` keeps the row through the renewal path, so every `renewal_blocker` rule still applies:
+    `pass` keeps the row through the renewal path. The hold stays pending until a fresh window
+    would extend the current expiry, with the first passing reading saved once against it; any later
+    `pass` or `fail` acts on that saved reading. Every `renewal_blocker` rule still applies at renewal:
     a refused renewal settles the condition and keeps the row to its current expiry, and says why.
     `fail` retires the row as a decision (`cause: "condition"`) when the condition's `on_fail` is
     `retire` (including confirming a prior expiry timeout as a decision so timeout revival is
@@ -2441,12 +2456,38 @@ def settle_condition(
                 "detail": "renewal changed before settlement; reading discarded",
             }
         condition = held["condition"]
+        passed = held["passed"]
+        if passed is not None and held["decision"] is None and verdict != "decided":
+            verdict, reading = "pass", str(passed["reading"])
         evidence = f"renewal-condition:{capability_id} {condition.get('probe')}: {reading}"
         detail: str | None = None
         if verdict == "decided" or held["decision"] is not None:
             verdict, action = "decided", "decided"
             detail = str((held["decision"] or {}).get("reason") or "")[:300] or None
         elif verdict == "pass":
+            expiry = cap.get("expiry")
+            if _covers_renewal_window(expiry, now=ts):
+                if passed is None:
+                    cap.setdefault("event_history", []).append(
+                        {
+                            "timestamp": ts,
+                            "type": CONDITION_PASSED_EVENT,
+                            "probe": condition.get("probe"),
+                            "measure": condition.get("measure"),
+                            "reading": reading,
+                            "renewal_id": held["renewal_id"],
+                        }
+                    )
+                    validate_capability(cap, now=ts)
+                    _write_ledger_unlocked(path, capabilities)
+                return {
+                    "capability_id": capability_id,
+                    "settled": False,
+                    "verdict": verdict,
+                    "action": "renewal_pending",
+                    "detail": "a fresh renewal window would leave the current expiry in place",
+                    "expiry": expiry,
+                }
             blocker = renewal_blocker(cap, now=ts, acting=acting, evidence_refs=[evidence])
             if blocker:
                 action, detail = "kept_to_expiry", f"renewal refused: {blocker}"

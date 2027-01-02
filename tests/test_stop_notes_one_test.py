@@ -1,11 +1,14 @@
 """The two "why it stopped" notes are one test (owner decision 2026-12-23): one draw, one pooled bar.
 The recovery note (redirect-policy and redirect-plan) is another (2026-12-25)."""
 
+import calendar
 import json
 
 import pytest
 
 import capabilities
+import capability_advisor
+import capability_propensity as cp
 import lane_hooks as lh
 import renewal_conditions
 
@@ -25,24 +28,24 @@ def _ledger(events):
     return rows
 
 
-def _targets(n):
+def _targets(n, *, pair=WATCH):
     """n targets on each side of the shared draw."""
     sides: dict = {"invoke": [], "hold": []}
-    i = 0
+    i = 1
     while min(map(len, sides.values())) < n:
         target = f"o/r#{i}"
-        side = sides[lh.arm(*WATCH, target)]
+        side = sides[lh.arm(*pair, target)]
         if len(side) < n:
             side.append(target)
         i += 1
     return sides
 
 
-def _read(ledger, clean, *, pair=WATCH, now=LATE, entry=None):
+def _read(ledger, clean, *, pair=WATCH, now=LATE, entry=None, status="active"):
     return lh.bar_reading(
         *pair,
         {},
-        status="active",
+        status=status,
         now=now,
         entry=entry,
         ledger=ledger,
@@ -100,6 +103,235 @@ def test_both_rows_read_one_bar_and_a_pr_with_both_notes_counts_once():
         assert reading["counts"]["hold"] == {"judged": 2, "success": 1, "pending": 0}
     assert "one test with live-keepalive-supervisor" in lh.format_bar(got[0])
     assert "one test with stall-watcher" in lh.format_bar(got[1])
+
+
+@pytest.mark.parametrize(
+    "group", [lh.STOP_NOTES, lh.RECOVERY_NOTES], ids=["stop-notes", "recovery-notes"]
+)
+def test_vetoed_offers_do_not_enter_the_pooled_bar(tmp_path, monkeypatch, group):
+    hook, capability = group[0]
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    hooks_path = lh.state_path()
+    ledger_path = tmp_path / "capabilities.json"
+    monkeypatch.setattr(capabilities, "REG", ledger_path)
+    bar = lh.bar_for(hook, capability)
+    invoke_n, hold_n = bar["invoke_n"], bar["hold_n"]
+    sides = _targets(max(invoke_n, hold_n) + 2, pair=group[0])
+    assigned_invokes = set(sides["invoke"][:invoke_n])
+    before_veto = assigned_invokes | set(sides["hold"][: hold_n - 1])
+    veto_only = {sides["invoke"][invoke_n], sides["hold"][hold_n - 1]}
+    reoffered = {sides["invoke"][invoke_n + 1], sides["hold"][hold_n]}
+    # Four randomized controls fail. Counting a failing forced hold tips the Fisher test to PASS.
+    clean = assigned_invokes | set(sides["hold"][: hold_n - 5]) | {sides["hold"][hold_n]}
+    caps = [cid for _, cid in group]
+    for pair in group:
+        _, cid = pair
+        capabilities.register(cid, {"status": "generated"}, path=ledger_path)
+        _renew(ledger_path, _hold(stop=bar["stop"], pair=pair), now=T0, capability=cid)
+
+    def offer(target, ts):
+        monkeypatch.setattr(capabilities, "_now", lambda: ts)
+        return lh.at_decision(
+            hook,
+            target=target,
+            repository="o/r",
+            text="stalled",
+            state=lh.load_state(hooks_path),
+            advise=lambda *a, **k: {
+                "experiment_id": f"advice:stall:{target}:{ts}",
+                "capabilities": [{"capability_id": cid, "bound": True} for cid in caps],
+            },
+            prepare={cid: lambda ctx: "stop note" for cid in caps},
+        )
+
+    for target in sorted(before_veto):
+        offer(target, T0)
+
+    veto_at = T0 + DAY
+    veto_read_at = veto_at + lh.CLEAN_READ_S
+    ledger = capabilities.load(ledger_path, create=False)
+    rate_before_veto = {
+        pair: _read(ledger, clean, pair=pair, now=veto_at)["rate"] for pair in group
+    }
+    lh.veto(hook, capability, path=hooks_path)
+    already_enrolled = {sides["invoke"][0], sides["hold"][0]}
+    for target in sorted(veto_only | reoffered | already_enrolled):
+        held = offer(target, veto_at)
+        assert held["hold"] == caps and held["invoke"] == [] and held["payload"] == {}
+        assert held["append"] == ""
+    ledger = capabilities.load(ledger_path, create=False)
+    monkeypatch.setattr(lh, "clean_outcome", lambda *a, **kw: lambda target, ts: target in clean)
+    monkeypatch.setattr(lh, "compare", lambda *a, **kw: {"unmeasured": "no disposition log"})
+    review = lh.review(now=veto_read_at, hooks={hook: caps}, path=hooks_path)
+    during = renewal_conditions.settle(now=veto_read_at, path=ledger_path, env={}, acting={})
+    assert during["counts"]["waiting"] == len(caps)
+    assert during["settled"] == [] and during["errors"] == []
+    assert capabilities.load(ledger_path, create=False) == ledger
+    saved = lh.load_state(hooks_path)[hook]
+    for row in review["rows"]:
+        cid = row["capability"]
+        pair = (hook, cid)
+        reading = row["bar"]
+        assert row["status"] == "vetoed"
+        assert reading["frozen"] is None
+        assert reading["counts"] == {
+            "invoke": {"judged": invoke_n, "success": invoke_n, "pending": 0},
+            "hold": {"judged": hold_n - 1, "success": hold_n - 5, "pending": 0},
+        }
+        assert "pooled_bar" not in saved[cid]
+        assert saved[cid]["pooled_bar_results"] == {pr: pr in clean for pr in before_veto}
+        # Filter by time before deduplication so repeat offers cannot hide veto-period records.
+        assert lh.arm_records(*pair, ledger=ledger, since=veto_at) == []
+        during_veto = _read(ledger, clean, pair=pair, now=veto_at, status="vetoed")
+        assert during_veto["rate"] == rate_before_veto[pair] > 0
+        assert during_veto["reach"] == {
+            "reachable": False,
+            "projected": None,
+            "need": {"invoke": 0, "hold": 1},
+            "why": "no hold arrivals",
+        }
+
+    lh.veto(hook, capability, path=hooks_path, clear=True)
+    reoffered_at = veto_read_at + DAY
+    for target in sorted(reoffered):
+        offer(target, reoffered_at)
+    matured_at = reoffered_at + lh.CLEAN_READ_S
+    ledger = capabilities.load(ledger_path, create=False)
+    for pair in group:
+        resumed = lh.arm_records(*pair, ledger=ledger, since=veto_at)
+        assert {rec["target"]: (rec["arm"], rec["ts"]) for rec in resumed} == {
+            pr: (lh.arm(*pair, pr), reoffered_at) for pr in reoffered
+        }
+
+    resumed_review = lh.review(now=reoffered_at, hooks={hook: caps}, path=hooks_path)
+    for row in resumed_review["rows"]:
+        reading = row["bar"]
+        assert reading["frozen"] is None
+        assert reading["counts"]["invoke"]["pending"] == reading["counts"]["hold"]["pending"] == 1
+
+    final_review = lh.review(now=matured_at, hooks={hook: caps}, path=hooks_path)
+    resumed_state = lh.load_state(hooks_path)[hook]
+    expected_results = {pr: pr in clean for pr in before_veto | reoffered}
+    for row in final_review["rows"]:
+        reading = row["bar"]
+        assert reading["frozen"]["verdict"] == "NOT MET"
+        assert reading["frozen"]["invoke"] == [invoke_n, invoke_n]
+        assert reading["frozen"]["hold"] == [hold_n - 4, hold_n]
+        assert resumed_state[row["capability"]]["pooled_bar_results"] == expected_results
+        assert resumed_state[row["capability"]]["pooled_bar"] == reading["frozen"]
+
+    settled = renewal_conditions.settle(now=matured_at, path=ledger_path, env={}, acting={})
+    assert settled["errors"] == [] and settled["still_held"] == []
+    assert {row["capability_id"]: row["action"] for row in settled["settled"]} == dict.fromkeys(
+        caps, "retired"
+    )
+    after = capabilities.load(ledger_path, create=False)
+    assert all(after[cid]["status"] == "retired" for cid in caps)
+
+
+def test_vetoed_offers_are_deliberate_deferrals_and_propose_no_demotion(tmp_path, monkeypatch):
+    hook, capability = WATCH
+    caps = [cid for _, cid in lh.STOP_NOTES]
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    ledger_path = tmp_path / "capabilities.json"
+    monkeypatch.setattr(capabilities, "REG", ledger_path)
+    monkeypatch.setattr(capabilities, "_now", lambda: T0)
+    for cid in caps:
+        capabilities.register(cid, {"status": "generated"}, path=ledger_path)
+
+    def advise(text, **_kw):
+        """The advisor's own match record, under its real id: a hash of the task text."""
+        advice = {
+            "task": text,
+            "experiment_id": capability_advisor.experiment_id(text),
+            "capabilities": [{"capability_id": cid, "bound": True} for cid in caps],
+        }
+        capability_advisor._record_matches(advice, surface=hook)
+        return advice
+
+    def offer(target):
+        return lh.at_decision(
+            hook,
+            target=target,
+            repository="o/r",
+            text=f"stalled {target}",
+            state=lh.load_state(),
+            advise=advise,
+            prepare={cid: lambda ctx: "stop note" for cid in caps},
+        )
+
+    per_side = cp.DEMOTION_MIN_TRIALS
+    sides = _targets(per_side)
+    targets = sides["invoke"] + sides["hold"]
+    lh.veto(hook, capability)
+    for target in targets * 2:  # a repeated offer adds nothing
+        assert offer(target)["hold"] == caps
+
+    ledger = capabilities.load(ledger_path, create=False)
+    counts = cp.surface_decline_counts(hook, path=ledger_path)
+    for pair in lh.STOP_NOTES:
+        cid = pair[1]
+        assert counts["offered"][cid] == counts["declined"][cid] == len(targets)
+        assert counts["declines_by_kind"][cid] == {"deferred": len(targets)}
+        assert counts["decline_reasons"][cid] == [lh.VETO_REASON]
+        assert cid not in counts["silent"] and cid not in counts["triggered"]
+        assert lh.arm_records(*pair, ledger=ledger) == []
+        reading = _read(ledger, set(targets), pair=pair, status="vetoed")
+        assert {side: row["judged"] for side, row in reading["counts"].items()} == {
+            "invoke": 0,
+            "hold": 0,
+        }
+    assert cp.propose_demotions(hook, path=ledger_path) == []
+
+    # The same offers after the veto clears have the same advice ids: both arms must still enrol.
+    lh.veto(hook, capability, clear=True)
+    for target in targets:
+        offer(target)
+    ledger = capabilities.load(ledger_path, create=False)
+    for pair in lh.STOP_NOTES:
+        arms = {rec["target"]: rec["arm"] for rec in lh.arm_records(*pair, ledger=ledger)}
+        assert arms == {target: side for side, group in sides.items() for target in group}
+
+
+def test_veto_pauses_only_its_own_shared_draw(tmp_path):
+    path = tmp_path / "lane-hooks.json"
+    hook, capability = WATCH
+    target = "o/r#2"  # A randomized hold for stop notes and an invoke for recovery notes.
+    stop_notes = [cid for _, cid in lh.STOP_NOTES]
+    recovery_notes = [cid for _, cid in lh.RECOVERY_NOTES]
+    caps = stop_notes + recovery_notes
+    recorded = {}
+
+    def recorder(cid, _experiment, *, hook, target, side):
+        recorded[cid] = side
+
+    def offer():
+        recorded.clear()
+        return lh.at_decision(
+            hook,
+            target=target,
+            repository="o/r",
+            text="stalled",
+            state=lh.load_state(path),
+            advise=lambda *a, **k: {
+                "experiment_id": "advice:stall",
+                "capabilities": [{"capability_id": cid, "bound": True} for cid in caps],
+            },
+            prepare={cid: lambda ctx: "note" for cid in caps},
+            recorder=recorder,
+        )
+
+    lh.veto(hook, capability, path=path)
+    held = offer()
+    assert held["hold"] == stop_notes and held["invoke"] == recovery_notes
+    assert recorded == dict.fromkeys(recovery_notes, "invoke")
+
+    lh.veto(hook, capability, path=path, clear=True)
+    offer()
+    assert recorded == {
+        **dict.fromkeys(stop_notes, "hold"),
+        **dict.fromkeys(recovery_notes, "invoke"),
+    }
 
 
 def test_the_arrival_rate_counts_stalls_from_before_the_shared_test():
@@ -184,26 +416,85 @@ def test_an_unread_source_is_unmeasured_and_the_hold_validates(tmp_path, monkeyp
 NOW = 1798300000  # 2026-12-26
 
 
-def _hold(stop="2027-07-16"):
+def _hold(stop="2027-07-16", *, pair=WATCH):
     return {
         "probe": "lane_verdict_bar",
         "measure": "clean delivery, 56 judged a side",
         "source": "owner decision 2026-12-23",
-        "params": {"hook": "closer:stall", "capability": WATCH[1]},
+        "params": {"hook": pair[0], "capability": pair[1]},
         "on_fail": "retire",
         **({"stop": stop} if stop else {}),
     }
 
 
-def _renew(path, condition, *, now=NOW):
+def _renew(path, condition, *, now=NOW, capability=WATCH[1]):
     return capabilities.renew(
-        WATCH[1],
+        capability,
         reason="one test for both notes",
         evidence_refs=["stranske/Orchestrator#2014"],
         condition=condition,
         path=path,
         timestamp=now,
     )
+
+
+def test_early_pooled_pass_renews_both_holds_when_the_window_can_extend_them(tmp_path, monkeypatch):
+    path = tmp_path / "capabilities.json"
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    stop = "2027-06-30"
+    held_ids = {cid for _, cid in lh.STOP_NOTES}
+    for pair in lh.STOP_NOTES:
+        cid = pair[1]
+        capabilities.register(cid, {"status": "generated"}, path=path)
+        _renew(path, _hold(stop=stop, pair=pair), capability=cid)
+    before = capabilities.load(path, create=False)
+
+    early_at = calendar.timegm((2027, 4, 1, 0, 0, 0))
+    bar = lh.bar_for(*WATCH)
+    sides = _targets(max(bar["invoke_n"], bar["hold_n"]))
+    clean = set(sides["invoke"][: bar["invoke_n"]])
+    controls = sides["hold"][: bar["hold_n"]]
+    ledger = _ledger(
+        [(WATCH[1], target, T0, "invoke") for target in sorted(clean)]
+        + [(KEEPALIVE[1], target, T0, "hold") for target in controls]
+    )
+    entries: dict[str, dict] = {}
+    for pair in lh.STOP_NOTES:
+        entry = entries.setdefault(pair[1], {})
+        reading = _read(ledger, clean, pair=pair, now=early_at, entry=entry)
+        assert reading["frozen"]["verdict"] == "PASS"
+    lh.save_state({WATCH[0]: entries})
+
+    ttl = capabilities.GATED_TTL_DAYS * DAY
+    boundary = before[WATCH[1]]["expiry"] - ttl
+    for read_at in (early_at, boundary):
+        early = renewal_conditions.settle(now=read_at, path=path, env={}, acting={})
+        assert early["counts"]["pass"] == len(held_ids)
+        assert set(early["still_held"]) == held_ids
+        assert {
+            done["capability_id"]: done["action"] for done in early["settled"]
+        } == dict.fromkeys(held_ids, "renewal_pending")
+        # One saved pass per hold, written by the first read; nothing else moves.
+        held = capabilities.load(path, create=False)
+        for cid in held_ids:
+            *history, saved = held[cid]["event_history"]
+            assert saved["type"] == capabilities.CONDITION_PASSED_EVENT
+            assert saved["timestamp"] == early_at
+            assert {**held[cid], "event_history": history} == before[cid]
+
+    later_at = boundary + DAY
+    later = renewal_conditions.settle(now=later_at, path=path, env={}, acting={})
+    assert later["still_held"] == []
+    assert {done["capability_id"]: done["action"] for done in later["settled"]} == dict.fromkeys(
+        held_ids, "renewed"
+    )
+    after = capabilities.load(path, create=False)
+    for cid in held_ids:
+        assert after[cid]["expiry"] == later_at + ttl > before[cid]["expiry"]
+        assert capabilities.pending_condition(after[cid]) is None
+    again = renewal_conditions.settle(now=later_at + DAY, path=path, env={}, acting={})
+    assert again["settled"] == []
+    assert capabilities.load(path, create=False) == after
 
 
 def test_a_hold_runs_to_the_stop_its_condition_names(tmp_path):
