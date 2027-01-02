@@ -1,5 +1,19 @@
 # Gate python-ci baseline — what is checked, what is deferred, and what would clear it
 
+## Measured dev-tool toolchain — 2027-01-02
+
+<!-- measured-with: black=26.12.0 ruff=0.17.8 isort=9.0.2 docformatter=1.7.8 mypy=2.5.0 pytest=9.2.0 pytest-cov=7.1.0 pytest-xdist=3.9.0 coverage=7.18.1 -->
+
+Measured automatically on `main` commit `0225eaf6f06255fc2970e82aecc3af9000cec0e7` (Python 3.14.11) using
+`python3 scripts/ci_lint_baseline.py --json`.
+
+| Check | Blocking | Drainable |
+| --- | ---: | ---: |
+| `lint-ruff` | 0 findings | 0 |
+| `lint-format` | 0 files | 0 |
+| `typecheck-mypy` | 0 errors | 0 |
+| `coverage` | 0 startup errors | 0 |
+
 ## Measured pending dev-tool PR #1967 toolchain — 2026-12-23
 
 <!-- measured-with: black=26.12.0 ruff=0.17.8 isort=9.0.2 docformatter=1.7.8 mypy=2.5.0 pytest=9.2.0 pytest-cov=7.1.0 pytest-xdist=3.9.0 coverage=7.18.0 -->
