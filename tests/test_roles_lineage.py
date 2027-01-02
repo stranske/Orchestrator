@@ -206,29 +206,29 @@ def test_pending_pass_survives_unadjudicated_acting_run(
             influenced_by_role_run_ids=None if link_after_outcome else [role_run_id],
         )
     outcomes = (
-        (passed_run, {"adjudicated_verdict": "PASS"}),
+        (passed_run, {"adjudicated_verdict": "PASS", "merged": True}),
         (pending_run, {"verifier_verdict": peer_verifier_verdict}),
     )
-    # The unadjudicated peer has the larger run ID in either arrival order.
+    # The peer has the larger run ID and neither adjudication nor a recorded merge.
     for run_id, verdicts in outcomes if pass_first else reversed(outcomes):
-        feedback.record_outcome(run_id, merged=True, durability="pending", **verdicts)
+        feedback.record_outcome(run_id, durability="pending", **verdicts)
         if link_after_outcome:
             assert feedback.join_role_to_outcome(role_run_id, run_id, accepted=True)["synced"]
 
     role_outcome_sql = (
-        "SELECT verifier_verdict,adjudicated_verdict,durability,failure_class,ci_status "
+        "SELECT verifier_verdict,adjudicated_verdict,merged,durability,failure_class,ci_status "
         "FROM outcomes WHERE run_id=?"
     )
     with feedback._conn() as conn:
         mirrored = conn.execute(role_outcome_sql, (role_run_id,)).fetchone()
-    assert mirrored == (None, "PASS", "pending", None, None)
+    assert mirrored == (None, "PASS", 1, "pending", None, None)
 
     # Each CI update propagates again while the peer is still unadjudicated.
     for ci_status in ("success", "failure"):
         feedback.record_outcome(pending_run, ci_status=ci_status)
         with feedback._conn() as conn:
             mirrored = conn.execute(role_outcome_sql, (role_run_id,)).fetchone()
-        assert mirrored == (None, "PASS", "pending", None, None)
+        assert mirrored == (None, "PASS", 1, "pending", None, None)
 
     role_task = "role:triage"
     prior = 0.5
@@ -245,7 +245,7 @@ def test_pending_pass_survives_unadjudicated_acting_run(
     )
     with feedback._conn() as conn:
         mirrored = conn.execute(role_outcome_sql, (role_run_id,)).fetchone()
-    assert mirrored == (peer_verifier_verdict, None, "pending", None, "failure")
+    assert mirrored == (peer_verifier_verdict, None, None, "pending", None, "failure")
 
 
 def test_pending_pass_recovers_after_acting_failure_is_excluded(isolated_feedback: Path) -> None:
