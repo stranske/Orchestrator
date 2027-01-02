@@ -206,10 +206,42 @@ def _closer_core_rounds(now: int, path: Path | None = None) -> dict[str, Any] | 
                     item["target"]
                     for _, row in rounds
                     for item in row["items"]
-                    if item.get("action") in usable_actions
+                    if isinstance(item.get("target"), str) and item.get("action") in usable_actions
                 }
             ),
         }
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def _closer_core_usable_targets(now: int, path: Path | None = None) -> list[str] | None:
+    """Extract unique targets with usable actions from closer-core's journal."""
+    usable_actions = {
+        "close-pass",
+        "close-met",
+        "followup",
+        "request-verify",
+        "rerequest-verify",
+        "await-verdict",
+        "complete",
+    }
+    try:
+        targets: set[str] = set()
+        for line in (path or _state_dir() / "closer-core/rounds.jsonl").read_text().splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            stamp = int(datetime.fromisoformat(row["ts"].replace("Z", "+00:00")).timestamp())
+            if now - WINDOW_DAYS * 86400 <= stamp <= now:
+                if not isinstance(row.get("items"), list):
+                    continue
+                for item in row["items"]:
+                    if not isinstance(item, dict):
+                        continue
+                    target = item.get("target")
+                    if isinstance(target, str) and item.get("action") in usable_actions:
+                        targets.add(target)
+        return sorted(targets)
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None
 
@@ -226,7 +258,7 @@ def _closer_core_outcomes(db: Path, since: int, now: int) -> dict[str, int] | No
             rows = [
                 dict(row)
                 for row in con.execute(
-                    "SELECT r.run_id, o.adjudicated_verdict, o.verifier_verdict, "
+                    "SELECT r.run_id, r.target, o.adjudicated_verdict, o.verifier_verdict, "
                     "o.durability, o.merged, o.failure_class FROM runs r "
                     "LEFT JOIN outcomes o ON o.run_id=r.run_id "
                     "WHERE r.run_id GLOB 'closer-core:*' AND r.task_type='issue_closure' "
@@ -235,13 +267,40 @@ def _closer_core_outcomes(db: Path, since: int, now: int) -> dict[str, int] | No
                     "WHERE ce.run_id=r.run_id AND ce.capability_id='closer-core' "
                     "AND ce.capability_version_id IS NOT NULL AND ce.capability_version_id!='' "
                     "AND ce.validation_status='accepted' AND ce.event_type='decision' "
-                    "AND ce.phase='decision')",
+                    "AND ce.phase='decision') "
+                    "AND r.target IS NOT NULL "
+                    "ORDER BY r.target, r.ts DESC",
                     (since, now),
                 )
             ]
-        return _classified_outcomes(rows)
+        # Deduplicate by target - keep only the latest run per target
+        # to count issues (targets) not runs, matching the unit of usable
+        latest_per_target: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            target = row["target"]
+            if target not in latest_per_target:
+                latest_per_target[target] = row
+        return _classified_outcomes(list(latest_per_target.values()))
     except (OSError, sqlite3.Error):
         return None
+
+
+def _closer_core_outcomes_for_targets(
+    db: Path, since: int, now: int, targets: list[str]
+) -> dict[str, int] | None:
+    """closer-core outcomes for specific targets from the journal (with usable actions).
+
+    This ensures acted_on counts the same unit as usable: targets with usable actions
+    in the journal that have Brain runs. If a journal target has no Brain run yet,
+    it's counted in acted_on and marked as outcome_open.
+    """
+    rows = _issue_closures(db, since, now, targets)
+    if rows is None:
+        return None
+    counted = _classified_outcomes(list(rows.values()))
+    counted["acted_on"] = len(targets)
+    counted["outcome_open"] += len(targets) - len(rows)
+    return counted
 
 
 def _classified_outcomes(rows: list[dict[str, Any]]) -> dict[str, int]:
@@ -5655,7 +5714,14 @@ def collect_inputs(
     inputs["closer_core"] = _closer_core_rounds(now)
     if inputs["closer_core"] is None:
         inputs["errors"].append("closer-core round population unavailable")
-    inputs["closer_core_outcomes"] = _closer_core_outcomes(db, now - WINDOW_DAYS * 86400, now)
+    # For closer-core, use the journal targets to ensure acted_on counts the same unit as usable
+    closer_targets = _closer_core_usable_targets(now)
+    if closer_targets is not None:
+        inputs["closer_core_outcomes"] = _closer_core_outcomes_for_targets(
+            db, now - WINDOW_DAYS * 86400, now, closer_targets
+        )
+    else:
+        inputs["closer_core_outcomes"] = None
     if inputs["closer_core_outcomes"] is None:
         inputs["errors"].append("closer-core Brain outcomes unavailable")
     inputs["local_loop_prs"] = _local_loop_prs(gh_fn, now - WINDOW_DAYS * 86400)
