@@ -194,25 +194,36 @@ def test_vetoed_offers_do_not_enter_the_pooled_bar(tmp_path, monkeypatch, group)
         offer(target, reoffered_at)
     matured_at = reoffered_at + lh.CLEAN_READ_S
     ledger = capabilities.load(ledger_path, create=False)
-    resumed_state = lh.load_state(hooks_path)[hook]
     for pair in group:
-        entry = resumed_state[pair[1]]
         resumed = lh.arm_records(*pair, ledger=ledger, since=veto_at)
         assert {rec["target"]: (rec["arm"], rec["ts"]) for rec in resumed} == {
             pr: (lh.arm(*pair, pr), reoffered_at) for pr in reoffered
         }
-        reading = _read(ledger, clean, pair=pair, now=reoffered_at, entry=entry)
+
+    resumed_review = lh.review(now=reoffered_at, hooks={hook: caps}, path=hooks_path)
+    for row in resumed_review["rows"]:
+        reading = row["bar"]
         assert reading["frozen"] is None
         assert reading["counts"]["invoke"]["pending"] == reading["counts"]["hold"]["pending"] == 1
-        reading = _read(ledger, clean, pair=pair, now=matured_at, entry=entry)
+
+    final_review = lh.review(now=matured_at, hooks={hook: caps}, path=hooks_path)
+    resumed_state = lh.load_state(hooks_path)[hook]
+    expected_results = {pr: pr in clean for pr in before_veto | reoffered}
+    for row in final_review["rows"]:
+        reading = row["bar"]
         assert reading["frozen"]["verdict"] == "NOT MET"
         assert reading["frozen"]["invoke"] == [invoke_n, invoke_n]
         assert reading["frozen"]["hold"] == [hold_n - 4, hold_n]
-        assert entry["pooled_bar_results"] == {pr: pr in clean for pr in before_veto | reoffered}
-        condition = renewal_conditions.lane_verdict_bar(
-            {"hook": hook, "capability": pair[1]}, held_since=T0, now=matured_at
-        )
-        assert condition["state"] == "fail"
+        assert resumed_state[row["capability"]]["pooled_bar_results"] == expected_results
+        assert resumed_state[row["capability"]]["pooled_bar"] == reading["frozen"]
+
+    settled = renewal_conditions.settle(now=matured_at, path=ledger_path, env={}, acting={})
+    assert settled["errors"] == [] and settled["still_held"] == []
+    assert {row["capability_id"]: row["action"] for row in settled["settled"]} == dict.fromkeys(
+        caps, "retired"
+    )
+    after = capabilities.load(ledger_path, create=False)
+    assert all(after[cid]["status"] == "retired" for cid in caps)
 
 
 def test_veto_pauses_only_its_own_shared_draw(tmp_path):
@@ -387,13 +398,18 @@ def test_early_pooled_pass_renews_both_holds_when_the_window_can_extend_them(tmp
         assert reading["frozen"]["verdict"] == "PASS"
     lh.save_state({WATCH[0]: entries})
 
-    early = renewal_conditions.settle(now=early_at, path=path, env={}, acting={})
-    assert early["counts"]["pass"] == len(held_ids)
-    assert set(early["still_held"]) == held_ids
-    assert capabilities.load(path, create=False) == before
-
     ttl = capabilities.GATED_TTL_DAYS * DAY
-    later_at = before[WATCH[1]]["expiry"] - ttl + DAY
+    boundary = before[WATCH[1]]["expiry"] - ttl
+    for read_at in (early_at, boundary):
+        early = renewal_conditions.settle(now=read_at, path=path, env={}, acting={})
+        assert early["counts"]["pass"] == len(held_ids)
+        assert set(early["still_held"]) == held_ids
+        assert {
+            done["capability_id"]: done["action"] for done in early["settled"]
+        } == dict.fromkeys(held_ids, "renewal_pending")
+        assert capabilities.load(path, create=False) == before
+
+    later_at = boundary + DAY
     later = renewal_conditions.settle(now=later_at, path=path, env={}, acting={})
     assert later["still_held"] == []
     assert {done["capability_id"]: done["action"] for done in later["settled"]} == dict.fromkeys(
