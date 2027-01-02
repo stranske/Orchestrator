@@ -184,6 +184,111 @@ def test_accepted_role_outcome_auto_links(
     assert mirrored == ("PASS", "durable"), "accepted role outcome was not mirrored"
 
 
+@pytest.mark.parametrize(
+    ("peer_verifier_verdict", "peer_merged"),
+    [(None, None), ("PASS", None), (None, True)],
+    ids=["no-verdict", "verifier-only", "merged-without-verdict"],
+)
+@pytest.mark.parametrize("pass_first", [True, False], ids=["pass-first", "peer-first"])
+@pytest.mark.parametrize("link_after_outcome", [False, True], ids=["at-dispatch", "late-link"])
+def test_pending_pass_survives_unadjudicated_acting_run(
+    isolated_feedback: Path,
+    peer_verifier_verdict: str | None,
+    peer_merged: bool | None,
+    pass_first: bool,
+    link_after_outcome: bool,
+) -> None:
+    target = "owner/repo#2389"
+    role_run_id = "role:triage"
+    passed_run, pending_run = "work:1", "work:2"
+    feedback.record_role_run(role_run_id, "triage", target, "codex")
+    for run_id in (passed_run, pending_run):
+        feedback.record_run(
+            run_id,
+            target,
+            "implement",
+            "cursor",
+            influenced_by_role_run_ids=None if link_after_outcome else [role_run_id],
+        )
+    outcomes = (
+        (passed_run, {"adjudicated_verdict": "PASS", "merged": True}),
+        (pending_run, {"verifier_verdict": peer_verifier_verdict, "merged": peer_merged}),
+    )
+    # The peer has the larger run ID but no adjudicated verdict.
+    for run_id, verdicts in outcomes if pass_first else reversed(outcomes):
+        feedback.record_outcome(run_id, durability="pending", **verdicts)
+        if link_after_outcome:
+            assert feedback.join_role_to_outcome(role_run_id, run_id, accepted=True)["synced"]
+
+    role_outcome_sql = (
+        "SELECT verifier_verdict,adjudicated_verdict,merged,durability,failure_class,ci_status "
+        "FROM outcomes WHERE run_id=?"
+    )
+    with feedback._conn() as conn:
+        mirrored = conn.execute(role_outcome_sql, (role_run_id,)).fetchone()
+    assert mirrored == (None, "PASS", 1, "pending", None, None)
+
+    # Each CI update propagates again while the peer is still unadjudicated.
+    for ci_status in ("success", "failure"):
+        feedback.record_outcome(pending_run, ci_status=ci_status)
+        with feedback._conn() as conn:
+            mirrored = conn.execute(role_outcome_sql, (role_run_id,)).fetchone()
+        assert mirrored == (None, "PASS", 1, "pending", None, None)
+
+    role_task = "role:triage"
+    prior = 0.5
+    priors = {role_task: {"codex": prior}}
+    for learner in (feedback.relearn, feedback.relearn_quality):
+        version = learner(priors)
+        (weight,) = feedback.current_weights(role_task, version)
+        assert weight["n_obs"] == 1, (learner.__name__, weight)
+        assert weight["posterior"] > prior, (learner.__name__, weight)
+
+    # If the sweep cannot judge the PASS, the eligible peer takes over and clears it.
+    feedback.record_outcome(
+        passed_run, durability="unjudgeable", failure_class=feedback.UNJUDGEABLE_MERGE
+    )
+    with feedback._conn() as conn:
+        mirrored = conn.execute(role_outcome_sql, (role_run_id,)).fetchone()
+    assert mirrored == (peer_verifier_verdict, None, peer_merged, "pending", None, "failure")
+
+
+def test_pending_pass_recovers_after_acting_failure_is_excluded(isolated_feedback: Path) -> None:
+    target = "owner/repo#2389"
+    role_run_id = "role:triage"
+    failed_run, passed_run, pending_run = "work:1", "work:2", "work:3"
+    feedback.record_role_run(role_run_id, "triage", target, "codex")
+    for run_id in (failed_run, passed_run, pending_run):
+        feedback.record_run(
+            run_id, target, "implement", "cursor", influenced_by_role_run_ids=[role_run_id]
+        )
+
+    feedback.record_outcome(failed_run, adjudicated_verdict="FAIL", durability="pending")
+    feedback.record_outcome(
+        passed_run, adjudicated_verdict="PASS", merged=True, durability="pending"
+    )
+    feedback.record_outcome(pending_run, merged=True, ci_status="failure", durability="pending")
+    role_outcome_sql = (
+        "SELECT adjudicated_verdict,durability,failure_class FROM outcomes WHERE run_id=?"
+    )
+    with feedback._conn() as conn:
+        assert conn.execute(role_outcome_sql, (role_run_id,)).fetchone() == (
+            "FAIL",
+            "pending",
+            None,
+        )
+
+    feedback.record_outcome(
+        failed_run, durability="unjudgeable", failure_class=feedback.UNJUDGEABLE_MERGE
+    )
+    with feedback._conn() as conn:
+        assert conn.execute(role_outcome_sql, (role_run_id,)).fetchone() == (
+            "PASS",
+            "pending",
+            None,
+        )
+
+
 def test_rejected_role_records_disagreement_without_copied_success(
     isolated_feedback: Path,
 ) -> None:

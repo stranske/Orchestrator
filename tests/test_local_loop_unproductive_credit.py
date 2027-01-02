@@ -1100,39 +1100,45 @@ def test_backfill_propagates_unproductive_exclusion_to_upstream_role(in_memory_b
         )
 
 
-def test_backfill_lineage_preserves_productive_peer_and_recovers_stale_role(isolated_brain: Path):
+@pytest.mark.parametrize("productive_durability", ["durable", "pending"])
+def test_backfill_lineage_preserves_productive_peer_and_recovers_stale_role(
+    isolated_brain: Path, productive_durability: str
+):
     """Lineage propagation preserves credit from a productive peer and heals pre-fix stale roles."""
     now = int(time.time())
     state_dir = isolated_brain / "lineage-edge-cases"
     state_dir.mkdir(parents=True, exist_ok=True)
 
-    # Case 1: role influenced BOTH an unproductive round and a productive durable round.
+    # Case 1: once the unproductive round is excluded, prefer the productive PASS
+    # over an unadjudicated round with a larger run ID.
     shared_role = "o__r_2011-role-triage"
     unprod_rid = "o__r_2011-gemini-1"
     prod_rid = "o__r_2011-claude-2"
+    unadjudicated_rid = "o__r_2011-cursor-3"
     feedback.record_role_run(shared_role, "triage", "o/r#2011", "codex", ts=now - 1200)
-    feedback.record_run(
-        unprod_rid,
-        "o/r#2011",
-        "implement",
-        "gemini",
-        mode="local",
-        ts=now - 600,
-        influenced_by_role_run_ids=[shared_role],
-    )
-    feedback.record_run(
-        prod_rid,
-        "o/r#2011",
-        "implement",
-        "claude",
-        mode="local",
-        ts=now - 300,
-        influenced_by_role_run_ids=[shared_role],
-    )
+    for run_id, agent, offset in (
+        (unprod_rid, "gemini", 600),
+        (prod_rid, "claude", 300),
+        (unadjudicated_rid, "cursor", 150),
+    ):
+        feedback.record_run(
+            run_id,
+            "o/r#2011",
+            "implement",
+            agent,
+            mode="local",
+            ts=now - offset,
+            influenced_by_role_run_ids=[shared_role],
+        )
     feedback.record_outcome(
         unprod_rid, merged=True, adjudicated_verdict="PASS", durability="durable"
     )
-    feedback.record_outcome(prod_rid, merged=True, adjudicated_verdict="PASS", durability="durable")
+    feedback.record_outcome(
+        prod_rid, merged=True, adjudicated_verdict="PASS", durability=productive_durability
+    )
+    feedback.record_outcome(
+        unadjudicated_rid, merged=True, durability="pending", ci_status="success"
+    )
 
     # Case 2: worker was already backfilled by pre-fix SQL while its sole upstream role stayed stale.
     stale_role = "o__r_2012-role-triage"
@@ -1164,6 +1170,7 @@ def test_backfill_lineage_preserves_productive_peer_and_recovers_stale_role(isol
                 "rounds": [
                     {"n": 1, "run_id": unprod_rid, "productive": False},
                     {"n": 2, "run_id": prod_rid, "productive": True},
+                    {"n": 3, "run_id": unadjudicated_rid, "productive": True},
                 ],
             }
         )
@@ -1192,8 +1199,9 @@ def test_backfill_lineage_preserves_productive_peer_and_recovers_stale_role(isol
 
     with feedback._conn() as c:
         assert c.execute(
-            "SELECT failure_class FROM outcomes WHERE run_id=?", (shared_role,)
-        ).fetchone() == (None,)
+            "SELECT adjudicated_verdict,durability,failure_class FROM outcomes WHERE run_id=?",
+            (shared_role,),
+        ).fetchone() == ("PASS", productive_durability, None)
         assert c.execute(
             "SELECT failure_class, failure_class_origin FROM outcomes WHERE run_id=?",
             (stale_role,),
@@ -1209,6 +1217,50 @@ def test_backfill_lineage_preserves_productive_peer_and_recovers_stale_role(isol
     outcomes.backfill_unproductive_local_rounds(state_dir, dry_run=False)
     with feedback._conn() as c:
         assert c.execute("SELECT COUNT(*) FROM completion_events").fetchone()[0] == events_after
+
+
+def test_backfill_restores_pending_pass_on_already_excluded_lineage(in_memory_brain: Path):
+    target = "o/r#2389"
+    role = "role:triage"
+    excluded_run, passed_run, unadjudicated_run = "work:1", "work:2", "work:3"
+    feedback.record_role_run(role, "triage", target, "codex")
+    for run_id in (excluded_run, passed_run, unadjudicated_run):
+        feedback.record_run(
+            run_id, target, "implement", "cursor", influenced_by_role_run_ids=[role]
+        )
+    feedback.record_outcome(
+        excluded_run,
+        merged=True,
+        adjudicated_verdict="PASS",
+        durability="durable",
+        failure_class=feedback.UNPRODUCTIVE_LOCAL_ROUND,
+    )
+    feedback.record_outcome(passed_run, merged=True, adjudicated_verdict="PASS")
+    feedback.record_outcome(unadjudicated_run, merged=True, ci_status="success")
+
+    # Recreate the persisted role outcome from the old aggregate's unadjudicated winner.
+    with feedback._conn() as c:
+        c.execute(
+            "UPDATE outcomes SET adjudicated_verdict=NULL, ci_status='success' WHERE run_id=?",
+            (role,),
+        )
+    state_file = in_memory_brain / "o__r_2389.json"
+    state_file.write_text(
+        json.dumps({"target": target, "rounds": [{"run_id": excluded_run, "productive": False}]}),
+        encoding="utf-8",
+    )
+
+    summary = outcomes.backfill_unproductive_local_rounds(in_memory_brain)
+
+    assert summary["changed"] == 0, summary
+    assert summary["already_excluded"] == 1, summary
+    with feedback._conn() as c:
+        mirrored = c.execute(
+            "SELECT adjudicated_verdict, durability, ci_status, failure_class "
+            "FROM outcomes WHERE run_id=?",
+            (role,),
+        ).fetchone()
+    assert mirrored == ("PASS", "pending", None, None)
 
 
 def test_backfill_stale_role_check_matches_propagation_guards(isolated_brain: Path):

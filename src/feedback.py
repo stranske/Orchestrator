@@ -6659,9 +6659,9 @@ def _capability_attribution_of(c: sqlite3.Connection, run_id: str) -> list[tuple
 def _role_outcome_aggregate(c: sqlite3.Connection, role_run_id: str):
     """One attributable failure dominates exclusions/passes, independent of arrival order.
 
-    A role may influence several acting runs. Excluded outcomes cannot hide an attributable
-    failure from another run. Within a tier use run_id for a stable representative; this is
-    an evidence aggregation rule, not a count of independent observations.
+    A role may influence several acting runs. Prefer an attributable failure, then durable
+    evidence, then a provisional success, then other eligible outcomes, then exclusions.
+    Within a tier use run_id for a stable representative.
     """
     rows = c.execute(
         "SELECT o.verifier_verdict,o.adjudicated_verdict,o.merged,o.ci_status,"
@@ -6673,7 +6673,7 @@ def _role_outcome_aggregate(c: sqlite3.Connection, role_run_id: str):
     failures = {"reverted", "reworked", "reopened", "broke_later", "abandoned"}
 
     def rank(row):
-        vv, av, _merged, ci, durability, _notes, excluded, run_id = row
+        vv, av, _merged, _ci, durability, _notes, excluded, run_id = row
         if excluded in LEARNING_EXCLUDED_FAILURE_CLASSES:
             tier = 0
         elif durability in failures or str(av or vv or "").upper() in {
@@ -6681,8 +6681,10 @@ def _role_outcome_aggregate(c: sqlite3.Connection, role_run_id: str):
             "FAILURE",
             "NON_PASS",
         }:
-            tier = 3
+            tier = 4
         elif durability == "durable":
+            tier = 3
+        elif _is_success(durability, av, vv):
             tier = 2
         else:
             tier = 1
@@ -11274,6 +11276,24 @@ def _selftest():
         assert (
             role_weights["cursor"]["posterior"] > role_weights["codex"]["posterior"]
         ), role_weights
+
+        record_role_run("role-pending", "triage", "o/r#pending", "cursor")
+        for acting_run in ("acting:1", "acting:2"):
+            record_run(
+                acting_run,
+                "o/r#pending",
+                "implement",
+                "codex",
+                influenced_by_role_run_ids=["role-pending"],
+            )
+        record_outcome("acting:1", adjudicated_verdict="PASS", merged=True, durability="pending")
+        record_outcome("acting:2", merged=True, durability="pending")
+        with _conn() as c:
+            role_pending = c.execute(
+                "SELECT adjudicated_verdict,durability FROM outcomes WHERE run_id='role-pending'"
+            ).fetchone()
+        assert role_pending == ("PASS", "pending"), role_pending
+
         record_role_run("role-rejected", "redirect", "o/r#role", "vibe", action="redirect")
         record_run("downstream-rejected", "o/r#role", "implement", "vibe")
         record_outcome(
