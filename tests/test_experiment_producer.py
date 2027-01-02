@@ -1560,7 +1560,8 @@ def producer_derivation_proof(tmp_path, monkeypatch):
             return original_freeze(*a, **kw, derive_fn=bad_derive(kind))
 
         monkeypatch.setattr(producer, "freeze_test", freeze_bad)
-        with pytest.raises(ValueError):
+        expected_exc = producer.TestEnvironmentError if kind == "collection" else ValueError
+        with pytest.raises(expected_exc):
             exp_abcd.prepare_arms(
                 "a/b", str(spec), kind, arms, producer_metadata={"producer": "experiment_producer"}
             )
@@ -2701,3 +2702,293 @@ def test_a_failed_preparation_has_its_own_reason(tmp_path, monkeypatch):
         )
     assert repo in str(timeout_exc.value)
     assert "stalled" in str(timeout_exc.value)
+
+
+def _init_src_layout_repo(tmp_path: Path, name: str, *, with_src: bool = True) -> tuple[Path, str]:
+    canon = tmp_path / name
+    canon.mkdir(parents=True)
+
+    def git(*args: str) -> str:
+        return subprocess.run(
+            ["git", "-C", str(canon), *args], check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+    git("init", "-b", "main")
+    git("config", "user.email", "test@example.com")
+    git("config", "user.name", "Test")
+    (canon / "README.md").write_text("demo\n", encoding="utf-8")
+    if with_src:
+        pkg = canon / "src" / "demo_pkg"
+        pkg.mkdir(parents=True)
+        (pkg / "__init__.py").write_text('VALUE = "from-worktree"\n', encoding="utf-8")
+    git("add", ".")
+    git("commit", "-m", "base")
+    base_sha = git("rev-parse", "HEAD")
+    git("update-ref", "refs/remotes/origin/main", base_sha)
+    return canon, base_sha
+
+
+def test_the_fallback_interpreter_finds_a_package_under_src(tmp_path, monkeypatch):
+    """#2394: in a src/-layout repo with no lock file, the fallback interpreter imports from
+    the frozen worktree's src/ (never canon's src/) and reaches an assertion failure."""
+    import sys
+
+    canon, base_sha = _init_src_layout_repo(tmp_path, "src-demo", with_src=True)
+    # Advance canon's src/ beyond base_sha so importing canon/src would pass instead of failing.
+    (canon / "src" / "demo_pkg" / "__init__.py").write_text(
+        'VALUE = "from-canon"\n', encoding="utf-8"
+    )
+    subprocess.run(["git", "-C", str(canon), "add", "src/demo_pkg/__init__.py"], check=True)
+    subprocess.run(["git", "-C", str(canon), "commit", "-m", "canon moved"], check=True)
+    assert not (canon / "uv.lock").exists()
+    assert not (canon / ".venv").exists()
+
+    monkeypatch.setattr(producer, "FALLBACK_PYTHON", sys.executable)
+    monkeypatch.setattr(exp_abcd.provision, "ensure_canonical", lambda repo: canon)
+    monkeypatch.setattr(
+        exp_abcd,
+        "exp_worktree",
+        lambda repo, exp_id, agent, member: tmp_path / f"{exp_id}-{member}",
+    )
+    monkeypatch.setattr(producer, "_red_sandbox", lambda argv, *a: argv)
+
+    seen_envs: list[dict[str, str]] = []
+    real_run = producer.subprocess.run
+
+    def spy_run(argv, **kwargs):
+        if any(isinstance(part, str) and part.startswith("--junitxml=") for part in argv):
+            seen_envs.append(dict(kwargs.get("env") or {}))
+        return real_run(argv, **kwargs)
+
+    monkeypatch.setattr(producer.subprocess, "run", spy_run)
+
+    def derive(agent, prompt, wt):
+        (wt / "tests").mkdir(parents=True, exist_ok=True)
+        (wt / "tests/test_demo.py").write_text(
+            "import demo_pkg\n\n"
+            "def test_demo():\n"
+            '    assert demo_pkg.VALUE == "from-canon"\n',
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "-C", str(wt), "add", "tests/test_demo.py"], check=True)
+        subprocess.run(["git", "-C", str(wt), "commit", "-m", "failing test"], check=True)
+        (wt / "test-command.txt").write_text("pytest tests/test_demo.py", encoding="utf-8")
+
+    root = tmp_path / "exp-src"
+    root.mkdir()
+    wt_expected = (tmp_path / "src-demo-exp-test-spec").resolve()
+    receipt = producer.freeze_test(
+        "stranske/Demo",
+        "## Acceptance Criteria\n- [ ] demo_pkg.VALUE is updated\n",
+        "src-demo-exp",
+        "codex",
+        base_sha,
+        root=root,
+        derive_fn=derive,
+    )
+    assert receipt["named_test"] == "pytest tests/test_demo.py"
+    assert receipt["test_source"] == "derived"
+    assert receipt["test_runner"] == [sys.executable, "-m", "pytest"]
+    assert "1 failed" in (root / "test-spec-red.log").read_text(encoding="utf-8")
+    assert len(seen_envs) == 1
+    assert seen_envs[0].get("PYTHONPATH") == str(wt_expected / "src")
+    assert seen_envs[0].get("PYTHONPATH") != str((canon / "src").resolve())
+
+    # When the frozen worktree has no src/ (even if canon has src/), PYTHONPATH is not set.
+    no_src_canon, no_src_base = _init_src_layout_repo(tmp_path, "no-src-demo", with_src=False)
+    (no_src_canon / "src" / "demo_pkg").mkdir(parents=True)
+    (no_src_canon / "src" / "demo_pkg" / "__init__.py").write_text("VALUE = 1\n", encoding="utf-8")
+    monkeypatch.setattr(exp_abcd.provision, "ensure_canonical", lambda repo: no_src_canon)
+    seen_envs.clear()
+
+    def derive_plain(agent, prompt, wt):
+        (wt / "tests").mkdir(parents=True, exist_ok=True)
+        (wt / "tests/test_plain.py").write_text(
+            "def test_plain():\n    assert False\n", encoding="utf-8"
+        )
+        subprocess.run(["git", "-C", str(wt), "add", "tests/test_plain.py"], check=True)
+        subprocess.run(["git", "-C", str(wt), "commit", "-m", "failing test"], check=True)
+        (wt / "test-command.txt").write_text("pytest tests/test_plain.py", encoding="utf-8")
+
+    no_src_root = tmp_path / "exp-no-src"
+    no_src_root.mkdir()
+    producer.freeze_test(
+        "stranske/NoSrc",
+        "## Acceptance Criteria\n- [ ] plain check fails\n",
+        "no-src-exp",
+        "codex",
+        no_src_base,
+        root=no_src_root,
+        derive_fn=derive_plain,
+    )
+    assert len(seen_envs) == 1
+    assert "PYTHONPATH" not in seen_envs[0]
+
+    # Non-fallback runners (.venv / uv) do not add src/ to PYTHONPATH.
+    assert (
+        producer._fallback_src_path([str(canon / ".venv/bin/python"), "-m", "pytest"], canon)
+        is None
+    )
+    assert (
+        producer._fallback_src_path(["uv", "run", "--project", str(canon), "pytest"], canon) is None
+    )
+
+
+def test_a_missing_module_is_an_environment_failure(tmp_path, monkeypatch):
+    """#2394: a missing module during RED collection/execution is classified as a
+    TestEnvironmentError naming the module, not 'did not collect and fail by assertion'."""
+    import sys
+
+    import tick
+
+    repo = "stranske/Travel-Plan-Permission"
+    canon, base_sha = _init_src_layout_repo(tmp_path, "missing-mod-repo", with_src=False)
+    monkeypatch.setattr(producer, "FALLBACK_PYTHON", sys.executable)
+    monkeypatch.setattr(exp_abcd.provision, "ensure_canonical", lambda r: canon)
+    monkeypatch.setattr(exp_abcd.provision, "base_branch", lambda r: "main")
+    monkeypatch.setattr(
+        exp_abcd,
+        "exp_worktree",
+        lambda r, exp_id, agent, member: tmp_path / f"{exp_id}-{member}",
+    )
+    monkeypatch.setattr(exp_abcd, "exp_paths", lambda exp_id: tmp_path / f"edir-{exp_id}")
+    monkeypatch.setattr(producer, "_red_sandbox", lambda argv, *a: argv)
+
+    def derive_missing(agent, prompt, wt):
+        (wt / "tests").mkdir(parents=True, exist_ok=True)
+        (wt / "tests/test_missing.py").write_text(
+            "import travel_plan_permission\n\n"
+            "def test_missing():\n"
+            "    assert travel_plan_permission is not None\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "-C", str(wt), "add", "tests/test_missing.py"], check=True)
+        subprocess.run(["git", "-C", str(wt), "commit", "-m", "missing import test"], check=True)
+        (wt / "test-command.txt").write_text("pytest tests/test_missing.py", encoding="utf-8")
+
+    spec = "## Acceptance Criteria\n- [ ] package imports cleanly\n"
+    root = tmp_path / "exp-missing"
+    root.mkdir()
+    with pytest.raises(producer.TestEnvironmentError) as excinfo:
+        producer.freeze_test(
+            repo,
+            spec,
+            "missing-mod-direct",
+            "codex",
+            base_sha,
+            root=root,
+            derive_fn=derive_missing,
+        )
+    assert not isinstance(excinfo.value, producer.FrozenTestError)
+    assert not isinstance(excinfo.value, ValueError)
+    msg = str(excinfo.value)
+    assert "environment failure" in msg.lower()
+    assert "travel_plan_permission" in msg
+    assert "did not collect and fail by assertion" not in msg
+
+    real_freeze = producer.freeze_test
+
+    def freeze_with_derive(*args, derive_fn=None, **kwargs):
+        return real_freeze(*args, derive_fn=derive_fn or derive_missing, **kwargs)
+
+    monkeypatch.setattr(producer, "freeze_test", freeze_with_derive)
+
+    spec_file = tmp_path / "spec.md"
+    spec_file.write_text(spec, encoding="utf-8")
+    arms = [{"arm_id": "codex", "agents": ["codex"], "strategy": "single"}]
+    with pytest.raises(producer.TestEnvironmentError) as prepare_exc:
+        exp_abcd.prepare_arms(
+            repo,
+            str(spec_file),
+            "missing-mod-prepare",
+            arms,
+            producer_metadata={"producer": "experiment_producer"},
+        )
+    assert not isinstance(prepare_exc.value, producer.FrozenTestError)
+    assert "environment failure" in str(prepare_exc.value).lower()
+    assert "travel_plan_permission" in str(prepare_exc.value)
+    assert "did not collect and fail by assertion" not in str(prepare_exc.value)
+
+    # Through tick.research_tick, the stored rejection reason classifies it as an environment
+    # failure naming the module and does not record derive_failed.
+    cap, kwargs = plan_fixture(monkeypatch, shed=False)
+    item = {"target": f"{repo}#1900", "task_type": "implement", "body": spec}
+    recorded_events: list[dict] = []
+    monkeypatch.setattr(tick.claims, "reap_stale", lambda: None)
+    monkeypatch.setattr(tick.claims, "active_claims", lambda: {})
+    monkeypatch.setattr(tick.claims, "claim", lambda *a: True)
+    monkeypatch.setattr(tick.claims, "release", lambda *a: None)
+    monkeypatch.setattr(tick.capabilities, "production_heartbeat", lambda *a, **k: None)
+    monkeypatch.setattr(tick.research_subjects, "assess_candidate", lambda **k: {"eligible": True})
+    monkeypatch.setattr(tick.research_subjects, "record_subject", lambda *a, **k: None)
+    monkeypatch.setattr(
+        tick.research_subjects,
+        "record_event",
+        lambda decision, **kw: recorded_events.append({"decision": decision, **kw}),
+    )
+    monkeypatch.setattr(
+        tick.research_subjects,
+        "subject_identity",
+        lambda *a, **k: {"subject_id": "s", "subject_family_id": "f"},
+    )
+    monkeypatch.setattr(producer, "issue_status", lambda *a, **k: {"stdout": ""})
+    rng = random.Random(2)
+    rng.random = lambda: 0
+
+    tick_result = tick.research_tick(
+        [item],
+        cap,
+        dry_run=False,
+        learned=kwargs["learned"],
+        rng=rng,
+        issue_body_fn=lambda *a: spec,
+        prepare_fn=exp_abcd.prepare_arms,
+    )
+    assert tick_result["active"] is False
+    assert tick_result["planned"][0]["active_status"] == "failed"
+    stored_error = tick_result["planned"][0]["error"]
+    assert "environment failure" in stored_error.lower()
+    assert "travel_plan_permission" in stored_error
+    assert "did not collect and fail by assertion" not in stored_error
+
+    rejected = [ev for ev in recorded_events if ev["decision"] == "rejected"]
+    assert len(rejected) == 1
+    event_error = rejected[0]["metadata"]["error"]
+    assert "environment failure" in event_error.lower()
+    assert "travel_plan_permission" in event_error
+    assert "did not collect and fail by assertion" not in event_error
+
+    state = producer.read_state()
+    assert state.get("derive_failed", 0) == 0
+    assert f"{repo}#1900" not in state.get("derive_failed_issues", [])
+
+    # A missing module raised inside a test body is also classified as an environment failure.
+    def derive_runtime_missing(agent, prompt, wt):
+        (wt / "tests").mkdir(parents=True, exist_ok=True)
+        (wt / "tests/test_runtime_missing.py").write_text(
+            "def test_runtime_missing():\n"
+            "    import missing_runtime_dep\n"
+            "    assert missing_runtime_dep is not None\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "-C", str(wt), "add", "tests/test_runtime_missing.py"], check=True)
+        subprocess.run(["git", "-C", str(wt), "commit", "-m", "runtime missing import"], check=True)
+        (wt / "test-command.txt").write_text(
+            "pytest tests/test_runtime_missing.py", encoding="utf-8"
+        )
+
+    runtime_root = tmp_path / "exp-runtime-missing"
+    runtime_root.mkdir()
+    with pytest.raises(producer.TestEnvironmentError) as runtime_exc:
+        real_freeze(
+            repo,
+            spec,
+            "missing-mod-runtime",
+            "codex",
+            base_sha,
+            root=runtime_root,
+            derive_fn=derive_runtime_missing,
+        )
+    assert "environment failure" in str(runtime_exc.value).lower()
+    assert "missing_runtime_dep" in str(runtime_exc.value)
+    assert "did not collect and fail by assertion" not in str(runtime_exc.value)
