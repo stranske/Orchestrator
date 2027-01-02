@@ -70,7 +70,51 @@ def _tail(text: str, limit: int = TAIL_CHARS) -> str:
     return text[-limit:] if len(text) > limit else text
 
 
-def _run(cmd: str, cwd: Path, timeout: int) -> dict:
+def _resolve_pythonpath_entries(root: Path, entries: list[str] | None) -> list[str]:
+    """Resolve worktree-relative import directories without escaping root."""
+    if not entries:
+        return []
+    root_real = Path(root).resolve()
+    resolved: list[str] = []
+    for entry in entries:
+        if not isinstance(entry, str) or not entry:
+            continue
+        rel = Path(entry)
+        if rel.is_absolute() or ".." in rel.parts:
+            continue
+        cur = root_real
+        escaped = False
+        for part in rel.parts:
+            cur = cur / part
+            if cur.is_symlink():
+                escaped = True
+                break
+        if escaped or not cur.is_dir():
+            continue
+        cand_real = cur.resolve()
+        if not cand_real.is_relative_to(root_real):
+            continue
+        text = str(cand_real)
+        if text not in resolved:
+            resolved.append(text)
+    return resolved
+
+
+def _with_pythonpath(base_env: dict | None, root: Path, entries: list[str] | None) -> dict | None:
+    """Prepend resolved worktree-relative directories to PYTHONPATH when any exist."""
+    resolved = _resolve_pythonpath_entries(root, entries)
+    if not resolved:
+        return base_env
+    env = dict(os.environ) if base_env is None else dict(base_env)
+    existing = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = (
+        os.pathsep.join([*resolved, existing]) if existing else os.pathsep.join(resolved)
+    )
+    env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+    return env
+
+
+def _run(cmd: str, cwd: Path, timeout: int, *, env: dict | None = None) -> dict:
     started = time.time()
     try:
         res = subprocess.run(
@@ -80,6 +124,7 @@ def _run(cmd: str, cwd: Path, timeout: int) -> dict:
             text=True,
             timeout=timeout,
             check=False,
+            env=env,
         )
         return {
             "cmd": cmd,
@@ -245,7 +290,14 @@ def _node_probe_reason(report: dict, python: str, timeout: int) -> str:
     return f"pytest emitted no parseable per-node outcome lines (returncode={returncode})"
 
 
-def _analyse_nodes(base_root: Path, test_cmd: str, test_paths: list[str], timeout: int) -> dict:
+def _analyse_nodes(
+    base_root: Path,
+    test_cmd: str,
+    test_paths: list[str],
+    timeout: int,
+    *,
+    pythonpath: list[str] | None = None,
+) -> dict:
     """Grade the deliberate break per test NODE against the already-extracted base.
 
     Scoped to `test_paths` rather than to the whole `test_cmd`, which tightens the evidence twice
@@ -277,7 +329,8 @@ def _analyse_nodes(base_root: Path, test_cmd: str, test_paths: list[str], timeou
         }
     python = _analysis_python(test_cmd)
     argv = [python, "-m", "pytest", *candidates, "-v", "--tb=no", "-p", "no:cacheprovider"]
-    probe, stdout = _run_argv(argv, base_root, timeout, env=_probe_env())
+    probe_env = _with_pythonpath(_probe_env(), base_root, pythonpath)
+    probe, stdout = _run_argv(argv, base_root, timeout, env=probe_env)
     nodes = [
         {
             "node_id": node_id,
@@ -675,7 +728,7 @@ def _is_pytest_command(cmd: str) -> bool:
 
 
 def _without_coverage_gate(
-    cmd: str, run: dict, cwd: Path, timeout: int
+    cmd: str, run: dict, cwd: Path, timeout: int, *, env: dict | None = None
 ) -> tuple[str, dict, dict | None]:
     """Re-run ONCE with `--no-cov` when the only thing wrong with `run` is the repo's coverage gate.
 
@@ -702,7 +755,8 @@ def _without_coverage_gate(
         retry_cmd = shlex.join(tokens)
     else:
         retry_cmd = f"{cmd} --no-cov"
-    return retry_cmd, _run(retry_cmd, cwd, timeout), run
+    retry = _run(retry_cmd, cwd, timeout) if env is None else _run(retry_cmd, cwd, timeout, env=env)
+    return retry_cmd, retry, run
 
 
 def verify(
@@ -712,6 +766,7 @@ def verify(
     test_cmd: str,
     test_paths: list[str] | None = None,
     timeout: int = 120,
+    pythonpath: list[str] | None = None,
 ) -> dict:
     wt = Path(worktree).resolve()
     # Read ONCE and carried into the result: the default test paths are a SUBSET of this list, and
@@ -729,10 +784,17 @@ def verify(
             "base_ref": base_ref,
         }
 
-    green = _run(test_cmd, wt, timeout)
+    green_env = _with_pythonpath(None, wt, pythonpath)
+    green = (
+        _run(test_cmd, wt, timeout)
+        if green_env is None
+        else _run(test_cmd, wt, timeout, env=green_env)
+    )
     # The red run and the node probe use the command the green run settled on, so a gate
     # bypassed for green cannot fire on the base and pass for a discriminating test.
-    test_cmd, green, gated_green = _without_coverage_gate(test_cmd, green, wt, timeout)
+    test_cmd, green, gated_green = _without_coverage_gate(
+        test_cmd, green, wt, timeout, env=green_env
+    )
     coverage_gate: dict = {"green": gated_green, "red": None}
     if not green["ok"]:
         # A NON-ZERO EXIT IS NOT PROOF THE TESTS FAILED. `pytest-cov --cov-fail-under` exits 1 — the
@@ -789,15 +851,24 @@ def verify(
                 "red": None,
             }
         copied = _copy_candidate_paths(wt, red_root, tests)
-        red = _run(test_cmd, red_root, timeout)
+        red_env = _with_pythonpath(None, red_root, pythonpath)
+        red = (
+            _run(test_cmd, red_root, timeout)
+            if red_env is None
+            else _run(test_cmd, red_root, timeout, env=red_env)
+        )
         # Without this, a hollow test whose base run trips only the coverage gate exits 1 and
         # reads as "fails against the base": a false PASS, the expensive direction.
         _red_cmd, red, coverage_gate["red"] = _without_coverage_gate(
-            test_cmd, red, red_root, timeout
+            test_cmd, red, red_root, timeout, env=red_env
         )
         # Inside the temporary directory on purpose: the probe needs the SAME extracted base the
         # red run used, and that base stops existing when this block exits.
-        nodes = _analyse_nodes(red_root, test_cmd, selections, timeout)
+        nodes = (
+            _analyse_nodes(red_root, test_cmd, selections, timeout)
+            if not pythonpath
+            else _analyse_nodes(red_root, test_cmd, selections, timeout, pythonpath=pythonpath)
+        )
 
     if coverage_gate["red"] is not None and red.get("returncode") not in (0, 1):
         # The gated base run showed the tests PASSING. Only pytest's exit 1 says a test then failed;

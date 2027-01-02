@@ -989,11 +989,21 @@ def deliver_producer_winner(exp_dir, meta, evaluation, *, verify_fn=None, gh_fn=
         except (RuntimeError, OSError, subprocess.TimeoutExpired):
             continue
         if receipt["local_verify"].get(member_id, {}).get("verified_commit") != head:
+            verify_kwargs = {
+                "base_ref": meta.get("base_sha") or meta["base"],
+                "test_cmd": command,
+                "test_paths": producer.named_test_paths(command),
+            }
+            test_pythonpath = meta.get("test_pythonpath")
+            if isinstance(test_pythonpath, list) and test_pythonpath:
+                pythonpath = [
+                    entry for entry in test_pythonpath if isinstance(entry, str) and entry
+                ]
+                if pythonpath:
+                    verify_kwargs["pythonpath"] = pythonpath
             receipt["local_verify"][member_id] = (verify_fn or local_verify.verify)(
                 wt,
-                base_ref=meta.get("base_sha") or meta["base"],
-                test_cmd=command,
-                test_paths=producer.named_test_paths(command),
+                **verify_kwargs,
             )
             receipt["local_verify"][member_id]["verified_commit"] = head
         if git(["status", "--porcelain"], wt) != status_before:

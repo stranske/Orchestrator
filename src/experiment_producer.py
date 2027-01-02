@@ -918,7 +918,7 @@ class FrozenTestError(ValueError):
 
 
 class TestEnvironmentError(RuntimeError):
-    """No comparison may start because the clone's test environment could not be prepared."""
+    """No comparison may start because the clone's test environment is not usable."""
 
 
 UV_PREPARE_TIMEOUT_S = 300
@@ -1028,6 +1028,12 @@ def named_test(spec, repo_dir=None):
     return None
 
 
+FALLBACK_PYTHON = "/opt/anaconda3/bin/python3"
+_MISSING_MODULE_RE = re.compile(
+    r"(?m)^\s*(?:E\s+)?ModuleNotFoundError:\s*No module named ['\"]([^'\"]+)['\"]"
+)
+
+
 def _pytest_runner(canon):
     """Use the consumer's selected local environment, then its uv project, then app Python."""
     for name in (".venv", "venv"):
@@ -1038,15 +1044,110 @@ def _pytest_runner(canon):
             raise ValueError(f"selected consumer interpreter is unavailable: {python}")
     if (Path(canon) / "uv.lock").exists():
         return ["uv", "run", "--project", str(canon), "pytest"]
-    return ["/opt/anaconda3/bin/python3", "-m", "pytest"]
+    return [FALLBACK_PYTHON, "-m", "pytest"]
 
 
-def _red_environment(agent, root):
+def _fallback_src_path(runner: list[str], wt: Path) -> Path | None:
+    """Return the frozen worktree's src/ when the fallback interpreter is used and it exists."""
+    if runner != [FALLBACK_PYTHON, "-m", "pytest"]:
+        return None
+    wt_real = Path(wt).resolve()
+    src_dir = wt_real / "src"
+    if not src_dir.is_dir() or src_dir.is_symlink():
+        return None
+    src_real = src_dir.resolve()
+    if not src_real.is_relative_to(wt_real):
+        return None
+    return src_real
+
+
+def _is_assertion_failure(elem) -> bool:
+    """Return whether a JUnit <failure> element represents an AssertionError."""
+    message = elem.get("message") or ""
+    text = (elem.text or "").rstrip()
+    return message.startswith(("assert ", "AssertionError")) or text.endswith(": AssertionError")
+
+
+def _is_missing_worktree_submodule(module_name: str, wt: Path | None) -> bool:
+    """Return whether module_name is an absent submodule of a package present in wt.
+
+    A missing submodule of an in-worktree package (e.g. 'demo_pkg.exporter' when
+    wt/src/demo_pkg exists on the frozen base) means the derived test imported a
+    not-yet-implemented module rather than hitting a broken test environment.
+    """
+    if wt is None:
+        return False
+    parts = module_name.split(".")
+    if len(parts) < 2 or any(not p or p in {".", ".."} or "/" in p or "\\" in p for p in parts):
+        return False
+    wt_real = Path(wt).resolve()
+    roots: list[tuple[Path, bool]] = []
+    src_dir = wt_real / "src"
+    if src_dir.is_dir() and not src_dir.is_symlink():
+        src_real = src_dir.resolve()
+        if src_real.is_relative_to(wt_real):
+            roots.append((src_real, True))
+    roots.append((wt_real, False))
+    top = parts[0]
+    for base, is_src_root in roots:
+        top_dir = base / top
+        top_file = base / f"{top}.py"
+        has_top_file = (
+            top_file.is_file()
+            and not top_file.is_symlink()
+            and top_file.resolve().is_relative_to(wt_real)
+        )
+        has_top_dir = (
+            top_dir.is_dir()
+            and not top_dir.is_symlink()
+            and top_dir.resolve().is_relative_to(wt_real)
+            and (is_src_root or (top_dir / "__init__.py").is_file())
+        )
+        if not (has_top_file or has_top_dir):
+            continue
+        target_dir = base.joinpath(*parts)
+        target_file = target_dir.with_suffix(".py")
+        if not target_dir.is_dir() and not target_file.is_file():
+            return True
+    return False
+
+
+def _missing_module_name(
+    cases, output: str, *, returncode: int, wt: Path | None = None
+) -> str | None:
+    """Return the missing environment module name from a failed RED proof, or None."""
+    if returncode == 0:
+        return None
+    texts: list[str] = []
+    for case in cases:
+        for tag in ("error", "failure"):
+            for elem in case.findall(tag):
+                if tag == "failure" and _is_assertion_failure(elem):
+                    continue
+                message = elem.get("message")
+                if message:
+                    texts.append(message)
+                if elem.text:
+                    texts.append(elem.text)
+    if not texts and not cases:
+        texts.append(output)
+    for text in texts:
+        for match in _MISSING_MODULE_RE.finditer(text):
+            name = match.group(1)
+            if _is_missing_worktree_submodule(name, wt):
+                continue
+            return name
+    return None
+
+
+def _red_environment(agent, root, *, pythonpath: Path | None = None):
     import exp_abcd
 
     # Never run test code with provider credentials, host HOME, or inherited Git config.
     allowed = {k: v for k, v in os.environ.items() if k in {"PATH", "LANG", "LC_ALL", "TMPDIR"}}
     allowed.update(HOME=str(root), PYTHONDONTWRITEBYTECODE="1", PYTEST_DISABLE_PLUGIN_AUTOLOAD="1")
+    if pythonpath is not None:
+        allowed["PYTHONPATH"] = str(pythonpath)
     allowed.update(
         GIT_CONFIG_COUNT="1",
         GIT_CONFIG_KEY_0="remote.origin.pushurl",
@@ -1370,6 +1471,7 @@ def freeze_test(repo, spec, exp_id, agent, base_sha, *, root, derive_fn=None):
         report = Path(root) / "test-spec-red.xml"
         report.unlink(missing_ok=True)
         runner = _pytest_runner(canon)
+        fallback_src = _fallback_src_path(runner, wt)
         red = subprocess.run(
             _red_sandbox(
                 [*runner, path, "-q", "-p", "no:cacheprovider", f"--junitxml={report}"],
@@ -1378,7 +1480,7 @@ def freeze_test(repo, spec, exp_id, agent, base_sha, *, root, derive_fn=None):
                 root,
             ),
             cwd=wt,
-            env=_red_environment(agent, root),
+            env=_red_environment(agent, root, pythonpath=fallback_src),
             capture_output=True,
             text=True,
             timeout=120,
@@ -1387,11 +1489,22 @@ def freeze_test(repo, spec, exp_id, agent, base_sha, *, root, derive_fn=None):
         output = red.stdout + red.stderr
         (Path(root) / "test-spec-red.log").write_text(output)
         if not report.is_file():
+            if "ImportError while loading conftest" in output:
+                missing = _missing_module_name((), output, returncode=red.returncode, wt=wt)
+                if missing and missing != "pytest":
+                    raise TestEnvironmentError(
+                        f"test environment failure for {repo}: missing module {missing!r}"
+                    )
             tail = "\n".join(output.splitlines()[-20:]) or "(no output)"
             raise ValueError(f"test runner crashed (exit {red.returncode}): {tail}")
         import xml.etree.ElementTree as ET
 
         cases = list(ET.parse(report).getroot().iter("testcase"))
+        missing = _missing_module_name(cases, output, returncode=red.returncode, wt=wt)
+        if missing:
+            raise TestEnvironmentError(
+                f"test environment failure for {repo}: missing module {missing!r}"
+            )
         if (
             red.returncode != 1
             or not cases
@@ -1412,6 +1525,8 @@ def freeze_test(repo, spec, exp_id, agent, base_sha, *, root, derive_fn=None):
             "test_runner": runner,
             "test_sha256": {path: hashlib.sha256((wt / path).read_bytes()).hexdigest()},
         }
+        if fallback_src is not None:
+            receipt["test_pythonpath"] = ["src"]
         (Path(root) / "test-spec.json").write_text(json.dumps(receipt, indent=2))
         # The disposable branch can go; comparison arms need this commit to remain reachable.
         git("update-ref", f"refs/experiment-tests/{exp_id}/{agent}", commit)
@@ -1670,10 +1785,49 @@ def main():
             )
             assert _pytest_extra_args(canon) == ["--extra", "dev"]
             assert not issubclass(TestEnvironmentError, FrozenTestError)
+            assert _fallback_src_path([FALLBACK_PYTHON, "-m", "pytest"], canon) is None
+            (canon / "src").mkdir()
+            assert (
+                _fallback_src_path([FALLBACK_PYTHON, "-m", "pytest"], canon)
+                == (canon / "src").resolve()
+            )
+            assert (
+                _fallback_src_path(["uv", "run", "--project", str(canon), "pytest"], canon) is None
+            )
             env = _red_environment("codex", canon)
             assert env["HOME"] == str(canon)
             assert env["GIT_CONFIG_VALUE_0"] == "file:///dev/null/orch-no-push"
             assert "GH_TOKEN" not in env and "META_API_KEY" not in env
+            assert "PYTHONPATH" not in env
+            env_with_src = _red_environment("codex", canon, pythonpath=(canon / "src").resolve())
+            assert env_with_src["PYTHONPATH"] == str((canon / "src").resolve())
+            import xml.etree.ElementTree as ET
+
+            err_case = ET.fromstring(
+                "<testcase><error>ModuleNotFoundError: No module named 'demo_pkg'</error></testcase>"
+            )
+            assert _missing_module_name([err_case], "", returncode=2) == "demo_pkg"
+            assert _missing_module_name([err_case], "", returncode=0) is None
+            assert_case = ET.fromstring(
+                "<testcase><failure message=\"assert &quot;ModuleNotFoundError: No module named 'demo_pkg'&quot; in err\">"
+                "test.py:2: AssertionError</failure></testcase>"
+            )
+            assert _missing_module_name([assert_case], "", returncode=1) is None
+            mixed_missing = ET.fromstring(
+                "<testcase><failure message=\"ModuleNotFoundError: No module named 'mixed_dep'\">"
+                "E   ModuleNotFoundError: No module named 'mixed_dep'\ntest.py:5: ModuleNotFoundError"
+                "</failure></testcase>"
+            )
+            assert _missing_module_name([assert_case, mixed_missing], "", returncode=1) == (
+                "mixed_dep"
+            )
+            (canon / "src" / "demo_pkg").mkdir()
+            (canon / "src" / "demo_pkg" / "__init__.py").write_text("", encoding="utf-8")
+            submod_case = ET.fromstring(
+                "<testcase><error>ModuleNotFoundError: No module named 'demo_pkg.exporter'</error></testcase>"
+            )
+            assert _missing_module_name([submod_case], "", returncode=2, wt=canon) is None
+            assert _missing_module_name([err_case], "", returncode=2, wt=canon) == "demo_pkg"
             import exp_abcd
 
             sandbox = canon / "sandbox-exec"
