@@ -146,22 +146,27 @@ def test_vetoed_offers_do_not_enter_the_pooled_bar(tmp_path, monkeypatch, group)
     rate_before_veto = {
         pair: _read(ledger, clean, pair=pair, now=veto_at)["rate"] for pair in group
     }
-    entries = {pair: {} for pair in group}
     lh.veto(hook, capability, path=hooks_path)
     for target in sorted(veto_only | reoffered):
         held = offer(target, veto_at)
         assert held["hold"] == caps and held["invoke"] == [] and held["append"] == ""
     ledger = capabilities.load(ledger_path, create=False)
-    for pair in group:
-        reading = _read(
-            ledger, clean, pair=pair, now=veto_read_at, entry=entries[pair], status="vetoed"
-        )
+    monkeypatch.setattr(lh, "clean_outcome", lambda *a, **kw: lambda target, ts: target in clean)
+    monkeypatch.setattr(lh, "compare", lambda *a, **kw: {"unmeasured": "no disposition log"})
+    review = lh.review(now=veto_read_at, hooks={hook: caps}, path=hooks_path)
+    saved = lh.load_state(hooks_path)[hook]
+    for row in review["rows"]:
+        cid = row["capability"]
+        pair = (hook, cid)
+        reading = row["bar"]
+        assert row["status"] == "vetoed"
         assert reading["frozen"] is None
         assert reading["counts"] == {
             "invoke": {"judged": invoke_n, "success": invoke_n, "pending": 0},
             "hold": {"judged": hold_n - 1, "success": hold_n - 5, "pending": 0},
         }
-        assert entries[pair]["pooled_bar_results"] == {pr: pr in clean for pr in before_veto}
+        assert "pooled_bar" not in saved[cid]
+        assert saved[cid]["pooled_bar_results"] == {pr: pr in clean for pr in before_veto}
         # The pooled reader can filter some wrong-arm records. Check the raw assignments too.
         assert {rec["target"] for rec in lh.arm_records(*pair, ledger=ledger)} == before_veto
         during_veto = _read(ledger, clean, pair=pair, now=veto_at, status="vetoed")
@@ -178,8 +183,9 @@ def test_vetoed_offers_do_not_enter_the_pooled_bar(tmp_path, monkeypatch, group)
     for target in sorted(reoffered):
         offer(target, reoffered_at)
     ledger = capabilities.load(ledger_path, create=False)
+    resumed_state = lh.load_state(hooks_path)[hook]
     for pair in group:
-        entry = entries[pair]
+        entry = resumed_state[pair[1]]
         resumed = lh.arm_records(*pair, ledger=ledger, since=veto_at)
         assert {rec["target"]: (rec["arm"], rec["ts"]) for rec in resumed} == {
             pr: (lh.arm(*pair, pr), reoffered_at) for pr in reoffered
