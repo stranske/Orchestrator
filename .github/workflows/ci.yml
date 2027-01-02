@@ -755,6 +755,21 @@ jobs:
           git commit -m "chore(ci): record lint baseline for ${GITHUB_SHA:0:8}"
           remote_url="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
           expected="$(git ls-remote "$remote_url" "refs/heads/${branch}" | awk '{print $1}')"
+          if [ -n "$expected" ]; then
+            # The recorder commit's parent is the main SHA measured by that run. Compare against
+            # the same branch tip used by the lease, so a later push cannot invalidate the check.
+            fetch_args=(--no-tags)
+            if [ "$(git rev-parse --is-shallow-repository)" = true ]; then
+              fetch_args+=(--unshallow)
+            fi
+            git fetch "${fetch_args[@]}" "$remote_url" "$expected" "$GITHUB_SHA"
+            recorded_sha="$(git rev-parse "${expected}^")"
+            common_sha="$(git merge-base "$recorded_sha" "$GITHUB_SHA")"
+            if [ "$common_sha" != "$recorded_sha" ]; then
+              echo "Keeping existing lint baseline from ${recorded_sha}; ${GITHUB_SHA} does not extend it."
+              exit 0
+            fi
+          fi
           git push --force-with-lease="refs/heads/${branch}:${expected}" "$remote_url" "HEAD:refs/heads/${branch}"
           existing="$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$branch" --state open --json number --jq '.[0].number // empty')"
           if [ -n "$existing" ]; then

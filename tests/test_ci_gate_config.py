@@ -805,7 +805,12 @@ def test_record_lint_baseline_executes_on_main_workflow_dispatch_when_baseline_s
     assert set(record["needs"]) == {"detect-pins", "lint-baseline"}
 
 
-def test_record_lint_baseline_pushes_twice_from_shallow_checkouts(tmp_path):
+@pytest.mark.parametrize(
+    ("sources", "keeps_first"), [((0, 0), False), ((0, 1), False), ((1, 0), True)]
+)
+def test_record_lint_baseline_orders_publications_from_shallow_checkouts(
+    tmp_path, sources, keeps_first
+):
     require_checkout()
     workflow = yaml.safe_load(CI_WORKFLOW.read_text(encoding="utf-8"))
     steps = workflow["jobs"]["record-lint-baseline"]["steps"]
@@ -836,10 +841,24 @@ def test_record_lint_baseline_pushes_twice_from_shallow_checkouts(tmp_path):
         cwd=seed,
     )
     git("push", remote.as_uri(), "main", cwd=seed)
-    main = git("rev-parse", "HEAD", cwd=seed)
+    old_main = git("rev-parse", "HEAD", cwd=seed)
+    git(
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "new main",
+        cwd=seed,
+    )
+    git("push", remote.as_uri(), "main", cwd=seed)
+    main_shas = (old_main, git("rev-parse", "HEAD", cwd=seed))
     branch_ref = "refs/heads/chore/lint-baseline"
 
-    for measurement in ("first", "second"):
+    published = ""
+    for measurement, source in zip(("first", "second"), sources, strict=True):
         checkout = tmp_path / measurement
         git(
             "clone",
@@ -854,6 +873,9 @@ def test_record_lint_baseline_pushes_twice_from_shallow_checkouts(tmp_path):
         assert git("for-each-ref", "--format=%(refname)", "refs/remotes", cwd=checkout) == (
             "refs/remotes/origin/main"
         )
+        main = main_shas[source]
+        git("fetch", "--depth=1", "origin", main, cwd=checkout)
+        git("checkout", "--detach", main, cwd=checkout)
         git(
             "config",
             f"url.{remote.as_uri()}.insteadOf",
@@ -874,11 +896,14 @@ def test_record_lint_baseline_pushes_twice_from_shallow_checkouts(tmp_path):
             text=True,
         )
         assert result.returncode == 0, result.stderr
-        assert git("--git-dir", str(remote), "rev-parse", branch_ref) == git(
-            "rev-parse", "HEAD", cwd=checkout
-        )
+        if measurement == "second" and keeps_first:
+            expected_measurement = "first"
+        else:
+            published = git("rev-parse", "HEAD", cwd=checkout)
+            expected_measurement = measurement
+        assert git("--git-dir", str(remote), "rev-parse", branch_ref) == published
         assert git("--git-dir", str(remote), "show", f"{branch_ref}:{doc}") == (
-            f"{measurement} baseline"
+            f"{expected_measurement} baseline"
         )
 
 

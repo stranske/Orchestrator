@@ -391,6 +391,7 @@ def _docs_pr_matches_merge(
     after_merge_at: str | None,
     merge_sha: str,
     states: tuple[str, ...] = ("OPEN", "MERGED"),
+    head_branch: str | None = None,
 ) -> bool:
     state = str(row.get("state") or "").upper()
     if state not in states or (state != "CLOSED" and row.get("isDraft")):
@@ -399,7 +400,13 @@ def _docs_pr_matches_merge(
     if RECORDER_MARKER not in body or merge_sha not in body:
         return False
     if after_merge_at and str(row.get("createdAt") or "") < after_merge_at:
-        return False
+        if head_branch != STABLE_DOCS_BRANCH:
+            return False
+        # The stable PR can acquire the SHA in an edit. A terminal PR must have still been
+        # open after the pin merge to count as the recorder's outcome for it.
+        terminal_field = {"MERGED": "mergedAt", "CLOSED": "closedAt"}.get(state)
+        if terminal_field and str(row.get(terminal_field) or "") < after_merge_at:
+            return False
     return True
 
 
@@ -434,7 +441,7 @@ def _automated_docs_pr(
                     "--state",
                     state.lower(),
                     "--json",
-                    "number,title,isDraft,body,createdAt,state,mergedAt",
+                    "number,title,isDraft,body,createdAt,state,mergedAt,closedAt",
                 ],
                 gh_fn=gh_fn,
             )
@@ -446,6 +453,7 @@ def _automated_docs_pr(
                     after_merge_at=after_merge_at,
                     merge_sha=merge_sha,
                     states=states,
+                    head_branch=head_branch,
                 ):
                     return row
     return None

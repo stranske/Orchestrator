@@ -316,7 +316,12 @@ def _maybe_merged_pr_pulls(argv: list[str]) -> list[dict[str, object]] | None:
     return None
 
 
-def _happy_gh(head: str, docs_branch: str | None = None):
+def _happy_gh(
+    head: str,
+    docs_branch: str | None = None,
+    *,
+    docs_created_at: str = "2026-12-30T13:00:00Z",
+):
     def gh(argv: list[str]):
         if argv[0] == "api" and f"path={wake.PIN_PATH}" in argv[1]:
             return [
@@ -368,7 +373,7 @@ def _happy_gh(head: str, docs_branch: str | None = None):
                         "title": wake.DOCS_PR_SEARCH,
                         "isDraft": False,
                         "state": "OPEN",
-                        "createdAt": "2026-12-30T13:00:00Z",
+                        "createdAt": docs_created_at,
                         "body": f"After `{head}` on `main`. `{wake.RECORDER_MARKER}` on ci.yml",
                     }
                 ]
@@ -485,29 +490,21 @@ def test_evaluate_rejects_missing_gate_run_for_merge_head():
     assert "no Gate run for merge head" in result["reason"]
 
 
-def test_evaluate_rejects_docs_pr_created_before_sync_merge():
+@pytest.mark.parametrize("branch_kind", ["stable", "per_sha"])
+def test_evaluate_matches_reused_stable_docs_pr_created_before_sync_merge(branch_kind):
     head = "da7e0001" + "0" * 32
+    stable, per_sha = _expected_docs_head_branches(head)
+    branch = stable if branch_kind == "stable" else per_sha
 
-    def gh(argv: list[str]):
-        if argv[:2] == ["pr", "list"] and "--state" in argv:
-            state = argv[argv.index("--state") + 1]
-            if state != "open":
-                return []
-            return [
-                {
-                    "number": 44,
-                    "title": wake.DOCS_PR_SEARCH,
-                    "isDraft": False,
-                    "state": "OPEN",
-                    "createdAt": "2026-12-29T12:00:00Z",
-                    "body": f"`{head}` `{wake.RECORDER_MARKER}`",
-                }
-            ]
-        return _happy_gh(head)(argv)
-
-    result = wake.evaluate(gh_fn=gh)
-    assert result["ready"] is False
-    assert "does not record sync pins" in result["reason"]
+    result = wake.evaluate(
+        gh_fn=_happy_gh(head, docs_branch=branch, docs_created_at="2026-12-29T12:00:00Z")
+    )
+    if branch_kind == "stable":
+        assert result["ready"] is True, result
+        assert result["docs_pr"]["number"] == 99
+    else:
+        assert result["ready"] is False
+        assert "does not record sync pins" in result["reason"]
 
 
 def test_evaluate_rejects_missing_lint_jobs():
@@ -1150,6 +1147,30 @@ def test_docs_pr_matches_merge_rejects_bad_state_and_missing_evidence():
         )
         is False
     )
+
+
+@pytest.mark.parametrize(
+    ("state", "terminal_field"), [("MERGED", "mergedAt"), ("CLOSED", "closedAt")]
+)
+def test_reused_stable_docs_pr_requires_terminal_event_after_sync_merge(state, terminal_field):
+    head = "a" * 40
+    row = {
+        "isDraft": False,
+        "state": state,
+        "createdAt": "2026-12-29T12:00:00Z",
+        "body": f"`{head}` `{wake.RECORDER_MARKER}`",
+    }
+    for terminal_at, matches in [("2026-12-29T13:00:00Z", False), ("2026-12-30T13:00:00Z", True)]:
+        assert (
+            wake._docs_pr_matches_merge(
+                {**row, terminal_field: terminal_at},
+                after_merge_at="2026-12-30T12:00:00Z",
+                merge_sha=head,
+                states=(state,),
+                head_branch=wake.STABLE_DOCS_BRANCH,
+            )
+            is matches
+        )
 
 
 def test_automated_docs_pr_skips_non_list_responses():
