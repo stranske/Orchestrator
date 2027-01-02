@@ -103,7 +103,9 @@ def test_both_rows_read_one_bar_and_a_pr_with_both_notes_counts_once():
     assert "one test with stall-watcher" in lh.format_bar(got[1])
 
 
-@pytest.mark.parametrize("group", [lh.STOP_NOTES, lh.RECOVERY_NOTES])
+@pytest.mark.parametrize(
+    "group", [lh.STOP_NOTES, lh.RECOVERY_NOTES], ids=["stop-notes", "recovery-notes"]
+)
 def test_vetoed_offers_do_not_enter_the_pooled_bar(tmp_path, monkeypatch, group):
     hook, capability = group[0]
     monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
@@ -120,8 +122,10 @@ def test_vetoed_offers_do_not_enter_the_pooled_bar(tmp_path, monkeypatch, group)
     # Four randomized controls fail. Counting a failing forced hold tips the Fisher test to PASS.
     clean = assigned_invokes | set(sides["hold"][: hold_n - 5]) | {sides["hold"][hold_n]}
     caps = [cid for _, cid in group]
-    for cid in caps:
+    for pair in group:
+        _, cid = pair
         capabilities.register(cid, {"status": "generated"}, path=ledger_path)
+        _renew(ledger_path, _hold(stop=bar["stop"], pair=pair), now=T0, capability=cid)
 
     def offer(target, ts):
         monkeypatch.setattr(capabilities, "_now", lambda: ts)
@@ -156,15 +160,15 @@ def test_vetoed_offers_do_not_enter_the_pooled_bar(tmp_path, monkeypatch, group)
     monkeypatch.setattr(lh, "clean_outcome", lambda *a, **kw: lambda target, ts: target in clean)
     monkeypatch.setattr(lh, "compare", lambda *a, **kw: {"unmeasured": "no disposition log"})
     review = lh.review(now=veto_read_at, hooks={hook: caps}, path=hooks_path)
+    during = renewal_conditions.settle(now=veto_read_at, path=ledger_path, env={}, acting={})
+    assert during["counts"]["waiting"] == len(caps)
+    assert during["settled"] == [] and during["errors"] == []
+    assert capabilities.load(ledger_path, create=False) == ledger
     saved = lh.load_state(hooks_path)[hook]
     for row in review["rows"]:
         cid = row["capability"]
         pair = (hook, cid)
         reading = row["bar"]
-        condition = renewal_conditions.lane_verdict_bar(
-            {"hook": hook, "capability": cid}, held_since=T0, now=veto_read_at
-        )
-        assert condition["state"] == "waiting"
         assert row["status"] == "vetoed"
         assert reading["frozen"] is None
         assert reading["counts"] == {
