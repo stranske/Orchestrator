@@ -910,7 +910,7 @@ def admit(
 def preflight(
     spec: dict,
     *,
-    scan_root: pathlib.Path | None = None,
+    scan_root: pathlib.Path | str | None = None,
     feature_registry: pathlib.Path | None = None,
 ) -> dict:
     """Answer admission for a capability that does NOT exist yet, from a proposed record.
@@ -1106,7 +1106,12 @@ def concept_terms(spec: dict) -> list[str]:
         *(stem for stem in _entrypoint_stems(spec)),
     ]
     extra = spec.get("concept_terms")
-    raw += [extra] if isinstance(extra, str) else [str(t) for t in (extra or [])]
+    if isinstance(extra, str):
+        raw.append(extra)
+    elif isinstance(extra, (list, tuple)):
+        raw.extend(str(term) for term in extra)
+    elif extra is not None:
+        raise TypeError("concept_terms must be a string or a list")
     terms = set().union(*(_words(r) for r in raw)) if raw else set()
     return sorted(t for t in terms if len(t) >= _MIN_TERM and t not in _TERM_STOPWORDS)
 
@@ -1139,14 +1144,15 @@ def _docstring_at(path: pathlib.Path) -> tuple[int, str]:
         and isinstance(first.value, ast.Constant)
         and isinstance(first.value.value, str)
     ):
-        return first.lineno, first.value.value.strip().splitlines()[0][:120]
+        lines = first.value.value.strip().splitlines()
+        return first.lineno, lines[0][:120] if lines else ""
     return 1, ""
 
 
 def existing_structures(
     spec: dict,
     *,
-    root: pathlib.Path | None = None,
+    root: pathlib.Path | str | None = None,
     registry_path: pathlib.Path | None = None,
 ) -> dict:
     """Structures the feature scan sees that match the spec's concept terms. Never raises.
@@ -1155,28 +1161,42 @@ def existing_structures(
     this credits no scan heartbeat and never calls `apply_scan` — plus the registry it compares
     against. Fail-open: any error returns `status: unavailable` with a one-line note.
     """
-    terms = concept_terms(spec)
-    own = {f"{stem}.py" for stem in _entrypoint_stems(spec)}
     base: dict[str, Any] = {
-        "terms": terms,
+        "terms": [],
         "hits": 0,
         "registry_hits": 0,
         "matches": [],
         "registry_matches": [],
     }
-    if not terms:
-        return {
-            **base,
-            "status": "no_terms",
-            "note": "feature_scan: the spec names no concept terms (add `concept_terms`)",
-        }
     try:
+        terms = concept_terms(spec)
+        base["terms"] = terms
+        own = {f"{stem}.py" for stem in _entrypoint_stems(spec)}
         import feature_scan
         import features
 
-        scan_root = pathlib.Path(root) if root else feature_scan.HERE
-        registry = features.load(registry_path) if registry_path else features.load()
-        unlogged, qualifying, _ = feature_scan.unlogged_structures(scan_root, registry)
+        # Path("") becomes ".", which can replay a different tree.
+        if root == "":
+            raise ValueError("scan root path is empty")
+        scan_root = pathlib.Path(root) if root is not None else feature_scan.HERE
+        if root is not None and not scan_root.is_dir():
+            raise NotADirectoryError(f"scan root is not a directory: {scan_root}")
+        registry = (
+            features.load(registry_path, require_existing=True)
+            if registry_path is not None
+            else None
+        )
+        if not terms:
+            return {
+                **base,
+                "status": "no_terms",
+                "note": "feature_scan: the spec names no concept terms (add `concept_terms`)",
+            }
+        if registry is None:
+            registry = features.load()
+        unlogged, qualifying, _ = feature_scan.unlogged_structures(
+            scan_root, registry, require_readable=root is not None
+        )
     except Exception as exc:  # noqa: BLE001 - fail-open: the dedup lead is advisory
         reason = f"{type(exc).__name__}: {str(exc)[:100]}"
         return {
@@ -2088,6 +2108,19 @@ def _selftest() -> None:
     pf2 = preflight({"capability_id": "capability:bare"})
     assert not pf2["ready_to_build"] and "kill_switch" in pf2["declarable_missing"], pf2
 
+    with tempfile.TemporaryDirectory(prefix="admission-replay-") as scratch:
+        root = pathlib.Path(scratch)
+        missing = root / "absent"
+        for replay in (
+            preflight(spec, scan_root=""),
+            preflight(spec, scan_root=missing),
+            preflight(spec, feature_registry=missing),
+        ):
+            assert replay["dedup_scan"]["status"] == "unavailable", replay
+        malformed = preflight({**spec, "concept_terms": 42}, scan_root=root)
+        assert malformed["dedup_scan"]["status"] == "unavailable", malformed
+        assert malformed["declarable_missing"] == pf_unbound["declarable_missing"], malformed
+
     # ONE LEDGER READ PER REPORT: the rows are judged against the read the report made, never a
     # fresh read per row. Counted on a private ledger with a thin context, so `_context` (which
     # reads the ledger for itself) is not what is measured.
@@ -2153,7 +2186,6 @@ def main() -> int:
     )
     ap.add_argument(
         "--scan-root",
-        type=pathlib.Path,
         metavar="DIR",
         help="with --preflight: module directory the dedup scan reads (replay a past tree)",
     )

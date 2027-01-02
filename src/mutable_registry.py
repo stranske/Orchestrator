@@ -158,13 +158,17 @@ def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return value
 
 
-def read(path: Path | str, default_factory: Factory, validate: Validator) -> Document:
-    """Read validated JSON, or a fresh validated default, without creating anything."""
+def read(path: Path | str, default_factory: Factory | None, validate: Validator) -> Document:
+    """Read validated JSON without creating anything. None requires an existing file."""
     selected = _absolute(path)
     _preflight(selected, writing=False)
     with _parent(selected, create=False) as fd:
         exists, value = (False, None) if fd is None else _load(fd, selected.name, validate)
-    return value if exists else _validated(default_factory(), validate)
+    if exists:
+        return value
+    if default_factory is None:
+        raise FileNotFoundError(f"registry not found: {path}")
+    return _validated(default_factory(), validate)
 
 
 def seed_default(
