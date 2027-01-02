@@ -106,7 +106,8 @@ def test_both_rows_read_one_bar_and_a_pr_with_both_notes_counts_once():
 @pytest.mark.parametrize("group", [lh.STOP_NOTES, lh.RECOVERY_NOTES])
 def test_vetoed_offers_do_not_enter_the_pooled_bar(tmp_path, monkeypatch, group):
     hook, capability = group[0]
-    hooks_path = tmp_path / "lane-hooks.json"
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
+    hooks_path = lh.state_path()
     ledger_path = tmp_path / "capabilities.json"
     monkeypatch.setattr(capabilities, "REG", ledger_path)
     bar = lh.bar_for(hook, capability)
@@ -160,6 +161,10 @@ def test_vetoed_offers_do_not_enter_the_pooled_bar(tmp_path, monkeypatch, group)
         cid = row["capability"]
         pair = (hook, cid)
         reading = row["bar"]
+        condition = renewal_conditions.lane_verdict_bar(
+            {"hook": hook, "capability": cid}, held_since=T0, now=veto_read_at
+        )
+        assert condition["state"] == "waiting"
         assert row["status"] == "vetoed"
         assert reading["frozen"] is None
         assert reading["counts"] == {
@@ -183,6 +188,7 @@ def test_vetoed_offers_do_not_enter_the_pooled_bar(tmp_path, monkeypatch, group)
     reoffered_at = veto_read_at + DAY
     for target in sorted(reoffered):
         offer(target, reoffered_at)
+    matured_at = reoffered_at + lh.CLEAN_READ_S
     ledger = capabilities.load(ledger_path, create=False)
     resumed_state = lh.load_state(hooks_path)[hook]
     for pair in group:
@@ -194,11 +200,15 @@ def test_vetoed_offers_do_not_enter_the_pooled_bar(tmp_path, monkeypatch, group)
         reading = _read(ledger, clean, pair=pair, now=reoffered_at, entry=entry)
         assert reading["frozen"] is None
         assert reading["counts"]["invoke"]["pending"] == reading["counts"]["hold"]["pending"] == 1
-        reading = _read(ledger, clean, pair=pair, now=reoffered_at + lh.CLEAN_READ_S, entry=entry)
+        reading = _read(ledger, clean, pair=pair, now=matured_at, entry=entry)
         assert reading["frozen"]["verdict"] == "NOT MET"
         assert reading["frozen"]["invoke"] == [invoke_n, invoke_n]
         assert reading["frozen"]["hold"] == [hold_n - 4, hold_n]
         assert entry["pooled_bar_results"] == {pr: pr in clean for pr in before_veto | reoffered}
+        condition = renewal_conditions.lane_verdict_bar(
+            {"hook": hook, "capability": pair[1]}, held_since=T0, now=matured_at
+        )
+        assert condition["state"] == "fail"
 
 
 def test_veto_pauses_only_its_own_shared_draw(tmp_path):
