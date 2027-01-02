@@ -755,7 +755,25 @@ jobs:
           git commit -m "chore(ci): record lint baseline for ${GITHUB_SHA:0:8}"
           remote_url="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
           expected="$(git ls-remote "$remote_url" "refs/heads/${branch}" | awk '{print $1}')"
-          git push --force-with-lease="refs/heads/${branch}:${expected}" "$remote_url" "HEAD:refs/heads/${branch}"
+          keep_existing=false
+          if [ -n "$expected" ]; then
+            # The recorder commit's parent is the main SHA measured by that run. Compare against
+            # the same branch tip used by the lease, so a later push cannot invalidate the check.
+            fetch_args=(--no-tags)
+            if [ "$(git rev-parse --is-shallow-repository)" = true ]; then
+              fetch_args+=(--unshallow)
+            fi
+            git fetch "${fetch_args[@]}" "$remote_url" "$expected" "$GITHUB_SHA"
+            recorded_sha="$(git rev-parse "${expected}^")"
+            common_sha="$(git merge-base "$recorded_sha" "$GITHUB_SHA")"
+            if [ "$common_sha" != "$recorded_sha" ]; then
+              echo "Keeping existing lint baseline from ${recorded_sha}; ${GITHUB_SHA} does not extend it."
+              keep_existing=true
+            fi
+          fi
+          if [ "$keep_existing" = false ]; then
+            git push --force-with-lease="refs/heads/${branch}:${expected}" "$remote_url" "HEAD:refs/heads/${branch}"
+          fi
           existing="$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$branch" --state open --json number --jq '.[0].number // empty')"
           if [ -n "$existing" ]; then
             # Keep earlier measurement lines: dev_tool_lint_baseline_wake matches the docs PR by
@@ -769,10 +787,16 @@ jobs:
                 body="$line"
               fi
             fi
-            gh pr edit "$existing" --repo "$GITHUB_REPOSITORY" \
-              --title "chore(ci): record lint baseline for ${GITHUB_SHA:0:8}" \
-              --body "$body"
+            edit_args=(--body "$body")
+            if [ "$keep_existing" = false ]; then
+              edit_args+=(--title "chore(ci): record lint baseline for ${GITHUB_SHA:0:8}")
+            fi
+            gh pr edit "$existing" --repo "$GITHUB_REPOSITORY" "${edit_args[@]}"
             echo "Updated existing lint baseline PR #${existing}."
+            exit 0
+          fi
+          if [ "$keep_existing" = true ]; then
+            echo "No open lint baseline PR for the kept branch; nothing to edit."
             exit 0
           fi
           gh pr create \
