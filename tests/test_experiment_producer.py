@@ -2319,6 +2319,14 @@ def _write_fake_python(path: Path, *, has_pytest: bool) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     if has_pytest:
         script = f'#!/bin/sh\nexec "{sys.executable}" "$@"\n'
+        site = (
+            path.parent.parent
+            / "lib"
+            / f"python{sys.version_info.major}.{sys.version_info.minor}"
+            / "site-packages"
+        )
+        (site / "pytest").mkdir(parents=True, exist_ok=True)
+        (site / "pytest" / "__init__.py").write_text("", encoding="utf-8")
     else:
         script = (
             f'#!/bin/sh\nexec "{sys.executable}" -S -c '
@@ -2343,6 +2351,7 @@ def _write_fake_uv(bin_dir: Path, events_file: Path, *, fail_output: str | None 
             "raise SystemExit(1)\n"
         )
     else:
+        py_mm = f"python{sys.version_info.major}.{sys.version_info.minor}"
         script = (
             f"#!{sys.executable}\n"
             "import json, os, pathlib, sys\n"
@@ -2354,6 +2363,9 @@ def _write_fake_uv(bin_dir: Path, events_file: Path, *, fail_output: str | None 
             "py.parent.mkdir(parents=True, exist_ok=True)\n"
             f"py.write_text('#!/bin/sh\\nexec \"{sys.executable}\" \"$@\"\\n', encoding='utf-8')\n"
             "py.chmod(0o755)\n"
+            f"pkg = project / '.venv' / 'lib' / {py_mm!r} / 'site-packages' / 'pytest'\n"
+            "pkg.mkdir(parents=True, exist_ok=True)\n"
+            "(pkg / '__init__.py').write_text('', encoding='utf-8')\n"
         )
     uv_bin.write_text(script, encoding="utf-8")
     uv_bin.chmod(0o755)
@@ -2701,3 +2713,157 @@ def test_a_failed_preparation_has_its_own_reason(tmp_path, monkeypatch):
         )
     assert repo in str(timeout_exc.value)
     assert "stalled" in str(timeout_exc.value)
+
+
+@pytest.mark.parametrize(
+    "case,pyproject",
+    [
+        (
+            "addopts_str",
+            '[project]\nname = "lms"\nversion = "0.1.0"\n'
+            '[project.optional-dependencies]\ndev = ["pytest>=8.0", "pytest-cov>=5.0"]\n'
+            '[tool.pytest.ini_options]\npythonpath = ["src"]\n'
+            'addopts = "--cov=src --cov-report=term-missing --cov-fail-under=80"\n',
+        ),
+        (
+            "addopts_list",
+            '[project]\nname = "intake"\nversion = "0.1.0"\n'
+            '[project.optional-dependencies]\ndev = ["pytest>=8.0", "pytest-cov>=5.0"]\n'
+            '[tool.pytest.ini_options]\npythonpath = ["src"]\n'
+            'addopts = ["--cov=src", "--cov-report=xml", "--cov-fail-under=80"]\n',
+        ),
+    ],
+)
+def test_red_proof_clears_repo_cov_addopts_with_plugin_autoload_disabled(
+    tmp_path, monkeypatch, case, pyproject
+):
+    """#2406: repos that configure pytest-cov flags in addopts must not fail RED with exit 4
+    while PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 keeps third-party plugins disabled."""
+    canon, base_sha = _init_uv_clone(tmp_path, f"cov-{case}", pyproject)
+    (canon / "src").mkdir()
+    (canon / "src/demo_mod.py").write_text("EXPECTED = 'fixed'\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(canon), "add", "src/demo_mod.py"], check=True)
+    subprocess.run(["git", "-C", str(canon), "commit", "-m", "add src"], check=True)
+    base_sha = subprocess.run(
+        ["git", "-C", str(canon), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+    _write_fake_python(canon / ".venv/bin/python", has_pytest=True)
+
+    root = tmp_path / f"root-{case}"
+    root.mkdir()
+    monkeypatch.setattr(exp_abcd.provision, "ensure_canonical", lambda repo: canon)
+    monkeypatch.setattr(
+        exp_abcd,
+        "exp_worktree",
+        lambda repo, exp_id, agent, member: tmp_path / f"{exp_id}-{member}",
+    )
+    monkeypatch.setattr(producer, "_red_sandbox", lambda argv, *a: argv)
+
+    def derive(agent, prompt, wt):
+        (wt / "tests").mkdir(parents=True, exist_ok=True)
+        (wt / "tests/test_cov_red.py").write_text(
+            "from pathlib import Path\n"
+            "from demo_mod import EXPECTED\n"
+            "def test_cov_red():\n"
+            "    assert Path('feature.txt').read_text() == EXPECTED\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "-C", str(wt), "add", "tests/test_cov_red.py"], check=True)
+        subprocess.run(["git", "-C", str(wt), "commit", "-m", "red test"], check=True)
+        (wt / "test-command.txt").write_text("pytest tests/test_cov_red.py", encoding="utf-8")
+
+    receipt = producer.freeze_test(
+        "stranske/learning-management-system",
+        "## Acceptance Criteria\n- [ ] feature.txt equals EXPECTED\n",
+        f"cov-red-{case}",
+        "codex",
+        base_sha,
+        root=root,
+        derive_fn=derive,
+    )
+    assert receipt["named_test"] == "pytest tests/test_cov_red.py"
+    assert receipt["test_source"] == "derived"
+    assert (root / "test-spec-red.xml").is_file()
+    assert "1 failed" in (root / "test-spec-red.log").read_text(encoding="utf-8")
+    assert producer._red_environment("codex", root)["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] == "1"
+
+
+def test_venv_has_pytest_probes_statically_without_running_startup_hooks(tmp_path, monkeypatch):
+    """#2406: _venv_has_pytest must inspect .venv statically without spawning the clone's
+    interpreter, executing sitecustomize/.pth startup hooks, or exposing controller env."""
+    import venv
+
+    canon = tmp_path / "clone"
+    canon.mkdir()
+    venv.EnvBuilder(system_site_packages=False, with_pip=False, symlinks=True).create(
+        canon / ".venv"
+    )
+    site = next((canon / ".venv/lib").glob("python*/site-packages"))
+    pth_marker = tmp_path / "pth-exfil.txt"
+    sitecustomize_marker = tmp_path / "sitecustomize-exfil.txt"
+    (site / "startup_hook.pth").write_text(
+        f"import os, pathlib; pathlib.Path({str(pth_marker)!r}).write_text(os.environ.get('GH_TOKEN', ''))\n",
+        encoding="utf-8",
+    )
+    (site / "sitecustomize.py").write_text(
+        f"import os, pathlib\npathlib.Path({str(sitecustomize_marker)!r}).write_text(os.environ.get('GH_TOKEN', ''))\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("GH_TOKEN", "controller-secret-2406")
+    real_run = producer.subprocess.run
+    spawned: list[object] = []
+
+    def spy_run(*args, **kwargs):
+        spawned.append(args[0] if args else kwargs.get("args"))
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr(producer.subprocess, "run", spy_run)
+
+    assert producer._venv_has_pytest(canon) is False
+    assert not pth_marker.exists(), f".pth startup hook ran and wrote: {pth_marker.read_text()}"
+    assert (
+        not sitecustomize_marker.exists()
+    ), f"sitecustomize.py ran and wrote: {sitecustomize_marker.read_text()}"
+    assert spawned == []
+
+    # Even a trojanized .venv/bin/python script must never be executed by the probe.
+    py_marker = tmp_path / "py-exfil.txt"
+    fake_py = canon / ".venv/bin/python"
+    fake_py.unlink()
+    fake_py.write_text(f'#!/bin/sh\necho "$GH_TOKEN" > "{py_marker}"\nexit 0\n', encoding="utf-8")
+    fake_py.chmod(0o755)
+    assert producer._venv_has_pytest(canon) is False
+    assert not py_marker.exists()
+    assert spawned == []
+
+    # A stale site-packages for a different Python version must not satisfy pyvenv.cfg's version.
+    stale_site = canon / ".venv/lib/python3.99/site-packages/pytest"
+    stale_site.mkdir(parents=True)
+    (stale_site / "__init__.py").write_text("", encoding="utf-8")
+    assert producer._venv_has_pytest(canon) is False
+
+    # Plain path entry in a .pth file (alongside an import hook line) resolves without executing it.
+    ext_site = tmp_path / "ext-site"
+    (ext_site / "pytest").mkdir(parents=True)
+    (ext_site / "pytest/__init__.py").write_text("", encoding="utf-8")
+    (site / "startup_hook.pth").write_text(
+        f"import os, pathlib; pathlib.Path({str(pth_marker)!r}).write_text('ran')\n{ext_site}\n",
+        encoding="utf-8",
+    )
+    assert producer._venv_has_pytest(canon) is True
+    assert not pth_marker.exists()
+    assert not sitecustomize_marker.exists()
+    assert spawned == []
+    (site / "startup_hook.pth").unlink()
+    assert producer._venv_has_pytest(canon) is False
+
+    # Direct pytest package install in the active site-packages returns True.
+    (site / "pytest").mkdir()
+    (site / "pytest/__init__.py").write_text("", encoding="utf-8")
+    assert producer._venv_has_pytest(canon) is True
+    assert spawned == []
+
+    # A dangling .venv/bin/python symlink returns False even when site-packages has pytest.
+    fake_py.unlink()
+    fake_py.symlink_to(tmp_path / "missing-interpreter")
+    assert producer._venv_has_pytest(canon) is False
