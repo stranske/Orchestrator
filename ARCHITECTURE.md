@@ -2433,7 +2433,9 @@ judge call per PR. The live adjudicator's retro trial lost 33 of 100 cases to an
 duplication, not size (2026-12-09): certify maps every criterion to every changed path, so each file's bytes
 were copied once per criterion. `adjudicator_retro._bound_qualified_prompt` now carries those copies as
 `bytes_ref` and, only with a complete diff patch, drops derivable before/after bytes (sha256 kept, recorded in
-`qualification.prompt_bounding`). `review_diff` was not used there: it replaces immutable bytes with
+`qualification.prompt_bounding`). After an abstention a retry is paid for only when the new packet gives the
+judge a blob the old one lacked: supplied bytes, or bytes a complete patch rebuilds to the recorded sha256. A
+hunk alone does not count. `review_diff` was not used there: it replaces immutable bytes with
 cheap-tier summaries, which the collected case's evidence contract does not admit.
 The live adjudicator's truth label is acceptance-primary since 2026-12-10 (`adjudicator_live.refresh_truth`):
 the first executed runtime-AC post-merge recheck at the merged commit (`durability_sweep._post_merge_rechecks`)

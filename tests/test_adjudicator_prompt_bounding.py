@@ -694,14 +694,13 @@ def test_changing_packet_byte_limit_does_not_bypass_spend_guard_or_break_refresh
         row, repo, qualification, prompt_byte_limit=fits - 2 * big_bytes + 4096
     )
 
-    # Unchanged Git evidence must hash to the same spend/receipt revision across byte limits.
-    assert (
-        retro._native_substantive_revision(case_full)
-        == retro._native_substantive_revision(case_no_before)
-        == retro._native_substantive_revision(case_no_big)
-    )
+    # The patch rebuilds big.py's base bytes from its head bytes, so leaving out only the base side
+    # loses nothing. With both sides left out the patch's hunk cannot restore the unchanged lines.
+    full_revision = retro._native_substantive_revision(case_full)
+    assert retro._native_substantive_revision(case_no_before) == full_revision
+    assert retro._native_substantive_revision(case_no_big) != full_revision
 
-    # Part A: Abstention at one limit must block duplicate dispatch at other limits.
+    # Part A: after an unresolved attempt, another limit may be paid for only when it restores bytes.
     calls: list[str] = []
 
     def offload_abstain(*_args, **kwargs):
@@ -735,7 +734,22 @@ def test_changing_packet_byte_limit_does_not_bypass_spend_guard_or_break_refresh
         cwd=str(repo),
     )
     assert calls == ["offload"]
-    for idx, other_case in enumerate(ordered[1:], start=1):
+    repeats = ordered[1:]
+    if direction == "loosen":
+        retro.admit_collected_retry(
+            original_report=original,
+            output=tmp_path / "restored-loosen.json",
+            case_id="bounded",
+            case=case_no_before,
+            journal=journal_abstain,
+            backend="gemini",
+            dispatch=True,
+            cwd=str(repo),
+        )
+        assert calls == ["offload", "offload"]
+        repeats = [case_no_big, case_full]
+    paid = list(calls)
+    for idx, other_case in enumerate(repeats, start=1):
         with pytest.raises(ValueError, match="already reserved"):
             retro.admit_collected_retry(
                 original_report=original,
@@ -747,7 +761,7 @@ def test_changing_packet_byte_limit_does_not_bypass_spend_guard_or_break_refresh
                 dispatch=True,
                 cwd=str(repo),
             )
-    assert calls == ["offload"]
+    assert calls == paid
 
     # Part B: A paid binary receipt admitted at one limit must verify on refresh at another limit.
     def offload_binary(*_args, **kwargs):
@@ -928,8 +942,11 @@ def test_post_1651_window_bounded_receipt_verifies_blocks_redispatch_and_filters
         proposal_body=_bounded_proposal("reject_blocker"),
     )
     norm_rev = retro._native_substantive_revision(fresh_default)
-    assert paid_journal.verified("bounded", norm_rev, report_sha256=report_hash) is not None
-    assert paid_journal.verified("bounded", norm_rev, report_sha256="0" * 64) is None
+    for report_sha256, found in ((report_hash, True), ("0" * 64, False)):
+        receipt = paid_journal.verified(
+            "bounded", norm_rev, report_sha256=report_sha256, case=fresh_default
+        )
+        assert (receipt is not None) is found
 
     for label, case in (("default", fresh_default), ("tight", fresh_tight)):
         refreshed = retro.refresh_native_projection(
@@ -1057,11 +1074,9 @@ def test_legacy_receipt_selection_filters_criterion_provenance_before_binary_ran
     )
     case_c = retro.qualify_collected_case(row_c, repo, qual_c)
 
-    # All three share the same normalized substantive revision, with distinct criterion_provenance.
-    assert (
-        retro._native_substantive_revision(case_a_wide)
-        == retro._native_substantive_revision(case_b_tight)
-        == retro._native_substantive_revision(case_c)
+    # criterion_provenance is not part of the revision, so refresh has to compare it separately.
+    assert retro._native_substantive_revision(case_a_wide) == retro._native_substantive_revision(
+        case_c
     )
     prov_a = _snapshot(case_a_wide)["ground_truth_evidence"]["criterion_provenance"]
     prov_b = _snapshot(case_b_tight)["ground_truth_evidence"]["criterion_provenance"]
@@ -1382,7 +1397,7 @@ def test_an_old_verdict_still_blocks_a_repeat(bounded, tmp_path, prior_kind):
                 (attempt_id,),
             ).fetchone()
         )
-    assert retro._matches_legacy_native_revision(stored_row, norm_rev, case=fresh_full) is True
+    assert retro._blocks_native_revision(stored_row, norm_rev, case=fresh_full) is True
     reservation = journal.reserve(
         "bounded",
         norm_rev,
@@ -1614,23 +1629,16 @@ def test_unrecoverable_acceptance_artifact_omission_changes_revision_and_allows_
     assert blocked_after_binary["reserved"] is False
     assert blocked_after_binary["state"] == "validated_binary"
 
-    # (3) Recoverable omissions under a complete, unclipped diff_patch still normalize to the
-    # same revision as supplying their bytes and block duplicate retries.
-    fits = _prompt_bytes(restored_snap)
-    big_bytes = len(
-        next(s for s in restored_coll["sources"] if s["path"] == "big.py")["bytes_utf8"].encode(
-            "utf-8"
-        )
-    )
+    # (3) An omission that a complete, unclipped diff_patch and the other side rebuild still
+    # normalizes to the same revision as supplying its bytes and blocks duplicate retries.
     bounded_recoverable = retro.qualify_collected_case(
-        row, repo, qualification, prompt_byte_limit=fits - 2 * big_bytes + 2048
+        row, repo, qualification, prompt_byte_limit=_prompt_bytes(restored_snap) - 1
     )
     bounded_coll = _snapshot(bounded_recoverable)["ground_truth_evidence"]["collected_evidence"]
     assert any(
         s["path"] == "big.py" and s.get("bytes_omitted") == retro.OMITTED_PROMPT_BOUND
-        for s in bounded_coll["sources"]
+        for s in bounded_coll["before_sources"]
     )
-    # AGENTS.md remained supplied, while changed big.py was omitted under the complete diff_patch.
     assert retro._native_substantive_revision(bounded_recoverable) == restored_rev
     recoverable_journal = retro.NativeAttemptJournal(tmp_path / "recoverable-abstain.sqlite")
     monkeypatch.setattr(roles.dispatcher, "offload", offload_abstain)
@@ -1710,3 +1718,257 @@ def test_omission_normalization_respects_clipped_shortened_and_source_supplied_r
             src.pop("bytes_utf8")
             src["bytes_omitted"] = retro.OMITTED_NOT_UTF8
     assert retro._native_substantive_revision(binary_omitted) != binary_supplied_rev
+
+
+def _stored_revision_1660(packet: dict) -> str:
+    """The revision the #1660 normalizer stored: every known omission marker stripped."""
+    stripped = json.loads(json.dumps(packet))
+    collection = stripped["ground_truth_evidence"]["collected_evidence"]
+    for section in ("sources", "before_sources", "acceptance_artifacts"):
+        for item in collection[section]:
+            for key in ("bytes_utf8", "bytes_ref", "bytes_omitted"):
+                item.pop(key, None)
+    return _legacy_raw_revision(stripped)
+
+
+def _stored_revision_2328(packet: dict) -> str:
+    """The revision the #2328 normalizer stored: a marker stays only on a path the patch never names."""
+    stripped = json.loads(json.dumps(packet))
+    ground = stripped["ground_truth_evidence"]
+    for section in ("sources", "before_sources", "acceptance_artifacts"):
+        for item in ground["collected_evidence"][section]:
+            path = item.get("path") or item["location"].removeprefix("git-path:")
+            keys = ["bytes_utf8", "bytes_ref"]
+            if f"+++ b/{path}\n" in ground["diff_patch"]["text"]:
+                keys.append("bytes_omitted")
+            for key in keys:
+                item.pop(key, None)
+    return _legacy_raw_revision(stripped)
+
+
+def _seed_abstention(journal, case, revision: str, report_hash: str, backend_id: str) -> None:
+    packet = _snapshot(case)
+    case_id = packet["ground_truth_evidence"]["qualification"]["case_id"]
+    proposal = _bounded_proposal("needs_more_evidence")
+    reservation = journal.reserve(case_id, revision, case._digest, report_hash, case=packet)
+    assert reservation["reserved"] is True
+    raw = json.dumps(proposal)
+    journal.persist_raw(reservation["attempt_id"], {"run_id": backend_id, "output": raw})
+    journal.validate(
+        reservation["attempt_id"],
+        {
+            "backend_run_id": backend_id,
+            "raw_output": raw,
+            "proposal": proposal,
+            "errors": [],
+            "case": packet,
+        },
+    )
+
+
+def _reserve(journal, case, report_hash: str) -> dict:
+    packet = _snapshot(case)
+    return journal.reserve(
+        packet["ground_truth_evidence"]["qualification"]["case_id"],
+        retro._native_substantive_revision(case),
+        case._digest,
+        report_hash,
+        await_start=True,
+        case=case,
+    )
+
+
+def test_a_hunk_does_not_make_the_unchanged_lines_of_an_omitted_blob_recoverable(bounded, tmp_path):
+    """#2403: the patch shows 7 of big.py's 2000 lines, so with neither full side supplied an
+    abstention may be retried once the bytes are back."""
+    repo, _git, make, big_bytes = bounded
+    row, qualification = make()
+    full = retro.qualify_collected_case(row, repo, qualification)
+    fits = _prompt_bytes(_snapshot(full))
+    no_before = retro.qualify_collected_case(row, repo, qualification, prompt_byte_limit=fits - 1)
+    neither_side = retro.qualify_collected_case(
+        row, repo, qualification, prompt_byte_limit=fits - 2 * big_bytes + 4096
+    )
+    patch = _snapshot(neither_side)["ground_truth_evidence"]["diff_patch"]
+    assert "line_00007" in patch["text"] and "line_01500" not in patch["text"]
+
+    revision = retro._native_substantive_revision
+    assert revision(neither_side) != revision(full)
+    # The before bytes are the supplied after bytes minus the complete patch: still one revision.
+    assert revision(no_before) == revision(full)
+
+    journal = retro.NativeAttemptJournal(tmp_path / "neither.sqlite")
+    _seed_abstention(journal, neither_side, revision(neither_side), "report", "neither-1")
+    assert _reserve(journal, neither_side, "report")["reserved"] is False
+    assert _reserve(journal, full, "report")["reserved"] is True
+
+    # The other direction buys nothing: a smaller packet holds no evidence the abstention lacked.
+    journal = retro.NativeAttemptJournal(tmp_path / "full.sqlite")
+    _seed_abstention(journal, full, revision(full), "report", "full-1")
+    assert _reserve(journal, neither_side, "report")["reserved"] is False
+
+
+@pytest.mark.parametrize("stored_revision", [_stored_revision_1660, _stored_revision_2328])
+@pytest.mark.parametrize("omitted_path", ["AGENTS.md", "big.py"])
+def test_an_abstention_stored_by_an_earlier_normalizer_blocks_only_the_unchanged_packet(
+    tmp_path, monkeypatch, stored_revision, omitted_path
+):
+    """#2403: an earlier normalizer's key for an omitted packet must neither refuse the restored
+    packet nor let the unchanged one be paid for twice."""
+    repo, row, qualification = _make_unchanged_acceptance_case(tmp_path)
+    original = tmp_path / "original.json"
+    original.write_text(json.dumps({"rows": [row]}), encoding="utf-8")
+    report_hash = hashlib.sha256(original.read_bytes()).hexdigest()
+    restored = retro.qualify_collected_case(row, repo, qualification)
+    if omitted_path == "AGENTS.md":
+        omitted = retro.qualify_collected_case(row, repo, qualification, byte_limit=6000)
+    else:
+        big = next(
+            item["bytes_utf8"]
+            for item in _snapshot(restored)["ground_truth_evidence"]["collected_evidence"][
+                "sources"
+            ]
+            if item["path"] == "big.py"
+        )
+        omitted = retro.qualify_collected_case(
+            row,
+            repo,
+            qualification,
+            prompt_byte_limit=_prompt_bytes(_snapshot(restored)) - 2 * len(big) + 2048,
+        )
+
+    journal = retro.NativeAttemptJournal(tmp_path / "earlier.sqlite")
+    _seed_abstention(
+        journal, omitted, stored_revision(_snapshot(omitted)), report_hash, "earlier-paid-1"
+    )
+    assert _reserve(journal, omitted, report_hash)["reserved"] is False
+
+    dispatched: list[str] = []
+
+    def offload(*_args, **kwargs):
+        dispatched.append("paid")
+        response = {
+            "exit": 0,
+            "run_id": "restored-paid-1",
+            "output": json.dumps(_bounded_proposal("reject_blocker")),
+        }
+        kwargs["attempt_started_callback"]({"run_id": response["run_id"]})
+        kwargs["attempt_receipt_callback"](response)
+        return {**response, "attempt_receipt_callback_called": True}
+
+    monkeypatch.setattr(roles.dispatcher, "offload", offload)
+    monkeypatch.setattr(roles.feedback, "record_role_run", lambda **_kw: None)
+    projection = retro.admit_collected_retry(
+        original_report=original,
+        output=tmp_path / "retry.json",
+        case_id="unchanged-acceptance",
+        case=restored,
+        journal=journal,
+        backend="gemini",
+        dispatch=True,
+        cwd=str(repo),
+    )
+    assert dispatched == ["paid"]
+    assert projection["result"]["proposal"]["decision"] == "reject_blocker"
+    # The paid verdict is the one a refresh reads, at either packet size.
+    for label, case in (("omitted", omitted), ("restored", restored)):
+        refreshed = retro.refresh_native_projection(
+            original_report=original,
+            output=tmp_path / f"refresh-{label}.json",
+            case_id="unchanged-acceptance",
+            case=case,
+            journal=journal,
+            truth_reader=lambda *_a: "PASS",
+        )
+        assert refreshed["native_summary"]["graded"] == 1
+
+
+@pytest.mark.parametrize("stored_revision", [_stored_revision_1660, _stored_revision_2328])
+def test_an_unreadable_receipt_under_an_earlier_key_still_blocks_its_packet(
+    bounded, tmp_path, stored_revision
+):
+    repo, _git, make, _big = bounded
+    row, qualification = make()
+    full = retro.qualify_collected_case(row, repo, qualification)
+    journal = retro.NativeAttemptJournal(tmp_path / "unreadable.sqlite")
+    attempt = journal.reserve("bounded", stored_revision(_snapshot(full)), full._digest, "report")
+    journal.persist_raw(attempt["attempt_id"], {"run_id": "unreadable-1", "output": "{}"})
+    journal.validate(attempt["attempt_id"], {"errors": ["malformed"], "proposal": None})
+    assert _reserve(journal, full, "report")["reserved"] is False
+
+
+def test_an_omitted_blob_is_rebuilt_only_when_its_hash_proves_it(tmp_path):
+    """Whole files carried by the patch, and either side of one from the other plus the patch."""
+    env = {key: value for key, value in os.environ.items() if key not in retro._GIT_LOCATION_VARS}
+    before = {
+        "edit.py": "".join(f"{n}\n" for n in range(40)),
+        "gone.py": "-- old\nlast line, no newline",
+        "a bé.py": "x\x0cy\nz\n",
+    }
+    after = {
+        "edit.py": before["edit.py"].replace("5\n", "five\n", 1).replace("39\n", "++ 39"),
+        "new.py": "first\n\nlast\n",
+        "a bé.py": "x\x0cy\nzz\n",
+    }
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(tmp_path), *args], env=env).decode()
+
+    git("init", "-q")
+    for files in (before, after):
+        for path in before:
+            (tmp_path / path).unlink(missing_ok=True)
+        for path, text in files.items():
+            (tmp_path / path).write_bytes(text.encode())
+        git("add", "-A")
+        tree = git("write-tree").strip()
+        if files is before:
+            base = tree
+    patch = {"text": git("diff", base, tree)}
+
+    def record(path, text, supplied):
+        data = text.encode()
+        content = (
+            {"bytes_utf8": text} if supplied else {"bytes_omitted": retro.OMITTED_PROMPT_BOUND}
+        )
+        return {
+            "path": path,
+            "blob_sha": "a" * 40,
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "byte_length": len(data),
+            **content,
+        }
+
+    def available(supplied_before=(), supplied_after=(), diff_patch=patch):
+        ground = {
+            "diff_patch": diff_patch,
+            "collected_evidence": {
+                "before_sources": [record(p, t, p in supplied_before) for p, t in before.items()],
+                "sources": [record(p, t, p in supplied_after) for p, t in after.items()],
+            },
+        }
+        found = {(key[0], key[2]) for key in retro._available_blobs(ground)}
+        return {
+            (side, path)
+            for side, files in (("before", before), ("after", after))
+            for path, text in files.items()
+            if (path, hashlib.sha256(text.encode()).hexdigest()) in found
+        }
+
+    whole_files = {
+        ("before", "gone.py"),
+        ("after", "new.py"),
+        ("before", "a bé.py"),
+        ("after", "a bé.py"),
+    }
+    both_edits = {("before", "edit.py"), ("after", "edit.py")}
+    assert available() == whole_files
+    assert available(supplied_before=["edit.py"]) == whole_files | both_edits
+    assert available(supplied_after=["edit.py"]) == whole_files | both_edits
+    assert available(supplied_after=["edit.py"], diff_patch=None) == {("after", "edit.py")}
+    assert available(diff_patch={**patch, "truncated": True}) == set()
+    # A patch that does not produce the recorded bytes proves nothing.
+    wrong = {"text": patch["text"].replace("+five", "+six")}
+    assert available(supplied_before=["edit.py"], diff_patch=wrong) == whole_files | {
+        ("before", "edit.py")
+    }
