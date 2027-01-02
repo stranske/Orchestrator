@@ -2992,3 +2992,68 @@ def test_a_missing_module_is_an_environment_failure(tmp_path, monkeypatch):
     assert "environment failure" in str(runtime_exc.value).lower()
     assert "missing_runtime_dep" in str(runtime_exc.value)
     assert "did not collect and fail by assertion" not in str(runtime_exc.value)
+
+    # A missing module in one test must still raise TestEnvironmentError even when another test in
+    # the same file fails by assertion.
+    def derive_mixed_missing(agent, prompt, wt):
+        (wt / "tests").mkdir(parents=True, exist_ok=True)
+        (wt / "tests/test_mixed_missing.py").write_text(
+            "def test_assert_failure():\n"
+            "    assert False\n\n"
+            "def test_missing_dep():\n"
+            "    import missing_mixed_dep\n"
+            "    assert missing_mixed_dep is not None\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "-C", str(wt), "add", "tests/test_mixed_missing.py"], check=True)
+        subprocess.run(
+            ["git", "-C", str(wt), "commit", "-m", "mixed assertion and missing dep"], check=True
+        )
+        (wt / "test-command.txt").write_text("pytest tests/test_mixed_missing.py", encoding="utf-8")
+
+    mixed_root = tmp_path / "exp-mixed-missing"
+    mixed_root.mkdir()
+    with pytest.raises(producer.TestEnvironmentError) as mixed_exc:
+        real_freeze(
+            repo,
+            spec,
+            "missing-mod-mixed",
+            "codex",
+            base_sha,
+            root=mixed_root,
+            derive_fn=derive_mixed_missing,
+        )
+    assert "environment failure" in str(mixed_exc.value).lower()
+    assert "missing_mixed_dep" in str(mixed_exc.value)
+    assert "did not collect and fail by assertion" not in str(mixed_exc.value)
+
+    # An assertion-only failure whose assertion text mentions ModuleNotFoundError is still accepted.
+    def derive_assertion_mentioning_missing(agent, prompt, wt):
+        (wt / "tests").mkdir(parents=True, exist_ok=True)
+        (wt / "tests/test_assertion_only.py").write_text(
+            "def test_assertion_only():\n"
+            '    output = "other error"\n'
+            "    assert \"ModuleNotFoundError: No module named 'not_missing'\" in output\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "-C", str(wt), "add", "tests/test_assertion_only.py"], check=True)
+        subprocess.run(
+            ["git", "-C", str(wt), "commit", "-m", "assertion mentioning missing mod"], check=True
+        )
+        (wt / "test-command.txt").write_text(
+            "pytest tests/test_assertion_only.py", encoding="utf-8"
+        )
+
+    assertion_root = tmp_path / "exp-assertion-only"
+    assertion_root.mkdir()
+    receipt = real_freeze(
+        repo,
+        spec,
+        "assertion-only-mention",
+        "codex",
+        base_sha,
+        root=assertion_root,
+        derive_fn=derive_assertion_mentioning_missing,
+    )
+    assert receipt["named_test"] == "pytest tests/test_assertion_only.py"
+    assert receipt["test_source"] == "derived"

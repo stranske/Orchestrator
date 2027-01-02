@@ -1029,7 +1029,9 @@ def named_test(spec, repo_dir=None):
 
 
 FALLBACK_PYTHON = "/opt/anaconda3/bin/python3"
-_MISSING_MODULE_RE = re.compile(r"ModuleNotFoundError:\s*No module named ['\"]([^'\"]+)['\"]")
+_MISSING_MODULE_RE = re.compile(
+    r"(?m)^\s*(?:E\s+)?ModuleNotFoundError:\s*No module named ['\"]([^'\"]+)['\"]"
+)
 
 
 def _pytest_runner(canon):
@@ -1059,6 +1061,13 @@ def _fallback_src_path(runner: list[str], wt: Path) -> Path | None:
     return src_real
 
 
+def _is_assertion_failure(elem) -> bool:
+    """Return whether a JUnit <failure> element represents an AssertionError."""
+    message = elem.get("message") or ""
+    text = (elem.text or "").rstrip()
+    return message.startswith(("assert ", "AssertionError")) or text.endswith(": AssertionError")
+
+
 def _missing_module_name(cases, output: str, *, returncode: int) -> str | None:
     """Return the missing module name from a failed RED proof, or None."""
     if returncode == 0:
@@ -1067,6 +1076,8 @@ def _missing_module_name(cases, output: str, *, returncode: int) -> str | None:
     for case in cases:
         for tag in ("error", "failure"):
             for elem in case.findall(tag):
+                if tag == "failure" and _is_assertion_failure(elem):
+                    continue
                 message = elem.get("message")
                 if message:
                     texts.append(message)
@@ -1440,6 +1451,11 @@ def freeze_test(repo, spec, exp_id, agent, base_sha, *, root, derive_fn=None):
         import xml.etree.ElementTree as ET
 
         cases = list(ET.parse(report).getroot().iter("testcase"))
+        missing = _missing_module_name(cases, output, returncode=red.returncode)
+        if missing:
+            raise TestEnvironmentError(
+                f"test environment failure for {repo}: missing module {missing!r}"
+            )
         if (
             red.returncode != 1
             or not cases
@@ -1450,11 +1466,6 @@ def freeze_test(repo, spec, exp_id, agent, base_sha, *, root, derive_fn=None):
             )
             or any(c.find("error") is not None for c in cases)
         ):
-            missing = _missing_module_name(cases, output, returncode=red.returncode)
-            if missing:
-                raise TestEnvironmentError(
-                    f"test environment failure for {repo}: missing module {missing!r}"
-                )
             raise ValueError("derived named test did not collect and fail by assertion")
         if git("status", "--porcelain") or git("rev-parse", "HEAD") != commit:
             raise ValueError("derived test run mutated the seed")
@@ -1746,6 +1757,19 @@ def main():
             )
             assert _missing_module_name([err_case], "", returncode=2) == "demo_pkg"
             assert _missing_module_name([err_case], "", returncode=0) is None
+            assert_case = ET.fromstring(
+                "<testcase><failure message=\"assert &quot;ModuleNotFoundError: No module named 'demo_pkg'&quot; in err\">"
+                "test.py:2: AssertionError</failure></testcase>"
+            )
+            assert _missing_module_name([assert_case], "", returncode=1) is None
+            mixed_missing = ET.fromstring(
+                "<testcase><failure message=\"ModuleNotFoundError: No module named 'mixed_dep'\">"
+                "E   ModuleNotFoundError: No module named 'mixed_dep'\ntest.py:5: ModuleNotFoundError"
+                "</failure></testcase>"
+            )
+            assert _missing_module_name([assert_case, mixed_missing], "", returncode=1) == (
+                "mixed_dep"
+            )
             import exp_abcd
 
             sandbox = canon / "sandbox-exec"
