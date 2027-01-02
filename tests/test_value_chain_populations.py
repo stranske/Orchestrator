@@ -12,6 +12,7 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -238,10 +239,13 @@ def test_synthesis_population_reads_evaluated_experiments(tmp_path):
     exp("d", OLD, "merged")
     got = monitor._synthesis_population(NOW, tmp_path)
     assert got["demand"] == 2 and got["usable"] == 1
+    assert got["situation_chain"]["invocation_count"] == 2
+    assert got["situation_chain"]["acted_on"] == 1
     # Absent is unmeasured, never a measured zero (2026-12-13, EXPERIMENTS_ABSENT).
     assert monitor._synthesis_population(NOW, tmp_path / "absent") == {
         "demand": None,
         "usable": None,
+        "situation_chain": monitor._chain_fields(None),
     }
 
 
@@ -582,10 +586,16 @@ def test_synthesis_usable_survives_hand_off_and_unread_state_is_unknown(tmp_path
     _exp(tmp_path, "c", IN, "torn")  # existing but unreadable promotion state
     got = monitor._synthesis_population(NOW, tmp_path)
     assert got["demand"] == 3 and got["usable"] is None
+    assert got["situation_chain"]["invocation_count"] is None
+    assert got["situation_chain"]["acted_on"] is None
     bad = tmp_path / "bad"
     bad.mkdir()
     _exp(bad, "x", IN, meta="{not json")  # an unread experiment may be a situation
-    assert monitor._synthesis_population(NOW, bad) == {"demand": None, "usable": None}
+    assert monitor._synthesis_population(NOW, bad) == {
+        "demand": None,
+        "usable": None,
+        "situation_chain": monitor._chain_fields(None),
+    }
 
 
 def test_capacity_ledger_torn_lines_never_read_as_a_measured_zero(tmp_path):
@@ -2724,6 +2734,557 @@ def test_acted_on_index_matches_the_row_for_testgen(tmp_path, monkeypatch):
     assert want == 1
     # If we fell through to Brain edges, we'd get 0 (empty edges) instead of 1
     assert index[monitor.TESTGEN_CAPABILITY] != 0
+
+
+def test_synthesis_promotion_row_counts_own_records_not_old_ledger_or_edge_units(tmp_path):
+    """Orchestrator#2141: synthesis-promotion must count evaluated experiments across every step.
+
+    With the old reader, `usable` counted 17 promoted experiments from `synthesis-promotion.json`
+    while `invocation_count` fell through to 14 ledger invocation heartbeats and `acted_on` read
+    Brain influence edges — producing `usable 17 > invocation 14` (`inconsistent_chain`).
+    """
+    import capabilities
+    import feedback
+
+    exp_dir = tmp_path / "experiments"
+    exp_dir.mkdir()
+    db = tmp_path / "brain.db"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE runs (run_id TEXT PRIMARY KEY, mode TEXT, pr_number INTEGER)")
+    con.execute(
+        "CREATE TABLE outcomes ("
+        "run_id TEXT PRIMARY KEY, adjudicated_verdict TEXT, verifier_verdict TEXT, "
+        "durability TEXT, merged INTEGER, failure_class TEXT)"
+    )
+
+    def write_exp(name, *, launched=IN, evaluated=True, state=None, delivery=None):
+        d = exp_dir / name
+        d.mkdir()
+        (d / "meta.json").write_text(json.dumps({"launched_ts": launched}))
+        if evaluated:
+            (d / "eval-maps.json").write_text("{}")
+        if state is not None:
+            (d / "synthesis-promotion.json").write_text(json.dumps(state))
+        if delivery is not None:
+            (d / "producer-delivery.json").write_text(json.dumps(delivery))
+
+    # 17 active-phase usable evaluated experiments in the window (matching the 2026-12-27 03:44Z
+    # artifact's `usable 17 > invocation 14` on the old reader):
+    # - 6 durable PASS deliveries
+    for i in range(6):
+        run_id = f"keepalive:o/r#{100 + i}:codex"
+        write_exp(
+            f"durable-{i}",
+            state={"delivery_phase": "durable", "delivery": {"run_id": run_id}},
+        )
+        con.execute("INSERT INTO runs VALUES (?, 'remote', ?)", (run_id, 100 + i))
+        con.execute(
+            "INSERT INTO outcomes VALUES (?, 'PASS', 'PASS', 'durable', 1, NULL)", (run_id,)
+        )
+    # - 2 merged deliveries awaiting the durability sweep
+    for i in range(2):
+        run_id = f"keepalive:o/r#{200 + i}:codex"
+        write_exp(
+            f"merged-{i}",
+            state={"delivery_phase": "merged", "delivery": {"run_id": run_id}},
+        )
+        con.execute("INSERT INTO runs VALUES (?, 'remote', ?)", (run_id, 200 + i))
+        con.execute(
+            "INSERT INTO outcomes VALUES (?, 'PASS', 'PASS', 'pending', 1, NULL)", (run_id,)
+        )
+    # - 1 delivered experiment whose Brain outcome was learning-excluded
+    excl_run = "keepalive:o/r#301:codex"
+    write_exp(
+        "excluded-delivery",
+        state={"delivery_phase": "delegated_or_pr", "delivery": {"run_id": excl_run}},
+    )
+    con.execute("INSERT INTO runs VALUES (?, 'remote', 301)", (excl_run,))
+    con.execute(
+        "INSERT INTO outcomes VALUES (?, 'PASS', 'PASS', 'durable', 1, ?)",
+        (excl_run, feedback.UNATTRIBUTED_DELEGATION),
+    )
+    # - 1 delivered experiment with no Brain outcome row yet -> outcome_open
+    write_exp(
+        "open-delivery",
+        state={
+            "delivery_phase": "delegated_or_pr",
+            "delivery": {"run_id": "keepalive:o/r#302:codex"},
+        },
+    )
+    # - 7 candidate_ready experiments awaiting external delivery link (usable, not acted_on)
+    for i in range(7):
+        write_exp(f"ready-{i}", state={"delivery_phase": "candidate_ready"})
+    # Plus 2 experiments discarded AFTER reaching usable/acted_on (tracked via phase_history):
+    # - 1 delivered experiment that broke later and transitioned to discarded (usable + acted_on)
+    broke_run = "keepalive:o/r#300:codex"
+    write_exp(
+        "broke-after-merge",
+        state={
+            "delivery_phase": "discarded",
+            "phase_history": [
+                {"to": "evaluated"},
+                {"to": "candidate_ready"},
+                {"to": "delegated_or_pr"},
+                {"to": "merged"},
+                {"to": "discarded"},
+            ],
+            "delivery": {"run_id": broke_run},
+        },
+    )
+    con.execute("INSERT INTO runs VALUES (?, 'remote', 300)", (broke_run,))
+    con.execute(
+        "INSERT INTO outcomes VALUES (?, 'PASS', 'PASS', 'broke_later', 1, NULL)", (broke_run,)
+    )
+    # - 1 stale candidate retired after candidate_ready (usable via phase_history, not acted_on)
+    write_exp(
+        "stale-candidate",
+        state={
+            "delivery_phase": "discarded",
+            "phase_history": [
+                {"to": "evaluated"},
+                {"to": "candidate_ready"},
+                {"to": "discarded"},
+            ],
+        },
+    )
+    # 2 evaluated producer experiments invoked by deliver_producer_winner with no passing winner
+    for i in range(2):
+        write_exp(
+            f"no-winner-{i}",
+            delivery={
+                "candidate_id": f"experiment:no-winner-{i}",
+                "status": "no_winner",
+                "local_verify": {},
+            },
+        )
+    # 1 evaluated experiment never touched by synthesis-promotion (error written before delivery)
+    write_exp("untouched", delivery={"error": "eval timeout", "ts": IN})
+    # 1 out-of-window promoted experiment (must not be counted)
+    write_exp("old-exp", launched=OLD, state={"delivery_phase": "durable"})
+    con.commit()
+    con.close()
+
+    # Old ledger unit: only 14 invocation heartbeats (< 17 active usable experiments!).
+    ledger = tmp_path / "caps.json"
+    capabilities.register(monitor.SYNTHESIS_CAPABILITY, {"status": "wired"}, path=ledger)
+    data = json.loads(ledger.read_text())
+    data["capabilities"][monitor.SYNTHESIS_CAPABILITY]["event_history"] = [
+        {"type": "invocation", "ref": "synthesis_promotion.main", "timestamp": IN - i}
+        for i in range(14)
+    ]
+    ledger.write_text(json.dumps(data))
+
+    # Old Brain edge unit: 25 accepted edges (> usable experiments!).
+    old_edges = [
+        {
+            "capability_id": monitor.SYNTHESIS_CAPABILITY,
+            "accepted": 1,
+            "created_ts": IN,
+            "target_run_id": f"edge-run-{i}",
+        }
+        for i in range(25)
+    ]
+
+    # Positional call works against the old reader too, so restoring the defect fails directly on
+    # `usable 17 > invocation 14` and `acted_on 25 > usable 17` instead of a signature mismatch.
+    pop_no_db = monitor._synthesis_population(NOW, exp_dir)
+    section_no_db = monitor.report(
+        now=NOW,
+        path=ledger,
+        env={},
+        inputs={"edges": old_edges, "populations": {monitor.SYNTHESIS_CAPABILITY: pop_no_db}},
+    )
+    row_no_db = next(
+        r for r in section_no_db["rows"] if r["capability"] == monitor.SYNTHESIS_CAPABILITY
+    )
+    assert monitor.chain_violations(row_no_db) == []
+    assert row_no_db["integrity"] == "consistent"
+    assert row_no_db["invocation_source"] == "own_record"
+    assert (
+        row_no_db["situation_count"],
+        row_no_db["invocation_count"],
+        row_no_db["usable"],
+        row_no_db["acted_on"],
+    ) == (22, 21, 19, 11)
+    assert row_no_db["outcome"] is None and row_no_db["outcome_success"] is None
+    assert not any(
+        "inconsistent: synthesis-promotion" in line for line in monitor.format_lines(section_no_db)
+    )
+
+    # With Brain DB attached, outcomes classify live from `outcomes` for the same 11 acted-on runs.
+    pop = monitor._synthesis_population(NOW, exp_dir, db=db)
+    section = monitor.report(
+        now=NOW,
+        path=ledger,
+        env={},
+        inputs={"edges": old_edges, "populations": {monitor.SYNTHESIS_CAPABILITY: pop}},
+    )
+    row = next(r for r in section["rows"] if r["capability"] == monitor.SYNTHESIS_CAPABILITY)
+    assert row["situation_count"] == 22
+    assert row["invocation_count"] == 21
+    assert row["usable"] == 19
+    assert row["acted_on"] == 11
+    assert row["outcome"] == 7  # 6 durable PASS + 1 broke_later
+    assert row["outcome_success"] == 6
+    assert row["outcome_awaiting_sweep"] == 2
+    assert row["outcome_excluded"] == 1
+    assert row["outcome_open"] == 1
+    assert row["invocation_source"] == "own_record"
+    assert row["integrity"] == "consistent"
+    assert monitor.chain_violations(row) == []
+    assert "ledger invocations on all surfaces 14" in row["scope_note"]
+    assert "Brain acted_on 25" in row["scope_note"]
+    lines = monitor.format_lines(section)
+    assert not any("inconsistent: synthesis-promotion" in line for line in lines)
+
+    # Unreadable Brain leaves outcome steps None while exp_dir counts stay measured.
+    unread_db_pop = monitor._synthesis_population(NOW, exp_dir, db=tmp_path / "missing.db")
+    assert unread_db_pop["demand"] == 22
+    assert unread_db_pop["usable"] == 19
+    assert unread_db_pop["situation_chain"]["invocation_count"] == 21
+    assert unread_db_pop["situation_chain"]["acted_on"] == 11
+    assert unread_db_pop["situation_chain"]["outcome"] is None
+    assert unread_db_pop["situation_chain"]["outcome_success"] is None
+
+
+def test_synthesis_promotion_does_not_count_an_unread_evaluation_as_absent(tmp_path, monkeypatch):
+    experiment = tmp_path / "experiment"
+    experiment.mkdir()
+    (experiment / "meta.json").write_text(json.dumps({"launched_ts": IN}))
+    evaluation = experiment / "eval-maps.json"
+    evaluation.write_text("{}")
+    state = experiment / "synthesis-promotion.json"
+    state.write_text(json.dumps({"delivery_phase": "candidate_ready"}))
+    stat = os.stat
+
+    def stat_with_unread_evaluation(path, *args, **kwargs):
+        if path in (evaluation, str(evaluation)):
+            raise PermissionError("evaluation metadata is unreadable")
+        return stat(path, *args, **kwargs)
+
+    with monkeypatch.context() as unread:
+        unread.setattr(os, "stat", stat_with_unread_evaluation)
+        population = monitor._synthesis_population(NOW, tmp_path)
+        assert population["demand"] is None
+        assert population["usable"] is None
+        assert population["situation_chain"]["invocation_count"] is None
+
+    population = monitor._synthesis_population(NOW, tmp_path)
+    assert population["demand"] == 1
+    assert population["usable"] == 1
+    assert population["situation_chain"]["invocation_count"] == 1
+
+    evaluation.unlink()
+    population = monitor._synthesis_population(NOW, tmp_path)
+    assert population["demand"] == 0
+    assert population["usable"] == 0
+    assert population["situation_chain"]["invocation_count"] == 0
+
+
+def test_acted_on_index_matches_the_row_for_synthesis_promotion(tmp_path, monkeypatch):
+    """Orchestrator#2141: acted_on_index and acted_on_window_index read synthesis-promotion records."""
+    import exp_abcd
+
+    exp_dir = tmp_path / "experiments"
+    exp_dir.mkdir()
+    t1 = NOW - 10 * 86400
+    t2 = NOW - 2 * 86400
+    for name, launched, phase in (
+        ("e1", t1, "delegated_or_pr"),
+        ("e2", t2, "durable"),
+        ("e3", t2, "candidate_ready"),
+    ):
+        d = exp_dir / name
+        d.mkdir()
+        (d / "meta.json").write_text(json.dumps({"launched_ts": launched}))
+        (d / "eval-maps.json").write_text("{}")
+        (d / "synthesis-promotion.json").write_text(json.dumps({"delivery_phase": phase}))
+
+    monkeypatch.setattr(exp_abcd, "EXP_DIR", exp_dir)
+    miscounted_edges = [
+        {"capability_id": monitor.SYNTHESIS_CAPABILITY, "accepted": 1, "created_ts": t2}
+        for _ in range(9)
+    ]
+    monkeypatch.setattr(
+        monitor,
+        "_brain",
+        lambda *_args: {"edges": miscounted_edges, "errors": [], "populations": {}},
+    )
+
+    db = tmp_path / "brain.db"
+    index, _ = monitor.acted_on_index(db, NOW, [monitor.SYNTHESIS_CAPABILITY])
+    assert index == {monitor.SYNTHESIS_CAPABILITY: 2}
+
+    win, _ = monitor.acted_on_window_index(db, {monitor.SYNTHESIS_CAPABILITY: (t2 - 60, NOW)})
+    assert win == {monitor.SYNTHESIS_CAPABILITY: 1}
+
+    monkeypatch.setattr(exp_abcd, "EXP_DIR", tmp_path / "absent")
+    assert monitor.acted_on_index(db, NOW, [monitor.SYNTHESIS_CAPABILITY])[0] == {
+        monitor.SYNTHESIS_CAPABILITY: None
+    }
+    assert monitor.acted_on_window_index(db, {monitor.SYNTHESIS_CAPABILITY: (t2 - 60, NOW)})[0] == {
+        monitor.SYNTHESIS_CAPABILITY: None
+    }
+
+
+def test_synthesis_outcomes_reads_outcomes_row_without_runs_row(tmp_path):
+    """Orchestrator#2141: legacy synthesis outcomes mirrored without a `runs` row must still score."""
+    exp_dir = tmp_path / "experiments"
+    exp_dir.mkdir()
+    db = tmp_path / "brain.db"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE runs (run_id TEXT PRIMARY KEY, mode TEXT, pr_number INTEGER)")
+    con.execute(
+        "CREATE TABLE outcomes ("
+        "run_id TEXT PRIMARY KEY, adjudicated_verdict TEXT, verifier_verdict TEXT, "
+        "durability TEXT, merged INTEGER, failure_class TEXT)"
+    )
+
+    def write_exp(name, state):
+        d = exp_dir / name
+        d.mkdir()
+        (d / "meta.json").write_text(json.dumps({"launched_ts": IN}))
+        (d / "eval-maps.json").write_text("{}")
+        (d / "synthesis-promotion.json").write_text(json.dumps(state))
+
+    # 1. Producer delivery present in both `runs` and `outcomes`.
+    write_exp(
+        "producer-win",
+        {"delivery_phase": "durable", "delivery": {"run_id": "keepalive:o/r#10:codex"}},
+    )
+    con.execute("INSERT INTO runs VALUES ('keepalive:o/r#10:codex', 'remote', 10)")
+    con.execute(
+        "INSERT INTO outcomes VALUES ('keepalive:o/r#10:codex', 'PASS', 'PASS', 'durable', 1, NULL)"
+    )
+    # 2. Legacy synthesis outcome mirrored directly to `outcomes` (no `runs` row).
+    write_exp(
+        "legacy-synth",
+        {"delivery_phase": "durable", "synthesis": {"root_run_id": "exp-legacy:synth"}},
+    )
+    con.execute(
+        "INSERT INTO outcomes VALUES ('exp-legacy:synth', 'PASS', 'PASS', 'durable', 1, NULL)"
+    )
+    # 3. Acted-on delivery with no outcome recorded yet -> outcome_open.
+    write_exp(
+        "pending-delivery",
+        {"delivery_phase": "delegated_or_pr", "delivery": {"run_id": "keepalive:o/r#11:codex"}},
+    )
+    con.execute("INSERT INTO runs VALUES ('keepalive:o/r#11:codex', 'remote', 11)")
+    con.commit()
+    con.close()
+
+    pop = monitor._synthesis_population(NOW, exp_dir, db=db)
+    chain = pop["situation_chain"]
+    assert (pop["demand"], chain["invocation_count"], pop["usable"], chain["acted_on"]) == (
+        3,
+        3,
+        3,
+        3,
+    )
+    assert (chain["outcome"], chain["outcome_success"], chain["outcome_open"]) == (2, 2, 1)
+
+
+@pytest.mark.parametrize("legacy_clear", [False, True])
+def test_synthesis_promotion_consistent_report_clears_inconsistent_chain_finding(
+    tmp_path, monkeypatch, capsys, legacy_clear
+):
+    """Orchestrator#2141: successive weekly CLI reports open and clear the same finding."""
+    from test_instrument_findings import FakeGH
+
+    import adversarial
+    import exp_abcd
+    import feedback
+    import instrument_findings as findings_mod
+    import switch_review
+
+    exp_dir = tmp_path / "experiments"
+    exp_dir.mkdir()
+    d = exp_dir / "exp-1"
+    d.mkdir()
+    (d / "meta.json").write_text(json.dumps({"launched_ts": IN}))
+    (d / "eval-maps.json").write_text("{}")
+    promotion_path = d / "synthesis-promotion.json"
+    promotion_path.write_text(
+        json.dumps({"delivery_phase": "durable", "delivery": {"run_id": "keepalive:o/r#9:codex"}})
+    )
+    db = tmp_path / "brain.db"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE runs (run_id TEXT PRIMARY KEY, mode TEXT, pr_number INTEGER)")
+    con.execute(
+        "CREATE TABLE outcomes ("
+        "run_id TEXT PRIMARY KEY, adjudicated_verdict TEXT, verifier_verdict TEXT, "
+        "durability TEXT, merged INTEGER, failure_class TEXT)"
+    )
+    con.execute("INSERT INTO runs VALUES ('keepalive:o/r#9:codex', 'remote', 9)")
+    con.execute(
+        "INSERT INTO outcomes VALUES ('keepalive:o/r#9:codex', 'PASS', 'PASS', 'durable', 1, NULL)"
+    )
+    con.commit()
+    con.close()
+
+    ledger = tmp_path / "caps.json"
+    capabilities.register(monitor.SYNTHESIS_CAPABILITY, {"status": "wired"}, path=ledger)
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    monkeypatch.setenv("ORCH_STATE_DIR", str(state_dir))
+    monkeypatch.setenv("ORCH_LOCAL_RUNTIME", str(state_dir))
+    monkeypatch.setenv("ORCH_VALUE_CHAIN_MONITOR", "1")
+    monkeypatch.setenv("ORCH_CAPABILITY_HEARTBEATS", "0")
+    monkeypatch.setenv("ORCH_CAPABILITY_AUTO_RENEW", "0")
+    monkeypatch.setenv(findings_mod.KILL_SWITCH, "1")
+    monkeypatch.setattr(capabilities, "REG", ledger)
+    monkeypatch.setattr(feedback, "DB_PATH", db)
+    monkeypatch.setattr(adversarial, "record_shape_measurement", lambda *a, **kw: False)
+    now = NOW
+    clock = SimpleNamespace(time=lambda: now)
+    monkeypatch.setattr(switch_review, "time", clock)
+    monkeypatch.setattr(findings_mod, "time", clock)
+    for name, reader in (
+        ("_gh_call", lambda *a, **kw: (False, "", "offline fixture")),
+        ("credential_exposure", lambda: None),
+        ("fleet_delivery_measures", lambda **kw: {}),
+        ("_unowned_section", lambda stamp: {"status": "disabled"}),
+        ("lane_hooks_section", lambda: {}),
+        ("switch_states", lambda **kw: {"held_off": [], "on_but_idle": []}),
+        ("stale_runners", lambda: []),
+        ("mirror_drift", lambda: {"status": "ok"}),
+        ("fleet_gates", lambda **kw: {}),
+        ("_exploration_gate", lambda: {}),
+        ("gate_expiry", lambda **kw: {}),
+    ):
+        monkeypatch.setattr(switch_review, name, reader)
+
+    artifact = state_dir / findings_mod.ARTIFACTS[findings_mod.VALUE_CHAIN]
+    text_report = state_dir / "switch-review.md"
+
+    def publish_weekly_review(at, experiments):
+        nonlocal now
+        now = at
+        monkeypatch.setattr(exp_abcd, "EXP_DIR", experiments)
+        assert (
+            switch_review.main(["--json", "--env", "process", "--text-out", str(text_report)]) == 0
+        )
+        # Preserve the stdout payload exactly as the tick's redirection does.
+        payload = capsys.readouterr().out
+        artifact.write_text(payload, encoding="utf-8")
+        return json.loads(payload)
+
+    gh = FakeGH()
+    gh.next = 2141
+    fail_close = False
+
+    def fake_gh(args):
+        if fail_close and "state=closed" in args:
+            return False, "", "GitHub temporarily unavailable"
+        return gh(args)
+
+    monkeypatch.setattr(findings_mod, "_default_gh", fake_gh)
+
+    def reconcile_weekly_review():
+        assert findings_mod.main(["reconcile", "--instrument", findings_mod.VALUE_CHAIN]) == 0
+        return json.loads(capsys.readouterr().out)
+
+    # Before the fix, only demand and usable came from experiment records. The ledger in this
+    # fixture has no invocation events, so the weekly report compares one usable experiment to zero.
+    synthesis_population = monitor._synthesis_population
+
+    def legacy_population(*args, **kwargs):
+        population = synthesis_population(*args, **kwargs)
+        population.pop("situation_chain")
+        return population
+
+    with monkeypatch.context() as legacy:
+        legacy.setattr(monitor, "_synthesis_population", legacy_population)
+        publish_weekly_review(IN, exp_dir)
+    opened = reconcile_weekly_review()
+    assert (opened["findings"], opened["created"], opened["open"]) == (1, 1, 1)
+    issue = gh.issues[2141]
+    assert issue["state"] == "open"
+    assert "usable 1 > invocation 0" in issue["body"]
+    assert (
+        findings_mod.marker(
+            findings_mod.VALUE_CHAIN, monitor.SYNTHESIS_CAPABILITY, "inconsistent_chain"
+        )
+        in issue["body"]
+    )
+    fkey = findings_mod.key(
+        findings_mod.VALUE_CHAIN, monitor.SYNTHESIS_CAPABILITY, "inconsistent_chain"
+    )
+
+    # An unread experiment directory holds the finding open.
+    publish_weekly_review(NOW, tmp_path / "absent")
+    held = reconcile_weekly_review()
+    assert held["held_unread"] == 1 and held["closed"] == 0 and issue["state"] == "open"
+
+    # A symlink loop makes both stat and read fail without relying on filesystem permissions.
+    saved_promotion = promotion_path.rename(d / "promotion-backup.json")
+    for unread_path in (promotion_path, d / "producer-delivery.json"):
+        unread_path.symlink_to(unread_path.name)
+        unread_report = publish_weekly_review(NOW + 30, exp_dir)
+        unread = findings_mod.unread_columns(unread_report)
+        assert "invocation_count" in unread[monitor.SYNTHESIS_CAPABILITY]
+        held = reconcile_weekly_review()
+        assert held["held_unread"] == 1 and held["closed"] == 0
+        assert issue["state"] == "open"
+        unread_path.unlink()
+
+    # A malformed or unrecognized phase cannot establish that the original comparison is fixed.
+    unread_states = (
+        {"delivery_phase": ["candidate_ready"]},
+        {"delivery_phase": "unrecognized"},
+        {"delivery_phase": "discarded", "phase_history": [{"to": "unrecognized"}]},
+    )
+    for offset, state in enumerate(unread_states, start=45):
+        promotion_path.write_text(json.dumps(state))
+        unread_report = publish_weekly_review(NOW + offset, exp_dir)
+        assert not unread_report["value_chain"]["inputs_unread"]
+        unread = findings_mod.unread_columns(unread_report)
+        assert "usable" in unread.get(monitor.SYNTHESIS_CAPABILITY, [])
+        held = reconcile_weekly_review()
+        assert held["held_unread"] == 1 and held["closed"] == 0
+        assert issue["state"] == "open"
+    saved_promotion.rename(promotion_path)
+
+    report = publish_weekly_review(NOW + 60, exp_dir)
+    row = next(
+        row
+        for row in report["value_chain"]["rows"]
+        if row["capability"] == monitor.SYNTHESIS_CAPABILITY
+    )
+    assert row["integrity"] == "consistent"
+    assert (row["invocation_count"], row["usable"], row["acted_on"], row["outcome_success"]) == (
+        1,
+        1,
+        1,
+        1,
+    )
+    assert findings_mod.value_chain_findings(report) == []
+    text = text_report.read_text(encoding="utf-8")
+    assert "synthesis-promotion: demand 1;" in text
+    assert "inconsistent: synthesis-promotion" not in text
+    if legacy_clear:
+        record = findings_mod.load_record(state_dir)
+        record["findings"][fkey]["cleared_ts"] = NOW + 60
+        findings_mod.record_path(state_dir).write_text(json.dumps(record))
+    fail_close = True
+    failed = reconcile_weekly_review()
+    assert (failed["findings"], failed["closed"], failed["open"], failed["errors"]) == (0, 0, 1, 1)
+    assert issue["state"] == "open"
+    assert findings_mod.load_record(state_dir)["findings"][fkey]["cleared_ts"] is None
+
+    fail_close = False
+    publish_weekly_review(NOW + 120, exp_dir)
+    cleared = reconcile_weekly_review()
+    assert (cleared["findings"], cleared["closed"], cleared["open"], cleared["errors"]) == (
+        0,
+        1,
+        0,
+        0,
+    )
+    assert (issue["state"], issue["state_reason"]) == ("closed", "completed")
+    assert list(gh.issues) == [2141]
+    assert findings_mod.load_record(state_dir)["findings"][fkey]["cleared_ts"] == NOW + 120
 
 
 @pytest.fixture

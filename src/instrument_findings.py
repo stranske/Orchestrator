@@ -856,30 +856,21 @@ def reconcile(
     unmeasured = set(read.get("unmeasured_kinds") or [])
     held_unread = 0
     for k, rec in record["findings"].items():
-        if rec.get("instrument") != instrument or k in current or rec.get("cleared_ts") is not None:
+        if rec.get("instrument") != instrument or k in current:
             continue
         if rec.get("kind") in unmeasured:
             continue  # its kind was not measured this run: unknown, never cleared
         issue = issue_for(marker(instrument, rec["capability_id"], rec["kind"]))
+        # Older runs could record a clearance even though GitHub rejected the close.
+        if rec.get("cleared_ts") is not None and (issue is None or issue.get("state") != "open"):
+            continue
         if held_by_unread(rec, unread) and (issue is None or issue.get("state") == "open"):
             held_unread += 1
             continue
-        rec["cleared_ts"] = read["generated_at"]
         if issue is None or issue.get("state") != "open":
+            rec["cleared_ts"] = read["generated_at"]
             continue
         if not dry_run:
-            gh(
-                [
-                    "api",
-                    "-X",
-                    "POST",
-                    f"repos/{REPO}/issues/{issue['number']}/comments",
-                    "-f",
-                    f"body=Cleared: the {instrument} run of "
-                    f"{_utc(read['generated_at']):%Y-%m-%d %H:%MZ} no longer "
-                    "reports this finding. Closing.",
-                ]
-            )
             ok, _, _ = gh(
                 [
                     "api",
@@ -892,7 +883,23 @@ def reconcile(
                     "state_reason=completed",
                 ]
             )
-            counts["errors"] += 0 if ok else 1
+            if not ok:
+                rec["cleared_ts"] = None
+                counts["errors"] += 1
+                continue
+            gh(
+                [
+                    "api",
+                    "-X",
+                    "POST",
+                    f"repos/{REPO}/issues/{issue['number']}/comments",
+                    "-f",
+                    f"body=Cleared: the {instrument} run of "
+                    f"{_utc(read['generated_at']):%Y-%m-%d %H:%MZ} no longer "
+                    "reports this finding. Closed.",
+                ]
+            )
+        rec["cleared_ts"] = read["generated_at"]
         counts["closed"] += 1
     # Acts: merged PRs referencing each issue that is open or cleared inside the window.
     since = now - WINDOW_DAYS * 86400

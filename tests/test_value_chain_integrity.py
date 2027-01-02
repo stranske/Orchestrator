@@ -277,6 +277,7 @@ def test_every_situation_chain_capability_is_counted_from_its_own_record():
         "RESEARCH_USAGE_GUARD_CAPABILITY",
         "AGY_CAPABILITY",
         "DELIBERATE_BREAK_CAPABILITY",
+        "SYNTHESIS_CAPABILITY",
         "ROW_ACTS",
         "CONSUMER_ACT_SCOPES",
     )
