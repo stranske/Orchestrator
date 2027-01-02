@@ -162,6 +162,8 @@ def test_vetoed_offers_do_not_enter_the_pooled_bar(tmp_path, monkeypatch, group)
             "hold": {"judged": hold_n - 1, "success": hold_n - 5, "pending": 0},
         }
         assert entries[pair]["pooled_bar_results"] == {pr: pr in clean for pr in before_veto}
+        # The pooled reader can filter some wrong-arm records. Check the raw assignments too.
+        assert {rec["target"] for rec in lh.arm_records(*pair, ledger=ledger)} == before_veto
         during_veto = _read(ledger, clean, pair=pair, now=veto_at, status="vetoed")
         assert during_veto["rate"] == rate_before_veto[pair] > 0
         assert during_veto["reach"] == {
@@ -178,6 +180,10 @@ def test_vetoed_offers_do_not_enter_the_pooled_bar(tmp_path, monkeypatch, group)
     ledger = capabilities.load(ledger_path, create=False)
     for pair in group:
         entry = entries[pair]
+        resumed = lh.arm_records(*pair, ledger=ledger, since=veto_at)
+        assert {rec["target"]: (rec["arm"], rec["ts"]) for rec in resumed} == {
+            pr: (lh.arm(*pair, pr), reoffered_at) for pr in reoffered
+        }
         reading = _read(ledger, clean, pair=pair, now=reoffered_at, entry=entry)
         assert reading["frozen"] is None
         assert reading["counts"]["invoke"]["pending"] == reading["counts"]["hold"]["pending"] == 1
@@ -311,20 +317,20 @@ def test_an_unread_source_is_unmeasured_and_the_hold_validates(tmp_path, monkeyp
 NOW = 1798300000  # 2026-12-26
 
 
-def _hold(stop="2027-07-16"):
+def _hold(stop="2027-07-16", *, pair=WATCH):
     return {
         "probe": "lane_verdict_bar",
         "measure": "clean delivery, 56 judged a side",
         "source": "owner decision 2026-12-23",
-        "params": {"hook": "closer:stall", "capability": WATCH[1]},
+        "params": {"hook": pair[0], "capability": pair[1]},
         "on_fail": "retire",
         **({"stop": stop} if stop else {}),
     }
 
 
-def _renew(path, condition, *, now=NOW):
+def _renew(path, condition, *, now=NOW, capability=WATCH[1]):
     return capabilities.renew(
-        WATCH[1],
+        capability,
         reason="one test for both notes",
         evidence_refs=["stranske/Orchestrator#2014"],
         condition=condition,
@@ -333,12 +339,16 @@ def _renew(path, condition, *, now=NOW):
     )
 
 
-def test_early_pooled_pass_renews_the_hold_when_the_window_can_extend_it(tmp_path, monkeypatch):
+def test_early_pooled_pass_renews_both_holds_when_the_window_can_extend_them(tmp_path, monkeypatch):
     path = tmp_path / "capabilities.json"
     monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path))
-    capabilities.register(WATCH[1], {"status": "generated"}, path=path)
-    hold = _renew(path, _hold(stop="2027-06-30"))
-    before = capabilities.load(path, create=False)[WATCH[1]]
+    stop = "2027-06-30"
+    held_ids = {cid for _, cid in lh.STOP_NOTES}
+    for pair in lh.STOP_NOTES:
+        cid = pair[1]
+        capabilities.register(cid, {"status": "generated"}, path=path)
+        _renew(path, _hold(stop=stop, pair=pair), capability=cid)
+    before = capabilities.load(path, create=False)
 
     early_at = calendar.timegm((2027, 4, 1, 0, 0, 0))
     bar = lh.bar_for(*WATCH)
@@ -349,28 +359,32 @@ def test_early_pooled_pass_renews_the_hold_when_the_window_can_extend_it(tmp_pat
         [(WATCH[1], target, T0, "invoke") for target in sorted(clean)]
         + [(KEEPALIVE[1], target, T0, "hold") for target in controls]
     )
-    entry = {}
-    reading = _read(ledger, clean, now=early_at, entry=entry)
-    assert reading["frozen"]["verdict"] == "PASS"
-    lh.save_state({WATCH[0]: {WATCH[1]: entry}})
+    entries: dict[str, dict] = {}
+    for pair in lh.STOP_NOTES:
+        entry = entries.setdefault(pair[1], {})
+        reading = _read(ledger, clean, pair=pair, now=early_at, entry=entry)
+        assert reading["frozen"]["verdict"] == "PASS"
+    lh.save_state({WATCH[0]: entries})
 
     early = renewal_conditions.settle(now=early_at, path=path, env={}, acting={})
-    assert early["counts"]["pass"] == 1
-    assert early["still_held"] == [WATCH[1]]
-    assert capabilities.load(path, create=False)[WATCH[1]] == before
+    assert early["counts"]["pass"] == len(held_ids)
+    assert set(early["still_held"]) == held_ids
+    assert capabilities.load(path, create=False) == before
 
     ttl = capabilities.GATED_TTL_DAYS * DAY
-    later_at = hold["expiry"] - ttl + DAY
+    later_at = before[WATCH[1]]["expiry"] - ttl + DAY
     later = renewal_conditions.settle(now=later_at, path=path, env={}, acting={})
     assert later["still_held"] == []
-    (settled,) = later["settled"]
-    assert settled["action"] == "renewed"
-    after = capabilities.load(path, create=False)[WATCH[1]]
-    assert after["expiry"] == later_at + ttl
-    assert capabilities.pending_condition(after) is None
+    assert {done["capability_id"]: done["action"] for done in later["settled"]} == dict.fromkeys(
+        held_ids, "renewed"
+    )
+    after = capabilities.load(path, create=False)
+    for cid in held_ids:
+        assert after[cid]["expiry"] == later_at + ttl > before[cid]["expiry"]
+        assert capabilities.pending_condition(after[cid]) is None
     again = renewal_conditions.settle(now=later_at + DAY, path=path, env={}, acting={})
     assert again["settled"] == []
-    assert capabilities.load(path, create=False)[WATCH[1]] == after
+    assert capabilities.load(path, create=False) == after
 
 
 def test_a_hold_runs_to_the_stop_its_condition_names(tmp_path):
