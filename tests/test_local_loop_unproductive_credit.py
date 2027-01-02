@@ -1219,6 +1219,50 @@ def test_backfill_lineage_preserves_productive_peer_and_recovers_stale_role(
         assert c.execute("SELECT COUNT(*) FROM completion_events").fetchone()[0] == events_after
 
 
+def test_backfill_restores_pending_pass_on_already_excluded_lineage(in_memory_brain: Path):
+    target = "o/r#2389"
+    role = "role:triage"
+    excluded_run, passed_run, unadjudicated_run = "work:1", "work:2", "work:3"
+    feedback.record_role_run(role, "triage", target, "codex")
+    for run_id in (excluded_run, passed_run, unadjudicated_run):
+        feedback.record_run(
+            run_id, target, "implement", "cursor", influenced_by_role_run_ids=[role]
+        )
+    feedback.record_outcome(
+        excluded_run,
+        merged=True,
+        adjudicated_verdict="PASS",
+        durability="durable",
+        failure_class=feedback.UNPRODUCTIVE_LOCAL_ROUND,
+    )
+    feedback.record_outcome(passed_run, merged=True, adjudicated_verdict="PASS")
+    feedback.record_outcome(unadjudicated_run, merged=True, ci_status="success")
+
+    # Recreate the persisted role outcome from the old aggregate's unadjudicated winner.
+    with feedback._conn() as c:
+        c.execute(
+            "UPDATE outcomes SET adjudicated_verdict=NULL, ci_status='success' WHERE run_id=?",
+            (role,),
+        )
+    state_file = in_memory_brain / "o__r_2389.json"
+    state_file.write_text(
+        json.dumps({"target": target, "rounds": [{"run_id": excluded_run, "productive": False}]}),
+        encoding="utf-8",
+    )
+
+    summary = outcomes.backfill_unproductive_local_rounds(in_memory_brain)
+
+    assert summary["changed"] == 0, summary
+    assert summary["already_excluded"] == 1, summary
+    with feedback._conn() as c:
+        mirrored = c.execute(
+            "SELECT adjudicated_verdict, durability, ci_status, failure_class "
+            "FROM outcomes WHERE run_id=?",
+            (role,),
+        ).fetchone()
+    assert mirrored == ("PASS", "pending", None, None)
+
+
 def test_backfill_stale_role_check_matches_propagation_guards(isolated_brain: Path):
     """Stale-role recovery skips non-role source runs (idempotent) and heals non-excluded classes."""
     now = int(time.time())
