@@ -10,7 +10,9 @@ that changes ``.github/workflows/autofix-versions.env`` pin values, require gree
 that head, successful ``measure lint baseline`` and ``record lint baseline PR (main only)`` jobs
 on the push CI run, an open or merged automated non-draft ``chore(ci): record lint baseline`` PR
 from ``record-lint-baseline``, and no separately merged manual baseline-only PR to ``main`` in
-the evidence window (failing closed if PR files are unreadable). Recorder no-op alone records
+the evidence window. It ends at docs PR creation, or at recorder job completion if the stable PR
+predates the pin merge. The probe fails closed if the reused PR boundary or manual PR files are
+unreadable. Recorder no-op alone records
 ``recorder_outcome="no_pr_needed"`` without setting ``ready=True``.
 """
 
@@ -367,22 +369,28 @@ def _run_for_head(
     return None
 
 
-def _lint_baseline_jobs_ok(run_id: int, *, gh_fn: Callable[[list[str]], Any]) -> tuple[bool, str]:
+def _lint_baseline_jobs_ok(
+    run_id: int, *, gh_fn: Callable[[list[str]], Any]
+) -> tuple[bool, str, str]:
     payload = _gh_json(
         ["run", "view", str(run_id), "-R", REPO, "--json", "jobs"],
         gh_fn=gh_fn,
     )
     jobs = payload.get("jobs") if isinstance(payload, dict) else None
     if not isinstance(jobs, list):
-        return False, "ci jobs unreadable"
-    by_name = {str(j.get("name") or ""): str(j.get("conclusion") or "") for j in jobs}
+        return False, "ci jobs unreadable", ""
+    by_name = {str(job.get("name") or ""): job for job in jobs}
     missing = [name for name in (MEASURE_JOB, RECORD_JOB) if name not in by_name]
     if missing:
-        return False, f"missing jobs: {', '.join(missing)}"
-    bad = [name for name in (MEASURE_JOB, RECORD_JOB) if by_name[name] != "success"]
+        return False, f"missing jobs: {', '.join(missing)}", ""
+    bad = [
+        f"{name}={by_name[name].get('conclusion') or ''}"
+        for name in (MEASURE_JOB, RECORD_JOB)
+        if by_name[name].get("conclusion") != "success"
+    ]
     if bad:
-        return False, f"jobs not success: {', '.join(f'{n}={by_name[n]}' for n in bad)}"
-    return True, "lint baseline jobs success"
+        return False, f"jobs not success: {', '.join(bad)}", ""
+    return True, "lint baseline jobs success", str(by_name[RECORD_JOB].get("completedAt") or "")
 
 
 def _docs_pr_matches_merge(
@@ -589,7 +597,9 @@ def evaluate(*, gh_fn: Callable[[list[str]], Any] | None = None) -> dict[str, An
         if str(gate.get("conclusion") or "") != "success":
             out["reason"] = f"Gate conclusion {gate.get('conclusion')!r}"
             return out
-        jobs_ok, jobs_note = _lint_baseline_jobs_ok(int(ci["databaseId"]), gh_fn=gh)
+        jobs_ok, jobs_note, recorder_finished_at = _lint_baseline_jobs_ok(
+            int(ci["databaseId"]), gh_fn=gh
+        )
         out["lint_baseline_jobs"] = jobs_note
         if not jobs_ok:
             out["reason"] = jobs_note
@@ -604,6 +614,12 @@ def evaluate(*, gh_fn: Callable[[list[str]], Any] | None = None) -> dict[str, An
                 "state": docs.get("state"),
             }
             window_end = str(docs.get("createdAt") or docs.get("mergedAt") or "")
+            if merge_at and window_end < merge_at:
+                # Completion bounds the body edit without relying on unrelated later PR updates.
+                if recorder_finished_at < merge_at:
+                    out["reason"] = "recorder completion time unavailable for reused docs PR"
+                    return out
+                window_end = recorder_finished_at
             manual = _manual_baseline_pr_between(
                 gh_fn=gh,
                 merge_at=merge_at,

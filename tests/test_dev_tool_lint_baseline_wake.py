@@ -356,7 +356,11 @@ def _happy_gh(
             return {
                 "jobs": [
                     {"name": wake.MEASURE_JOB, "conclusion": "success"},
-                    {"name": wake.RECORD_JOB, "conclusion": "success"},
+                    {
+                        "name": wake.RECORD_JOB,
+                        "conclusion": "success",
+                        "completedAt": "2026-12-30T13:15:00Z",
+                    },
                 ]
             }
         if argv[:2] == ["pr", "list"] and "--state" in argv:
@@ -726,7 +730,16 @@ def test_evaluate_rejects_closed_draft_docs_pr():
     assert result["ready"] is False
 
 
-def test_evaluate_rejects_manual_baseline_pr_in_interval():
+@pytest.mark.parametrize(
+    ("docs_created_at", "manual_merged_at", "veto"),
+    [
+        ("2026-12-30T13:00:00Z", "2026-12-30T12:30:00Z", True),
+        ("2026-12-30T13:00:00Z", "2026-12-30T13:10:00Z", False),
+        ("2026-12-29T12:00:00Z", "2026-12-30T12:30:00Z", True),
+        ("2026-12-29T12:00:00Z", "2026-12-30T13:16:00Z", False),
+    ],
+)
+def test_evaluate_rejects_manual_baseline_pr_in_interval(docs_created_at, manual_merged_at, veto):
     head = "feedface" + "0" * 32
 
     def gh(argv: list[str]):
@@ -736,16 +749,16 @@ def test_evaluate_rejects_manual_baseline_pr_in_interval():
                     "number": 50,
                     "title": "docs: refresh recorded measurements",
                     "body": "manual baseline refresh",
-                    "mergedAt": "2026-12-30T12:30:00Z",
+                    "mergedAt": manual_merged_at,
                 }
             ]
         if argv[:2] == ["pr", "view"]:
             return {"files": [{"path": wake.BASELINE_DOC}]}
-        return _happy_gh(head)(argv)
+        return _happy_gh(head, docs_created_at=docs_created_at)(argv)
 
     result = wake.evaluate(gh_fn=gh)
-    assert result["ready"] is False
-    assert "manual baseline PR" in result["reason"]
+    assert result["ready"] is not veto, result
+    assert result.get("manual_baseline_pr") == (50 if veto else None)
 
 
 def test_state_path_honors_empty_orch_state_dir(monkeypatch, tmp_path):
@@ -1100,7 +1113,7 @@ def test_run_for_head_gate_does_not_require_push_event():
 
 
 def test_lint_baseline_jobs_unreadable():
-    ok, note = wake._lint_baseline_jobs_ok(1, gh_fn=lambda _argv: {"status": "completed"})
+    ok, note, _ = wake._lint_baseline_jobs_ok(1, gh_fn=lambda _argv: {"status": "completed"})
     assert ok is False
     assert note == "ci jobs unreadable"
 
