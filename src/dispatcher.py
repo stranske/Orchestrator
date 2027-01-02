@@ -1295,12 +1295,12 @@ def _cursor_chat_entry_tokens(
             nested_chat_dirs.append(child)
     if not nested_chat_dirs:
         return {entry.name}
-    tokens: set[str] = set()
+    nested_tokens: set[str] = set()
     for child in nested_chat_dirs:
         child_cwd = _cursor_chat_worktree(child, runtime_root)
         if child_cwd is None or child_cwd in live_worktrees:
-            tokens.add(child.name)
-    return tokens
+            nested_tokens.add(child.name)
+    return nested_tokens
 
 
 def _cursor_project_slugs(worktrees: set[str], normalized: set[str]) -> set[str]:
