@@ -468,3 +468,90 @@ def test_subject_target_reads_both_meta_shapes():
     assert exp_abcd.subject_target({"subject": {"target": "o/r#5"}}) == "o/r#5"
     assert exp_abcd.subject_target({"subject": {}}) is None
     assert exp_abcd.subject_target({}) is None
+
+
+def test_strategy_experiments_heartbeat_path_from_tick_is_reachable_in_audit(tmp_path, monkeypatch):
+    """Regression for #2347: tick.py must reach strategy_experiment.py's invocation heartbeat.
+
+    Before the fix, strategy_experiment.py only emitted a heartbeat inside main() while tick.py
+    called record_producer_strategy() and emitted the heartbeat itself, so the activation audit
+    flagged strategy-experiments as heartbeat_off_path.
+    """
+    import capability_activation_audit as audit
+
+    ledger = tmp_path / "audit-capabilities.json"
+    capabilities.seed_declared(ledger)
+    cap = capabilities.load_declared(ledger)["strategy-experiments"]
+
+    hb = audit.heartbeat_reachable(cap)
+    assert hb["status"] == "reachable", hb
+    assert "tick.py:record_producer_launch" in hb["via"], hb
+    assert "record_producer_launch" in hb["functions"], hb
+
+    row = audit.audit_capability(
+        "strategy-experiments",
+        cap,
+        emittable=set(),
+        templates=set(),
+        label_index={"repos": {}},
+    )
+    assert row["reachable"] is True, row
+    assert row["defects"] == [], row
+    assert "heartbeat_off_path" not in row["defects"], row
+
+    root, meta, _members = _pair_experiment(tmp_path, monkeypatch)
+    monkeypatch.setattr(exp_abcd, "EXP_DIR", root.parent)
+    pair_id = next(a["arm_id"] for a in meta["arms"] if a["strategy"] == "pair")
+    beats = []
+    monkeypatch.setattr(
+        capabilities, "production_heartbeat", lambda *a, **k: beats.append((a, k)) or True
+    )
+    launch_calls = []
+    real_launch = strategy_experiment.record_producer_launch
+
+    def spy_launch(*args, **kwargs):
+        launch_calls.append((args, kwargs))
+        return real_launch(*args, **kwargs)
+
+    monkeypatch.setattr(strategy_experiment, "record_producer_launch", spy_launch)
+    out = tick._record_producer_strategy(root.name, "a/b#7", pair_id)
+    assert len(launch_calls) == 1
+    assert out["heartbeat"] is True and "error" not in out, out
+    assert beats == [
+        (
+            ("strategy-experiments", "invocation"),
+            {
+                "ref": root.name,
+                "metadata": {
+                    "source": "experiment_producer",
+                    "target": "a/b#7",
+                    "arm_id": pair_id,
+                },
+            },
+        )
+    ]
+
+
+def test_record_producer_launch_isolates_metadata_and_heartbeat_errors(tmp_path, monkeypatch):
+    beats = []
+    monkeypatch.setattr(
+        capabilities, "production_heartbeat", lambda *a, **k: beats.append((a, k)) or True
+    )
+    out_missing = strategy_experiment.record_producer_launch(
+        "missing-exp", "a/b#8", "arm-pair", exp_dir=tmp_path
+    )
+    assert "error" in out_missing and out_missing["heartbeat"] is True, out_missing
+    assert len(beats) == 1
+
+    root, meta, _members = _pair_experiment(tmp_path, monkeypatch)
+    pair_id = next(a["arm_id"] for a in meta["arms"] if a["strategy"] == "pair")
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("ledger unavailable")
+
+    monkeypatch.setattr(capabilities, "production_heartbeat", boom)
+    out_hb_err = strategy_experiment.record_producer_launch(
+        root.name, "a/b#8", pair_id, exp_dir=root.parent
+    )
+    assert out_hb_err["metadata"] == str(root / "strategy.json"), out_hb_err
+    assert "RuntimeError: ledger unavailable" in out_hb_err["heartbeat_error"], out_hb_err
