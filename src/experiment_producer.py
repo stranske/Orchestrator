@@ -1115,27 +1115,101 @@ def _pytest_extra_args(canon: Path) -> list[str]:
     return []
 
 
-def _venv_has_pytest(canon: Path) -> bool:
-    python = Path(canon) / ".venv" / "bin" / "python"
-    if not python.exists():
+def _site_packages_has_pytest(site_dir: Path) -> bool:
+    """Return True when site_dir (or a plain path entry in its .pth files) installs pytest."""
+    if not site_dir.is_dir():
         return False
-    env = {
-        k: v
-        for k, v in os.environ.items()
-        if k not in {"PYTHONPATH", "PYTHONUSERBASE", "VIRTUAL_ENV"}
-    }
+    if (site_dir / "pytest" / "__init__.py").is_file() or (site_dir / "pytest.py").is_file():
+        return True
     try:
-        proc = subprocess.run(
-            [str(python), "-c", "import pytest"],
-            capture_output=True,
-            text=True,
-            env=env,
-            timeout=30,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
+        pth_files = sorted(site_dir.glob("*.pth"))
+    except OSError:
         return False
-    return proc.returncode == 0
+    for pth_file in pth_files:
+        try:
+            lines = pth_file.read_text(encoding="utf-8", errors="ignore").splitlines()
+        except OSError:
+            continue
+        for raw_line in lines:
+            line = raw_line.strip()
+            # Never execute Python startup hooks (`import ...`) in .pth files.
+            if not line or line.startswith("#") or line.startswith(("import ", "import\t")):
+                continue
+            try:
+                target = Path(line) if os.path.isabs(line) else site_dir / line
+                if (target / "pytest" / "__init__.py").is_file() or (
+                    target / "pytest.py"
+                ).is_file():
+                    return True
+            except (OSError, ValueError):
+                continue
+    return False
+
+
+def _venv_has_pytest(canon: Path) -> bool:
+    """Check whether canon/.venv has pytest statically without executing the clone's interpreter."""
+    venv_dir = Path(canon) / ".venv"
+    python = venv_dir / "bin" / "python"
+    if not python.is_file() or not os.access(python, os.X_OK):
+        return False
+
+    pyvenv_cfg: dict[str, str] = {}
+    cfg_path = venv_dir / "pyvenv.cfg"
+    if cfg_path.is_file():
+        try:
+            for line in cfg_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if "=" in line:
+                    key, _, val = line.partition("=")
+                    pyvenv_cfg[key.strip().lower()] = val.strip()
+        except OSError:
+            pass
+
+    version_str = pyvenv_cfg.get("version_info") or pyvenv_cfg.get("version") or ""
+    version_match = re.match(r"^(\d+\.\d+)", version_str)
+
+    def _candidate_site_dirs(prefix: Path, *, include_dist: bool = False) -> list[Path]:
+        dirs: list[Path] = []
+        pkg_names = ("site-packages", "dist-packages") if include_dist else ("site-packages",)
+        if version_match:
+            mm = version_match.group(1)
+            for lib_name in ("lib", "lib64"):
+                for suffix in ("", "t"):
+                    for pkg_name in pkg_names:
+                        dirs.append(prefix / lib_name / f"python{mm}{suffix}" / pkg_name)
+                if include_dist:
+                    dirs.append(prefix / lib_name / "python3" / "dist-packages")
+        else:
+            for lib_name in ("lib", "lib64"):
+                lib_dir = prefix / lib_name
+                if lib_dir.is_dir():
+                    for pkg_name in pkg_names:
+                        dirs.extend(sorted(lib_dir.glob(f"python*/{pkg_name}")))
+        return dirs
+
+    site_dirs = _candidate_site_dirs(venv_dir)
+    if pyvenv_cfg.get("include-system-site-packages", "").lower() == "true":
+        base_prefix_str = pyvenv_cfg.get("base-prefix")
+        home_str = pyvenv_cfg.get("home")
+        base_prefix = (
+            Path(base_prefix_str)
+            if base_prefix_str
+            else (Path(home_str).parent if home_str else None)
+        )
+        if base_prefix is not None:
+            site_dirs.extend(_candidate_site_dirs(base_prefix, include_dist=True))
+
+    seen: set[Path] = set()
+    for site_dir in site_dirs:
+        try:
+            resolved = site_dir.resolve()
+        except OSError:
+            continue
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        if _site_packages_has_pytest(site_dir):
+            return True
+    return False
 
 
 def _find_uv() -> str:
@@ -1372,7 +1446,16 @@ def freeze_test(repo, spec, exp_id, agent, base_sha, *, root, derive_fn=None):
         runner = _pytest_runner(canon)
         red = subprocess.run(
             _red_sandbox(
-                [*runner, path, "-q", "-p", "no:cacheprovider", f"--junitxml={report}"],
+                [
+                    *runner,
+                    path,
+                    "-q",
+                    "-p",
+                    "no:cacheprovider",
+                    "-o",
+                    "addopts=",
+                    f"--junitxml={report}",
+                ],
                 wt,
                 canon,
                 root,
@@ -1669,6 +1752,15 @@ def main():
                 '[project.optional-dependencies]\ndev = ["pytest>=8.0"]\n', encoding="utf-8"
             )
             assert _pytest_extra_args(canon) == ["--extra", "dev"]
+            assert not _venv_has_pytest(canon)
+            fake_py = canon / ".venv" / "bin" / "python"
+            fake_py.parent.mkdir(parents=True)
+            fake_py.write_text("#!/bin/sh\nexit 99\n", encoding="utf-8")
+            fake_py.chmod(0o755)
+            fake_site = canon / ".venv" / "lib" / "python3.14" / "site-packages"
+            (fake_site / "pytest").mkdir(parents=True)
+            (fake_site / "pytest" / "__init__.py").write_text("", encoding="utf-8")
+            assert _venv_has_pytest(canon)
             assert not issubclass(TestEnvironmentError, FrozenTestError)
             env = _red_environment("codex", canon)
             assert env["HOME"] == str(canon)
