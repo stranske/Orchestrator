@@ -184,12 +184,17 @@ def test_accepted_role_outcome_auto_links(
     assert mirrored == ("PASS", "durable"), "accepted role outcome was not mirrored"
 
 
-@pytest.mark.parametrize("peer_verifier_verdict", [None, "PASS"])
+@pytest.mark.parametrize(
+    ("peer_verifier_verdict", "peer_merged"),
+    [(None, None), ("PASS", None), (None, True)],
+    ids=["no-verdict", "verifier-only", "merged-without-verdict"],
+)
 @pytest.mark.parametrize("pass_first", [True, False], ids=["pass-first", "peer-first"])
 @pytest.mark.parametrize("link_after_outcome", [False, True], ids=["at-dispatch", "late-link"])
 def test_pending_pass_survives_unadjudicated_acting_run(
     isolated_feedback: Path,
     peer_verifier_verdict: str | None,
+    peer_merged: bool | None,
     pass_first: bool,
     link_after_outcome: bool,
 ) -> None:
@@ -207,9 +212,9 @@ def test_pending_pass_survives_unadjudicated_acting_run(
         )
     outcomes = (
         (passed_run, {"adjudicated_verdict": "PASS", "merged": True}),
-        (pending_run, {"verifier_verdict": peer_verifier_verdict}),
+        (pending_run, {"verifier_verdict": peer_verifier_verdict, "merged": peer_merged}),
     )
-    # The peer has the larger run ID and neither adjudication nor a recorded merge.
+    # The peer has the larger run ID but no adjudicated verdict.
     for run_id, verdicts in outcomes if pass_first else reversed(outcomes):
         feedback.record_outcome(run_id, durability="pending", **verdicts)
         if link_after_outcome:
@@ -245,7 +250,7 @@ def test_pending_pass_survives_unadjudicated_acting_run(
     )
     with feedback._conn() as conn:
         mirrored = conn.execute(role_outcome_sql, (role_run_id,)).fetchone()
-    assert mirrored == (peer_verifier_verdict, None, None, "pending", None, "failure")
+    assert mirrored == (peer_verifier_verdict, None, peer_merged, "pending", None, "failure")
 
 
 def test_pending_pass_recovers_after_acting_failure_is_excluded(isolated_feedback: Path) -> None:
