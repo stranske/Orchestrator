@@ -37,6 +37,7 @@ import sys
 import tempfile
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -60,8 +61,10 @@ DIFF_LINE_KEEP_BYTES = 1024
 # once as a source and once as its before-source. Bounding, in order, each step recorded on the case:
 # (1) an acceptance artifact that is the same blob as a source record carries `bytes_ref`, not a copy;
 # (2) only when still over the limit and the diff patch is complete, before-sources drop their bytes
-# (they are the after bytes minus the patch); (3) then the largest after-sources do, likewise. A case
-# still over the limit, or one whose patch is truncated, is refused as before.
+# (they are the after bytes minus the patch); (3) then the largest after-sources do, and with both sides
+# gone only the lines the patch shows remain, so an abstention on that packet may be retried when the
+# bytes return (`_available_blobs`). A case still over the limit, or one whose patch is truncated, is
+# refused as before.
 OMITTED_OVER_LIMIT = "over the source byte limit; the change is in the complete diff_patch"
 OMITTED_NOT_UTF8 = "not UTF-8; the change is in the complete diff_patch"
 OMITTED_PROMPT_BOUND = "left out to fit the prompt bound; the change is in the complete diff_patch"
@@ -83,6 +86,15 @@ _OMITTED_BLOB_REASONS = frozenset({OMITTED_PROMPT_BOUND, OMITTED_OVER_LIMIT, OMI
 # they cannot drift apart again.
 DISPATCH_TIMEOUT_S = 600
 NATIVE_JOURNAL_APPLICATION_ID = 1313097550
+# How a revision treats the prompt-bounding encodings of a Git blob. Each rule has keyed paid receipts,
+# so the earlier ones stay computable: a stored key is authenticated under the rule that wrote it.
+NORMALIZE_VERBATIM = "verbatim"  # before #1660: nothing is stripped
+NORMALIZE_EVERY_OMISSION = "every_omission"  # #1660: every known omission marker is stripped
+NORMALIZE_TOUCHED_PATH = "touched_path"  # #2328: stripped when the patch has any hunk on the path
+NORMALIZE_RECOVERABLE = "recoverable"  # #2403: stripped when the supplied bytes rebuild the blob
+_EARLIER_NORMALIZATIONS = (NORMALIZE_VERBATIM, NORMALIZE_EVERY_OMISSION, NORMALIZE_TOUCHED_PATH)
+# (repository path, blob sha, sha256, byte length)
+_BlobKey = tuple[str, str, str, int]
 
 
 def _valid_native_receipt(result: object, record: dict | None = None) -> bool:
@@ -200,7 +212,7 @@ class NativeAttemptJournal:
                     result, {"backend_run_id": backend_run_id, "raw_response": raw_response}
                 ):
                     return {"reserved": False, "attempt_id": None, "state": "validated_binary"}
-                if legacy_match is None and _matches_legacy_native_revision(
+                if legacy_match is None and _blocks_native_revision(
                     {
                         "attempt_id": prior_attempt_id,
                         "material_revision": prior_revision,
@@ -290,34 +302,30 @@ class NativeAttemptJournal:
         *,
         report_sha256: str | None = None,
         criterion_provenance: dict | None = None,
+        case: roles.CollectedAdjudicationCase | dict | None = None,
     ) -> dict | None:
+        """Return this revision's receipt, preferring a binary one.
+
+        With ``case``, a receipt for the same blobs at another packet size also qualifies.
+        """
         with sqlite3.connect(self.path) as conn:
             conn.row_factory = sqlite3.Row
-            row = conn.execute(
-                "SELECT * FROM native_attempts WHERE case_id=? AND material_revision=? "
-                "AND state='validated'",
-                (case_id, revision),
-            ).fetchone()
-            if row is not None:
-                exact = dict(row)
-                if (report_sha256 is None or exact.get("report_sha256") == report_sha256) and (
-                    criterion_provenance is None
-                    or _receipt_criterion_provenance(exact) == criterion_provenance
-                ):
-                    return exact
             candidates = [
                 dict(item)
                 for item in conn.execute(
                     "SELECT * FROM native_attempts WHERE case_id=? AND state='validated' "
-                    "ORDER BY created_at DESC, attempt_id DESC",
-                    (case_id,),
+                    "ORDER BY material_revision=? DESC, created_at DESC, attempt_id DESC",
+                    (case_id, revision),
                 ).fetchall()
             ]
         matches = [
             item
             for item in candidates
             if (report_sha256 is None or item.get("report_sha256") == report_sha256)
-            and _matches_legacy_native_revision(item, revision)
+            and (
+                item["material_revision"] == revision
+                or _receipt_covers_revision(item, revision, case=case)
+            )
             and (
                 criterion_provenance is None
                 or _receipt_criterion_provenance(item) == criterion_provenance
@@ -381,7 +389,11 @@ def _unquote_git_diff_path(token: str, prefix: str) -> str | None:
 
 
 def _diff_patch_covered_paths(diff_patch: object, diff_summary: object) -> set[str]:
-    """Return changed paths supplied by a complete, unclipped ``diff_patch``."""
+    """Return changed paths a complete, unclipped ``diff_patch`` has any textual hunk for.
+
+    The #2328 recoverability rule, kept only to authenticate receipts it keyed. A hunk does not carry
+    the file's unchanged lines; ``_available_blobs`` is the current rule.
+    """
     if not isinstance(diff_patch, dict):
         return set()
     if diff_patch.get("truncated", False) or diff_patch.get("text_omitted"):
@@ -490,95 +502,199 @@ def _diff_patch_binary_paths(diff_patch: object, diff_summary: object) -> frozen
     return frozenset(binary)
 
 
+def _blob_key(section: str, item: object) -> _BlobKey | None:
+    """Identify a collected record's Git blob, or None when the record is not well-formed."""
+    if not isinstance(item, dict):
+        return None
+    path = _record_git_path(section, item)
+    blob_sha, sha256, length = item.get("blob_sha"), item.get("sha256"), item.get("byte_length")
+    if (
+        path is None
+        or not isinstance(blob_sha, str)
+        or not isinstance(sha256, str)
+        or type(length) is not int
+    ):
+        return None
+    return path, blob_sha, sha256, length
+
+
+def _blob_records(collection: dict) -> Iterator[tuple[str, dict]]:
+    """Yield each collected record that prompt bounding may have stripped of its bytes."""
+    for section in ("sources", "before_sources", "acceptance_artifacts"):
+        records = collection.get(section)
+        for item in records if isinstance(records, list) else []:
+            if isinstance(item, dict):
+                yield section, item
+
+
+def _supplied_blobs(collection: dict) -> dict[_BlobKey, str]:
+    """Map each blob whose complete, hash-verified bytes the packet carries to those bytes."""
+    supplied: dict[_BlobKey, str] = {}
+    for section, item in _blob_records(collection):
+        key = _blob_key(section, item)
+        if key is not None and _has_verified_blob_bytes(item):
+            supplied[key] = item["bytes_utf8"]
+    return supplied
+
+
+def _lf_lines(text: str) -> list[str]:
+    """Split on LF only, as git does; ``splitlines`` also splits on form feeds and others."""
+    lines = [line + "\n" for line in text.split("\n")]
+    lines[-1] = lines[-1][:-1]
+    return lines if lines[-1] else lines[:-1]
+
+
+_HUNK_HEADER_RE = re.compile(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+# (old start line, new start line, [(tag, line), ...])
+_Hunk = tuple[int, int, list[tuple[str, str]]]
+
+
+def _patch_file_hunks(diff_patch: object) -> list[tuple[str | None, str | None, list[_Hunk]]]:
+    """Parse a complete ``diff_patch`` into (old path, new path, hunks) for each textual file."""
+    if not isinstance(diff_patch, dict):
+        return []
+    text = diff_patch.get("text")
+    if diff_patch.get("truncated") or diff_patch.get("text_omitted") or not isinstance(text, str):
+        return []
+    files: list[tuple[str | None, str | None, list[_Hunk]]] = []
+    old_path: str | None = None
+    new_path: str | None = None
+    hunks: list[_Hunk] = []
+    old_left = new_left = 0
+    for line in _lf_lines(text):
+        if old_left > 0 or new_left > 0:
+            if line.startswith("\\"):  # "\ No newline at end of file"
+                tag, content = hunks[-1][2][-1]
+                hunks[-1][2][-1] = (tag, content.removesuffix("\n"))
+                continue
+            tag = line[0]
+            hunks[-1][2].append((tag, line[1:]))
+            old_left -= tag != "+"
+            new_left -= tag != "-"
+        elif line.startswith("diff "):
+            old_path = new_path = None
+            hunks = []
+        elif line.startswith("--- "):
+            old_path = _unquote_git_diff_path(line[4:].rstrip("\n").split("\t", 1)[0], "a/")
+        elif line.startswith("+++ "):
+            new_path = _unquote_git_diff_path(line[4:].rstrip("\n").split("\t", 1)[0], "b/")
+            hunks = []
+            files.append((old_path, new_path, hunks))
+        elif line.startswith("\\") and hunks and hunks[-1][2]:
+            tag, content = hunks[-1][2][-1]
+            hunks[-1][2][-1] = (tag, content.removesuffix("\n"))
+        elif (header := _HUNK_HEADER_RE.match(line)) and files:
+            hunks.append((int(header[1]), int(header[3]), []))
+            old_left = int(header[2] or 1)
+            new_left = int(header[4] or 1)
+    raw_shortened = diff_patch.get("shortened_lines")
+    shortened = {
+        item.get("path")
+        for item in (raw_shortened if isinstance(raw_shortened, list) else [])
+        if isinstance(item, dict)
+    } - {None}
+    return [item for item in files if not shortened & {item[0], item[1]}]
+
+
+def _rebuild_side(hunks: list[_Hunk], other_side: str, *, after: bool) -> str:
+    """Rebuild one side of a file from the other side plus its hunks; the caller checks the hash.
+
+    An empty ``other_side`` yields only the lines the hunks carry, which is the whole file when it
+    was added, deleted or short enough to be all context.
+    """
+    source = _lf_lines(other_side)
+    dropped, added = ("-", "+") if after else ("+", "-")
+    rebuilt: list[str] = []
+    position = 0
+    for old_start, new_start, lines in hunks:
+        consumed = sum(tag != added for tag, _ in lines)
+        start = old_start if after else new_start
+        index = start - 1 if consumed else start
+        rebuilt.extend(source[position:index])
+        rebuilt.extend(content for tag, content in lines if tag != dropped)
+        position = index + consumed
+    rebuilt.extend(source[position:])
+    return "".join(rebuilt)
+
+
+def _available_blobs(ground: dict) -> set[_BlobKey]:
+    """Return the blobs whose complete bytes the judge of this packet has.
+
+    Either a record supplies them, or the patch rebuilds them: from the file's other supplied side, or
+    alone when it carries the whole file. The recorded sha256 must match, so a patch that only
+    touches the file never counts.
+    """
+    collection = ground.get("collected_evidence")
+    if not isinstance(collection, dict):
+        return set()
+    supplied = _supplied_blobs(collection)
+    available = set(supplied)
+    missing = {
+        key
+        for section, item in _blob_records(collection)
+        if item.get("bytes_omitted") in _OMITTED_BLOB_REASONS
+        and (key := _blob_key(section, item)) is not None
+    } - available
+    if not missing:
+        return available
+    for old_path, new_path, hunks in _patch_file_hunks(ground.get("diff_patch")):
+        for path, other_path, after in ((new_path, old_path, True), (old_path, new_path, False)):
+            wanted = {key for key in missing if key[0] == path}
+            if not wanted:
+                continue
+            others = [text for key, text in supplied.items() if key[0] == other_path]
+            for other_side in ["", *others]:
+                data = _rebuild_side(hunks, other_side, after=after).encode(
+                    "utf-8", errors="surrogatepass"
+                )
+                digest = hashlib.sha256(data).hexdigest()
+                available.update(key for key in wanted if key[2:] == (digest, len(data)))
+    return available
+
+
 def _normalize_substantive_blobs(
-    collection: dict,
-    *,
-    diff_patch: object = None,
-    diff_summary: object = None,
+    collection: dict, *, recoverable: Callable[[_BlobKey], bool]
 ) -> None:
     """Strip prompt-bounding transport encodings from cryptographically bound Git blobs.
 
-    ``bytes_utf8`` and valid ``bytes_ref`` references normalize away because ``blob_sha``,
-    ``sha256`` and ``byte_length`` already bind the exact bytes. A ``bytes_omitted`` marker is
-    normalized away only when the judge can recover that blob's evidence from another supplied
-    record in the collection or from a complete, unclipped ``diff_patch`` covering that path.
+    Verified ``bytes_utf8`` normalizes away because ``blob_sha``, ``sha256`` and ``byte_length``
+    already bind the exact bytes. A ``bytes_omitted`` marker, or a valid ``bytes_ref``, normalizes
+    away only when ``recoverable`` says the judge has that blob's bytes.
     """
     sources_by_path = {
         item["path"]: item
         for item in collection.get("sources", [])
         if isinstance(item, dict) and isinstance(item.get("path"), str)
     }
-    supplied_blobs: set[tuple[str, str, str, int]] = set()
-    for section in ("sources", "before_sources", "acceptance_artifacts"):
-        records = collection.get(section)
-        if not isinstance(records, list):
+    for section, item in _blob_records(collection):
+        key = _blob_key(section, item)
+        if key is None:
             continue
-        for item in records:
-            if not isinstance(item, dict) or not _has_verified_blob_bytes(item):
-                continue
-            path = _record_git_path(section, item)
-            if path is not None:
-                supplied_blobs.add((path, item["blob_sha"], item["sha256"], item["byte_length"]))
-    patch_paths = _diff_patch_covered_paths(diff_patch, diff_summary)
-    recoverable_sources: set[tuple[str, str, str, int]] = set()
-    for path, src in sources_by_path.items():
-        if (
-            not isinstance(src.get("blob_sha"), str)
-            or not isinstance(src.get("sha256"), str)
-            or type(src.get("byte_length")) is not int
+        if "bytes_utf8" in item:
+            if _has_verified_blob_bytes(item):
+                item.pop("bytes_utf8")
+        elif (
+            section == "acceptance_artifacts"
+            and isinstance(item.get("bytes_ref"), str)
+            and item["bytes_ref"].startswith("source:")
         ):
-            continue
-        blob_key = (path, src["blob_sha"], src["sha256"], src["byte_length"])
-        if blob_key in supplied_blobs or (
-            src.get("bytes_omitted") in _OMITTED_BLOB_REASONS and path in patch_paths
-        ):
-            recoverable_sources.add(blob_key)
-
-    for key in ("sources", "before_sources", "acceptance_artifacts"):
-        records = collection.get(key)
-        if not isinstance(records, list):
-            continue
-        for item in records:
+            ref_path = item["bytes_ref"].removeprefix("source:")
+            ref_source = sources_by_path.get(ref_path)
             if (
-                not isinstance(item, dict)
-                or not isinstance(item.get("sha256"), str)
-                or not isinstance(item.get("blob_sha"), str)
-                or type(item.get("byte_length")) is not int
+                item.get("location") == f"git-path:{ref_path}"
+                and ref_source is not None
+                and _blob_key("sources", ref_source) == key
+                and recoverable(key)
             ):
-                continue
-            if "bytes_utf8" in item:
-                if _has_verified_blob_bytes(item):
-                    item.pop("bytes_utf8")
-            elif (
-                key == "acceptance_artifacts"
-                and isinstance(item.get("bytes_ref"), str)
-                and item["bytes_ref"].startswith("source:")
-            ):
-                ref_path = item["bytes_ref"].removeprefix("source:")
-                ref_source = sources_by_path.get(ref_path)
-                ref_key = (ref_path, item["blob_sha"], item["sha256"], item["byte_length"])
-                if (
-                    item.get("location") == f"git-path:{ref_path}"
-                    and ref_source is not None
-                    and ref_source.get("blob_sha") == item["blob_sha"]
-                    and ref_source.get("sha256") == item["sha256"]
-                    and ref_source.get("byte_length") == item["byte_length"]
-                    and ref_key in recoverable_sources
-                ):
-                    item.pop("bytes_ref")
-            elif item.get("bytes_omitted") in _OMITTED_BLOB_REASONS:
-                path = _record_git_path(key, item)
-                if path is not None and (
-                    (path, item["blob_sha"], item["sha256"], item["byte_length"]) in supplied_blobs
-                    or path in patch_paths
-                ):
-                    item.pop("bytes_omitted")
+                item.pop("bytes_ref")
+        elif item.get("bytes_omitted") in _OMITTED_BLOB_REASONS and recoverable(key):
+            item.pop("bytes_omitted")
 
 
 def _compute_native_substantive_revision(
     case: roles.CollectedAdjudicationCase | dict,
     *,
-    normalize_blobs: bool,
+    normalization: str,
 ) -> str:
     """Compute a spending/receipt key excluding administrative ownership and transport prose."""
     packet = (
@@ -634,12 +750,20 @@ def _compute_native_substantive_revision(
                 "material_digest": replay.get("material_digest"),
                 "historical_execution": "UNKNOWN; fresh replay does not establish native-attempt history",
             }
-    if normalize_blobs:
+    if normalization == NORMALIZE_EVERY_OMISSION:
+        _normalize_substantive_blobs(material["collection"], recoverable=lambda _key: True)
+    elif normalization == NORMALIZE_TOUCHED_PATH:
+        supplied = _supplied_blobs(collection)
+        touched = _diff_patch_covered_paths(ground.get("diff_patch"), ground.get("diff_summary"))
         _normalize_substantive_blobs(
-            material["collection"],
-            diff_patch=ground.get("diff_patch"),
-            diff_summary=ground.get("diff_summary"),
+            material["collection"], recoverable=lambda key: key in supplied or key[0] in touched
         )
+    elif normalization == NORMALIZE_RECOVERABLE:
+        # Named in the key, so it never equals an earlier rule's key for a different packet: #1660
+        # stored an omitted packet under the key its restored packet would otherwise get.
+        material["normalization"] = NORMALIZE_RECOVERABLE
+        available = _available_blobs(ground)
+        _normalize_substantive_blobs(material["collection"], recoverable=available.__contains__)
     requirements = material["collection"].get("requirements")
     if isinstance(requirements, dict) and isinstance(requirements.get("source_paths"), list):
         requirements["source_paths"].sort()
@@ -653,12 +777,12 @@ def _compute_native_substantive_revision(
 
 def _native_substantive_revision(case: roles.CollectedAdjudicationCase | dict) -> str:
     """A spending key excluding administrative ownership and transport prose."""
-    return _compute_native_substantive_revision(case, normalize_blobs=True)
+    return _compute_native_substantive_revision(case, normalization=NORMALIZE_RECOVERABLE)
 
 
 def _legacy_native_substantive_revision(case: roles.CollectedAdjudicationCase | dict) -> str:
     """Pre-normalization verbatim revision used to authenticate existing journal receipts."""
-    return _compute_native_substantive_revision(case, normalize_blobs=False)
+    return _compute_native_substantive_revision(case, normalization=NORMALIZE_VERBATIM)
 
 
 def _receipt_criterion_provenance(row: dict) -> dict | None:
@@ -688,32 +812,6 @@ def _is_abstention_result(result: object) -> bool:
     return isinstance(proposal, dict) and proposal.get("decision") == "needs_more_evidence"
 
 
-def _blob_record_key(section: str, item: dict) -> tuple[Any, ...] | None:
-    if (
-        not isinstance(item, dict)
-        or not isinstance(item.get("blob_sha"), str)
-        or not isinstance(item.get("sha256"), str)
-        or type(item.get("byte_length")) is not int
-    ):
-        return None
-    if section == "acceptance_artifacts":
-        return (
-            section,
-            item.get("criterion"),
-            item.get("location"),
-            item["blob_sha"],
-            item["sha256"],
-            item["byte_length"],
-        )
-    return (
-        section,
-        item.get("path"),
-        item["blob_sha"],
-        item["sha256"],
-        item["byte_length"],
-    )
-
-
 def _has_verified_blob_bytes(item: dict) -> bool:
     raw = item.get("bytes_utf8")
     if (
@@ -730,107 +828,96 @@ def _has_verified_blob_bytes(item: dict) -> bool:
     )
 
 
-def _restores_omitted_bytes(old_case: dict, new_case: dict) -> bool:
-    """Return True when ``new_case`` supplies verified bytes that ``old_case`` marked omitted."""
-    old_ground = old_case.get("ground_truth_evidence")
-    new_ground = new_case.get("ground_truth_evidence")
-    old_collection = old_ground.get("collected_evidence") if isinstance(old_ground, dict) else None
-    new_collection = new_ground.get("collected_evidence") if isinstance(new_ground, dict) else None
-    if not isinstance(old_collection, dict) or not isinstance(new_collection, dict):
-        return False
-    omitted: set[tuple[Any, ...]] = set()
-    for section in ("sources", "before_sources", "acceptance_artifacts"):
-        records = old_collection.get(section)
-        if not isinstance(records, list):
-            continue
-        for item in records:
-            if isinstance(item, dict) and item.get("bytes_omitted") in _OMITTED_BLOB_REASONS:
-                key = _blob_record_key(section, item)
-                if key is not None:
-                    omitted.add(key)
-    if not omitted:
-        return False
-    new_sources_by_path = {
-        item["path"]: item
-        for item in new_collection.get("sources", [])
-        if isinstance(item, dict) and isinstance(item.get("path"), str)
-    }
-    for section in ("sources", "before_sources", "acceptance_artifacts"):
-        records = new_collection.get(section)
-        if not isinstance(records, list):
-            continue
-        for item in records:
-            if not isinstance(item, dict):
-                continue
-            key = _blob_record_key(section, item)
-            if key not in omitted:
-                continue
-            if _has_verified_blob_bytes(item):
-                return True
-            if (
-                section == "acceptance_artifacts"
-                and isinstance(item.get("bytes_ref"), str)
-                and item["bytes_ref"].startswith("source:")
-            ):
-                ref_path = item["bytes_ref"].removeprefix("source:")
-                ref_source = new_sources_by_path.get(ref_path)
-                if (
-                    item.get("location") == f"git-path:{ref_path}"
-                    and ref_source is not None
-                    and ref_source.get("blob_sha") == item["blob_sha"]
-                    and ref_source.get("sha256") == item["sha256"]
-                    and ref_source.get("byte_length") == item["byte_length"]
-                    and _has_verified_blob_bytes(ref_source)
-                ):
-                    return True
-    return False
+def _authenticated_receipt(row: dict) -> tuple[dict, dict] | None:
+    """Return a journal row's (result, case) when the case matches its digest and stored revision."""
+    raw_validated = row.get("validated_json")
+    if not isinstance(raw_validated, str):
+        return None
+    try:
+        result = json.loads(raw_validated)
+    except (TypeError, ValueError):
+        return None
+    receipt_case = result.get("case") if isinstance(result, dict) else None
+    if not isinstance(receipt_case, dict):
+        return None
+    receipt_digest = hashlib.sha256(
+        json.dumps(receipt_case, sort_keys=True, ensure_ascii=True).encode()
+    ).hexdigest()
+    if receipt_digest != row.get("case_digest"):
+        return None
+    try:
+        keys = {
+            _compute_native_substantive_revision(receipt_case, normalization=rule)
+            for rule in (NORMALIZE_RECOVERABLE, *_EARLIER_NORMALIZATIONS)
+        }
+    except ValueError:
+        return None
+    return (result, receipt_case) if row.get("material_revision") in keys else None
 
 
-def _matches_legacy_native_revision(
+def _same_evidence(
+    receipt_case: dict, revision: str, case: roles.CollectedAdjudicationCase | dict | None
+) -> bool:
+    """True when a receipt's packet has this revision, or names the same blobs as ``case``.
+
+    Packets of one case at two prompt bounds name the same blobs and may supply different bytes.
+    """
+    if _native_substantive_revision(receipt_case) == revision:
+        return True
+    return case is not None and _compute_native_substantive_revision(
+        receipt_case, normalization=NORMALIZE_EVERY_OMISSION
+    ) == _compute_native_substantive_revision(case, normalization=NORMALIZE_EVERY_OMISSION)
+
+
+def _receipt_covers_revision(
     row: dict,
     revision: str,
     *,
     case: roles.CollectedAdjudicationCase | dict | None = None,
 ) -> bool:
-    """Authenticate a pre-normalization journal row against a normalized revision."""
-    raw_validated = row.get("validated_json")
-    if not isinstance(raw_validated, str):
+    """Authenticate a journal row of any normalizer generation against the current evidence."""
+    receipt = _authenticated_receipt(row)
+    return receipt is not None and _same_evidence(receipt[1], revision, case)
+
+
+def _blocks_native_revision(
+    row: dict,
+    revision: str,
+    *,
+    case: roles.CollectedAdjudicationCase | dict | None = None,
+) -> bool:
+    """True when a validated attempt already spent this evidence.
+
+    An abstention stops blocking once ``case`` gives the judge a blob the abstention's packet lacked.
+    So does an unusable answer stored under the current rule. One stored under an earlier rule keeps
+    blocking, because that key never separated the two packets.
+    """
+    receipt = _authenticated_receipt(row)
+    if receipt is None:
+        # No readable packet to compare: the row still owns the keys its own packet had.
+        return case is not None and row.get("material_revision") in {
+            _compute_native_substantive_revision(case, normalization=rule)
+            for rule in _EARLIER_NORMALIZATIONS
+        }
+    result, receipt_case = receipt
+    if not _same_evidence(receipt_case, revision, case):
         return False
-    try:
-        result = json.loads(raw_validated)
-    except (TypeError, ValueError):
-        return False
-    receipt_case = result.get("case") if isinstance(result, dict) else None
-    if not isinstance(receipt_case, dict):
-        return False
-    receipt_digest = hashlib.sha256(
-        json.dumps(receipt_case, sort_keys=True, ensure_ascii=True).encode()
-    ).hexdigest()
-    if receipt_digest != row.get("case_digest"):
-        return False
-    try:
-        if _legacy_native_substantive_revision(receipt_case) != row.get("material_revision"):
-            return False
-        if _native_substantive_revision(receipt_case) != revision:
-            return False
-    except ValueError:
-        return False
-    if case is not None and _is_abstention_result(result):
-        try:
-            new_case = (
-                roles._collected_snapshot(case)
-                if isinstance(case, roles.CollectedAdjudicationCase)
-                else case
-            )
-            if (
-                isinstance(new_case, dict)
-                and _native_substantive_revision(new_case) == revision
-                and _restores_omitted_bytes(receipt_case, new_case)
-            ):
-                return False
-        except ValueError:
-            pass
-    return True
+    if case is None:
+        return True
+    if not _is_abstention_result(result) and (
+        _valid_native_receipt(result)
+        or row.get("material_revision") != _native_substantive_revision(receipt_case)
+    ):
+        return True
+    new_case = (
+        roles._collected_snapshot(case)
+        if isinstance(case, roles.CollectedAdjudicationCase)
+        else case
+    )
+    return not (
+        _available_blobs(new_case["ground_truth_evidence"])
+        - _available_blobs(receipt_case["ground_truth_evidence"])
+    )
 
 
 def _validate_complete_history(row: dict) -> None:
@@ -1033,11 +1120,13 @@ def refresh_native_projection(
         revision,
         report_sha256=report_hash,
         criterion_provenance=provenance if isinstance(provenance, dict) else None,
+        case=snapshot,
     )
     if record is None:
         if (
             isinstance(provenance, dict)
-            and journal.verified(case_id, revision, report_sha256=report_hash) is not None
+            and journal.verified(case_id, revision, report_sha256=report_hash, case=snapshot)
+            is not None
         ):
             raise ValueError("native receipt does not bind the complete task contract")
         raise ValueError("no trusted native admission for this original report and fresh case")
@@ -1063,7 +1152,7 @@ def refresh_native_projection(
         or not isinstance(receipt_case, dict)
         or not isinstance(receipt_ground, dict)
         or receipt_digest != record.get("case_digest")
-        or _native_substantive_revision(receipt_case) != revision
+        or not _same_evidence(receipt_case, revision, snapshot)
         or receipt_ground.get("criterion_provenance") != provenance
     ):
         raise ValueError("native receipt does not bind the complete task contract")
@@ -3658,6 +3747,12 @@ def _selftest() -> None:
         cut_source = cut_case["ground_truth_evidence"]["collected_evidence"]["sources"][0]
         cut_source.pop("bytes_utf8")
         cut_source["bytes_omitted"] = OMITTED_PROMPT_BOUND
+        # The acceptance artifact carries the same blob; while it did, nothing was missing.
+        cut_artifact = cut_case["ground_truth_evidence"]["collected_evidence"][
+            "acceptance_artifacts"
+        ][0]
+        cut_artifact.pop("bytes_utf8")
+        cut_artifact["bytes_omitted"] = OMITTED_PROMPT_BOUND
         cut_rev = _legacy_native_substantive_revision(cut_case)
         cut_digest = hashlib.sha256(
             json.dumps(cut_case, sort_keys=True, ensure_ascii=True).encode()
