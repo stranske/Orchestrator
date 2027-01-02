@@ -147,7 +147,8 @@ def test_vetoed_offers_do_not_enter_the_pooled_bar(tmp_path, monkeypatch, group)
         pair: _read(ledger, clean, pair=pair, now=veto_at)["rate"] for pair in group
     }
     lh.veto(hook, capability, path=hooks_path)
-    for target in sorted(veto_only | reoffered):
+    already_enrolled = {sides["invoke"][0], sides["hold"][0]}
+    for target in sorted(veto_only | reoffered | already_enrolled):
         held = offer(target, veto_at)
         assert held["hold"] == caps and held["invoke"] == [] and held["append"] == ""
     ledger = capabilities.load(ledger_path, create=False)
@@ -167,8 +168,8 @@ def test_vetoed_offers_do_not_enter_the_pooled_bar(tmp_path, monkeypatch, group)
         }
         assert "pooled_bar" not in saved[cid]
         assert saved[cid]["pooled_bar_results"] == {pr: pr in clean for pr in before_veto}
-        # The pooled reader can filter some wrong-arm records. Check the raw assignments too.
-        assert {rec["target"] for rec in lh.arm_records(*pair, ledger=ledger)} == before_veto
+        # Filter by time before deduplication so repeat offers cannot hide veto-period records.
+        assert lh.arm_records(*pair, ledger=ledger, since=veto_at) == []
         during_veto = _read(ledger, clean, pair=pair, now=veto_at, status="vetoed")
         assert during_veto["rate"] == rate_before_veto[pair] > 0
         assert during_veto["reach"] == {
