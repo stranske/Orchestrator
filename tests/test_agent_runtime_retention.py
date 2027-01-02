@@ -1325,6 +1325,66 @@ def test_live_cursor_claim_protects_open_chat_before_terminal_json(
     )
     _set_tree_mtime(legacy_chats / "ws-hash-other", old_time)
 
+    # Mixed nested legacy workspace: live + unrelated chats under one workspace container
+    legacy_mixed_live = legacy_chats / "ws-hash-mixed" / "chat-mixed-live"
+    legacy_mixed_live.mkdir(parents=True)
+    (legacy_mixed_live / "meta.json").write_text(
+        json.dumps({"cwd": str(live_wt.resolve())}), encoding="utf-8"
+    )
+    legacy_mixed_other = legacy_chats / "ws-hash-mixed" / "chat-mixed-other"
+    legacy_mixed_other.mkdir(parents=True)
+    (legacy_mixed_other / "meta.json").write_text(
+        json.dumps({"cwd": str(other_wt.resolve())}), encoding="utf-8"
+    )
+    _set_tree_mtime(legacy_chats / "ws-hash-mixed", old_time)
+
+    # Cross-folder Cursor history entries (.cursor/projects and .cursor/ai-tracking)
+    projects_dir = agent_runtime / "cursor" / ".cursor" / "projects"
+    proj_live_by_chat = projects_dir / "ws-proj-live"
+    (proj_live_by_chat / "agent-transcripts").mkdir(parents=True)
+    (proj_live_by_chat / "agent-transcripts" / "chat-live-001.txt").write_text(
+        "live transcript", encoding="utf-8"
+    )
+    _set_tree_mtime(proj_live_by_chat, old_time)
+
+    proj_nested_live = projects_dir / "ws-proj-nested-live"
+    (proj_nested_live / "chat-nested-live").mkdir(parents=True)
+    (proj_nested_live / "chat-nested-live" / "transcript.json").write_text("{}", encoding="utf-8")
+    _set_tree_mtime(proj_nested_live, old_time)
+
+    proj_mixed_live = projects_dir / "ws-proj-mixed-live"
+    proj_mixed_live.mkdir(parents=True)
+    (proj_mixed_live / "chat-mixed-live.txt").write_text("mixed live", encoding="utf-8")
+    _set_tree_mtime(proj_mixed_live, old_time)
+
+    proj_mixed_other = projects_dir / "ws-proj-mixed-other"
+    proj_mixed_other.mkdir(parents=True)
+    (proj_mixed_other / "chat-mixed-other.txt").write_text("mixed other", encoding="utf-8")
+    _set_tree_mtime(proj_mixed_other, old_time)
+
+    live_slug = str(live_wt.resolve()).lstrip("/").replace("/", "-")
+    proj_live_by_slug = projects_dir / live_slug
+    (proj_live_by_slug / "terminals").mkdir(parents=True)
+    (proj_live_by_slug / "terminals" / "session.log").write_text("term", encoding="utf-8")
+    _set_tree_mtime(proj_live_by_slug, old_time)
+
+    proj_other = projects_dir / "ws-proj-other"
+    (proj_other / "agent-transcripts").mkdir(parents=True)
+    (proj_other / "agent-transcripts" / "chat-other-003.txt").write_text(
+        "other transcript", encoding="utf-8"
+    )
+    _set_tree_mtime(proj_other, old_time)
+
+    ai_tracking_dir = agent_runtime / "cursor" / ".cursor" / "ai-tracking"
+    ai_tracking_dir.mkdir(parents=True)
+    tracking_live = ai_tracking_dir / "chat-live-001.json"
+    tracking_live.write_text('{"live": true}', encoding="utf-8")
+    os.utime(tracking_live, (old_time, old_time))
+
+    tracking_other = ai_tracking_dir / "chat-other-003.json"
+    tracking_other.write_text('{"other": true}', encoding="utf-8")
+    os.utime(tracking_other, (old_time, old_time))
+
     # Realistic in-progress local dispatch log: only the _spawn header line, no terminal JSON yet.
     log_dir = tmp_path / "dispatch-logs"
     log_dir.mkdir()
@@ -1356,11 +1416,32 @@ def test_live_cursor_claim_protects_open_chat_before_terminal_json(
         legacy_no_meta.exists()
     ), "Legacy Cursor chat without verifiable cwd must survive live claim"
     assert legacy_nested_live.exists(), "Nested legacy Cursor chat for live worktree must survive"
+    assert legacy_mixed_live.exists(), "Mixed nested legacy workspace with live chat must survive"
+    assert (
+        proj_live_by_chat.exists()
+    ), ".cursor/projects entry referencing live Cursor chat ID must survive mid-run prune"
+    assert (
+        proj_nested_live.exists()
+    ), ".cursor/projects entry referencing nested legacy live chat ID must survive"
+    assert (
+        proj_mixed_live.exists()
+    ), ".cursor/projects entry referencing live child of mixed workspace must survive"
+    assert (
+        proj_live_by_slug.exists()
+    ), ".cursor/projects entry matching live Cursor worktree slug must survive"
+    assert (
+        tracking_live.exists()
+    ), ".cursor/ai-tracking entry named by live Cursor chat ID must survive mid-run prune"
     assert not other_chat.exists(), "Verified unrelated Cursor chat must be pruned"
     assert not legacy_other.exists(), "Verified unrelated legacy Cursor chat must be pruned"
     assert not (
         legacy_chats / "ws-hash-other"
     ).exists(), "Verified unrelated nested legacy Cursor workspace must be pruned"
+    assert not proj_other.exists(), "Unrelated expired .cursor/projects entry must be pruned"
+    assert (
+        not proj_mixed_other.exists()
+    ), "Unrelated sibling chat in mixed workspace must not protect unrelated .cursor/projects entry"
+    assert not tracking_other.exists(), "Unrelated expired .cursor/ai-tracking entry must be pruned"
 
     # Appended multi-run log: an earlier run's terminal JSON in the same log must not unmask Run 2.
     prior_result = json.dumps(
@@ -1377,6 +1458,8 @@ def test_live_cursor_claim_protects_open_chat_before_terminal_json(
     report_run2 = prune_agent_runtime(retention_days=7.0, now=now, dry_run=False)
     assert report_run2["failed"] == 0
     assert live_chat.exists(), "Run 2's live Cursor chat must survive even with Run 1's JSON in log"
+    assert proj_live_by_chat.exists(), "Run 2's .cursor/projects entry must survive"
+    assert tracking_live.exists(), "Run 2's .cursor/ai-tracking entry must survive"
 
     # Once the Cursor claim releases, expired chats without fresh resume marks are pruned.
     claims.release(target, "cursor")
@@ -1387,12 +1470,18 @@ def test_live_cursor_claim_protects_open_chat_before_terminal_json(
     assert not bad_meta_chat.exists()
     assert not legacy_no_meta.exists()
     assert not legacy_nested_live.exists()
+    assert not (legacy_chats / "ws-hash-mixed").exists()
+    assert not proj_live_by_chat.exists()
+    assert not proj_nested_live.exists()
+    assert not proj_mixed_live.exists()
+    assert not proj_live_by_slug.exists()
+    assert not tracking_live.exists()
 
 
 def test_unscoped_live_cursor_claim_protects_chats_until_identified_or_released(
     isolated_runtime_state, tmp_path: Path
 ):
-    """A live Cursor claim with neither chat ID nor worktree must fail closed on Cursor chats."""
+    """A live Cursor claim with neither chat ID nor worktree must fail closed on Cursor history."""
     _parent, agent_runtime, _handoff, _db_path = isolated_runtime_state
 
     cfg_chats = agent_runtime / "cursor" / disp_module.CURSOR_CHAT_HISTORY_REL
@@ -1402,7 +1491,19 @@ def test_unscoped_live_cursor_claim_protects_chats_until_identified_or_released(
         json.dumps({"cwd": str((tmp_path / "some-wt").resolve())}), encoding="utf-8"
     )
     now = time.time()
-    _set_tree_mtime(chat, now - (40 * 86400))
+    old_time = now - (40 * 86400)
+    _set_tree_mtime(chat, old_time)
+
+    proj = agent_runtime / "cursor" / ".cursor" / "projects" / "ws-unscoped-proj"
+    proj.mkdir(parents=True)
+    (proj / "state.json").write_text('{"open": true}', encoding="utf-8")
+    _set_tree_mtime(proj, old_time)
+
+    ai_tracking = agent_runtime / "cursor" / ".cursor" / "ai-tracking"
+    ai_tracking.mkdir(parents=True)
+    tracking = ai_tracking / "unscoped-tracking.json"
+    tracking.write_text('{"open": true}', encoding="utf-8")
+    os.utime(tracking, (old_time, old_time))
 
     target = "stranske/Orchestrator#2399-unscoped"
     assert claims.claim(target, "cursor", pid=os.getpid())
@@ -1413,8 +1514,20 @@ def test_unscoped_live_cursor_claim_protects_chats_until_identified_or_released(
     assert (
         chat.exists()
     ), "Cursor chat must not be deleted while an unscoped live Cursor claim exists"
+    assert (
+        proj.exists()
+    ), "Cursor project entry must not be deleted while an unscoped live Cursor claim exists"
+    assert (
+        tracking.exists()
+    ), "Cursor ai-tracking entry must not be deleted while an unscoped live Cursor claim exists"
 
     claims.release(target, "cursor")
     after_release = prune_agent_runtime(retention_days=7.0, now=now, dry_run=False)
     assert after_release["failed"] == 0
     assert not chat.exists(), "Expired Cursor chat must prune once the unscoped claim releases"
+    assert (
+        not proj.exists()
+    ), "Expired Cursor project entry must prune once the unscoped claim releases"
+    assert (
+        not tracking.exists()
+    ), "Expired Cursor ai-tracking entry must prune once the unscoped claim releases"

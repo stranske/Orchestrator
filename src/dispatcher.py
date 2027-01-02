@@ -1261,13 +1261,72 @@ def _cursor_chat_entry_belongs_elsewhere(
     return False
 
 
+def _cursor_chat_entry_tokens(
+    entry: Path,
+    folder_rel: str,
+    runtime_root: Path,
+    live_worktrees: set[str],
+    *,
+    is_dir: bool,
+) -> set[str]:
+    """Return chat identifier tokens for a protected Cursor chat entry.
+
+    Emitting the chat ID alongside the resolved path lets `_entry_matches_active_session` protect
+    associated entries in `.cursor/projects` and `.cursor/ai-tracking` just as a log-harvested
+    chat ID would."""
+    if not is_dir:
+        tokens = {entry.name}
+        if entry.stem:
+            tokens.add(entry.stem)
+        return tokens
+    if folder_rel.replace("\\", "/") == CURSOR_CHAT_HISTORY_REL or os.path.lexists(
+        entry / "meta.json"
+    ):
+        return {entry.name}
+    try:
+        children = list(entry.iterdir())
+    except OSError:
+        return {entry.name}
+    nested_chat_dirs: list[Path] = []
+    for child in children:
+        if not _is_safe_runtime_path(child, runtime_root) or not child.is_dir():
+            continue
+        if os.path.lexists(child / "meta.json") or os.path.lexists(child / "store.db"):
+            nested_chat_dirs.append(child)
+    if not nested_chat_dirs:
+        return {entry.name}
+    tokens: set[str] = set()
+    for child in nested_chat_dirs:
+        child_cwd = _cursor_chat_worktree(child, runtime_root)
+        if child_cwd is None or child_cwd in live_worktrees:
+            tokens.add(child.name)
+    return tokens
+
+
+def _cursor_project_slugs(worktrees: set[str], normalized: set[str]) -> set[str]:
+    """Return Cursor `.cursor/projects/<slug>` directory names corresponding to live worktrees."""
+    slugs: set[str] = set()
+    for raw in (*worktrees, *normalized):
+        wt = raw.strip()
+        if not wt:
+            continue
+        slug_alnum = re.sub(r"[^A-Za-z0-9]+", "-", wt).strip("-")
+        if slug_alnum:
+            slugs.add(slug_alnum)
+        slug_sep = wt.lstrip("/\\").replace("/", "-").replace("\\", "-").strip("-")
+        if slug_sep:
+            slugs.add(slug_sep)
+    return slugs
+
+
 def _cursor_chats_for_live_claims(worktrees: set[str], *, protect_all: bool = False) -> set[str]:
-    """Return resolved paths of Cursor chat entries to protect while local Cursor claims are live.
+    """Return active tokens and paths to protect Cursor runtime entries while claims are live.
 
     Local Cursor dispatches use terminal JSON (`--output-format json`), so no chat/session ID
     appears in the dispatch log until the run finishes. While a live Cursor claim lacks an explicit
-    chat ID, protect chats matching its worktree and fail closed on entries whose ownership cannot
-    be checked (missing/unreadable/malformed meta.json) or when no worktree is recorded."""
+    chat ID, protect chats matching its worktree (emitting both resolved paths and chat IDs so
+    associated `.cursor/projects` and `.cursor/ai-tracking` entries are protected too) and fail
+    closed on entries whose ownership cannot be checked or when no worktree is recorded."""
     normalized = {_normalize_worktree_path(wt) for wt in worktrees if wt.strip()}
     normalized.discard("")
     if (not protect_all and not normalized) or not AGENT_RUNTIME_DIR.is_dir():
@@ -1280,8 +1339,11 @@ def _cursor_chats_for_live_claims(worktrees: set[str], *, protect_all: bool = Fa
     if not _is_safe_runtime_path(cursor_agent_dir, runtime_root) or not cursor_agent_dir.is_dir():
         return set()
 
+    chat_folders = {CURSOR_CHAT_HISTORY_REL, ".cursor/chats"}
+    project_slugs = _cursor_project_slugs(worktrees, normalized) if not protect_all else set()
     protected: set[str] = set()
-    for folder_rel in (CURSOR_CHAT_HISTORY_REL, ".cursor/chats"):
+    for folder_rel, _is_session in AGENT_HISTORY_FOLDERS.get("cursor", ()):
+        rel = folder_rel.replace("\\", "/")
         folder = cursor_agent_dir / folder_rel
         if (
             not _is_safe_runtime_path(folder, runtime_root, stop_at=cursor_agent_dir)
@@ -1292,7 +1354,7 @@ def _cursor_chats_for_live_claims(worktrees: set[str], *, protect_all: bool = Fa
             top_level = list(folder.iterdir())
         except OSError as exc:
             raise RuntimeError(f"cursor chat scan failed: {exc}") from exc
-        nested = folder_rel.replace("\\", "/") == CURSOR_CHAT_HISTORY_REL
+        nested = rel == CURSOR_CHAT_HISTORY_REL
         candidates: list[Path] = []
         if not nested:
             candidates = [
@@ -1315,20 +1377,44 @@ def _cursor_chats_for_live_claims(worktrees: set[str], *, protect_all: bool = Fa
                 for entry in children:
                     if _is_safe_runtime_path(entry, runtime_root):
                         candidates.append(entry)
+        is_chat_folder = rel in chat_folders
         for entry in candidates:
             try:
                 entry_st = entry.lstat()
             except OSError as exc:
                 raise RuntimeError(f"cursor chat scan failed: {exc}") from exc
-            if not (stat.S_ISDIR(entry_st.st_mode) or stat.S_ISREG(entry_st.st_mode)):
+            is_dir = stat.S_ISDIR(entry_st.st_mode)
+            is_file = stat.S_ISREG(entry_st.st_mode)
+            if not (is_dir or is_file):
                 continue
-            if protect_all or not _cursor_chat_entry_belongs_elsewhere(
-                entry, folder_rel, runtime_root, normalized
-            ):
+            if protect_all:
                 try:
                     protected.add(str(entry.resolve()))
                 except OSError as exc:
                     raise RuntimeError(f"cursor chat scan failed: {exc}") from exc
+                continue
+            if is_chat_folder:
+                if not _cursor_chat_entry_belongs_elsewhere(
+                    entry, folder_rel, runtime_root, normalized
+                ):
+                    try:
+                        protected.add(str(entry.resolve()))
+                    except OSError as exc:
+                        raise RuntimeError(f"cursor chat scan failed: {exc}") from exc
+                    protected.update(
+                        _cursor_chat_entry_tokens(
+                            entry, folder_rel, runtime_root, normalized, is_dir=is_dir
+                        )
+                    )
+            else:
+                matches_live_project = (
+                    rel == ".cursor/projects" and entry.name in project_slugs
+                ) or (is_dir and _cursor_chat_worktree(entry, runtime_root) in normalized)
+                if matches_live_project:
+                    try:
+                        protected.add(str(entry.resolve()))
+                    except OSError as exc:
+                        raise RuntimeError(f"cursor chat scan failed: {exc}") from exc
     return protected
 
 
